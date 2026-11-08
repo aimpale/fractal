@@ -30,6 +30,7 @@
 
 - RECURIS: https://github.com/Gen-Verse/Recuris/tree/7d3745ab787b1206ccd981cb1511100476097266 ; gate.py и gates.py в src/recuris/metaagent/, skillmemory.py и wm/schema.py; docs/skill-memory-format.md.
 - Reasonix: https://github.com/esengine/DeepSeek-Reasonix/tree/643bbad2b315752bf158ca7d45f4ab4d342e47f7 ; docs/DSH.md, CHECKPOINTS.md, internal/runtime/agent/cache_shape.go. Другая ветка/релиз требуют отдельного указания.
+- ACP: https://github.com/agentclientprotocol/agent-client-protocol/tree/7441d106a853682cce61d2dd7db54123e4b9a477 ; README.md, LICENSE и schema/v1/schema.json, определения SessionCapabilities, AgentCapabilities, ResumeSessionRequest, CancelNotification, StopReason, RequestPermissionOutcome, KillTerminalRequest, ReleaseTerminalRequest. Статический контракт стандарта, не подтверждение поддержки установленным dsh.
 - Происхождение Reasonix: https://api-docs.deepseek.com/quick_start/agent_integrations/reasonix/ → пакет reasonix → repository в https://registry.npmjs.org/reasonix/latest . npm latest изменяемый указатель; получено 2.58.0, gitHead 847d4505948a5b119a8901c8ba8f4a9fb000a2e6.
 - Codex Cloud: https://learn.chatgpt.com/docs/cloud ; работа с выбранными repo/окружением, каждый task со своим workspace. Это документация продукта, не доказательство автоматического обмена с нашим чатом.
 - Инструкции Codex: https://learn.chatgpt.com/docs/agent-configuration/agents-md ; короткий текущий AGENTS не отменяет более приоритетных правил среды. Проверить фактически применённые инструкции, не обещать изоляцию одним Markdown.
