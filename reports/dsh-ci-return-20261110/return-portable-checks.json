@@ -1,0 +1,63 @@
+{
+  "candidate": "7d10bdde27900f6af5117ef532819e9c4991c829",
+  "python": "3.12.14",
+  "exact_snapshot_unchanged": true,
+  "results": [
+    {
+      "case": "baseline",
+      "exit": 0,
+      "stdout": "repo-check: ok — 12 active documents, 100 relative links, 9 anchors, 35 hash records checked",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "empty_active",
+      "exit": 1,
+      "stdout": "repo-check: 1 violation(s)\n  tasks/DSH-06-ci-and-return.md: active task is empty",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "whitespace_active",
+      "exit": 1,
+      "stdout": "repo-check: 1 violation(s)\n  tasks/DSH-06-ci-and-return.md: active task is empty",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "broken_active_link",
+      "exit": 1,
+      "stdout": "repo-check: 1 violation(s)\n  tasks/DSH-06-ci-and-return.md:98: missing target: ../missing-active-review-target.md",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "no_active_task_file_retained",
+      "exit": 1,
+      "stdout": "repo-check: 1 violation(s)\n  NEXT.md: no reference to an active task file (tasks/...)",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "closed_pinned_history_empty_local",
+      "exit": 1,
+      "stdout": "repo-check: 1 violation(s)\n  tasks/DSH-06-ci-and-return.md: active task is empty",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "closed_pinned_history_removed_local",
+      "exit": 1,
+      "stdout": "repo-check: 1 violation(s)\n  NEXT.md: referenced task does not exist: tasks/DSH-06-ci-and-return.md",
+      "stderr": "",
+      "tree_unchanged": true
+    },
+    {
+      "case": "repaired",
+      "exit": 0,
+      "stdout": "repo-check: ok — 12 active documents, 100 relative links, 9 anchors, 35 hash records checked",
+      "stderr": "",
+      "tree_unchanged": true
+    }
+  ]
+}
