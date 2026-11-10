@@ -1,0 +1,156 @@
+[
+  {
+    "case": "active plain",
+    "expected": 0,
+    "got": 0,
+    "active": [
+      "tasks/work.md"
+    ],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "active backtick",
+    "expected": 0,
+    "got": 0,
+    "active": [
+      "tasks/work.md"
+    ],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "active md link",
+    "expected": 0,
+    "got": 0,
+    "active": [
+      "tasks/work.md"
+    ],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "none no local task",
+    "expected": 0,
+    "got": 0,
+    "active": [],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "none pinned only",
+    "expected": 0,
+    "got": 0,
+    "active": [],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "none corrupt frozen",
+    "expected": 0,
+    "got": 0,
+    "active": [],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "none literal",
+    "expected": 0,
+    "got": 0,
+    "active": [],
+    "errors": [],
+    "unchanged": true
+  },
+  {
+    "case": "missing declaration",
+    "expected": 1,
+    "got": 1,
+    "active": [],
+    "errors": [
+      "NEXT.md: no explicit active task declaration ('| Активное поручение | ... |')"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "duplicate declaration",
+    "expected": 1,
+    "got": 1,
+    "active": [],
+    "errors": [
+      "NEXT.md: ambiguous active task declaration: more than one row"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "unrecognized declaration",
+    "expected": 1,
+    "got": 1,
+    "active": [],
+    "errors": [
+      "NEXT.md: unrecognized active task declaration: later"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "active cannot be pinned external",
+    "expected": 1,
+    "got": 1,
+    "active": [],
+    "errors": [
+      "NEXT.md: unrecognized active task declaration: [old](https://github.com/aimpale/fractal/blob/old/tasks/work.md)"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "active missing",
+    "expected": 1,
+    "got": 1,
+    "active": [],
+    "errors": [
+      "tasks/work.md: declared active task does not exist"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "active empty",
+    "expected": 1,
+    "got": 1,
+    "active": [
+      "tasks/work.md"
+    ],
+    "errors": [
+      "tasks/work.md: active task is empty"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "active whitespace",
+    "expected": 1,
+    "got": 1,
+    "active": [
+      "tasks/work.md"
+    ],
+    "errors": [
+      "tasks/work.md: active task is empty"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "only fenced declaration",
+    "expected": 1,
+    "got": 1,
+    "active": [],
+    "errors": [
+      "NEXT.md: no explicit active task declaration ('| Активное поручение | ... |')"
+    ],
+    "unchanged": true
+  },
+  {
+    "case": "fenced active ignored with explicit none",
+    "expected": 0,
+    "got": 0,
+    "active": [],
+    "errors": [],
+    "unchanged": true
+  }
+]
