@@ -16,7 +16,7 @@
 
 ## Общий метод и автоматика GitHub — S19
 
-[Общая полка](method/README.md), [разбор GrokBot/инфраструктуры](reports/github-automation-20261110/REVIEW.md). Первичка пользователя — [GrokBot-Token-Usage.pdf](https://chatgpt.com/library?file_id=libfile_568b150050b08191807fb3a92ab2fccd&account_id=personal), SHA256 `36cab46d5fbe68149dccdf34cbbc8f5d853497e0d0f0779afabee6adc4934618`. Действующая подготовленная задача — [DSH-06](tasks/DSH-06-ci-and-return.md) с [явным дополнением](tasks/DSH-06-integration-addendum.md); публикация дополнения не доказывает доставки. Прежний аудит метода 10.11 о созданном таймере — история своего момента; текущее решение о паузе и событийном порядке — здесь и в NEXT.
+[Общая полка](method/README.md), [разбор GrokBot/инфраструктуры](reports/github-automation-20261110/REVIEW.md). Первичка пользователя — [GrokBot-Token-Usage.pdf](https://chatgpt.com/library?file_id=libfile_568b150050b08191807fb3a92ab2fccd&account_id=personal), SHA256 `36cab46d5fbe68149dccdf34cbbc8f5d853497e0d0f0779afabee6adc4934618`. Действующая подготовленная задача — единая [DSH-06, редакция 2](tasks/DSH-06-ci-and-return.md); исходная редакция и включённое дополнение сохранены по pinned-ссылкам в ней. Последнее прямое уточнение пользователя — dsh не запущен; публикация не доказывает доставки/старта. Прежний аудит метода 10.11 о созданном таймере — история своего момента; текущее решение о паузе и событийном порядке — здесь и в NEXT.
 
 ## DSH-05 — активация, Context7 и завершение разрешённой очистки — S18
 
