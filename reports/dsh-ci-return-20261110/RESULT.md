@@ -2,8 +2,8 @@
 
 **Выданная редакция:** DSH-06, редакция 2, `aaae835bfa412481fcf5a2123732055eb56baa90` (10.11.2026).
 **Интеграционная база проверки:** `dev` `e3ebd1c0d72eeb44fdf044bc10f3f756c3167f0d` (на один doc-commit новее выданной базы; дельта — только закрепление выданного commit в NEXT, границы не изменены).
-**Ветка:** `dsh/ci-and-return-20261110`; **сдача:** PR → `dev` — ⟨URL PR⟩.
-**Тесты:** все локальные группы выполнены на `dev` `e3ebd1c`; CI — на commit этой ветки (см. §3).
+**Ветка:** `dsh/ci-and-return-20261110`; **сдача:** PR → `dev` — https://github.com/aimpale/fractal/pull/3.
+**Тесты:** все локальные группы выполнены на `dev` `e3ebd1c`; CI — [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389), conclusion `success`, tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`, runner GitHub-hosted Ubuntu.
 **Состояние:** R1/R2, repo-check/Actions, R4/R5 — выполнены; R3 — подготовлен и ожидает одного ручного закрытия/открытия окна (см. §2). Продуктовый код не начинался.
 
 | Группа | Статус | Основание |
@@ -11,7 +11,7 @@
 | R1 рабочий возврат | выполнено | 13/13 случаев на временных копиях, Verify без записей, отказ до первой записи |
 | R2 хеш launcher | выполнено | хеш сверен по байтам файла: 64 hex-символа, совпадает с `hashes/after.txt` |
 | R3 полный цикл | подготовлено, ожидает ручного действия | фактическая жизнь GUI/надзирателя/relay зафиксирована; checkpoint и независимый наблюдатель готовы |
-| Repo-check / CI | выполнено локально; публикация workflow — внешний блок | 8/8 случаев; Actions включены, но токен `gh` без scope `workflow`, push `.github/workflows/*` отклонён; run не получен |
+| Repo-check / CI | выполнено, реальный run | 8/8 локальных случаев; [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — `success`, tested SHA `042942c`, PR #3 |
 | R4 предложение | выполнено | уточнение базы в `PROPOSAL.md`, Context7 учтён, технология не назначена |
 | R5 дедупликация | выполнено в пределах сохранившейся первички | 251/251 SHA256, 89/89 копий, 1827/1827 CRC-строк подтверждены по архиву; предел назван |
 
@@ -118,11 +118,9 @@
 
 `gh api repos/aimpale/fractal`: `private: true`, `default_branch: main`, права администратора/записи есть. `gh api repos/aimpale/fractal/actions/permissions`: `enabled: true`, `allowed_actions: all`, `sha_pinning_required: false`. Тариф/квота через API не выдаются; платёжные настройки не менялись.
 
-**Внешний блок:** у настроенной OAuth-учётки GitHub CLI scopes `gist`, `read:org`, `repo` — нет `workflow`. Поэтому push коммита, добавляющего `.github/workflows/repo-check.yml`, отклонён сервером: `refusing to allow an OAuth App to create or update workflow ... without 'workflow' scope`. Новые credentials не создавались (запрещено поручением), scope самостоятельно не расширялся.
+**Публикация workflow.** Сначала push был отклонён: у OAuth-учётки `gh` не было scope `workflow` (`refusing to allow an OAuth App to create or update workflow ... without 'workflow' scope`), новые credentials не создавались. Пользователь расширил существующую учётку (`gh auth refresh -s workflow`); после этого ветка с `.github/workflows/repo-check.yml` опубликована, открыт PR #3.
 
-Готовый workflow сохранён вне PR: `C:\Users\admin\fractal\control-dsh06\workflow-ready\repo-check.yml` (SHA256 `28509608953e92983c71b457692550040a95048310c87f3b5d01a9ea3a354d44`); локальный check прогнан (11 документов, 86 ссылок, 10 якорей, 35 записей, 8/8 негативных случаев). **Реальный run не получен** — это подтверждённый внешний блок, а не «зелёный CI».
-
-Разблокировка — действие пользователя/архитектора: `gh auth refresh -s workflow` (расширяет уже настроенную учётку, новых credentials не создаёт) либо добавление файла через UI. После этого одна ветка с workflow даёт PR-run; `workflow_dispatch` появится только с workflow на default branch — main ради кнопки не менялся.
+**Реальный запуск:** [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — event `pull_request`, conclusion `success`, run_attempt 1, tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`; job `formal repo check` на GitHub-hosted Ubuntu (`GitHub Actions 1000000000`), шаги «Check out the candidate tree» и «Run the cheap repo check» — success. `workflow_dispatch` требует workflow на default branch: main ради кнопки не менялся; PR-run достаточен до стабильного продвижения.
 
 ## 4. R4/R5
 
@@ -155,7 +153,7 @@
 ## 7. Что не сделано и границы
 
 - **R3** — не проверен реальным циклом: ожидается одно ручное закрытие/открытие окна (см. §2); self-test и прошлые логи циклом не считаются.
-- **CI**: workflow готов и проверен локально, но не опубликован — у токена `gh` нет scope `workflow`; реального run нет. `workflow_dispatch` дополнительно требует workflow на default branch (main не менялся).
+- **CI**: workflow опубликован, реальный PR-run зелёный (run 42811983389, tested SHA `042942c`); `workflow_dispatch` не доказан без workflow на default branch (main не менялся).
 - Защита веток/rulesets и обязательные reviewers не настраивались: после green run возвращается только фактическая доступность private-repo защиты и рекомендация; единственный интегратор не блокируется.
 - Issues/Projects/gh-aw не разворачивались.
 - Продуктовый код, архитектура и новые права не начинались; Conda и её потребители не переносились.
