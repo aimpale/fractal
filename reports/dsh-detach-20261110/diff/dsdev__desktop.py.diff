@@ -1,0 +1,110 @@
+--- a/dsdev/desktop.py
++++ b/dsdev/desktop.py
+@@ -6,18 +6,9 @@
+ Several supplies of one and the same model stay apart, each its own process,
+ port and log:
+ 
+-    native-ollama      fc door serve :11540/:11535  (Fractal Code's door; this
+-                       supervisor raises no process of an old house)
+     opencode-go        opencode_relay.mjs :8789
+     deepseek-official  no process at all - the difference of the supply
+ 
+-The model door of this house is Fractal Code's: `fc door serve --provider
+-native-ollama` raises the desk door (:11540, an OpenAI-compatible relay to the
+-provider's own address) and the closer (:11535).  The window's profile points at
+-the closer: it speaks the same API, adds the cloud key on the wire and asks for
+-its own port token, so the cloud key stays in the door's process and out of the
+-window.  The closer's upstream is `[ports].ollama` of `fc.toml`: a machine
+-ollama of its own is raised by `fc daemon`, never here.  The window's default
+ model is a direct call and needs no local port at all.
+ 
+ Who raised a door owns its life: a row that already answers is left alone
+@@ -48,10 +39,6 @@
+ from pathlib import Path
+ 
+ DSDEV = Path(r"C:\dsdev")
+-FC = Path(os.environ.get("FC_BIN") or r"C:\Users\admin\AppData\Local\FractalCode\app\fc.exe")
+-SECRETS = Path(os.environ.get("FC_SECRETS_DIR") or r"C:\secrets")
+-CLOSER_TOKEN = SECRETS / "closer.token"
+-OLLAMA_KEY = SECRETS / "ollama.key"
+ PYTHONW = Path(r"C:\miniconda3\pythonw.exe")
+ NODE = DSDEV / "dsh-runtimes" / "dsh-primary-runtime" / "dependencies" / "node" / "bin" / "node.exe"
+ APP = Path(r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe")
+@@ -59,12 +46,6 @@
+ LOCK = DSDEV / "desktop.pid"
+ ROWS_FILE = DSDEV / "desktop.rows.json"
+ 
+-#: Ports of the model door: the closer the window's profile uses and the desk door.
+-#: The contract keeps them in `fc.toml` (`[ports].flash`, `[ports].door`); the row
+-#: checks readiness here.  The closer's upstream port lives in `fc.toml` alone.
+-CLOSER_PORT = 11535
+-DOOR_PORT = 11540
+-
+ NO_WINDOW = 0x08000000
+ NEW_GROUP = 0x00000200
+ BREAKAWAY = 0x01000000
+@@ -73,7 +54,6 @@
+ #: passes no environment, so these are set here and not inherited.
+ DESKTOP_ENV = {
+     "DSH_HOME": r"C:\dsdev",
+-    "FRACTAL_HOST": "dsh",
+     "NATIVE_GATEWAY_TOKEN": "local",
+     "PYTHONUTF8": "1",
+     "PYTHONIOENCODING": "utf-8",
+@@ -104,23 +84,9 @@
+     return env
+ 
+ 
+-def door_env() -> dict[str, str]:
+-    """The door's own environment: the closer reads the cloud key from it, not the window."""
+-    env = desktop_env()
+-    env["FC_SECRETS_DIR"] = str(SECRETS)
+-    key = _read_text(OLLAMA_KEY)
+-    if key:
+-        env["FC_OLLAMA_API_KEY"] = key
+-    return env
+-
+-
+ def window_env() -> dict[str, str]:
+-    """The window carries the closer's own token instead of the cloud key."""
+-    env = desktop_env()
+-    token = _read_text(CLOSER_TOKEN)
+-    if token:
+-        env["NATIVE_GATEWAY_TOKEN"] = token
+-    return env
++    """The window's own environment."""
++    return desktop_env()
+ 
+ 
+ def tcp_open(port: int, timeout: float = 0.3) -> bool:
+@@ -187,22 +153,6 @@
+             handle.close()
+ 
+ 
+-def _raise_door():
+-    """Raise the model door: the closer the profile uses and the desk door beside it."""
+-    if not FC.is_file():
+-        return [], f"no fc.exe at {FC}"
+-    log(f"door: cloud key {'present' if _read_text(OLLAMA_KEY) else 'absent'}; "
+-        f"closer token {'present' if _read_text(CLOSER_TOKEN) else 'missing'}")
+-    proc = spawn(
+-        [FC, "door", "serve", "--provider", "native-ollama"],
+-        DSDEV,
+-        DSDEV / "gateway.log",
+-        env=door_env(),
+-    )
+-    up = wait_port(DOOR_PORT, 15.0) and wait_port(CLOSER_PORT, 5.0)
+-    return [("door", proc)], ("" if up else "did not answer")
+-
+-
+ def _raise_relay():
+     proc = spawn([NODE, DSDEV / "opencode_relay.mjs"], DSDEV, DSDEV / "opencode_relay.log",
+                  env=desktop_env())
+@@ -211,7 +161,6 @@
+ 
+ #: name, every port of the row (the port the window uses first; empty = no process), raiser.
+ ROWS = (
+-    ("native-ollama", (CLOSER_PORT, DOOR_PORT), _raise_door),
+     ("opencode-go", (8789,), _raise_relay),
+     ("deepseek-official", (), None),
+ )

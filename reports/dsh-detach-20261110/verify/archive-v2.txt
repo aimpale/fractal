@@ -1,0 +1,16 @@
+# Архив Fractal — версия 2
+
+| | |
+|---|---|
+| Путь | C:\Users\admin\fractal-archive\fractal-preserved-20261109.zip |
+| Размер | 256 707 116 байт (244.81 МБ) |
+| SHA256 | 4cd1271d68e5f61ea07b82a49f66a14a510b4210c24134e1af620e6eca015711 |
+| Записей в ZIP | 3 480 |
+| Manifest | 3 479 |
+| Прежняя версия | 3 070 записей, все на месте, содержимое не изменено |
+| Добавлено | 409 записей (396 логов + 12 файлов Topstickies + PROVENANCE) |
+
+Проверки: testzip OK; бандлы 107/11/2 refs, verify rc=0; fractal.db/docs.db/bus.db — integrity ok;
+topstickies-return извлекается (12 файлов); audit-duplicate-logs извлекается (397 файлов).
+
+Сборка шла в `.partial`, проверялась, затем заменила итоговый файл. Предыдущая версия удалена — действующий архив один.
