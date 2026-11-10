@@ -1,9 +1,9 @@
 # DSH-06 — рабочий возврат, полный цикл и событийные проверки: сдача
 
 **Выданная редакция:** DSH-06, редакция 2, `aaae835bfa412481fcf5a2123732055eb56baa90` (10.11.2026).
-**Интеграционная база проверки:** `dev` `e3ebd1c0d72eeb44fdf044bc10f3f756c3167f0d` (на один doc-commit новее выданной базы; дельта — только закрепление выданного commit в NEXT, границы не изменены).
+**Интеграционная база проверки:** `dev` `2aa5d01` (два коммита архитектора поверх `e3ebd1c`: `NEXT`/`OBLIGATIONS`/`PROPOSAL`/`CONTEXT`/`RECON`/`SOURCES` и `tasks/ARCH-01-context-review.md`); ветка сведена с ней merge-commit `aeed51a`, конфликты разрешены по тексту архитектора с наложением статуса R3.
 **Ветка:** `dsh/ci-and-return-20261110`; **сдача:** PR → `dev` — https://github.com/aimpale/fractal/pull/3.
-**Тесты:** все локальные группы выполнены на `dev` `e3ebd1c`; CI — [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) (tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`) и [run 42812134065](https://github.com/aimpale/fractal/actions/runs/42812134065) (tested SHA `3280cdde8568a052057b15c9285e9fc90bc42ae9`), оба `success`, runner GitHub-hosted Ubuntu.
+**Тесты:** все локальные группы выполнены на `dev` `e3ebd1c`; CI — [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) (tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`) и [run 42812134065](https://github.com/aimpale/fractal/actions/runs/42812134065) (tested SHA `3280cdde8568a052057b15c9285e9fc90bc42ae9`), а также [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) (tested SHA `aeed51a6abbc0ffcf42b74a1a30d9ecbb2f077b5`, merge-head) — `success`; runner GitHub-hosted Ubuntu.
 **Состояние:** R1/R2, R3, repo-check/Actions, R4/R5 — выполнены; R3 закрыт реальным циклом 10.11.2026 15:05:16–15:05:21 (см. §2). Продуктовый код не начинался.
 
 | Группа | Статус | Основание |
@@ -11,7 +11,7 @@
 | R1 рабочий возврат | выполнено | 13/13 случаев на временных копиях, Verify без записей, отказ до первой записи |
 | R2 хеш launcher | выполнено | хеш сверен по байтам файла: 64 hex-символа, совпадает с `hashes/after.txt` |
 | R3 полный цикл | выполнено | реальное закрытие старой жизни, снятие своего relay и запуск новой на Python315 15:05:16–15:05:21; smoke новой жизни (ответ, инструмент, Context7, неизменные 7/7 хешей) |
-| Repo-check / CI | выполнено, реальные runs | 8/8 локальных случаев; [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — `success`, tested SHA `042942c`, и [run 42812134065](https://github.com/aimpale/fractal/actions/runs/42812134065) — `success`, tested SHA `3280cdd`, PR #3 |
+| Repo-check / CI | выполнено, реальные runs | 8/8 локальных случаев; [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — `success`, tested SHA `042942c`, и [run 42812134065](https://github.com/aimpale/fractal/actions/runs/42812134065) — `success`, tested SHA `3280cdd`, [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) — `success`, tested SHA `aeed51a`, PR #3 |
 | R4 предложение | выполнено | уточнение базы в `PROPOSAL.md`, Context7 учтён, технология не назначена |
 | R5 дедупликация | выполнено в пределах сохранившейся первички | 251/251 SHA256, 89/89 копий, 1827/1827 CRC-строк подтверждены по архиву; предел назван |
 
@@ -103,7 +103,7 @@ Smoke новой жизни:
 
 Граница явно в коде и в README: кодовые блоки и inline-код не разметка, `reports/**`, `tasks/**` и `context/reference/**` — история/замороженные снимки, не действующий маршрут; внешние URL не проверяются; смысловая полнота, приёмка Windows и «любой чат» не доказываются.
 
-Локальный результат на финальном дереве этой ветки: `repo-check: ok — 11 active documents, 87 relative links, 10 anchors, 35 hash records checked`, exit 0.
+Локальный результат на сведённом дереве ветки: `repo-check: ok — 11 active documents, 96 relative links, 9 anchors, 35 hash records checked`, exit 0.
 
 ### Отрицательные случаи (временные копии)
 
@@ -136,11 +136,11 @@ Smoke новой жизни:
 
 **Публикация workflow.** Сначала push был отклонён: у OAuth-учётки `gh` не было scope `workflow` (`refusing to allow an OAuth App to create or update workflow ... without 'workflow' scope`), новые credentials не создавались. Пользователь расширил существующую учётку (`gh auth refresh -s workflow`); после этого ветка с `.github/workflows/repo-check.yml` опубликована, открыт PR #3.
 
-**Реальный запуск:** [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — event `pull_request`, conclusion `success`, run_attempt 1, tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`; job `formal repo check` на GitHub-hosted Ubuntu (`GitHub Actions 1000000000`), шаги «Check out the candidate tree» и «Run the cheap repo check» — success. `workflow_dispatch` требует workflow на default branch: main ради кнопки не менялся; PR-run достаточен до стабильного продвижения.
+**Реальный запуск:** [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — event `pull_request`, conclusion `success`, run_attempt 1, tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`; job `formal repo check` на GitHub-hosted Ubuntu (`GitHub Actions 1000000000`), шаги «Check out the candidate tree» и «Run the cheap repo check» — success. После сведения с dev: [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) — event `pull_request`, conclusion `success`, tested SHA `aeed51a6abbc0ffcf42b74a1a30d9ecbb2f077b5` (merge-commit с актуальным dev), job `formal repo check` — success. `workflow_dispatch` требует workflow на default branch: main ради кнопки не менялся; PR-run достаточен до стабильного продвижения.
 
 ## 4. R4/R5
 
-**R4.** Утверждение «MCP-серверов не подключено» снято: в базе установленного dsh уже есть MCP-клиент, и Context7 подключён и версионно проверен (DSH-05). В [PROPOSAL](../../PROPOSAL.md#уточнение-базы-и-минимальных-вариантов--dsh-06-r4) добавлено сравнение обычной базы (Git-версии, текстовые `AGENTS`/skills с основаниями и отзывом, поиск, сессии/fork, инструменты) с A0 (только текст), A1 (MCP-сервер), A2 (плагин); A3 не предлагается. Названа недостающая возможность — адресный отбор применимого опыта с исключением неприменимого/отозванного и отметкой применения — и одна самая дешёвая проверка: 8–12 текстовых записей с `when/not-when`, основанием, версией и отзывом, одна реальная задача с/без записи плюс near-miss. Отдельный процесс, ESM-плагин, BM25/store, два компонента и `approval-policy never` не назначены; JSONL сам по себе не доказательство совместимости. Новые продуктовые права не активировались.
+**R4.** Утверждение «MCP-серверов не подключено» снято: в базе установленного dsh уже есть MCP-клиент, и Context7 подключён и версионно проверен (DSH-05). В [PROPOSAL](../../PROPOSAL.md#уточнение-базы-и-минимальных-вариантов--dsh-06-r4) (раздел сохранён приложением к новой редакции архитектора) добавлено сравнение обычной базы (Git-версии, текстовые `AGENTS`/skills с основаниями и отзывом, поиск, сессии/fork, инструменты) с A0 (только текст), A1 (MCP-сервер), A2 (плагин); A3 не предлагается. Названа недостающая возможность — адресный отбор применимого опыта с исключением неприменимого/отозванного и отметкой применения — и одна самая дешёвая проверка: 8–12 текстовых записей с `when/not-when`, основанием, версией и отзывом, одна реальная задача с/без записи плюс near-miss. Отдельный процесс, ESM-плагин, BM25/store, два компонента и `approval-policy never` не назначены; JSONL сам по себе не доказательство совместимости. Новые продуктовые права не активировались.
 
 **R5.** Проверено по сохранившейся первичке (`%TEMP%\dsh05-inv`, `control-dsh05\added-v3.tsv`) против действующего архива (`384381577` байт, SHA256 `e177a0dc…b6f1`; хеш совпал):
 
@@ -155,21 +155,22 @@ Smoke новой жизни:
 
 ## 5. Указатели и сведение
 
-- `NEXT.md`: остаток R1–R5 обновлён по факту; добавлены PR/run/tested SHA; сохранены продуктовый выбор и «не гейт».
-- `OBLIGATIONS.md`: O02 отражает исполненный DSH-06 и ожидание R3; приостановленный таймер и статус Actions — по факту.
-- `PROPOSAL.md`: адресное уточнение базы (R4), продукт остаётся кандидатом; ничего не назначено.
-- `DSH-05 RESULT/REVIEW` не переписывались; исторический restore до DSH-04 не активировался.
+- `NEXT.md`: принят текст архитектора из dev; обновлены только строки остатка, доставки и автоматики — R1–R5 закрыты, R3 и реальные runs отражены.
+- `OBLIGATIONS.md`: принят текст архитектора; в O02 добавлено свидетельство закрытия R3, O03/O04/O05/O06 не переписаны.
+- `PROPOSAL.md`: принята редакция архитектора (направление первого результата и сравнение fc talk/ACP); R4-уточнение сохранено приложением как проверка базы установленного dsh, а не как выбор технологии.
+- `DSH-05 RESULT/REVIEW` не переписывались; исторический restore до DSH-04 не активировался; `tasks/ARCH-01-context-review.md` принят как чужое поручение и не исполнялся.
 
 ## 6. Состав ветки
 
 Новые: `tools/repo_check.py` (`c1eaced7…d75f1`), `.github/workflows/repo-check.yml` (`28509608…544`), `.github/pull_request_template.md` (`487012ac…22a`), `reports/dsh-ci-return-20261110/RESULT.md`.
 Изменены: `reports/dsh-ready-20261110/restore/restore-working.ps1`, `…/restore/expected-SHA256.txt` (новый), `…/restore/README.md`, `PROPOSAL.md`, `NEXT.md`, `OBLIGATIONS.md`.
+Принято из dev merge-commit `aeed51a`: `CONTEXT.md`, `RECON.md`, `SOURCES.md`, `tasks/ARCH-01-context-review.md` и редакции `NEXT`/`OBLIGATIONS`/`PROPOSAL` архитектора.
 Хеши всех затронутых файлов — в PR и в логах проверок; приватные конфиги и секреты не публиковались. ZIP тех же файлов не формировался.
 
 ## 7. Что не сделано и границы
 
 - **R3** — выполнен реальным циклом 10.11.2026 15:05:16–15:05:21 (см. §2); повтор не требуется.
-- **CI**: workflow опубликован, PR-runs зелёные (run 42811983389, tested SHA `042942c`; run 42812134065, tested SHA `3280cdd`); `workflow_dispatch` не доказан без workflow на default branch (main не менялся).
+- **CI**: workflow опубликован, PR-runs зелёные (run 42811983389, tested SHA `042942c`; run 42812134065, tested SHA `3280cdd`; run 42814325608, tested SHA `aeed51a`); `workflow_dispatch` не доказан без workflow на default branch (main не менялся).
 - Защита веток/rulesets и обязательные reviewers не настраивались: после green run возвращается только фактическая доступность private-repo защиты и рекомендация; единственный интегратор не блокируется.
 - Issues/Projects/gh-aw не разворачивались.
 - Продуктовый код, архитектура и новые права не начинались; Conda и её потребители не переносились.
