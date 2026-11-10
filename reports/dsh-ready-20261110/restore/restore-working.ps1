@@ -12,6 +12,8 @@ param(
 #     manifest (`expected-SHA256.txt`, derived from the published hashes/after.txt,
 #     never from the source under test);
 #   * the source is validated by exact composition and by SHA256 BEFORE the first write;
+#     the composition is enumerated with -Force, so hidden files and files inside
+#     hidden directories count as extra entries instead of being skipped;
 #   * an empty, incomplete, extra or modified source, and a damaged or unreadable
 #     manifest, end with a non-zero exit and leave the destination untouched;
 #   * -Verify only reads: it creates no directory and no file.
@@ -82,7 +84,7 @@ if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
     Fail 3 ("source not found: {0}" -f $Source)
 }
 $sourceFull = [IO.Path]::GetFullPath($Source).TrimEnd('\')
-$files = @(Get-ChildItem -LiteralPath $Source -Recurse -File -ErrorAction Stop)
+$files = @(Get-ChildItem -LiteralPath $Source -Recurse -File -Force -ErrorAction Stop)
 $actual = @{}
 foreach ($f in $files) {
     if (-not $f.FullName.StartsWith($sourceFull, [StringComparison]::OrdinalIgnoreCase)) {

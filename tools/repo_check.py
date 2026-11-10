@@ -9,7 +9,8 @@ It checks formal, deterministic things:
 * relative Markdown links in the *active* documents resolve to existing targets;
 * local anchors (#fragment) of those links resolve to a heading in the target;
 * the required active inputs exist and are not empty;
-* NEXT points to an existing active task file;
+* NEXT points to an existing non-empty active task file, which joins the
+  active route (its own relative links/anchors are checked);
 * every hash record in the active hash manifests is formally a SHA256
   (64 hex characters, optional size, then a path).
 
@@ -52,8 +53,9 @@ REQUIRED_NONEMPTY = [
     "method/README.md",
 ]
 # Directories that are history or frozen snapshots, not an active route.
-# Link checking runs only over ACTIVE_DOCS, so reports/, tasks/ and
-# context/reference/ are out of scope by construction.
+# Link checking runs over ACTIVE_DOCS plus the one task referenced from NEXT.md:
+# every other file under tasks/ stays historical, and the directory alone is not
+# a reason to treat a task as an active route.
 HASH_MANIFESTS = ("reports/*/hashes/*.txt", "reports/*/restore/expected-SHA256.txt")
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
@@ -145,21 +147,28 @@ def check_required(root: str, result: Result) -> None:
             result.error(rel, f"required input is suspiciously small ({os.path.getsize(path)} bytes)")
 
 
-def check_active_task(root: str, result: Result) -> None:
+def check_active_task(root: str, result: Result) -> list:
     path = os.path.join(root, "NEXT.md")
     if not os.path.exists(path):
         result.error("NEXT.md", "active card is missing")
-        return
+        return []
     text = strip_code(read_text(path))
     found = []
     for match in re.finditer(r"(?:https://github\.com/[^\s)\]]+/blob/[^/\s)]+/)?(tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)", text):
         found.append(match.group(1))
     if not found:
         result.error("NEXT.md", "no reference to an active task file (tasks/...)")
-        return
+        return []
+    active = []
     for rel in sorted(set(found)):
-        if not os.path.exists(os.path.join(root, rel)):
+        target = os.path.join(root, rel)
+        if not os.path.isfile(target):
             result.error("NEXT.md", f"referenced task does not exist: {rel}")
+            continue
+        if not read_text(target).strip():
+            result.error(rel, "active task is empty")
+        active.append(rel)
+    return active
 
 
 def check_hashes(root: str, result: Result) -> None:
@@ -225,11 +234,15 @@ def main() -> int:
         return 2
 
     result = Result()
-    for rel in ACTIVE_DOCS:
+    active_tasks = check_active_task(root, result)
+    documents = list(ACTIVE_DOCS)
+    for rel in active_tasks:
+        if rel not in documents:
+            documents.append(rel)
+    for rel in documents:
         if os.path.exists(os.path.join(root, rel)):
             check_links(root, rel, result)
     check_required(root, result)
-    check_active_task(root, result)
     check_hashes(root, result)
     check_workflow_files(root, result)
 
@@ -239,7 +252,7 @@ def main() -> int:
             print("  " + line)
         return 1
     if not args.quiet:
-        print(f"repo-check: ok — {len(ACTIVE_DOCS)} active documents, "
+        print(f"repo-check: ok — {len(documents)} active documents, "
               f"{result.checked_links} relative links, {result.checked_anchors} anchors, "
               f"{result.checked_hashes} hash records checked")
     return 0
