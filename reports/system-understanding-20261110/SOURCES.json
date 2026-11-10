@@ -1,0 +1,592 @@
+{
+  "basis": {
+    "repository": "aimpale/fractal",
+    "dev": "f902d176530c5b6071ea1c948948e33a171d8f94",
+    "main": "b048b091052d90cd4cda61f4af44344e9c699152"
+  },
+  "corpus": {
+    "concatenated_bytes": 322037242,
+    "sha256": "8edf109e244070905de9d443c738775a8b41ca0567909683d2342afbfb6d3518",
+    "note": "See authoritative hash in REVIEW; per-domain identities and read ranges below; packaging checks are not semantic acceptance.",
+    "parts": []
+  },
+  "domain_passports": {
+    "product": [
+      {
+        "path": "BASE-373/fractal-handoff-20261107.zip.contents/current-plan-input/DESIGN-SYSTEM-MEANING-v1.md",
+        "sha256": "0b274e9bd025ea7582f301c7a8fb51ac5b8130589832b515f4e2ae02eddd4e5b",
+        "bytes": 31063,
+        "source": "/workspace/fractal-handoff-20261107.zip!current-plan-input/DESIGN-SYSTEM-MEANING-v1.md",
+        "local_sha256": "0b274e9bd025ea7582f301c7a8fb51ac5b8130589832b515f4e2ae02eddd4e5b",
+        "hash_match": true,
+        "line_count": 152
+      },
+      {
+        "path": "BASE-373/fractal-handoff-20261107.zip.contents/materials/sense-eng-fixed-20261107-0231/SENSE-ENGINEERING.md",
+        "sha256": "0dcc23a770420321b8a7aa6523eb2022d797c628f02b2374e62553de166f2239",
+        "bytes": 191852,
+        "source": "/workspace/fractal-handoff-20261107.zip!materials/sense-eng-fixed-20261107-0231/SENSE-ENGINEERING.md",
+        "local_sha256": "0dcc23a770420321b8a7aa6523eb2022d797c628f02b2374e62553de166f2239",
+        "hash_match": true,
+        "line_count": 955
+      },
+      {
+        "path": "BASE-373/fractal-handoff-20261107.zip.contents/materials/sense-compare-fixed-20261107-0254/SENSE-COMPARE.md",
+        "sha256": "962ad1d3a650594df82cad55fd6f5e39c634407fb2dc5ed050013152f2bafb8a",
+        "bytes": 97614,
+        "source": "/workspace/fractal-handoff-20261107.zip!materials/sense-compare-fixed-20261107-0254/SENSE-COMPARE.md",
+        "local_sha256": "962ad1d3a650594df82cad55fd6f5e39c634407fb2dc5ed050013152f2bafb8a",
+        "hash_match": true,
+        "line_count": 484
+      },
+      {
+        "path": "BASE-373/fractal-handoff-20261107.zip.contents/materials/distill-20261107-0258/distill-pkg.zip.contents/USER-REQUIREMENTS.md",
+        "sha256": "7c1fd5f109705e70ec452e971be9bd585a49cbab14ac7136fae8fac1a236aef4",
+        "bytes": 9359,
+        "source": "/workspace/fractal-handoff-20261107.zip!materials/distill-20261107-0258/distill-pkg.zip.contents/USER-REQUIREMENTS.md",
+        "local_sha256": "7c1fd5f109705e70ec452e971be9bd585a49cbab14ac7136fae8fac1a236aef4",
+        "hash_match": true,
+        "line_count": 33
+      },
+      {
+        "path": "BASE-373/fractal-handoff-20261107.zip.contents/materials/plan-input/HYP-lived-knowledge.md",
+        "sha256": "d930b7e2d904ef7b3586a1b44a4a2d3a924aad6701fa3ef93f639cee3ad4ac9d",
+        "bytes": 2096,
+        "source": "/workspace/fractal-handoff-20261107.zip!materials/plan-input/HYP-lived-knowledge.md",
+        "local_sha256": "d930b7e2d904ef7b3586a1b44a4a2d3a924aad6701fa3ef93f639cee3ad4ac9d",
+        "hash_match": true,
+        "line_count": 13
+      },
+      {
+        "path": "BASE-373/fractal-handoff-20261107.zip.contents/materials/plan-input/HYP-method-correction-loop.md",
+        "sha256": "a4647f6ad2791ac27ec7ff42d94e3f5a6b1dc06eae7577adfdaa75ce56621a41",
+        "bytes": 4082,
+        "source": "/workspace/fractal-handoff-20261107.zip!materials/plan-input/HYP-method-correction-loop.md",
+        "local_sha256": "a4647f6ad2791ac27ec7ff42d94e3f5a6b1dc06eae7577adfdaa75ce56621a41",
+        "hash_match": true,
+        "line_count": 37
+      },
+      {
+        "path": "CURRENT/fractal-recovery/origins/нейросеть/SOURCE-INDEX.md",
+        "sha256": "f030988a341351c8e3edbf8395ca2126b15c37a86d723ea8f7975a5cad4fa2a0",
+        "bytes": 3581,
+        "source": "/workspace/fractal-recovery/origins/нейросеть/SOURCE-INDEX.md",
+        "local_sha256": "f030988a341351c8e3edbf8395ca2126b15c37a86d723ea8f7975a5cad4fa2a0",
+        "hash_match": true,
+        "line_count": 47
+      },
+      {
+        "path": "CURRENT/fractal-recovery/origins/нейросеть/нейросеть.extracted.txt",
+        "sha256": "22a92356a047472021d9fb717cfdd99ad0a39e648693883b013de534ff0cfd18",
+        "bytes": 8243,
+        "source": "/workspace/fractal-recovery/origins/нейросеть/нейросеть.extracted.txt",
+        "local_sha256": "22a92356a047472021d9fb717cfdd99ad0a39e648693883b013de534ff0cfd18",
+        "hash_match": true,
+        "line_count": 36
+      },
+      {
+        "path": "CURRENT/fractal-recovery/origins/нейросеть/ТЕЗИС-И-МАНИФЕСТ-НЕЙРОСЕТИ.md",
+        "sha256": "aa343bed7a8c00ca9cc7e4b58cbc58dc2d78b170e216d6feb884317ac70dd30b",
+        "bytes": 16309,
+        "source": "/workspace/fractal-recovery/origins/нейросеть/ТЕЗИС-И-МАНИФЕСТ-НЕЙРОСЕТИ.md",
+        "local_sha256": "aa343bed7a8c00ca9cc7e4b58cbc58dc2d78b170e216d6feb884317ac70dd30b",
+        "hash_match": true,
+        "line_count": 86
+      }
+    ],
+    "coordination": [
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/contracts/дверь-влитие.md",
+        "sha256": "772449bb8f4b61f6afdcc827c5eb340d1c34ff0182c777234136bdc5d5a570d1",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/contracts/дверь-влитие.md"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/contracts/приёмка-проверки.md",
+        "sha256": "15b72e8623155e6cfe15d716cc76fb3e486c793044ff7efbde14c70c4d15ccd4",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/contracts/приёмка-проверки.md"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/contracts/протокол-исполнителя.md",
+        "sha256": "087513d3734632ab7c8260357238e681c7647301ed48bb6abaa9e98e45caeeb2",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/contracts/протокол-исполнителя.md"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/contracts/шина-рефлексы.md",
+        "sha256": "92b2a8ca7da6f03a31318abc82c67ef9a3d89c0083573220de5c039dbf789a05",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/contracts/шина-рефлексы.md"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/hire.rs",
+        "sha256": "b8995ffca808b2e0b827422cc0396ea582a1ba3346e6545371357c6c6405ea15",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/hire.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/record.rs",
+        "sha256": "136e62bab86a69126497e4c81d91bdae928b6ca740bff0b800edc9a511dbb78e",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/record.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/cli.rs",
+        "sha256": "b87d7185a127aee22c36b56478676ac2f6bf41e2f1ffa7936d01afc227566104",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/cli.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/place.rs",
+        "sha256": "a0ac299e0a9a2092326181c8ba12984e047883218228b93c62339540125ac5da",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/place.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/sink.rs",
+        "sha256": "8efa3dbfc153bcb1edccbf1c09a1fe6849fac3b1c8f3268855d1f2e769ab2826",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/sink.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/host.rs",
+        "sha256": "51576639b437ccb993ca0c4ede155d4f746781bc45e4d8e294410d7c1230a1cb",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/host.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hire/src/queue.rs",
+        "sha256": "ec2fdbd87ac9905e705e13f9abc02358c36e64d30b4cd07211e5a3b72059de8f",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hire/src/queue.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/channel.rs",
+        "sha256": "ce420fa0338a91ea42fe9b3c84d759161adfb9cdadbbdba419f7276c5abbb293",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/channel.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/ops/claim.rs",
+        "sha256": "ce4211e6d04b088996edbfc21af693279f62511b1b923974c889bb5dfac1923b",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/ops/claim.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/ops/letter.rs",
+        "sha256": "c6bbd67bfd776dcb3d3449875c73ad888f9bef992683c40a69f267e03c3b9735",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/ops/letter.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/ops/record.rs",
+        "sha256": "c0d1788f605dc875b06e24fdba30d57380be33615be0b6d82b41d7015293fd44",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/ops/record.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/requests.rs",
+        "sha256": "4ece5b31d581c455aa5b67ef47bb6c5bf3b634880f29b070d4ae43f79ff80e70",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/requests.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hook/src/cli.rs",
+        "sha256": "32ea50272122a5f04e6099f96bf168727e32fc28457a37b7f7e135356f8bc558",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-hook/src/cli.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-reflex/src/daemon.rs",
+        "sha256": "67be32546f486a941e08a46808e8a9070296780216961da35c88dc47d76cdf00",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-reflex/src/daemon.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-reflex/src/letter.rs",
+        "sha256": "c369ea922df261c4e98d241dc27cc66543632e41f9ba17fa1a73608f0241834c",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-reflex/src/letter.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-route/src/rights.rs",
+        "sha256": "9cc00b9b6abb57a9490763a5172a84dbac6bd846596d5bef478c9c655316cb48",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-route/src/rights.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-route/src/capability.rs",
+        "sha256": "6217e8c0e4125d718096a33a67a271a6b7c3f52d02a5c5d966d8f29e65a8d545",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-route/src/capability.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-route/src/workflow.rs",
+        "sha256": "c31da99fb745362107f3a12a284e07523371dc590e7e2cbd86eddcfc294f3bbf",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-route/src/workflow.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-exec/src/rights.rs",
+        "sha256": "14fdb21d2a8879249790171d7462da1a32113c323b82487552dfb6dfeebba452",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-exec/src/rights.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-exec/src/engine.rs",
+        "sha256": "fbad5992d4097062878307637f320bb911ee4746dae3ce01ad8b139ec699f737",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-exec/src/engine.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-land/src/door.rs",
+        "sha256": "d994280e7c1b072044232f698c92f58ae94c5e7244134565848784ef9f4eb9e3",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-land/src/door.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-land/src/door_tests.rs",
+        "sha256": "34dd5514f2a830d3c880002d528247763899c95cd853c4cd80bf86f7fd65c551",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-land/src/door_tests.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-land/src/accept.rs",
+        "sha256": "c19ae4c99b37f8e17b81a84d335911d1385d08f303cda6384f98a5937ea77c15",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-land/src/accept.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-gate/src/gate.rs",
+        "sha256": "af17aec2581f0494c35814a8f7704321a3a9fd476431c721d03637bcba8cc02f",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-gate/src/gate.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-verify/src/cli.rs",
+        "sha256": "f54ae8a04d18a0e02005f81e289872812eae94dcd05c08b89b9ae06b0ab04b19",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-verify/src/cli.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-verify/src/evidence.rs",
+        "sha256": "f972182a1baad82537a919402f715db1dce362230a9f4d9256dad27855e6b0c0",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-verify/src/evidence.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/contracts/checks/hire/door.py",
+        "sha256": "1829811fa33ed03fe169700d3700b3186e8981ac8034d92f7830a4cbc3f2ae11",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/contracts/checks/hire/door.py"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-reflex/src/pulse.rs",
+        "sha256": "af9f5f184951aa9f09f12dab549c00b5b8a553cc6bd0a0f4e01440512e0e0d8c",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-reflex/src/pulse.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-reflex/src/lock.rs",
+        "sha256": "ac7ddec188bc198d12a719d944d4814ed92690bcc3077620ff78c94173feeef0",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-reflex/src/lock.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/bus.rs",
+        "sha256": "31b9675680d7a689aabd13527d6f9b8195851463a94a92ce67d1d8dfd0171543",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/bus.rs"
+      },
+      {
+        "path": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-bus/src/db.rs",
+        "sha256": "b7a63723ba84be4f9976357eb229db7f3520bb7b7907b2fe09b5df3b2c41da55",
+        "index_match": true,
+        "source": "/workspace/fractal-recovery/src/fractalcode/crates/fc-bus/src/db.rs"
+      }
+    ],
+    "experience": [
+      {
+        "logical": "CURRENT/fractal-recovery/origins/нейросеть/нейросеть.extracted.txt",
+        "sha256": "22a92356a047472021d9fb717cfdd99ad0a39e648693883b013de534ff0cfd18",
+        "git_blob": "8f8b7776544c1fde8e954856e1480f582d1e00d2",
+        "bytes": 8243,
+        "read_ranges": "1-35",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/origins/нейросеть/ВЫЖИМКА-ИДЕИ.md",
+        "sha256": "41b1d46847b5aeff2d76a519ec8d3655115612c7a0007184dd635f9bbe89547f",
+        "git_blob": "e8e7c68274e1e6e578539a320d746fe5399574f2",
+        "bytes": 13622,
+        "read_ranges": "1-75",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/origins/нейросеть/ТЕХНИЧЕСКИЙ-ТЕЗИС-ОБУЧЕНИЯ.md",
+        "sha256": "86f922d4c059fb97afd9fb40b9a358f01435d573e32ab63ea3c0d97304d1bbff",
+        "git_blob": "24a8d478ca5179551b85e77d175fa114b6cf899b",
+        "bytes": 18337,
+        "read_ranges": "1-158",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/README.md",
+        "sha256": "0aeb12efb415f0f6cf854973ff6d3d836fb3721e7e641c30caad7c7c108c7701",
+        "git_blob": "48d3019fb5c90c788f06d08500fd6f07254b484f",
+        "bytes": 28055,
+        "read_ranges": "1-230",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/contracts/АРХИТЕКТУРА.md",
+        "sha256": "f2a9bb49ed89d8caa8d43f2e80de5218a5e6fe6073112d227e5f9507e90f7766",
+        "git_blob": "3c430de39698e6381633d04d53aa6c1eb9f73c3f",
+        "bytes": 20063,
+        "read_ranges": "1-108",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/contracts/ИНТЕРФЕЙСЫ.md",
+        "sha256": "47b455d8cef4c225493aea05bd10bfd6cb2d3ad9f0ffdb27e47b0cab5f31fca2",
+        "git_blob": "47600ef95e8335bd4cf1cb761e491e0e87f628f0",
+        "bytes": 22151,
+        "read_ranges": "49-164",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/contracts/ИЗМЕНЕНИЯ.md",
+        "sha256": "1d582531ebeeacecfde3688601cef92b4ac4ebcbc0b7250b46cfddab6d8f09f9",
+        "git_blob": "220b0166b1e66ef1c87360f8fd3e7117648fde66",
+        "bytes": 23138,
+        "read_ranges": "1-176,238-285",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/docs/METERS.md",
+        "sha256": "fe7986bb8c3bc48b57341a5e4852992c335e2aabff9d6522ebc7440564e007d2",
+        "git_blob": "4782104ac3cb9cef6eb407112274a37e4f56204e",
+        "bytes": 7854,
+        "read_ranges": "whole",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/docs/ОСИ.md",
+        "sha256": "e4f4b6499960a458b35da5cf2731c589af3bb04f4107ef6f93f7e371f7357928",
+        "git_blob": "a6da9d3f0325bed647465294080bbdc54b0f0e8c",
+        "bytes": 8037,
+        "read_ranges": "whole",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/docs/HOSTS.md",
+        "sha256": "0d24b937bb91001f82281463d7bd354deeb9ea9b741b286f4e1e0b27f7a3e7d6",
+        "git_blob": "a8b561a24dac1f87f46a1b8d491d136626b06c51",
+        "bytes": 28382,
+        "read_ranges": "180-267",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-store/src/schema.rs",
+        "sha256": "1043bfbc9ef6eb337628b03e992a0d9393e7bc9771fc3e71641f668528e82c33",
+        "git_blob": "1cdfe571a879354f9a808c8c175459e217f214e2",
+        "bytes": 4518,
+        "read_ranges": "1-90",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-store/src/store.rs",
+        "sha256": "0136e64806a8c3d6f92e498a767d5369dbcc765532c77d094bdc495be656a488",
+        "git_blob": "b97b07a6b2945cbca292ed14572dac60870ab52f",
+        "bytes": 87903,
+        "read_ranges": "660-735,737-825,885-1018",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-store/src/docs.rs",
+        "sha256": "c961770a4a0a703b05225dd29c9ddc393533b69d55c4adc909dcc4766d55f48c",
+        "git_blob": "6e68a96fb6e7f7465943bf3a62f7ac06ef0483a1",
+        "bytes": 6203,
+        "read_ranges": "1-180",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-rules/src/select.rs",
+        "sha256": "90e89c213214ccc657b287e5182ff6ee433f2fbc3ef77884f64a4351c9ae85fc",
+        "git_blob": "93880e64c488ae52cd2d99c01580f421dd4de4db",
+        "bytes": 9411,
+        "read_ranges": "45-150",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-select/src/select.rs",
+        "sha256": "a8f22d22d5a478fd42ab5d08da50395f49bc0fcd24602a5072cbc874a0d4f251",
+        "git_blob": "159285b3a306ea29afa862dfa92bcf78ba292d6d",
+        "bytes": 30137,
+        "read_ranges": "127-307",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-learn/src/episode.rs",
+        "sha256": "6b6474466cdbec7a7f9eb51ac608815070d9b1d201b2f02682f0fef6cebb6403",
+        "git_blob": "15a409b546e9986211786826744bc7cfc8ae7832",
+        "bytes": 14434,
+        "read_ranges": "205-430",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-learn/src/capture.rs",
+        "sha256": "e0ef1484c5631e8f6d23895db830d924738317a760968d8b0580f390c6f4fb0e",
+        "git_blob": "ee193d1c131552201467fe1f6190e1de7f20b245",
+        "bytes": 43712,
+        "read_ranges": "226-810,859-980,1054-1096,1238-1336",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-learn/src/teacher.rs",
+        "sha256": "a4a29679c53e2ed6b08ec81e91cca322a00bb470348ee45b0347e86d8875daae",
+        "git_blob": "fe016501e369e4d74e8c7199bd1a1b2f583adfb0",
+        "bytes": 43987,
+        "read_ranges": "417-535,545-659",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-learn/src/lifecycle.rs",
+        "sha256": "bca4d33fd027e30aea713b94f48a6504f82a29960c785f7c02ab04bfa95b9a97",
+        "git_blob": "8025034db35ed485f5600b4541f533e48c2dc415",
+        "bytes": 60922,
+        "read_ranges": "854-955,1050-1148,1426-1645",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-wire/src/mcp.rs",
+        "sha256": "b9af4487f0b56489ef8fb9d1e7205116efe48ba3704ce2879007ccc06fb29530",
+        "git_blob": "74f8b39eabd6e98cdf97795cbe8f69d1afdfc509",
+        "bytes": 91044,
+        "read_ranges": "1190-1334,1380-1450,1545-1608",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-cli/src/port.rs",
+        "sha256": "93927a395dc914643b6e6dbb96098e3b07215e911f5993cf59894c09b86687b6",
+        "git_blob": "c9472e5859776b1036aa7125437b5cc0ba3ba193",
+        "bytes": 10475,
+        "read_ranges": "1-120",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-cli/src/report.rs",
+        "sha256": "acaced7da3e2aadd2e4197b8e88c81385bef1ff6c3372c905cc05db92a6f20fc",
+        "git_blob": "3dcd6526a997b2fc78295a0c9028bfdc34ea65ee",
+        "bytes": 6604,
+        "read_ranges": "1-149",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-cli/src/cli.rs",
+        "sha256": "c3db5560ff35f8bf148449b1687204ea6ff82cf7a8693b85d61c678a9fd130c3",
+        "git_blob": "4c6876760c33977f61b929db9bde2001af6b4e06",
+        "bytes": 82534,
+        "read_ranges": "1348-1378,1559-1585,2114-2270",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/fractalmem/hook.py",
+        "sha256": "e636e466ed1e31d4fb8502717fc4fa2463692c6560338f7d3f4015e7564b5334",
+        "git_blob": "3d9fcc0f452e8a548ac3c9c417ba2cc0deffc4fd",
+        "bytes": 63053,
+        "read_ranges": "602-637,881-957,984-1044",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/fractalmem/docs.py",
+        "sha256": "36e10a3d0f736e08c4f68d0e64d4ccbd3b112d414eb7f3a002930f09a1bcdf3c",
+        "git_blob": "1efff7f4daad899bf63a21ebe04aea806ddffac9",
+        "bytes": 11536,
+        "read_ranges": "211-277",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/contracts/checks/themes/learn.py",
+        "sha256": "4cba03fcda40190797ac0fe8c009afd4b880de5f87304d9571fac5f58415a6b1",
+        "git_blob": "86a103fb0946d5c8fa4579b72a04c458e9361df2",
+        "bytes": 6985,
+        "read_ranges": "1-130",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalmem/crates/fm-learn/tests/episode.rs",
+        "sha256": "3a6f34d17d7ae95eb92965035d9bd8d738a57209152422050dc8b0d609bfebf3",
+        "git_blob": "fba9f803c335ffb62706b2a148a4994e68a82c3f",
+        "bytes": 5745,
+        "read_ranges": "1-105",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-talk/src/memory.rs",
+        "sha256": "1884cbf8c397536e71c95051f38fcb60472766a22cb4a929312fab0f9f8a287d",
+        "git_blob": "74c41d42e77f56aa65f4a7477349dc21456656a9",
+        "bytes": 4461,
+        "read_ranges": "1-105",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-talk/src/talk.rs",
+        "sha256": "ed20891ff7d2d1b4d4a957249511b5e14453af9d565702dbd13b3231407c8d61",
+        "git_blob": "9b6680fad96e45337b1956b2c3df367861510f27",
+        "bytes": 38371,
+        "read_ranges": "160-234",
+        "level": "static reading; no execution"
+      },
+      {
+        "logical": "CURRENT/fractal-recovery/src/fractalcode/crates/fc-hook/src/cli.rs",
+        "sha256": "32ea50272122a5f04e6099f96bf168727e32fc28457a37b7f7e135356f8bc558",
+        "git_blob": "f3649e1192fb2f026b5498b85132d00af934d4cc",
+        "bytes": 44991,
+        "read_ranges": "336-412",
+        "level": "static reading; no execution"
+      },
+      {
+        "local": "system-study/current-dev/CONTEXT.md",
+        "sha256": "ed37edc41ca54cd03b0dcd9bdb6c4f818806b60023faffa19f1f8e3a81e429cb",
+        "git_blob": "2e24bb4f52e999ee048e0e2b6b8ed99bfeb2bc43",
+        "bytes": 30356,
+        "level": "current/ref anchor; bounds in narrative"
+      },
+      {
+        "local": "system-study/current-dev/OBLIGATIONS.md",
+        "sha256": "56fb360bd539daf4059548b4ffa01d30ac249c44a7858b118193ed693a813865",
+        "git_blob": "067deaa01429142ddd33a8c2cf6a0b4961d4d8f9",
+        "bytes": 7959,
+        "level": "current/ref anchor; bounds in narrative"
+      },
+      {
+        "local": "system-study/current-dev/context/reference/functional-concept-v17.md",
+        "sha256": "ad4090af66bf116aefe00cf92e3a016daea1f7e941c14d25cd61dd7ec2cde878",
+        "git_blob": "82c4c87d7492415acee2fa794ee028aa167d5b5a",
+        "bytes": 179964,
+        "level": "current/ref anchor; bounds in narrative"
+      },
+      {
+        "local": "system-study/current-dev/context/reference/data-map-v3.md",
+        "sha256": "90a3580971511cd4ae472b7a9e5c631622c2848df2a0b5cad3b5e9eb812b9844",
+        "git_blob": "9f8ced0057acf93dcf1d249d2aae3b68c57d1f20",
+        "bytes": 64310,
+        "level": "current/ref anchor; bounds in narrative"
+      },
+      {
+        "local": "system-study/current-dev/context/reference/ontology-sqlite-code-recon.md",
+        "sha256": "99391a58a87861c825d8aea5d44294a43b369472dfc7e28baf47d6b19489b249",
+        "git_blob": "58c0301fde450f8bc3748056e939175a3721a5d3",
+        "bytes": 35409,
+        "level": "current/ref anchor; bounds in narrative"
+      }
+    ]
+  },
+  "coverage_notes": {
+    "interfaces": "Exact source/version aliases C/W/P/S2/S1/G/M, paths and read ranges in domains/interfaces.md §§2,4–10.",
+    "engineering": "Exact source/version aliases FC/FM/MAP/REF and read ranges in domains/engineering.md §14.",
+    "limitations": "domains/coverage.md §§2,5–6; raw archive/code/Windows/old373 wave not blanket accepted."
+  }
+}
