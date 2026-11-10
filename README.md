@@ -4,7 +4,8 @@
 
 - [NEXT.md](NEXT.md) — актуальное состояние и следующий шаг.
 - [OBLIGATIONS.md](OBLIGATIONS.md) — отложенные намерения, владельцы и условия возврата.
-- [PARTICIPANTS.md](PARTICIPANTS.md) — роли и порядок продолжения.
+- [method/README.md](method/README.md) — общая методика продолжения, приёмки и гигиены.
+- [PARTICIPANTS.md](PARTICIPANTS.md) — роли и вход.
 - [CONTEXT.md](CONTEXT.md) — устойчивые требования, решения и открытое.
 - [PROPOSAL.md](PROPOSAL.md) — предложение, требующее соответствующего согласования.
 - [SOURCES.md](SOURCES.md) — адресные основания и исторические опоры.
