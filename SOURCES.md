@@ -45,13 +45,17 @@ S12: [legacy-execution.md](context/reference/legacy-execution.md) — адрес
 
 Это указатели на личные материалы, не обещание доступа любому участнику. Нужный фрагмент запрашивается по зависимому вопросу; большие дубли в repo не добавляются.
 
+## DSH-05: активация, архив и гигиена — S18
+
+[RESULT DSH-05](reports/dsh-ready-20261110/RESULT.md), база `4dd3c56e61055860e21b64f4df060793f7390ec1`, ветка `dsh/prepare-dev-20261110`. Окончательные diff/hashes/restore, метаданные частного архива, решение по Conda, подключение и версионная проверка Context7 и предложение следующего объёма — в отчёте. [DSH-05](tasks/DSH-05-activate-and-verify.md) — выданный объём; это сдача исполнителя, не приёмка архитектора. DSH-00 удалён из рабочего дерева как выполненный (история — `a32fb1e`, `f066600`).
+
 ## Приёмка DSH-03 и обратимая отвязка — S16
 
-[RESULT DSH-03](reports/dsh-cleanup-handoff-20261109/RESULT.md), исходный commit `14cae5989598a3b260114d68806bd479144af235`; [REVIEW](reports/dsh-cleanup-handoff-20261109/REVIEW.md) от 10.11.2026. Подготовка принята с адресными поправками; общая группа удаления не утверждена. Последние уточнения пользователя отдельно разрешают убрать Topstickies и подтверждённые дубли, сохраняя только разные логи. [DSH-04](tasks/DSH-04-detach-dsh.md) фиксирует выданный объём; актуальная приёмка и состояние — NEXT.md. Частный архив непосредственно архитектором не проверялся.
+[RESULT DSH-03](reports/dsh-cleanup-handoff-20261109/RESULT.md), исходный commit `14cae5989598a3b260114d68806bd479144af235`; [REVIEW](reports/dsh-cleanup-handoff-20261109/REVIEW.md) от 10.11.2026. Подготовка принята с адресными поправками; общая группа удаления не утверждена. Последние уточнения пользователя отдельно разрешают убрать Topstickies и подтверждённые дубли, сохраняя только разные логи. [DSH-04](tasks/DSH-04-detach-dsh.md) — выполненный объём (S17); актуальная приёмка и состояние — NEXT.md. Частный архив непосредственно архитектором не проверялся.
 
 ## Восстановленная точка — S15
 
-[Рабочий контекст после прерванной сессии](reports/session-recovery-20261109/CONTEXT.md): последние указания пользователя, ручная методика, принятые результаты и открытое. [DSH-03](tasks/DSH-03-cleanup-handoff.md) — полученное подготовительное поручение; его RESULT/REVIEW и текущий DSH-04 указаны в S16. Исходная опора восстановления — main `91c5306b2859afafca4d5c801ba8bb2452a96ec2`; это не commit нового восстановления.
+[Рабочий контекст после прерванной сессии](reports/session-recovery-20261109/CONTEXT.md): последние указания пользователя, ручная методика, принятые результаты и открытое. [DSH-03](tasks/DSH-03-cleanup-handoff.md) — полученное подготовительное поручение; его RESULT/REVIEW указаны в S16, следующие этапы — DSH-04 (S17) и DSH-05 (S18). Исходная опора восстановления — main `91c5306b2859afafca4d5c801ba8bb2452a96ec2`; это не commit нового восстановления.
 
 ## Историческая проверка и подготовка очистки — S14
 
@@ -59,7 +63,7 @@ S12: [legacy-execution.md](context/reference/legacy-execution.md) — адрес
 
 ## Последняя локальная подготовка — S13
 
-DSH-01: [основной результат](https://github.com/aimpale/fractal/blob/e8ce15cba208d0d766c0be7e1aad4d2667d9e113/reports/dsh-parallel-prep-20261109/RESULT.md), приложения [A](https://github.com/aimpale/fractal/blob/e8ce15cba208d0d766c0be7e1aad4d2667d9e113/reports/dsh-parallel-prep-20261109/evidence/A-python-checks.md) / [B](https://github.com/aimpale/fractal/blob/e8ce15cba208d0d766c0be7e1aad4d2667d9e113/reports/dsh-parallel-prep-20261109/evidence/B-cleanup-checks.md), commit `e8ce15cba208d0d766c0be7e1aad4d2667d9e113`. [Проверка архитектора](reports/dsh-parallel-prep-20261109/REVIEW.md) задаёт принятый объём и поправки R1–R5. Это подготовка, не разрешение менять среду/удалять и не проверка механизмов Fractal.
+DSH-01: [основной результат](https://github.com/aimpale/fractal/blob/e8ce15cba208d0d766c0be7e1aad4d2667d9e113/reports/dsh-parallel-prep-20261109/RESULT.md), приложения [A](https://github.com/aimpale/fractal/blob/e8ce15cba208d0d766c0be7e1aad4d2667d9e113/reports/dsh-parallel-prep-20261109/evidence/A-python-checks.md) / [B](https://github.com/aimpale/fractal/blob/e8ce15cba208d0d766c0be7e1aad4d2667d9e113/reports/dsh-parallel-prep-20261109/evidence/B-cleanup-checks.md), commit `e8ce15cba208d0d766c0be7e1aad4d2667d9e113` (RESULT/evidence — на этой ветке; в текущем дереве из них только REVIEW). [Проверка архитектора](reports/dsh-parallel-prep-20261109/REVIEW.md) задаёт принятый объём и поправки R1–R5. Это подготовка, не разрешение менять среду/удалять и не проверка механизмов Fractal.
 
 Самодостаточный исходный ZIP `DSH-01-parallel-prep-20261109.zip` — `libfile_693157570ce481919037fcf40cb4415f`, SHA256 `27c01336ddde0bedcc266abb3bfff1081f773c27744cffc13b91dd14eb2ef545`; основные выводы/поправки доступны по ссылкам выше. Не читать старые источники заново без зависимого вопроса. Минимальная достаточная приёмка и условия конкретного действия различаются.
 

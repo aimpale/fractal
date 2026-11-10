@@ -1,0 +1,23 @@
+diff --git a/dsdev/package.json b/dsdev/package.json
+index 9faf9ca..8e27e5c 100644
+--- a/dsdev/package.json
++++ b/dsdev/package.json
+@@ -4,16 +4,13 @@
+   "dependencies": {
+     "@deepseek-ai/dsh-hook-protocol": "0.2.1-rc.5",
+     "@deepseek-ai/dsh-hooks-claude-code": "0.2.1-rc.5",
+-    "@deepseek-ai/dsh-mcp-client": "0.2.1-rc.5",
+-    "dsh-fractal-hire": "link:C:/dsdev/plugins/dsh-fractal-hire",
+-    "dsh-fractalmem": "link:C:/dsdev/plugins/dsh-fractalmem"
++    "@deepseek-ai/dsh-mcp-client": "0.2.1-rc.5"
+   },
+   "dsh": {
+     "profile": {
+       "bundles": [
+         "@deepseek-ai/dsh-base",
+-        "@deepseek-ai/dsh-web-app",
+-        "dsh-fractalmem"
++        "@deepseek-ai/dsh-web-app"
+       ]
+     }
+   }
