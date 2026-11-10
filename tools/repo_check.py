@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Cheap repository check for the Fractal repo — DSH-06.
+
+Runs on the standard library only (no pip packages, no dsh, no network) and is
+used both locally and by .github/workflows/repo-check.yml.
+
+It checks formal, deterministic things:
+
+* relative Markdown links in the *active* documents resolve to existing targets;
+* local anchors (#fragment) of those links resolve to a heading in the target;
+* the required active inputs exist and are not empty;
+* NEXT points to an existing active task file;
+* every hash record in the active hash manifests is formally a SHA256
+  (64 hex characters, optional size, then a path).
+
+What it does NOT check: whether a document is true, complete or accepted, whether
+a Windows configuration works, or whether a pinned external address still serves
+the same content. Fenced code blocks, inline code, external URLs, historical
+reports, historical task texts and frozen reference snapshots are not an active
+route and are intentionally out of scope.
+
+Exit codes: 0 clean, 1 violations found, 2 usage/repository problem.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+
+ACTIVE_DOCS = [
+    "AGENTS.md",
+    "CONTEXT.md",
+    "MIGRATION-REVIEW.md",
+    "NEXT.md",
+    "OBLIGATIONS.md",
+    "PARTICIPANTS.md",
+    "PROPOSAL.md",
+    "README.md",
+    "RECON.md",
+    "SOURCES.md",
+    "method/README.md",
+]
+REQUIRED_NONEMPTY = [
+    "AGENTS.md",
+    "CONTEXT.md",
+    "NEXT.md",
+    "OBLIGATIONS.md",
+    "PARTICIPANTS.md",
+    "README.md",
+    "SOURCES.md",
+    "method/README.md",
+]
+# Directories that are history or frozen snapshots, not an active route.
+# Link checking runs only over ACTIVE_DOCS, so reports/, tasks/ and
+# context/reference/ are out of scope by construction.
+HASH_MANIFESTS = ("reports/*/hashes/*.txt", "reports/*/restore/expected-SHA256.txt")
+LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
+FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`]*`")
+SHA256_LINE_RE = re.compile(r"^([0-9A-Fa-f]{64})\s+(\d+)?\s*(\S.*)?$")
+
+
+class Result:
+    def __init__(self) -> None:
+        self.errors = []
+        self.checked_links = 0
+        self.checked_anchors = 0
+        self.checked_hashes = 0
+
+    def error(self, where: str, message: str) -> None:
+        self.errors.append(f"{where}: {message}")
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def strip_code(text: str) -> str:
+    text = FENCE_RE.sub("", text)
+    return INLINE_CODE_RE.sub("", text)
+
+
+def slug(heading: str) -> str:
+    text = heading.strip()
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = text.replace("`", "").replace("*", "")
+    text = text.lower()
+    text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE)
+    text = text.strip()
+    # GitHub turns every whitespace character into one hyphen (double spaces stay double).
+    return re.sub(r"\s", "-", text)
+
+
+def anchors_of(text: str) -> set:
+    return {slug(m.group(2)) for m in HEADING_RE.finditer(strip_code(text))}
+
+
+def check_links(root: str, rel_doc: str, result: Result) -> None:
+    path = os.path.join(root, rel_doc)
+    text = strip_code(read_text(path))
+    here = os.path.dirname(rel_doc)
+    for match in LINK_RE.finditer(text):
+        target = match.group(1).strip()
+        line = text.count("\n", 0, match.start()) + 1
+        if not target:
+            continue
+        if re.match(r"^(https?:|mailto:|tel:)", target, re.IGNORECASE):
+            continue
+        if target.startswith("#"):
+            result.checked_anchors += 1
+            frag = target[1:]
+            if frag and frag not in anchors_of(read_text(path)):
+                result.error(f"{rel_doc}:{line}", f"anchor not found: {target}")
+            continue
+        path_part, _, frag = target.partition("#")
+        path_part = path_part.split("?", 1)[0]
+        if not path_part:
+            continue
+        result.checked_links += 1
+        resolved = os.path.normpath(os.path.join(here, path_part))
+        if resolved.startswith(".."):
+            result.error(f"{rel_doc}:{line}", f"link escapes the repository: {target}")
+            continue
+        absolute = os.path.join(root, resolved)
+        if not os.path.exists(absolute):
+            result.error(f"{rel_doc}:{line}", f"missing target: {target}")
+            continue
+        if frag:
+            result.checked_anchors += 1
+            if os.path.isfile(absolute) and absolute.lower().endswith(".md"):
+                if frag not in anchors_of(read_text(absolute)):
+                    result.error(f"{rel_doc}:{line}", f"anchor not found: {target}")
+
+
+def check_required(root: str, result: Result) -> None:
+    for rel in REQUIRED_NONEMPTY:
+        path = os.path.join(root, rel)
+        if not os.path.exists(path):
+            result.error(rel, "required input is missing")
+        elif os.path.getsize(path) < 200:
+            result.error(rel, f"required input is suspiciously small ({os.path.getsize(path)} bytes)")
+
+
+def check_active_task(root: str, result: Result) -> None:
+    path = os.path.join(root, "NEXT.md")
+    if not os.path.exists(path):
+        result.error("NEXT.md", "active card is missing")
+        return
+    text = strip_code(read_text(path))
+    found = []
+    for match in re.finditer(r"(?:https://github\.com/[^\s)\]]+/blob/[^/\s)]+/)?(tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)", text):
+        found.append(match.group(1))
+    if not found:
+        result.error("NEXT.md", "no reference to an active task file (tasks/...)")
+        return
+    for rel in sorted(set(found)):
+        if not os.path.exists(os.path.join(root, rel)):
+            result.error("NEXT.md", f"referenced task does not exist: {rel}")
+
+
+def check_hashes(root: str, result: Result) -> None:
+    import glob
+
+    paths = set()
+    for pattern in HASH_MANIFESTS:
+        for p in glob.glob(os.path.join(root, pattern)):
+            paths.add(p)
+    if not paths:
+        result.error("hashes", "no active hash manifest found (expected-SHA256.txt / hashes/*.txt)")
+        return
+    for path in sorted(paths):
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        for number, line in enumerate(read_text(path).splitlines(), start=1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            result.checked_hashes += 1
+            m = SHA256_LINE_RE.match(line.strip())
+            if not m:
+                result.error(f"{rel}:{number}", "hash record is not '<64 hex> [size] <path>'")
+                continue
+            if m.group(2) is not None and not m.group(2).isdigit():
+                result.error(f"{rel}:{number}", "size field is not a number")
+            if m.group(3) is None:
+                result.error(f"{rel}:{number}", "hash record has no path")
+
+
+def check_workflow_files(root: str, result: Result) -> None:
+    workflows = os.path.join(root, ".github", "workflows")
+    if not os.path.isdir(workflows):
+        result.error(".github/workflows", "workflow directory is missing")
+        return
+    names = [n for n in sorted(os.listdir(workflows)) if n.endswith((".yml", ".yaml"))]
+    if not names:
+        result.error(".github/workflows", "no workflow file")
+        return
+    for name in names:
+        path = os.path.join(workflows, name)
+        text = read_text(path)
+        if len(text) < 100:
+            result.error(f".github/workflows/{name}", "workflow is suspiciously small")
+        for key in ("on:", "jobs:", "permissions:"):
+            if key not in text:
+                result.error(f".github/workflows/{name}", f"workflow has no {key}")
+    template = os.path.join(root, ".github", "pull_request_template.md")
+    if not os.path.exists(template) or os.path.getsize(template) < 100:
+        result.error(".github/pull_request_template.md", "PR template is missing or too small")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Cheap formal check of the Fractal repo")
+    parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        help="repository root (default: parent of this script's directory)")
+    parser.add_argument("--quiet", action="store_true", help="only print the final summary")
+    args = parser.parse_args()
+    root = os.path.abspath(args.root)
+    if not os.path.isdir(root):
+        print(f"repo-check: root is not a directory: {root}")
+        return 2
+    if not os.path.exists(os.path.join(root, "AGENTS.md")) and not os.path.exists(os.path.join(root, "README.md")):
+        print(f"repo-check: {root} does not look like the repository root (no AGENTS.md/README.md)")
+        return 2
+
+    result = Result()
+    for rel in ACTIVE_DOCS:
+        if os.path.exists(os.path.join(root, rel)):
+            check_links(root, rel, result)
+    check_required(root, result)
+    check_active_task(root, result)
+    check_hashes(root, result)
+    check_workflow_files(root, result)
+
+    if result.errors:
+        print(f"repo-check: {len(result.errors)} violation(s)")
+        for line in result.errors:
+            print("  " + line)
+        return 1
+    if not args.quiet:
+        print(f"repo-check: ok — {len(ACTIVE_DOCS)} active documents, "
+              f"{result.checked_links} relative links, {result.checked_anchors} anchors, "
+              f"{result.checked_hashes} hash records checked")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
