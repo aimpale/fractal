@@ -2,17 +2,18 @@
 
 **Выданная редакция:** DSH-06, редакция 2, `aaae835bfa412481fcf5a2123732055eb56baa90` (10.11.2026).
 **Адресный возврат:** [REVIEW](REVIEW.md) архитектора по commit `0f9a6bd7e545491d813d2eeccfb84ed512b353ea` (10.11.2026); выданная редакция `aaae835…` не менялась.
-**Интеграционная база проверки:** `dev` `f902d17` (приёмка/возврат PR #5 и протокольно-независимые привязки PR #6); ветка сведена с ней; предыдущие базы сведения — `0f9a6bd`, `2aa5d01`. Приняты `AGENTS`/`MIGRATION-REVIEW`/`RECON`/`SOURCES`/`REVIEW` и редакции `NEXT`/`OBLIGATIONS`/`PROPOSAL` архитектора; конфликты разрешены по его тексту; `tasks/ARCH-01-context-review.md` удалён как закрытое поручение.
+**Второй адресный возврат:** [REVIEW](REVIEW.md) по commit `29edaf7f51c7197fb7ce4041977e326db5838a8d` — один остаток repo-check: явное active/none и pinned-история.
+**Интеграционная база проверки:** `dev` `29edaf7` (новая рабочая модель PR #7 и приёмка/возврат PR #5); ветка сведена с ней; предыдущие базы сведения — `f902d17`, `0f9a6bd`, `2aa5d01`. Приняты `CONTEXT`/`MIGRATION-REVIEW`/`RECON`/`SOURCES`/`REVIEW`/`method/README` и редакции `NEXT`/`OBLIGATIONS`/`PROPOSAL` архитектора; конфликты разрешены по его тексту; `tasks/ARCH-01-context-review.md` не возвращён.
 **Ветка:** `dsh/ci-and-return-20261110`; **сдача:** PR → `dev` — https://github.com/aimpale/fractal/pull/3.
-**Тесты:** R1/R2 и repo-check испытаны на временных копиях Windows (Windows PowerShell 5.1 и Python 3.15); CI — [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) (tested SHA `042942c`), [run 42812134065](https://github.com/aimpale/fractal/actions/runs/42812134065) (tested SHA `3280cdd`), [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) (tested SHA `aeed51a`, merge-head) и [run 42815492879](https://github.com/aimpale/fractal/actions/runs/42815492879) (tested SHA `57d7851`) — все `success`, GitHub-hosted Ubuntu; прогон на финальном head этой правки — в PR #3.
-**Состояние:** R1/R2, R3, repo-check/Actions, R4/R5 — выполнены; адресный возврат по REVIEW исправлен (hidden-extra, непустое активное поручение) и испытан; R3 закрыт реальным циклом 10.11.2026 (см. §2). Продуктовый код не начинался.
+**Тесты:** R1/R2 и repo-check испытаны на временных копиях Windows (Windows PowerShell 5.1 и Python 3.15); CI — [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) (tested SHA `042942c`), [run 42812134065](https://github.com/aimpale/fractal/actions/runs/42812134065) (tested SHA `3280cdd`), [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) (tested SHA `aeed51a`, merge-head) и [run 42815492879](https://github.com/aimpale/fractal/actions/runs/42815492879) (tested SHA `57d7851`) и [run 42821266055](https://github.com/aimpale/fractal/actions/runs/42821266055) (tested SHA `7d10bdd`) — все `success`, GitHub-hosted Ubuntu; прогон на финальном head этой правки — в PR #3.
+**Состояние:** R1/R2, R3, repo-check/Actions, R4/R5 — выполнены; адресные возвраты исправлены и испытаны (hidden-extra; explicit active/none вместо любого `tasks/...`, непустое активное поручение и его ссылки); R3 закрыт реальным циклом 10.11.2026 (см. §2). Продуктовый код не начинался.
 
 | Группа | Статус | Основание |
 |---|---|---|
 | R1 рабочий возврат | выполнено | 17/17 случаев: точный состав с hidden-extra и скрытым каталогом, Verify без записей, отказ до первой записи |
 | R2 хеш launcher | выполнено | хеш сверен по байтам файла: 64 hex-символа, совпадает с `hashes/after.txt` |
 | R3 полный цикл | выполнено | реальное закрытие старой жизни, снятие своего relay и запуск новой на Python315 15:05:16–15:05:21; smoke новой жизни (ответ, инструмент, Context7, неизменные 7/7 хешей) |
-| Repo-check / CI | выполнено, реальные runs | 10/10 локальных случаев: непустое активное поручение и его локальные ссылки включены; runs 42811983389 (`042942c`), 42812134065 (`3280cdd`), 42814325608 (`aeed51a`), 42815492879 (`57d7851`) — `success`, PR #3 |
+| Repo-check / CI | выполнено, реальные runs | 17/17 локальных случаев: active/none, pinned-история, непустое поручение и его ссылки; runs 42811983389 (`042942c`), 42812134065 (`3280cdd`), 42814325608 (`aeed51a`), 42815492879 (`57d7851`), 42821266055 (`7d10bdd`) — `success`, PR #3 |
 | R4 предложение | выполнено с ограничением | уточнение базы приложением к `PROPOSAL`; Context7 учтён; A0/A1/A2 — ограниченная гипотеза, не общий гейт |
 | R5 дедупликация | выполнено в пределах сохранившейся первички | 251/251 SHA256, 89/89 копий, 1827/1827 CRC-строк подтверждены по архиву; предел назван |
 
@@ -100,13 +101,15 @@ Smoke новой жизни:
 
 - относительные ссылки **действующих** документов (корневые опорные документы + `method/README.md` + активное поручение из `NEXT`) — цель существует; относящиеся локальные якоря разрешаются по заголовкам;
 - обязательные непустые входы (`AGENTS`, `CONTEXT`, `NEXT`, `OBLIGATIONS`, `PARTICIPANTS`, `README`, `SOURCES`, `method/README`);
-- активное поручение из `NEXT` — ссылка на существующий **непустой** `tasks/*.md`; сам файл входит в активный маршрут, поэтому его относительные ссылки и якоря тоже проверяются;
+- действующее поручение объявляется в `NEXT` одной строкой `| Активное поручение | … |`: локальный `tasks/<файл>` либо `нет`. Заявленный файл обязан существовать, быть непустым и входит в активный маршрут — его относительные ссылки и якоря проверяются. Отсутствующее, повторное или нераспознанное объявление — ошибка; pinned/frozen история активной не считается и локальной копии не требует;
 - формальную корректность действующих файлов хешей (`reports/*/hashes/*.txt`, `reports/*/restore/expected-SHA256.txt`): 64 hex, корректный размер, путь;
 - собственные `.github/workflows/*.yml` (наличие `on:`, `jobs:`, `permissions:`) и PR-шаблон.
 
-Граница явно в коде и в README: кодовые блоки и inline-код не разметка, `reports/**`, остальные `tasks/**` (кроме активного поручения) и `context/reference/**` — история/замороженные снимки, не действующий маршрут; каталог сам по себе не делает задачу активной; внешние URL не проверяются; смысловая полнота, приёмка Windows и «любой чат» не доказываются.
+Граница явно в коде, в `method/README` и в описании check: кодовые блоки и inline-код не разметка, `reports/**`, остальные `tasks/**` (кроме заявленного активного) и `context/reference/**` — история/замороженные снимки, не действующий маршрут; каталог или pinned-ссылка сами по себе не делают задачу активной; внешние URL не проверяются; смысловая полнота, приёмка Windows и «любой чат» не доказываются.
 
-Локальный результат на сведённом дереве ветки: `repo-check: ok — 12 active documents, 100 relative links, 9 anchors, 35 hash records checked`, exit 0.
+Локальный результат на сведённом дереве ветки: `repo-check: ok — 12 active documents, 116 relative links, 12 anchors, 35 hash records checked`, exit 0.
+
+**Формат объявления.** `| Активное поручение | tasks/<файл> |` (или Markdown-ссылка на тот же локальный путь) — заявленная задача; `| Активное поручение | нет |` — штатное отсутствие. Pinned-ссылка «последнего поручения» и frozen-копии в `tasks/` не активируются. При закрытии задачи локальная копия может быть удалена, но относительные ссылки действующих документов на неё должны быть переведены на pinned URL — иначе check законно сообщает `missing target`; это и проверяет P4.
 
 ### Отрицательные случаи (временные копии)
 
@@ -115,17 +118,24 @@ Smoke новой жизни:
 | Случай | Ожидание | Факт |
 |---|---|---|
 | P1 копия без изменений | 0 | 0, дерево не изменено |
-| N1 сломанная локальная ссылка | 1, «missing target» | 1 |
-| N2 сломанный якорь | 1, «anchor not found» | 1 |
-| N3 отсутствующий файл активного поручения | 1 | 1 |
+| N1 сломанная локальная ссылка в NEXT | 1, «missing target» | 1 |
+| N2 сломанный якорь в NEXT | 1, «anchor not found» | 1 |
+| N3 заявленная active-задача отсутствует | 1, «declared active task does not exist» | 1 |
 | N4 пустой обязательный вход | 1 | 1 |
 | N5 повреждённая запись хеша (65 hex) | 1 | 1 |
 | N6 нет каталога workflow | 1 | 1 |
 | N7 пустое действующее поручение | 1, «active task is empty» | 1 |
 | N8 сломанная ссылка внутри активного поручения | 1, «missing target» | 1 |
-| P2 копия после исправлений | 0 | 0 |
+| N9 объявление active отсутствует | 1, «no explicit active task declaration» | 1 |
+| N10 объявление неоднозначно (две строки) | 1, «ambiguous active task declaration» | 1 |
+| N11 объявление нераспознано | 1, «unrecognized active task declaration» | 1 |
+| P3 явное `нет` после закрытия, строка последнего поручения убрана | 0 | 0 |
+| P4 `нет` + pinned-история без локальной копии, ссылки переведены на pinned URL | 0 | 0 |
+| P5 `нет` + пустая frozen-копия не активируется | 0 | 0 |
+| P6 `нет` + сломанная ссылка в frozen-копии не активируется | 0 | 0 |
+| P7 копия после исправлений | 0 | 0 |
 
-**Итог: 10/10**, тестовые поломки в рабочем дереве не остались.
+**Итог: 17/17**, тестовые поломки в рабочем дереве не остались.
 
 ### Workflow
 
@@ -141,7 +151,7 @@ Smoke новой жизни:
 
 **Публикация workflow.** Сначала push был отклонён: у OAuth-учётки `gh` не было scope `workflow` (`refusing to allow an OAuth App to create or update workflow ... without 'workflow' scope`), новые credentials не создавались. Пользователь расширил существующую учётку (`gh auth refresh -s workflow`); после этого ветка с `.github/workflows/repo-check.yml` опубликована, открыт PR #3.
 
-**Реальный запуск:** [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — event `pull_request`, conclusion `success`, run_attempt 1, tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`; job `formal repo check` на GitHub-hosted Ubuntu (`GitHub Actions 1000000000`), шаги «Check out the candidate tree» и «Run the cheap repo check» — success. После сведения с dev: [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) — event `pull_request`, conclusion `success`, tested SHA `aeed51a6abbc0ffcf42b74a1a30d9ecbb2f077b5` (merge-commit с актуальным dev), job `formal repo check` — success; на финальном head предыдущей сдачи `57d7851` — [run 42815492879](https://github.com/aimpale/fractal/actions/runs/42815492879) — `success`. Прогон на финальном head этой правки — в PR #3. `workflow_dispatch` требует workflow на default branch: main ради кнопки не менялся; PR-run достаточен до стабильного продвижения.
+**Реальный запуск:** [run 42811983389](https://github.com/aimpale/fractal/actions/runs/42811983389) — event `pull_request`, conclusion `success`, run_attempt 1, tested SHA `042942cc17e951b70d57dd0b8c894dbf63194231`; job `formal repo check` на GitHub-hosted Ubuntu (`GitHub Actions 1000000000`), шаги «Check out the candidate tree» и «Run the cheap repo check» — success. После сведения с dev: [run 42814325608](https://github.com/aimpale/fractal/actions/runs/42814325608) — `success`, tested SHA `aeed51a` (merge-commit); на финальном head предыдущей сдачи `57d7851` — [run 42815492879](https://github.com/aimpale/fractal/actions/runs/42815492879) — `success`; на head `7d10bdd` — [run 42821266055](https://github.com/aimpale/fractal/actions/runs/42821266055) — `success`, job `formal repo check`. Прогон на финальном head этой правки — в PR #3. `workflow_dispatch` требует workflow на default branch: main ради кнопки не менялся; PR-run достаточен до стабильного продвижения.
 
 ## 4. R4/R5
 
@@ -160,23 +170,24 @@ Smoke новой жизни:
 
 ## 5. Указатели и сведение
 
-- `NEXT.md`: принят текст архитектора из dev `f902d17`; обновлены строки остатка (возврат выполнен) и доставки (head — в PR), остальное не переписано.
-- `OBLIGATIONS.md`: принят текст архитектора; O08 закрыт — checkpoint обновлён (ниже), O07 и выключенный PR-watcher сохранены как в dev.
-- `PROPOSAL.md`: принята редакция архитектора (направление первого результата, сравнение fc talk/ACP, конструкция над ACP); R4-уточнение сохранено приложением с ограниченной формулировкой.
-- `tasks/ARCH-01-context-review.md` удалён по dev как закрытое поручение и в активный маршрут не возвращался; `DSH-05 RESULT/REVIEW` не переписывались; исторический restore до DSH-04 не активировался.
-- **Checkpoint (O08):** `C:\Users\admin\fractal\control-dsh06\CHECKPOINT.md` обновлён на фактический commit этой сдачи и результат `repo-check`; отдельная синхронизация среды не выполнялась.
+- `NEXT.md`: принят текст архитектора из dev `29edaf7`; добавлена одна строка `| Активное поручение | ... |` (формат объявления), остальное не переписано.
+- `OBLIGATIONS.md`: принят текст архитектора без изменений; O07 и пауза PR-watcher сохранены.
+- `PROPOSAL.md`: принята редакция архитектора из dev; ранее принятое R4-приложение сохранено в конце аддитивно и новую редакцию не переписывает.
+- `method/README.md`: добавлена одна фраза о формате active/none и о том, что pinned/frozen история не активна и локальной копии не требует.
+- `tasks/ARCH-01-context-review.md` не возвращён; `DSH-05 RESULT/REVIEW` не переписывались; исторический restore до DSH-04 не активировался.
+- **Checkpoint:** `C:\Users\admin\fractal\control-dsh06\CHECKPOINT.md` обновлён на фактический commit этой сдачи и результат `repo-check`; отдельная синхронизация среды не выполнялась.
 
 ## 6. Состав ветки
 
-Новые: `tools/repo_check.py` (`2dce2745…e4e6`), `.github/workflows/repo-check.yml` (`28509608…544`), `.github/pull_request_template.md` (`487012ac…22a`), `reports/dsh-ci-return-20261110/RESULT.md`.
-Изменены: `reports/dsh-ready-20261110/restore/restore-working.ps1` (`96b432de…25d3`), `…/restore/expected-SHA256.txt`, `…/restore/README.md` (`7876991f…ff56`), `PROPOSAL.md`, `NEXT.md`, `OBLIGATIONS.md`.
-Принято из dev `f902d17`: `AGENTS.md`, `MIGRATION-REVIEW.md`, `RECON.md`, `SOURCES.md`, `reports/dsh-ci-return-20261110/REVIEW.md` и редакции `NEXT`/`OBLIGATIONS`/`PROPOSAL`; `tasks/ARCH-01-context-review.md` удалён.
+Новые: `tools/repo_check.py` (`b0c94217…02d9`), `.github/workflows/repo-check.yml` (`28509608…544`), `.github/pull_request_template.md` (`487012ac…22a`), `reports/dsh-ci-return-20261110/RESULT.md`.
+Изменены: `reports/dsh-ready-20261110/restore/restore-working.ps1` (`96b432de…25d3`), `…/restore/expected-SHA256.txt`, `…/restore/README.md` (`7876991f…ff56`), `method/README.md` (`b907e5e0…5cef`), `PROPOSAL.md`, `NEXT.md` (`84ada117…e942`), `OBLIGATIONS.md`.
+Принято из dev `29edaf7`: `CONTEXT.md`, `MIGRATION-REVIEW.md`, `RECON.md`, `SOURCES.md`, `method/README.md`, `reports/dsh-ci-return-20261110/REVIEW.md`, `return-portable-checks.json` и `reports/system-understanding-20261110/**`; `tasks/ARCH-01-context-review.md` не возвращён.
 Хеши всех затронутых файлов — в PR и в логах проверок; приватные конфиги и секреты не публиковались. ZIP тех же файлов не формировался.
 
 ## 7. Что не сделано и границы
 
 - **R3** — выполнен реальным циклом 10.11.2026 15:05:16–15:05:21 (см. §2); повтор не требуется.
-- **CI**: workflow опубликован, PR-runs зелёные (run 42811983389, tested SHA `042942c`; run 42812134065, tested SHA `3280cdd`; run 42814325608, tested SHA `aeed51a`; run 42815492879, tested SHA `57d7851`); `workflow_dispatch` не доказан без workflow на default branch (main не менялся).
+- **CI**: workflow опубликован, PR-runs зелёные (run 42811983389, tested SHA `042942c`; run 42812134065, tested SHA `3280cdd`; run 42814325608, tested SHA `aeed51a`; run 42815492879, tested SHA `57d7851`; run 42821266055, tested SHA `7d10bdd`); `workflow_dispatch` не доказан без workflow на default branch (main не менялся).
 - Защита веток/rulesets и обязательные reviewers не настраивались: после green run возвращается только фактическая доступность private-repo защиты и рекомендация; единственный интегратор не блокируется.
 - Issues/Projects/gh-aw не разворачивались.
 - Продуктовый код, архитектура и новые права не начинались; Conda и её потребители не переносились.
@@ -184,6 +195,6 @@ Smoke новой жизни:
 
 ## 8. Продолжение
 
-Ручной цикл выполнен, адресный возврат по [REVIEW](REVIEW.md) — тоже: restore видит hidden-extra, repo-check проверяет непустое активное поручение и его ссылки, R4 ограничен, ветка сведена с dev `f902d17`. Дальше архитектор проверяет изменённое и сведение и закрывает остаток; продуктовая выдача и native ACP-пилот этим не поручены.
+Ручной цикл выполнен; оба адресных возврата закрыты: restore видит hidden-extra, repo-check различает explicit active/none и pinned-историю, заявленная задача обязана существовать, быть непустой и иметь исправные ссылки; R4 ограничен; ветка сведена с dev `29edaf7`. Дальше архитектор проверяет изменённое и сведение; продуктовая выдача и native ACP-пилот этим не поручены.
 
 Финальный SHA коммита с RESULT указывается в PR/сообщении сдачи (в сам RESULT он не вписывается).

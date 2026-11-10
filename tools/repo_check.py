@@ -9,8 +9,11 @@ It checks formal, deterministic things:
 * relative Markdown links in the *active* documents resolve to existing targets;
 * local anchors (#fragment) of those links resolve to a heading in the target;
 * the required active inputs exist and are not empty;
-* NEXT points to an existing non-empty active task file, which joins the
-  active route (its own relative links/anchors are checked);
+* NEXT declares the active task explicitly with one row
+  `| Активное поручение | ... |`: either a local `tasks/<file>` or `нет`
+  (regular none). A declared task must exist, be non-empty and joins the active
+  route; pinned/frozen issued history never becomes active and needs no local
+  copy. A missing or ambiguous declaration is an error, never a silent green;
 * every hash record in the active hash manifests is formally a SHA256
   (64 hex characters, optional size, then a path).
 
@@ -53,9 +56,14 @@ REQUIRED_NONEMPTY = [
     "method/README.md",
 ]
 # Directories that are history or frozen snapshots, not an active route.
-# Link checking runs over ACTIVE_DOCS plus the one task referenced from NEXT.md:
-# every other file under tasks/ stays historical, and the directory alone is not
-# a reason to treat a task as an active route.
+# Link checking runs over ACTIVE_DOCS plus the one task *declared* active in
+# NEXT.md (`| Активное поручение | ... |`). Every other file under tasks/ stays
+# historical: a pinned URL to an issued task does not require a local copy, and
+# the directory alone is not a reason to treat a task as an active route.
+ACTIVE_ROW_RE = re.compile(r"^\|\s*Активное поручение\s*\|\s*(.*?)\s*\|\s*$", re.MULTILINE)
+TASK_REF_RE = re.compile(r"`?(tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)`?")
+TASK_LINK_RE = re.compile(r"\[[^\]]*\]\((tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)\)")
+ACTIVE_NONE = {"нет", "none", "—"}
 HASH_MANIFESTS = ("reports/*/hashes/*.txt", "reports/*/restore/expected-SHA256.txt")
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
@@ -148,27 +156,43 @@ def check_required(root: str, result: Result) -> None:
 
 
 def check_active_task(root: str, result: Result) -> list:
+    """Return the single declared active task (or [] for an explicit none).
+
+    The declaration is one row in NEXT.md; pinned issued history elsewhere in
+    the card is not consulted. Missing, repeated or unrecognised declarations
+    are violations: an omitted declaration must not become a silent green.
+    """
     path = os.path.join(root, "NEXT.md")
     if not os.path.exists(path):
         result.error("NEXT.md", "active card is missing")
         return []
-    text = strip_code(read_text(path))
-    found = []
-    for match in re.finditer(r"(?:https://github\.com/[^\s)\]]+/blob/[^/\s)]+/)?(tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)", text):
-        found.append(match.group(1))
-    if not found:
-        result.error("NEXT.md", "no reference to an active task file (tasks/...)")
+    text = FENCE_RE.sub("", read_text(path))
+    rows = ACTIVE_ROW_RE.findall(text)
+    if not rows:
+        result.error("NEXT.md", "no explicit active task declaration ('| Активное поручение | ... |')")
         return []
-    active = []
-    for rel in sorted(set(found)):
-        target = os.path.join(root, rel)
-        if not os.path.isfile(target):
-            result.error("NEXT.md", f"referenced task does not exist: {rel}")
-            continue
-        if not read_text(target).strip():
-            result.error(rel, "active task is empty")
-        active.append(rel)
-    return active
+    if len(rows) > 1:
+        result.error("NEXT.md", "ambiguous active task declaration: more than one row")
+        return []
+    raw = rows[0].strip()
+    if raw.lower() in ACTIVE_NONE:
+        return []
+    link = TASK_LINK_RE.fullmatch(raw)
+    plain = TASK_REF_RE.fullmatch(raw)
+    if link:
+        rel = link.group(1)
+    elif plain:
+        rel = plain.group(1)
+    else:
+        result.error("NEXT.md", f"unrecognized active task declaration: {raw}")
+        return []
+    target = os.path.join(root, rel)
+    if not os.path.isfile(target):
+        result.error(rel, "declared active task does not exist")
+        return []
+    if not read_text(target).strip():
+        result.error(rel, "active task is empty")
+    return [rel]
 
 
 def check_hashes(root: str, result: Result) -> None:
