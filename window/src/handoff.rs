@@ -13,9 +13,9 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(test)] use std::fs::{self, OpenOptions};
+#[cfg(test)] use std::io::Write;
+#[cfg(test)] use std::path::{Path, PathBuf};
 
 pub const SCHEMA: &str = "fractal.window.handoff.v1";
 
@@ -42,6 +42,7 @@ pub struct ToolRecord {
     pub name: String,
     pub status: String,
     pub detail: String,
+    pub evidence: Option<crate::backend::ToolEvidence>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -107,13 +108,16 @@ pub trait MemoryHooks {
     fn after_turn(&mut self, ctx: &TurnContext, outcome: &TurnOutcome);
     fn normalized(&mut self, event: &NormalizedEvent);
     fn connection(&mut self, provider: &str, native_session_id: Option<&str>, caps: &Value);
+    fn take_notices(&mut self) -> Vec<String> { Vec::new() }
 }
 
+#[cfg(test)]
 pub struct Spool {
     dir: PathBuf,
     warned: bool,
 }
 
+#[cfg(test)]
 impl Spool {
     pub fn new(home: &Path) -> Self {
         let dir = home.join("handoff");
@@ -148,6 +152,7 @@ impl Spool {
     }
 }
 
+#[cfg(test)]
 impl MemoryHooks for Spool {
     fn before_send(&mut self, ctx: &TurnContext) -> Option<String> {
         #[derive(Serialize)]

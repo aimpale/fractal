@@ -9,6 +9,7 @@ description = "Fractal Moon Silver Windows prototype for Codex, Grok and dsh CLI
 slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg", "renderer-software"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+fractal-mem = { path = "../mem" }
 
 [build-dependencies]
 slint-build = "=1.18.1"

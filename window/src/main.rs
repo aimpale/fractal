@@ -4,11 +4,12 @@ mod backend;
 mod handoff;
 mod mascot;
 mod model;
+mod memory;
 mod store;
 
 use backend::{Backend, Command, Event, PermissionRequest};
 use handoff::{
-    MemoryHooks, NormalizedEvent, Spool, ToolRecord, TurnContext, TurnOutcome,
+    MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome,
 };
 use model::{
     choose_effort, new_id, now_ms, AppState, ChatMessage, Choice, ModelChoice, PROVIDERS,
@@ -300,7 +301,7 @@ impl Ui {
         let (tx, rx) = mpsc::channel();
         let backend = Rc::new(Backend::spawn(home.clone(), tx));
         let mut ui = Self {
-            handoff: Box::new(Spool::new(&home)),
+            handoff: Box::new(memory::AutomaticMemory::new(&home)),
             home,
             state,
             backend,
@@ -826,6 +827,7 @@ impl Ui {
                 .unwrap_or(Value::Null),
         };
         let prefix = self.handoff.before_send(&ctx);
+        self.flush_memory_notices();
         let sent_text = match prefix {
             Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n\n{text}"),
             _ => text.clone(),
@@ -835,6 +837,7 @@ impl Ui {
         self.pending_attempt = Some(attempt_id.clone());
         self.current_attempt = Some(attempt_id.clone());
         self.pending_ctx = Some(ctx);
+        self.display_pending_user();
         self.busy = true;
         self.stopping = false;
         self.turn_finished = false;
@@ -846,12 +849,17 @@ impl Ui {
         self.turn_id_source.clear();
         self.status = "Отправка…".into();
         self.suggested_page = Some(1);
-        self.backend.send(Command::Prompt {
+        let queued = self.backend.send(Command::Prompt {
             attempt_id,
             text: sent_text,
             model: session.model,
             effort: session.effort,
         });
+        if queued {
+            self.clear_draft();
+        } else {
+            self.finish_turn("unknown".into(), "Подключение не приняло запрос; автоматического повтора нет".into());
+        }
         self.dirty = true;
     }
 
@@ -1011,16 +1019,23 @@ impl Ui {
     }
 
     fn finish_turn(&mut self, status: String, detail: String) {
+        if matches!(status.as_str(), "failed" | "error" | "refused" | "unknown") {
+            let original = self.pending_ctx.as_ref().map(|ctx| ctx.user_text.clone());
+            if let (Some(original), Some(session)) = (original, self.active_mut()) {
+                if session.draft.is_empty() { session.draft = original; }
+            }
+        }
         let started = self.turn_confirmed;
         self.turn_confirmed = false;
         if !started {
+            self.pending_user_status("unconfirmed");
             self.busy = false;
             self.stopping = false;
             self.turn_finished = true;
             self.status = if detail.is_empty() {
-                "Ход не был принят; ввод сохранён".into()
+                "Подтверждение хода не получено; ввод сохранён".into()
             } else {
-                format!("Ход не был принят: {detail}")
+                format!("Подтверждение хода не получено: {detail}")
             };
             self.pending_attempt = None;
             self.current_attempt = None;
@@ -1228,7 +1243,11 @@ impl Ui {
                 title,
                 detail,
                 status,
+                evidence,
             } => {
+                let status = if evidence.as_ref().map(|e| !e.success).unwrap_or(false) {
+                    "failed".to_string()
+                } else { status };
                 self.commit_pending_user();
                 if let Some(s) = self.active_mut() {
                     if let Some(m) = s.messages.iter_mut().find(|m| m.id == id) {
@@ -1249,6 +1268,7 @@ impl Ui {
                     name: title,
                     status: status.clone(),
                     detail: detail.clone(),
+                    evidence,
                 };
                 if let Some(existing) = self.turn_tools.iter_mut().find(|t| t.call_id == rec.call_id) {
                     *existing = rec.clone();
@@ -1381,6 +1401,9 @@ impl Ui {
                 self.dirty = true;
             }
             Event::Disconnected(text) => {
+                if self.pending_ctx.is_some() {
+                    self.finish_turn("unknown".into(), text.clone());
+                }
                 self.connected = false;
                 self.busy = false;
                 self.stopping = false;
@@ -1396,40 +1419,47 @@ impl Ui {
                 self.dirty = true;
             }
         }
+        self.flush_memory_notices();
+    }
+
+    fn display_pending_user(&mut self) {
+        let (Some(text), Some(attempt)) = (self.pending_text.clone(), self.current_attempt.clone()) else { return };
+        let id = format!("user-{attempt}");
+        let author = format!("ВЫ · {}", provider_display(&self.provider()));
+        if let Some(session) = self.active_mut() {
+            if !session.messages.iter().any(|m| m.id == id) {
+                let mut message = ChatMessage::new("you", &author, &text);
+                message.id = id;
+                message.status = "pending".into();
+                session.messages.push(message);
+            }
+        }
+    }
+
+    fn pending_user_status(&mut self, status: &str) {
+        let Some(attempt) = self.current_attempt.clone().or_else(|| self.pending_attempt.clone()) else { return };
+        let id = format!("user-{attempt}");
+        if let Some(session) = self.active_mut() {
+            if let Some(message) = session.messages.iter_mut().find(|m| m.id == id) {
+                message.status = status.into();
+                message.updated_at = now_ms();
+            }
+        }
     }
 
     fn commit_pending_user(&mut self) {
-        let Some(text) = self.pending_text.take() else {
-            return;
-        };
-        let Some(provider) = self.active().map(|s| s.provider.clone()) else {
-            return;
-        };
-        let author = format!("ВЫ · {}", provider_display(&provider));
-        let mut msg = ChatMessage::new("you", &author, &text);
-        msg.status = "done".into();
-        if let Some(s) = self.active_mut() {
-            let duplicate = s
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "you")
-                .map(|m| m.body == text)
-                .unwrap_or(false);
-            if !duplicate {
-                s.messages.push(msg);
-            }
-            s.updated_at = now_ms();
-        }
-        let should_clear = self
-            .active()
-            .map(|s| s.draft.trim() == text.trim())
-            .unwrap_or(false);
-        if should_clear {
-            self.clear_draft();
-        }
+        if !self.turn_confirmed { return; }
+        self.display_pending_user();
+        let Some(_text) = self.pending_text.take() else { return };
+        self.pending_user_status("done");
         self.status = "Ход принят".into();
         self.dirty = true;
+    }
+
+    fn flush_memory_notices(&mut self) {
+        for notice in self.handoff.take_notices() {
+            self.push_system(&notice, "notice");
+        }
     }
 
     fn push_system(&mut self, text: &str, role: &str) {
@@ -1517,6 +1547,7 @@ impl Ui {
                         name: m.author.clone(),
                         status: m.status.clone(),
                         detail: m.body.clone(),
+                        evidence: None,
                     })
                 }
             }
@@ -1905,10 +1936,11 @@ fn parse_smoke(args: &[String]) -> Option<Smoke> {
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let smoke = parse_smoke(&args);
-    let mut home = model::default_home();
-    let mut smoke_cwd = None;
+    let explicit_home = parse_arg(&args, "--home").map(PathBuf::from);
+    let mut home = explicit_home.clone().unwrap_or_else(model::default_home);
+    let mut smoke_cwd = parse_arg(&args, "--cwd");
     if let Some(smoke) = &smoke {
-        if std::env::var_os("FRACTAL_WINDOW_HOME").is_none() {
+        if explicit_home.is_none() && std::env::var_os("FRACTAL_WINDOW_HOME").is_none() {
             home = home.join(format!("smoke-{}-{}", smoke.provider, now_ms()));
         }
         let cwd = parse_arg(&args, "--cwd").unwrap_or_else(|| {
@@ -1920,7 +1952,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = std::fs::create_dir_all(&cwd);
         smoke_cwd = Some(cwd);
     }
-    let _ = std::fs::create_dir_all(&home);
+    let _home_lease = match store::claim_home(&home) {
+        Ok(lease) => lease,
+        Err(error) => {
+            eprintln!("Cannot open window data home: {error}");
+            if matches!(error.raw_os_error(), Some(32 | 33)) { return Ok(()); }
+            std::process::exit(2);
+        }
+    };
 
     let ui = AppWindow::new()?;
     if !args.iter().any(|a| a == "--no-maximize") {
@@ -2300,6 +2339,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.run()?;
+    if state.borrow().pending_ctx.is_some() {
+        state.borrow_mut().finish_turn("unknown".into(), "Окно закрыто до подтверждённого завершения".into());
+    }
+    state.borrow_mut().backend.shutdown();
     state.borrow_mut().save();
     let code = EXIT_CODE.load(Ordering::SeqCst);
     if code != 0 {

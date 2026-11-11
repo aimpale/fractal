@@ -2,6 +2,29 @@ use crate::model::AppState;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// One cooperating window writer per data home; the OS releases the lease on
+/// process exit. Memory/CLI transactions remain independently serialized by SQL.
+pub fn claim_home(home: &Path) -> std::io::Result<fs::File> {
+    let path = state_path(home);
+    if path.exists() {
+        let bytes = fs::read(&path)?;
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if value.get("version").and_then(|v| v.as_u64()).unwrap_or(0) > 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "window state was written by a newer version; it was left unchanged"));
+            }
+        }
+    }
+    fs::create_dir_all(home)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    options.open(home.join("window.instance.lock"))
+}
+
 pub fn state_path(home: &Path) -> PathBuf {
     home.join("state").join("state.json")
 }
@@ -56,6 +79,30 @@ pub fn save(home: &Path, state: &AppState) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::model::ChatMessage;
+
+    #[test]
+    #[cfg(windows)]
+    fn one_window_owns_a_home_and_release_allows_reopen() {
+        let dir = std::env::temp_dir().join(crate::model::new_id("fractal-home-owner"));
+        let lease = claim_home(&dir).unwrap();
+        assert!(claim_home(&dir).is_err());
+        drop(lease);
+        drop(claim_home(&dir).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn future_window_state_is_not_overwritten_or_locked() {
+        let dir = std::env::temp_dir().join(crate::model::new_id("fractal-future-home"));
+        let path = state_path(&dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = br#"{"version":999,"unknown":"preserve"}"#;
+        fs::write(&path, original).unwrap();
+        assert!(claim_home(&dir).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.join("window.instance.lock").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn round_trip_keeps_draft_native_id_and_messages() {

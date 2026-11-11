@@ -124,12 +124,15 @@ impl AppState {
             .iter()
             .find(|p| p.path.eq_ignore_ascii_case(&text))
         {
+            let belongs = self.active_session.as_ref().map(|id| p.sessions.iter().any(|s| &s.id == id)).unwrap_or(false);
+            if !belongs { self.active_session = p.sessions.first().map(|s| s.id.clone()); }
             self.active_project = Some(p.id.clone());
             return p.id.clone();
         }
         let p = Project::new(path);
         let id = p.id.clone();
         self.active_project = Some(id.clone());
+        self.active_session = None;
         self.projects.push(p);
         id
     }
@@ -145,14 +148,18 @@ impl AppState {
     }
 
     pub fn select_session(&mut self, id: &str) -> bool {
-        let found = self
+        let owner = self
             .projects
             .iter()
-            .any(|p| p.sessions.iter().any(|s| s.id == id));
-        if found {
+            .find(|p| p.sessions.iter().any(|s| s.id == id))
+            .map(|p| p.id.clone());
+        if let Some(project) = owner {
+            self.active_project = Some(project);
             self.active_session = Some(id.to_string());
+            true
+        } else {
+            false
         }
-        found
     }
 }
 
@@ -257,6 +264,19 @@ pub fn default_home() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_project_cannot_keep_another_projects_active_session() {
+        let mut state = AppState::default_for(Path::new(r"C:\tmp\owner-one"));
+        let first = state.new_session("codex").unwrap();
+        state.ensure_project(Path::new(r"C:\tmp\owner-two"));
+        assert!(state.active_session().is_none());
+        let second = state.new_session("grok").unwrap();
+        state.ensure_project(Path::new(r"C:\tmp\owner-one"));
+        assert_eq!(state.active_session.as_deref(), Some(first.as_str()));
+        assert!(state.select_session(&second));
+        assert!(state.active_project().unwrap().sessions.iter().any(|s| s.id == second));
+    }
 
     #[test]
     fn sessions_are_isolated_by_project_and_provider() {

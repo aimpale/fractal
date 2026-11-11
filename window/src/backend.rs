@@ -17,6 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,15 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ToolEvidence {
+    pub command: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub source: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct PermissionOption {
@@ -70,6 +80,7 @@ pub enum Event {
         text: String,
     },
     Tool {
+        evidence: Option<ToolEvidence>,
         id: String,
         title: String,
         detail: String,
@@ -141,7 +152,7 @@ pub enum Command {
 
 pub struct Backend {
     tx: Sender<Command>,
-    join: Option<JoinHandle<()>>,
+    join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Backend {
@@ -150,21 +161,24 @@ impl Backend {
         let join = thread::spawn(move || run(home, event_tx, rx));
         Self {
             tx,
-            join: Some(join),
+            join: Mutex::new(Some(join)),
         }
     }
 
-    pub fn send(&self, cmd: Command) {
-        let _ = self.tx.send(cmd);
+    pub fn send(&self, cmd: Command) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Command::Disconnect);
+        let join = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(join) = join { let _ = join.join(); }
     }
 }
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Disconnect);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -178,6 +192,7 @@ struct Proc {
     child: Child,
     stdin: ChildStdin,
     pid: u32,
+    closed: bool,
 }
 
 impl Proc {
@@ -191,9 +206,12 @@ impl Proc {
     }
 
     fn kill(&mut self) {
+        if self.closed { return; }
+        self.closed = true;
+        let running = matches!(self.child.try_wait(), Ok(None));
         #[cfg(windows)]
         {
-            if self.pid != 0 {
+            if running && self.pid != 0 && self.child.id() == self.pid {
                 let taskkill = r"C:\Windows\System32\taskkill.exe";
                 let mut c = ProcessCommand::new(taskkill);
                 c.args(["/PID", &self.pid.to_string(), "/T", "/F"])
@@ -204,7 +222,7 @@ impl Proc {
                 let _ = c.status();
             }
         }
-        let _ = self.child.kill();
+        if running { let _ = self.child.kill(); }
         let _ = self.child.wait();
     }
 }
@@ -671,11 +689,11 @@ fn spawn_proc(
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut log = OpenOptions::new()
+    let mut log = if std::env::var("FRACTAL_WINDOW_DEBUG_LOG").as_deref() == Ok("1") { OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
-        .ok();
+        .ok() } else { None };
     if let Some(f) = log.as_mut() {
         let _ = writeln!(
             f,
@@ -709,10 +727,12 @@ fn spawn_proc(
         child,
         stdin,
         pid,
+        closed: false,
     })
 }
 
 fn log_line(home: &Path, text: &str) {
+    if std::env::var("FRACTAL_WINDOW_DEBUG_LOG").as_deref() != Ok("1") { return; }
     let path = home.join("logs").join("window.log");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -979,6 +999,25 @@ impl Acp {
     }
 }
 
+fn confirm_acp_prompt(a: &mut Acp, tx: &Sender<Event>) {
+    let Some(attempt_id) = a.current_attempt.clone() else { return };
+    let _ = tx.send(Event::TurnStarted { turn_id: attempt_id.clone(), attempt_id });
+}
+
+fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
+    if item.get("type")?.as_str()? != "commandExecution" { return None; }
+    let code = i32::try_from(item.get("exitCode")?.as_i64()?).ok()?;
+    let command = item.get("command")?.as_str()?.to_string();
+    if command.trim().is_empty() { return None; }
+    Some(ToolEvidence {
+        command,
+        success: code == 0,
+        exit_code: Some(code),
+        output: truncate(item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or(""), 8000),
+        source: "codex/commandExecution/exitCode".into(),
+    })
+}
+
 fn acp_send_next(a: &mut Acp, tx: &Sender<Event>) {    if let Some((config_id, value)) = a.pending_configs.pop_front() {
         let Some(session_id) = a.session_id.clone() else {
             let attempt = a.current_attempt.take().unwrap_or_default();
@@ -1018,11 +1057,8 @@ fn acp_send_next(a: &mut Acp, tx: &Sender<Event>) {    if let Some((config_id, v
             a.current_assistant = None;
             a.current_thought = None;
             a.current_thought_text.clear();
-            let attempt_id = a.current_attempt.clone().unwrap_or_default();
-            let _ = tx.send(Event::TurnStarted {
-                turn_id: attempt_id.clone(),
-                attempt_id,
-            });
+            // A successful pipe write is dispatch, not a remote receipt. The
+            // matching successful v1 prompt response confirms delivery below.
             if a.cancel_pending {
                 a.cancel_pending = false;
                 if let Some(session_id) = a.session_id.clone() {
@@ -1365,6 +1401,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>) {
             acp_send_next(a, tx);
         }
         (Live::Acp(a), Pending::AcpPrompt) => {
+            confirm_acp_prompt(a, tx);
             let stop = result
                 .get("stopReason")
                 .and_then(|v| v.as_str())
@@ -1803,6 +1840,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                         })
                         .unwrap_or_default();
                     let _ = tx.send(Event::Tool {
+                evidence: None,
                         id: id.into(),
                         title: "reasoning".into(),
                         detail: truncate(&text, 1200),
@@ -1812,6 +1850,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                 "commandExecution" => {
                     let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let _ = tx.send(Event::Tool {
+                evidence: None,
                         id: id.into(),
                         title: "command".into(),
                         detail: truncate(cmd, 1200),
@@ -1820,6 +1859,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                 }
                 "fileChange" => {
                     let _ = tx.send(Event::Tool {
+                evidence: None,
                         id: id.into(),
                         title: "file change".into(),
                         detail: "изменение файлов".into(),
@@ -1830,6 +1870,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                     let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
                     let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("");
                     let _ = tx.send(Event::Tool {
+                evidence: None,
                         id: id.into(),
                         title: format!("{server}/{tool}"),
                         detail: "MCP tool".into(),
@@ -1839,6 +1880,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                 "userMessage" | "hookPrompt" => {}
                 other if !other.is_empty() => {
                     let _ = tx.send(Event::Tool {
+                evidence: None,
                         id: id.into(),
                         title: other.into(),
                         detail: truncate(&item.to_string(), 800),
@@ -1876,6 +1918,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                     .and_then(|v| v.as_str())
                     .unwrap_or("done");
                 let _ = tx.send(Event::Tool {
+                evidence: None,
                     id: id.into(),
                     title: "reasoning".into(),
                     detail: if summary.is_empty() {
@@ -1913,6 +1956,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
                     .and_then(|v| v.as_str())
                     .unwrap_or("done");
                 let _ = tx.send(Event::Tool {
+                evidence: codex_command_evidence(&item),
                     id: id.into(),
                     title: typ.into(),
                     detail: truncate(&detail, 1600),
@@ -2071,6 +2115,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &Sender<Event>) {
             a.current_thought = Some(id.clone());
             a.current_thought_text.push_str(text);
             let _ = tx.send(Event::Tool {
+                evidence: None,
                 id,
                 title: "thought".into(),
                 detail: truncate(&a.current_thought_text, 2400),
@@ -2101,6 +2146,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &Sender<Event>) {
                 .unwrap_or_default();
             a.tool_titles.insert(id.to_string(), title.clone());
             let _ = tx.send(Event::Tool {
+                evidence: None,
                 id: id.into(),
                 title,
                 detail: truncate(&detail, 1600),
@@ -2133,6 +2179,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &Sender<Event>) {
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             let _ = tx.send(Event::Tool {
+                evidence: None,
                 id: "plan".into(),
                 title: "plan".into(),
                 detail: truncate(&entries, 2000),
@@ -2142,6 +2189,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &Sender<Event>) {
         "" => {}
         other => {
             let _ = tx.send(Event::Tool {
+                evidence: None,
                 id: format!("event-{other}"),
                 title: other.into(),
                 detail: truncate(&u.to_string(), 1200),
@@ -2358,6 +2406,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closed_backend_does_not_claim_to_have_accepted_a_prompt() {
+        let (tx, _rx) = mpsc::channel();
+        let backend = Backend::spawn(std::env::temp_dir(), tx);
+        backend.shutdown();
+        assert!(!backend.send(Command::Prompt {
+            attempt_id: "closed-probe".into(), text: "not sent".into(),
+            model: String::new(), effort: String::new(),
+        }));
+    }
+
+    #[test]
+    fn completed_command_with_nonzero_exit_is_failed_evidence() {
+        let item = serde_json::json!({"type":"commandExecution","status":"completed",
+            "command":"check fixture","exitCode":7,"aggregatedOutput":"fixture failed"});
+        let evidence = codex_command_evidence(&item).unwrap();
+        assert!(!evidence.success);
+        assert_eq!(evidence.exit_code, Some(7));
+        assert_eq!(evidence.command, "check fixture");
+        assert_eq!(evidence.output, "fixture failed");
+    }
+
+    #[test]
+    fn lifecycle_or_reasoning_does_not_manufacture_a_tool_outcome() {
+        assert!(codex_command_evidence(&serde_json::json!({"type":"commandExecution",
+            "status":"completed","command":"check fixture"})).is_none());
+        assert!(codex_command_evidence(&serde_json::json!({"type":"reasoning",
+            "status":"completed","exitCode":0,"command":"a claim"})).is_none());
+    }
+
+    #[test]
     fn codex_model_page_preserves_all_supported_efforts() {
         let mut c = Codex {
             proc: unreachable_proc(),
@@ -2444,16 +2522,17 @@ mod tests {
         #[cfg(windows)]
         {
             let mut c = ProcessCommand::new("cmd.exe");
+            c.creation_flags(CREATE_NO_WINDOW);
             c.args(["/c", "exit", "0"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
             let mut child = c.spawn().unwrap();
             let stdin = child.stdin.take().unwrap();
-            Proc { epoch: 0, child, stdin, pid: 0 }
+            Proc { epoch: 0, child, stdin, pid: 0, closed: false }
         }
         #[cfg(not(windows))]
         {
             let mut child = ProcessCommand::new("true").spawn().unwrap();
             let stdin = child.stdin.take().unwrap();
-            Proc { epoch: 0, child, stdin, pid: 0 }
+            Proc { epoch: 0, child, stdin, pid: 0, closed: false }
         }
     }
 }
