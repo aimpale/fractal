@@ -812,13 +812,18 @@ impl Ui {
             project_id: project.id,
             project_path: project.path,
             session_id: session.id,
-            provider: session.provider,
+            provider: session.provider.clone(),
             native_session_id: session.native_session_id.clone(),
             model: session.model.clone(),
             effort: session.effort.clone(),
             attempt_id: attempt_id.clone(),
             user_text: text.clone(),
             sent_text: text.clone(),
+            capabilities: self
+                .capabilities
+                .get(&session.provider)
+                .cloned()
+                .unwrap_or(Value::Null),
         };
         let prefix = self.handoff.before_send(&ctx);
         let sent_text = match prefix {

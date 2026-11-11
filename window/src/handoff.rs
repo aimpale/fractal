@@ -33,6 +33,7 @@ pub struct TurnContext {
     pub attempt_id: String,
     pub user_text: String,
     pub sent_text: String,
+    pub capabilities: Value,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -240,6 +241,7 @@ mod tests {
             attempt_id: "a".into(),
             user_text: "hi".into(),
             sent_text: "hi".into(),
+            capabilities: Value::Null,
         };
         assert!(spool.before_send(&ctx).is_none());
         spool.after_turn(
