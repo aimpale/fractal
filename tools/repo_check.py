@@ -225,7 +225,7 @@ def check_entry_routes(root: str, result: Result) -> None:
                 continue
             path_part = path_part.split("?", 1)[0]
             resolved = os.path.normpath(os.path.join(here, path_part))
-            if resolved == ENTRY_TARGET:
+            if resolved == os.path.normpath(ENTRY_TARGET):
                 found = True
                 break
         if not found:
