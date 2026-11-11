@@ -1,0 +1,555 @@
+diff --git a/window/Cargo.lock b/window/Cargo.lock
+index 127c5c1..f43bd0b 100644
+--- a/window/Cargo.lock
++++ b/window/Cargo.lock
+@@ -357,6 +357,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "block2"
+ version = "0.5.1"
+@@ -674,6 +683,15 @@ version = "3.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "crc32fast"
+ version = "1.5.4"
+@@ -729,6 +747,16 @@ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "ctor"
+ version = "0.10.1"
+@@ -773,6 +801,16 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer",
++ "crypto-common",
++]
++
+ [[package]]
+ name = "dispatch"
+ version = "0.2.0"
+@@ -960,6 +998,18 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
++[[package]]
++name = "fallible-iterator"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
++
++[[package]]
++name = "fallible-streaming-iterator"
++version = "0.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
++
+ [[package]]
+ name = "fastrand"
+ version = "2.5.0"
+@@ -1151,10 +1201,21 @@ dependencies = [
+  "percent-encoding",
+ ]
+ 
++[[package]]
++name = "fractal-mem"
++version = "0.1.0"
++dependencies = [
++ "rusqlite",
++ "serde",
++ "serde_json",
++ "sha2",
++]
++
+ [[package]]
+ name = "fractal-window-prototype"
+ version = "0.1.0"
+ dependencies = [
++ "fractal-mem",
+  "i-slint-common",
+  "serde",
+  "serde_json",
+@@ -1285,6 +1346,16 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "gethostname"
+ version = "1.1.0"
+@@ -1502,6 +1573,15 @@ dependencies = [
+  "foldhash 0.2.0",
+ ]
+ 
++[[package]]
++name = "hashlink"
++version = "0.12.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
++dependencies = [
++ "hashbrown 0.17.1",
++]
++
+ [[package]]
+ name = "heck"
+ version = "0.5.0"
+@@ -2249,6 +2329,17 @@ dependencies = [
+  "redox_syscall 0.9.5",
+ ]
+ 
++[[package]]
++name = "libsqlite3-sys"
++version = "0.38.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
++dependencies = [
++ "cc",
++ "pkg-config",
++ "vcpkg",
++]
++
+ [[package]]
+ name = "linebender_resource_handle"
+ version = "0.1.1"
+@@ -3421,6 +3512,31 @@ dependencies = [
+  "unicode-width",
+ ]
+ 
++[[package]]
++name = "rsqlite-vfs"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
++dependencies = [
++ "hashbrown 0.16.1",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "rusqlite"
++version = "0.40.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "23f2a97da3e3873c73cb2a2e71b35c40ff95e0b1eefa8d72d8499a6928c3b5b3"
++dependencies = [
++ "bitflags 2.13.2",
++ "fallible-iterator",
++ "fallible-streaming-iterator",
++ "hashlink",
++ "libsqlite3-sys",
++ "smallvec",
++ "sqlite-wasm-rs",
++]
++
+ [[package]]
+ name = "rustc-hash"
+ version = "1.1.0"
+@@ -3583,6 +3699,17 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
+ [[package]]
+ name = "shlex"
+ version = "1.3.0"
+@@ -3861,6 +3988,18 @@ dependencies = [
+  "bitflags 2.13.2",
+ ]
+ 
++[[package]]
++name = "sqlite-wasm-rs"
++version = "0.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
++dependencies = [
++ "cc",
++ "js-sys",
++ "rsqlite-vfs",
++ "wasm-bindgen",
++]
++
+ [[package]]
+ name = "stable_deref_trait"
+ version = "1.2.1"
+@@ -4252,6 +4391,12 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "typenum"
++version = "1.20.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
++
+ [[package]]
+ name = "uds_windows"
+ version = "1.2.1"
+@@ -4389,6 +4534,12 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "vcpkg"
++version = "0.2.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
++
+ [[package]]
+ name = "version_check"
+ version = "0.9.5"
+diff --git a/window/Cargo.toml b/window/Cargo.toml
+index 25a3434..23f3efc 100644
+--- a/window/Cargo.toml
++++ b/window/Cargo.toml
+@@ -9,6 +9,7 @@ description = "Fractal Moon Silver Windows prototype for Codex, Grok and dsh CLI
+ slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg", "renderer-software"] }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
++fractal-mem = { path = "../mem" }
+ 
+ [build-dependencies]
+ slint-build = "=1.18.1"
+diff --git a/window/src/backend.rs b/window/src/backend.rs
+index e59adc6..e75ae70 100644
+--- a/window/src/backend.rs
++++ b/window/src/backend.rs
+@@ -937,6 +937,12 @@ fn acp_send_next(a: &mut Acp, tx: &Sender<Event>) {
+             a.busy = true;
+             a.current_assistant = None;
+             a.current_thought = None;
++            // ACP has no separate native turn-started notification for this
++            // request. The successful write to the already-spawned child is the
++            // host's delivery boundary for memory; a failed write stays unstarted.
++            let _ = tx.send(Event::TurnStarted {
++                turn_id: format!("acp-turn-{}", a.next_id),
++            });
+             let _ = tx.send(Event::Status("Ход отправлен".into()));
+         }
+         Err(e) => {
+diff --git a/window/src/main.rs b/window/src/main.rs
+index bfdd5c6..f1a2680 100644
+--- a/window/src/main.rs
++++ b/window/src/main.rs
+@@ -2,10 +2,12 @@
+ 
+ mod backend;
+ mod mascot;
++mod memory;
+ mod model;
+ mod store;
+ 
+ use backend::{Backend, Command, Event, PermissionRequest};
++use memory::WindowMemory;
+ use model::{choose_effort, now_ms, AppState, ChatMessage, Choice, ModelChoice, PROVIDERS};
+ use slint::{ComponentHandle, Model, ModelRc, VecModel};
+ use std::cell::RefCell;
+@@ -87,6 +89,7 @@ struct Ui {
+     context_size: u64,
+     dirty: bool,
+     turn_finished: bool,
++    mem: Option<WindowMemory>,
+     smoke: Option<Smoke>,
+ }
+ 
+@@ -136,6 +139,10 @@ impl Ui {
+         }
+         let (tx, rx) = mpsc::channel();
+         let backend = Rc::new(Backend::spawn(home.clone(), tx));
++        let mem = state
++            .active_project()
++            .zip(state.active_session())
++            .and_then(|(project, session)| WindowMemory::open(&home, project, session));
+         let mut ui = Self {
+             home,
+             state,
+@@ -155,6 +162,7 @@ impl Ui {
+             context_size: 0,
+             dirty: false,
+             turn_finished: false,
++            mem,
+             smoke,
+         };
+         ui.connect();
+@@ -337,6 +345,20 @@ impl Ui {
+             self.status = "Нет активной сессии".into();
+             return;
+         };
++        // Automatic recall before the turn. The memory block is reference data
++        // wrapped by the mem crate, not a system prompt; the original user text is
++        // still present and no permission is granted by it.
++        let wire_text = if let Some(mem) = self.mem.as_mut() {
++            if let Some(project) = self.state.active_project().cloned() {
++                mem.set_context(&project, &session);
++            }
++            match mem.prepare(&text) {
++                Some(block) => format!("{block}\n\n--- USER REQUEST ---\n{text}"),
++                None => text.clone(),
++            }
++        } else {
++            text.clone()
++        };
+         if session.draft.trim() != text {
+             if let Some(s) = self.active_mut() {
+                 s.draft = text.clone();
+@@ -354,7 +376,7 @@ impl Ui {
+         self.turn_finished = false;
+         self.status = "Отправка…".into();
+         self.backend.send(Command::Prompt {
+-            text,
++            text: wire_text,
+             model: session.model,
+             effort: session.effort,
+         });
+@@ -572,6 +594,9 @@ impl Ui {
+                 detail,
+                 status,
+             } => {
++                if let Some(mem) = self.mem.as_mut() {
++                    mem.tool(&id, &title, &detail, &status);
++                }
+                 if let Some(s) = self.active_mut() {
+                     if let Some(m) = s.messages.iter_mut().find(|m| m.id == id) {
+                         m.author = title;
+@@ -598,11 +623,17 @@ impl Ui {
+                 }
+             }
+             Event::Error(text) => {
++                if let Some(mem) = self.mem.as_mut() {
++                    mem.note_error();
++                }
+                 self.status = text.clone();
+                 self.push_system(&text, "error");
+                 self.dirty = true;
+             }
+             Event::TurnStarted { turn_id } => {
++                if let Some(mem) = self.mem.as_mut() {
++                    mem.started();
++                }
+                 self.busy = true;
+                 self.stopping = false;
+                 self.turn_finished = false;
+@@ -611,6 +642,19 @@ impl Ui {
+                 self.dirty = true;
+             }
+             Event::TurnDone { status, detail } => {
++                let assistant = self
++                    .active()
++                    .and_then(|s| {
++                        s.messages
++                            .iter()
++                            .rev()
++                            .find(|m| m.role == "assistant")
++                            .map(|m| m.body.clone())
++                    })
++                    .unwrap_or_default();
++                if let Some(mem) = self.mem.as_mut() {
++                    mem.finish(&status, &assistant);
++                }
+                 self.busy = false;
+                 self.stopping = false;
+                 self.turn_finished = true;
+@@ -661,6 +705,9 @@ impl Ui {
+                 self.context_size = size;
+             }
+             Event::Disconnected(text) => {
++                if let Some(mem) = self.mem.as_mut() {
++                    mem.disconnected();
++                }
+                 self.connected = false;
+                 self.busy = false;
+                 self.stopping = false;
+diff --git a/window/src/memory.rs b/window/src/memory.rs
+new file mode 100644
+index 0000000..dd9c0cc
+--- /dev/null
++++ b/window/src/memory.rs
+@@ -0,0 +1,131 @@
++//! Thin window adapter for Fractal/mem.
++//!
++//! This file is meant to live at `window/src/memory.rs` in the released window
++//! snapshot. The memory crate supplies capture/recall; this adapter only maps the
++//! window's project/session/turn events. It never parses model output as commands.
++
++use crate::model::{Project, Session};
++use fractal_mem::{HostSession, Memory, Outcome, ProjectRef, ToolObservation};
++use std::path::Path;
++
++pub struct WindowMemory {
++    host: HostSession,
++}
++
++impl WindowMemory {
++    pub fn open(home: &Path, project: &Project, session: &Session) -> Option<Self> {
++        let db = home.join("mem").join("store.db");
++        match Memory::open(&db) {
++            Ok(mem) => {
++                let p = ProjectRef::with_key(project.id.clone(), &project.path, &project.name);
++                Some(Self {
++                    host: HostSession::new(mem, p, session.id.clone(), session.provider.clone()),
++                })
++            }
++            Err(e) => {
++                eprintln!("[mem] disabled for this window: {e}");
++                None
++            }
++        }
++    }
++
++    pub fn set_context(&mut self, project: &Project, session: &Session) {
++        let p = ProjectRef::with_key(project.id.clone(), &project.path, &project.name);
++        self.host
++            .set_context(p, session.id.clone(), session.provider.clone());
++    }
++
++    /// Returns the bounded memory block to place before the actual user request.
++    pub fn prepare(&mut self, prompt: &str) -> Option<String> {
++        match self.host.prepare(prompt) {
++            Ok(v) => v,
++            Err(e) => {
++                eprintln!("[mem] recall failed; continuing without memory: {e}");
++                None
++            }
++        }
++    }
++
++    pub fn started(&mut self) {
++        if let Err(e) = self.host.started() {
++            eprintln!("[mem] delivery confirmation failed: {e}");
++        }
++    }
++
++    pub fn tool(&mut self, id: &str, title: &str, detail: &str, status: &str) {
++        let s = status.to_ascii_lowercase();
++        let success = matches!(
++            s.as_str(),
++            "done" | "completed" | "success" | "ok" | "finished"
++        );
++        let failed = matches!(
++            s.as_str(),
++            "error" | "failed" | "denied" | "cancelled" | "interrupted"
++        );
++        if !success && !failed {
++            return;
++        }
++        let signature = if failed {
++            detail
++                .lines()
++                .find(|l| !l.trim().is_empty())
++                .unwrap_or("tool error")
++                .chars()
++                .take(160)
++                .collect()
++        } else {
++            String::new()
++        };
++        self.host.tool(ToolObservation {
++            id: id.to_string(),
++            tool: title.to_string(),
++            command: title.to_string(),
++            success,
++            exit_code: None,
++            output: detail.chars().take(2000).collect(),
++            error_signature: signature,
++            source_event_id: format!("ui-tool-{id}"),
++        });
++    }
++
++    pub fn finish(&mut self, status: &str, assistant_text: &str) {
++        let outcome = match status {
++            "completed" | "end_turn" | "done" => Outcome::Success,
++            "cancelled" | "interrupted" => Outcome::Cancelled,
++            "failed" | "error" => Outcome::Failure,
++            _ => Outcome::Unknown,
++        };
++        if !assistant_text.is_empty() {
++            self.host.assistant(assistant_text);
++        }
++        match self.host.finish(outcome, status) {
++            Ok(Some(result)) => {
++                if !result.created_ids.is_empty() {
++                    eprintln!(
++                        "[mem] captured {} experience record(s) for turn {}",
++                        result.created_ids.len(),
++                        result.turn_id
++                    );
++                }
++            }
++            Ok(None) => {}
++            Err(e) => eprintln!("[mem] capture finish failed: {e}"),
++        }
++    }
++
++    pub fn disconnected(&mut self) {
++        if let Err(e) = self.host.stop(false) {
++            eprintln!("[mem] unknown-outcome record failed: {e}");
++        }
++    }
++
++    pub fn note_error(&mut self) {
++        // Before TurnStarted there was no native turn to capture. After it started,
++        // a transient Error does not prove the turn outcome; wait for TurnDone.
++        if self.host.ensure_started().is_err() {
++            if let Err(e) = self.host.stop(false) {
++                eprintln!("[mem] pre-start error record failed: {e}");
++            }
++        }
++    }
++}

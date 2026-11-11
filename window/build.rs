@@ -1,0 +1,9 @@
+fn main() {
+    println!("cargo:rerun-if-changed=assets/app.res");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let path=std::path::Path::new("assets/app.res").canonicalize().unwrap();
+        println!("cargo:rustc-link-arg={}", path.display());
+    }
+    slint_build::compile_with_config("ui/app.slint", slint_build::CompilerConfiguration::new()
+        .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles)).unwrap();
+}
