@@ -1,0 +1,38 @@
+{
+  "source": "/home/box/agent-data/agents/cee41089-973f-4378-902a-8cb81ba69772/attachments/6d69ce0a63b36996311f9697f9b2afbbff97f0b39d33d268fc6de366f5c13662.mp4",
+  "source_frames": 161,
+  "frames": 153,
+  "fps": 16,
+  "seconds": 9.5625,
+  "source_size": [
+    960,
+    960
+  ],
+  "frame_size": [
+    400,
+    400
+  ],
+  "dark_frame_size": [
+    200,
+    200
+  ],
+  "format": "jpg",
+  "display_size": [
+    200,
+    200
+  ],
+  "overlap_frames": 8,
+  "overlap_seconds": 0.5,
+  "light_bytes": 2857600,
+  "dark_bytes": 1028210,
+  "embedded_bytes": 3885810,
+  "bg": "#E6EAF0",
+  "dark_bg": "#141A24",
+  "source_background_median": [
+    217.9571990966797,
+    215.70037841796875,
+    218.31890869140625
+  ],
+  "background_method": "fixed robust quadratic RGB background fit; neutral luminance anchored levels preserve highlights; smooth radial + edge fade; RGB JPEG q68 with DC=1 and flat 8px edge blocks preserves exact target RGB",
+  "seam_method": "8-frame smoothstep overlap; playback starts at source frame 8, finishes at blended source frame 7, wraps to source frame 8"
+}
