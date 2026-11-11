@@ -148,9 +148,9 @@ pub(crate) fn sanitize(tx: &Transaction<'_>) -> Result<Vec<String>> {
         // A delivered context can have an assistant echo in another turn.
         tx.execute("UPDATE events SET content='',status='forgotten' WHERE turn_id IN \
             (SELECT turn_id FROM delivery_items WHERE memory_id=?1)", [id])?;
-        tx.execute("UPDATE turns SET prompt='',outcome_evidence='',capture_suppressed=1 WHERE id IN \
+        tx.execute("UPDATE turns SET prompt='',outcome_evidence='',context_hash=NULL,capture_suppressed=1 WHERE id IN \
             (SELECT turn_id FROM delivery_items WHERE memory_id=?1)", [id])?;
-        tx.execute("UPDATE memories SET title='',body='',conditions='',tags='',search_text='',retracted_reason=NULL,\
+        tx.execute("UPDATE memories SET title='',body='',conditions='',tags='',search_text='',dedup_text='',retracted_reason=NULL,\
             status=CASE WHEN status='active' THEN 'stale' ELSE status END, \
             revision=revision+CASE WHEN status='active' THEN 1 ELSE 0 END,updated_at=?2 WHERE id=?1", params![id,now_ms()])?;
     }

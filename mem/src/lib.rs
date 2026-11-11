@@ -50,7 +50,6 @@ pub struct ProjectRecord {
 #[derive(Clone, Debug, Default)]
 struct NewMemory {
     project_id: Option<String>,
-    project_key: String,
     scope: Scope,
     kind: Kind,
     title: String,
@@ -64,7 +63,6 @@ struct NewMemory {
     supersedes_id: Option<String>,
     valid_until: Option<i64>,
     allow_revive: bool,
-    revive_salt: String,
     bases: Option<Vec<provenance::Basis>>,
     independent_basis: bool,
 }
@@ -310,7 +308,7 @@ impl Memory {
         let (block, controls) = self.write_tx(|tx| {
             let mut controls = controls.clone();
             if control {
-                merge_directives(&mut controls, apply_directives_tx(tx, &project.id, &project.key, &prompt, &user_uid, req.global_allowed, now)?);
+                merge_directives(&mut controls, apply_directives_tx(tx, &project.id, &prompt, &user_uid, req.global_allowed, now)?);
                 controls.state = "controls_applied".into();
             }
             // Mutation and bounded selection share the same transaction. A target
@@ -460,7 +458,6 @@ impl Memory {
         let suppress_capture = turn.capture_suppressed || privacy_control;
         let global_allowed = turn.global_allowed;
 
-        let project_key = self.project_key_for_id(&turn.project_id)?;
         let mut completion = req.clone();
         completion.user_authority = authority;
         let turn_id = turn.id.clone();
@@ -488,7 +485,7 @@ impl Memory {
                 if replay { suppress_raw = true; }
             }
             if privacy_control && !user_cancelled {
-                merge_directives(&mut result, apply_directives_tx(tx, &project_id, &project_key, &user_text_clean, &known_user_uid, global_allowed, now)?);
+                merge_directives(&mut result, apply_directives_tx(tx, &project_id, &user_text_clean, &known_user_uid, global_allowed, now)?);
             }
             if suppress_raw {
                 tx.execute("UPDATE turns SET prompt='',capture_suppressed=1,outcome_evidence='' WHERE id=?1", [&turn_id])?;
@@ -593,7 +590,6 @@ impl Memory {
                 let ds = apply_directives_tx(
                     tx,
                     &project_id,
-                    &project_key,
                     &user_text_clean,
                     &user_uid,
                     global_allowed,
@@ -611,7 +607,6 @@ impl Memory {
                 for cand in extract_user_candidates(&user_text_clean) {
                     let m = NewMemory {
                         project_id: Some(project_id.clone()),
-                        project_key: project_key.clone(),
                         scope: Scope::Project,
                         kind: cand.kind,
                         title: cand.title,
@@ -646,7 +641,6 @@ impl Memory {
                     }
                     let m = NewMemory {
                         project_id: Some(project_id.clone()),
-                        project_key: project_key.clone(),
                         scope: Scope::Project,
                         kind: Kind::Lesson,
                         title: lesson.title,
@@ -785,20 +779,6 @@ impl Memory {
             entity: "project",
             id: key.to_string(),
         })
-    }
-
-    fn project_key_for_id(&self, project_id: &str) -> Result<String> {
-        self.conn
-            .query_row(
-                "SELECT project_key FROM projects WHERE id=?1",
-                [project_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or_else(|| MemError::NotFound {
-                entity: "project",
-                id: project_id.to_string(),
-            })
     }
 
     fn load_turn(&self, turn_id: &str) -> Result<TurnRow> {
@@ -1186,7 +1166,6 @@ fn parse_directives(text: &str) -> Vec<Directive> {
 fn apply_directives_tx(
     tx: &Transaction<'_>,
     project_id: &str,
-    project_key: &str,
     text: &str,
     user_uid: &str,
     global_allowed: bool,
@@ -1207,7 +1186,6 @@ fn apply_directives_tx(
                 let scope = if global { Scope::Global } else { Scope::Project };
                 let m = NewMemory {
                     project_id: if global { None } else { Some(project_id.to_string()) },
-                    project_key: project_key.to_string(),
                     scope,
                     kind,
                     title: String::new(),
@@ -1218,7 +1196,6 @@ fn apply_directives_tx(
                     source_event_uid: user_uid.to_string(),
                     evidence: Evidence::UserAsserted,
                     allow_revive: true,
-                    revive_salt: user_uid.to_string(),
                     ..Default::default()
                 };
                 let ins = insert_memory_tx(tx, &m, now)?;
@@ -1530,23 +1507,6 @@ fn event_cancelled(tx: &Transaction<'_>, uid: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
-fn memory_identity(project_key: &str, scope: Scope, kind: Kind, body: &str) -> String {
-    let identity = search::normalize_text(body);
-    let identity: String = identity.chars().take(4000).collect();
-    let base = format!(
-        "{}\0{}\0{}\0{}",
-        if scope == Scope::Global {
-            "global"
-        } else {
-            project_key
-        },
-        scope.as_str(),
-        kind.as_str(),
-        identity
-    );
-    format!("m-{}", &sha256_hex(base.as_bytes())[..24])
-}
-
 fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<InsertOutcome> {
     let proposed = m.bases.clone().unwrap_or_else(|| vec![provenance::Basis::event(&m.source_event_uid)]);
     let mut bases = Vec::new();
@@ -1590,81 +1550,38 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
     };
     let conditions = clean_text(&m.conditions, 600);
     let tags = clean_text(&m.tags, 400);
-    let mut id = memory_identity(&m.project_key, m.scope, m.kind, &body);
-
-    let tombstoned: Option<i64> = tx
-        .query_row(
-            "SELECT epoch FROM guard.tombstones WHERE memory_id=?1",
-            [&id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if tombstoned.is_some() {
-        if !m.allow_revive {
-            return Ok(InsertOutcome {
-                skipped: Some(format!("forgotten memory content ({id})")),
-                ..Default::default()
-            });
-        }
-        id = format!(
-            "m-{}",
-            &sha256_hex(format!("{id}\0{}\0{}", m.revive_salt, now).as_bytes())[..24]
-        );
-    }
-
-    let existing: Option<(String, String)> = tx
-        .query_row(
-            "SELECT id, status FROM memories WHERE id=?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((existing_id, status)) = existing {
+    // The retained ID has no input from the remembered text. Matching text is
+    // an erasable payload projection, not an identity or a permanent blacklist.
+    let dedup_text = search::normalize_text(&body);
+    let existing: Option<(String,String)> = tx.query_row(
+        "SELECT id,status FROM memories WHERE scope=?1 AND project_id IS ?2 AND kind=?3 AND dedup_text=?4 \
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'retracted' THEN 1 WHEN 'stale' THEN 2 ELSE 3 END,rowid DESC LIMIT 1",
+        params![m.scope.as_str(),m.project_id,m.kind.as_str(),dedup_text],
+        |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((existing_id,status)) = existing {
         if status == "active" {
             if m.independent_basis {
-                provenance::register(tx, &existing_id, &bases)?;
+                provenance::register(tx,&existing_id,&bases)?;
             } else {
-                let valid: bool = tx.query_row(&format!("SELECT {} FROM memories m WHERE m.id=?1", provenance::valid_memory("m")), [&existing_id], |r| r.get(0))?;
-                if !valid { return Ok(InsertOutcome {skipped: Some("existing source has been revoked".into()), ..Default::default()}); }
+                let valid: bool = tx.query_row(&format!("SELECT {} FROM memories m WHERE m.id=?1",provenance::valid_memory("m")),[&existing_id],|r|r.get(0))?;
+                if !valid { return Ok(InsertOutcome {skipped:Some("existing source has been revoked".into()),..Default::default()}); }
             }
-            provenance::record_occurrences(tx, &existing_id, &bases, &m.source_event_uid, m.source_kind != "derived")?;
-            tx.execute(
-                "UPDATE memories SET last_seen_at=?1 WHERE id=?2",
-                params![now, existing_id],
-            )?;
-            return Ok(InsertOutcome {
-                id: Some(existing_id),
-                deduplicated: true,
-                skipped: None,
-            });
+            provenance::record_occurrences(tx,&existing_id,&bases,&m.source_event_uid,m.source_kind!="derived")?;
+            tx.execute("UPDATE memories SET last_seen_at=?1 WHERE id=?2",params![now,existing_id])?;
+            return Ok(InsertOutcome {id:Some(existing_id),deduplicated:true,skipped:None});
         }
-        if status == "retracted" || status == "stale" {
-            return Ok(InsertOutcome {
-                skipped: Some(format!("existing memory is {status}: {existing_id}")),
-                ..Default::default()
-            });
-        }
-        // A superseded old content may be intentionally stated again only by an
-        // explicit user directive; use a fresh identity.
-        if m.allow_revive {
-            id = format!(
-                "m-{}",
-                &sha256_hex(format!("{id}\0{}\0{}", m.revive_salt, now).as_bytes())[..24]
-            );
-        } else {
-            return Ok(InsertOutcome {
-                skipped: Some(format!("content was superseded: {existing_id}")),
-                ..Default::default()
-            });
+        if status == "retracted" || status == "stale" || !m.allow_revive {
+            return Ok(InsertOutcome {skipped:Some(format!("existing memory is {status}: {existing_id}")),..Default::default()});
         }
     }
+    let id = new_id("m");
 
     let search_text = search::search_projection(&title, &body, &tags, &conditions);
     tx.execute(
         "INSERT INTO memories(id,project_id,scope,kind,title,body,conditions,tags,source_kind,\
          source_event_id,source_event_uid,evidence,status,revision,supersedes_id,created_at,\
-         updated_at,last_seen_at,valid_until,retracted_reason,search_text) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',1,?13,?14,?14,?14,?15,NULL,?16)",
+         updated_at,last_seen_at,valid_until,retracted_reason,search_text,dedup_text) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',1,?13,?14,?14,?14,?15,NULL,?16,?17)",
         params![
             id,
             m.project_id,
@@ -1681,7 +1598,8 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
             m.supersedes_id,
             now,
             m.valid_until,
-            search_text
+            search_text,
+            dedup_text
         ],
     )?;
     provenance::register(tx, &id, &bases)?;
@@ -1797,13 +1715,6 @@ fn correct_tx(
     }
     let kind = Kind::parse(&old.kind).unwrap_or(Kind::Fact);
     let scope = Scope::parse(&old.scope).unwrap_or(Scope::Project);
-    let project_key = if let Some(pid) = &old.project_id {
-        tx.query_row("SELECT project_key FROM projects WHERE id=?1", [pid], |r| {
-            r.get::<_, String>(0)
-        })?
-    } else {
-        "global".to_string()
-    };
     let (body, _, private) = redact_secrets(new_text);
     if private || body.trim().is_empty() {
         return Err(MemError::Skipped(
@@ -1812,7 +1723,6 @@ fn correct_tx(
     }
     let m = NewMemory {
         project_id: old.project_id.clone(),
-        project_key,
         scope,
         kind,
         title: String::new(),
@@ -1825,7 +1735,6 @@ fn correct_tx(
         evidence: Evidence::UserAsserted,
         supersedes_id: Some(old.id.clone()),
         allow_revive: true,
-        revive_salt: old.id.clone(),
         ..Default::default()
     };
     let ins = insert_memory_tx(tx, &m, now)?;
@@ -1982,15 +1891,10 @@ fn render_block(items: &[MemoryItem], max_chars: usize) -> Option<RecallBlock> {
     if used.is_empty() {
         return None;
     }
-    let hash_material = format!(
-        "{}\n{}",
-        used.iter()
-            .map(|i| format!("{}:{}:{}", i.id, i.revision, i.title))
-            .collect::<Vec<_>>()
-            .join("|"),
-        text
-    );
-    let bundle_hash = sha256_hex(hash_material.as_bytes());
+    // Revisions cover content changes. The persisted bundle identity must not
+    // offer a dictionary oracle for a short value after physical forgetting.
+    let identities: Vec<_> = used.iter().map(|item|(&item.id,item.revision)).collect();
+    let bundle_hash = sha256_hex(serde_json::to_string(&identities).ok()?.as_bytes());
     Some(RecallBlock {
         text: text.trim_end().to_string(),
         memory_ids: used.iter().map(|i| i.id.clone()).collect(),
