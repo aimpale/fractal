@@ -158,8 +158,8 @@ rank=1 corruption→repair; forget→FTS/events/turn/snapshot/canary; restore б
 
 `cargo test --release --test cost -- --ignored --nocapture` на объявленном
 fixture (700 записей + 30 capture-циклов, Windows, release) дал:
-`recall_p50≈1.1 ms`, `recall_p95≈1.3 ms`, `capture_p50≈5.0 ms`,
-`capture_p95≈7.5 ms`, `~1.6 KB` основного DB на seed. Это измерение конкретного
+`recall_p50≈1.10 ms`, `recall_p95≈1.78 ms`, `capture_p50≈5.47 ms`,
+`capture_p95≈5.85 ms`, `~1.6 KB` основного DB на seed. Это измерение конкретного
 fixture, не обещание универсального SLA.
 
 ## Известные границы
