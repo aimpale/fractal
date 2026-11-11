@@ -20,6 +20,7 @@ PAD = ("fixture padding " * 20) + "\n"
 ENTRY = "[entry](method/README.md#обязательный-вход-по-условию)"
 EXPANDED_DOCS = (
     "PRODUCT.md",
+    "MEMORY.md",
     "DEPENDENCIES.md",
     "design/README.md",
     "method/local-acceptance.md",
@@ -29,18 +30,16 @@ EXPANDED_DOCS = (
 )
 BASE_FILES = {
     "AGENTS.md": f"# AGENTS\n\n{ENTRY}\n\n{PAD}",
-    "CONTEXT.md": f"# CONTEXT\n\n{PAD}",
     "DEPENDENCIES.md": f"# DEPENDENCIES\n\n[method](method/README.md)\n\n{PAD}",
     "MIGRATION-REVIEW.md": f"# MIGRATION\n\n{PAD}",
+    "MEMORY.md": f"# MEMORY\n\n[product](PRODUCT.md)\n\n{PAD}",
     "NEXT.md": f"# NEXT\n\n| Активное поручение | tasks/active.md |\n\n{PAD}",
     "OBLIGATIONS.md": f"# OBLIGATIONS\n\n{PAD}",
     "PARTICIPANTS.md": f"# PARTICIPANTS\n\n{PAD}",
     "PRODUCT.md": (
         "# PRODUCT\n\n[external](https://example.invalid/not-fetched)\n\n" + PAD
     ),
-    "PROPOSAL.md": f"# PROPOSAL\n\n{PAD}",
     "README.md": f"# README\n\n{ENTRY}\n\n{PAD}",
-    "RECON.md": f"# RECON\n\n{PAD}",
     "SOURCES.md": f"# SOURCES\n\n{PAD}",
     "design/README.md": f"# DESIGN\n\n{PAD}",
     "method/README.md": f"# METHOD\n\n## Обязательный вход по условию\n\n{PAD}",

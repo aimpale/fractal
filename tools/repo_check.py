@@ -40,16 +40,13 @@ import sys
 
 ACTIVE_DOCS = [
     "AGENTS.md",
-    "CONTEXT.md",
     "DEPENDENCIES.md",
-    "MIGRATION-REVIEW.md",
+    "MEMORY.md",
     "NEXT.md",
     "OBLIGATIONS.md",
     "PARTICIPANTS.md",
     "PRODUCT.md",
-    "PROPOSAL.md",
     "README.md",
-    "RECON.md",
     "SOURCES.md",
     "design/README.md",
     "method/README.md",
@@ -60,8 +57,8 @@ ACTIVE_DOCS = [
 ]
 REQUIRED_NONEMPTY = [
     "AGENTS.md",
-    "CONTEXT.md",
     "DEPENDENCIES.md",
+    "MEMORY.md",
     "NEXT.md",
     "OBLIGATIONS.md",
     "PARTICIPANTS.md",

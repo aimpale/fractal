@@ -5,6 +5,7 @@ Fractal сохраняет работу, знания и полезный опы
 Вход — [NEXT](NEXT.md) и [восстановление по условию](method/README.md#обязательный-вход-по-условию).
 
 - [PRODUCT](PRODUCT.md) — стабильная смысловая основа и границы ближайшего результата.
+- [MEMORY](MEMORY.md) — функции и критерии автоматической памяти.
 - [method](method/README.md) — общая методика; [AGENTS](AGENTS.md) и [PARTICIPANTS](PARTICIPANTS.md) — проектные границы и функции.
 - [design](design/README.md) — каталог источников, требований и прежних вариантов с собственными статусами; [SOURCES](SOURCES.md) — происхождение.
 - [OBLIGATIONS](OBLIGATIONS.md) — отложенное с условием возвращения.
