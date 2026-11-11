@@ -20,7 +20,7 @@ fn snapshot_is_consistent_and_restores_to_a_new_file() {
         .unwrap();
     let snap = dir.path().join("snap1.db");
     let s = m.snapshot(&snap).unwrap();
-    assert_eq!(s.schema_version, 1);
+    assert_eq!(s.schema_version, SCHEMA_VERSION);
     assert!(snap.exists());
     let v = verify_path(&snap).unwrap();
     assert!(v.ok, "{v:?}");

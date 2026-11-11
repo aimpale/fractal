@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const ENGINE_MIN_VERSION_NUMBER: i64 = 3_051_003; // 3.51.3: WAL-reset fix
 pub const DEFAULT_MAX_ITEMS: usize = 5;
 pub const DEFAULT_MAX_CHARS: usize = 2200;
@@ -337,6 +337,9 @@ pub struct BeginTurn {
     pub session_key: String,
     pub consumer: String,
     pub prompt: String,
+    /// Set by the trusted host only for actual direct user input. Enables
+    /// privacy controls before recall, rather than after another delivery.
+    pub user_authority: bool,
     pub global_allowed: bool,
     pub max_items: usize,
     pub max_chars: usize,
@@ -349,6 +352,7 @@ impl Default for BeginTurn {
             session_key: String::new(),
             consumer: String::new(),
             prompt: String::new(),
+            user_authority: false,
             global_allowed: false,
             max_items: DEFAULT_MAX_ITEMS,
             max_chars: DEFAULT_MAX_CHARS,
@@ -365,6 +369,7 @@ pub struct PreparedTurn {
     pub block: Option<RecallBlock>,
     pub memory_ids: Vec<String>,
     pub revisions: Vec<i64>,
+    pub controls: Option<CompletionResult>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -424,6 +429,7 @@ pub struct CompletionResult {
     pub skipped: Vec<String>,
     pub retracted_ids: Vec<String>,
     pub forgotten_ids: Vec<String>,
+    pub forget_reports: Vec<ForgetReport>,
     pub corrected_ids: Vec<String>,
     pub delivery_state: String,
 }
@@ -523,6 +529,7 @@ pub struct ForgetReport {
     pub checkpoint_remaining_frames: i64,
     pub wal_bytes_after: u64,
     pub engine_physical_commit: bool,
+    pub snapshots_pending: Vec<String>,
     pub note: String,
 }
 

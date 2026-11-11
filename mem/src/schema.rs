@@ -107,6 +107,11 @@ CREATE TABLE IF NOT EXISTS turns (
     state TEXT NOT NULL CHECK(state IN ('prepared','delivered','completed','cancelled','unknown')),
     revision INTEGER NOT NULL,
     prompt TEXT NOT NULL,
+    user_event_uid TEXT NOT NULL DEFAULT '',
+    user_authority INTEGER NOT NULL DEFAULT 0,
+    global_allowed INTEGER NOT NULL DEFAULT 0,
+    capture_suppressed INTEGER NOT NULL DEFAULT 0,
+    control_json TEXT,
     context_hash TEXT,
     created_at INTEGER NOT NULL,
     delivered_at INTEGER,
@@ -173,6 +178,37 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
 END;
 "#;
 
+pub const PROVENANCE_SQL: &str = r#"
+CREATE TABLE memory_bases (
+    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    basis_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(memory_id,basis_id)
+);
+CREATE TABLE basis_events (
+    memory_id TEXT NOT NULL,
+    basis_id TEXT NOT NULL,
+    event_uid TEXT NOT NULL,
+    PRIMARY KEY(memory_id,basis_id,event_uid),
+    FOREIGN KEY(memory_id,basis_id) REFERENCES memory_bases(memory_id,basis_id) ON DELETE CASCADE
+);
+CREATE INDEX idx_basis_events_uid ON basis_events(event_uid);
+CREATE TABLE basis_memories (
+    memory_id TEXT NOT NULL,
+    basis_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_revision INTEGER NOT NULL,
+    PRIMARY KEY(memory_id,basis_id,source_id),
+    FOREIGN KEY(memory_id,basis_id) REFERENCES memory_bases(memory_id,basis_id) ON DELETE CASCADE
+);
+CREATE INDEX idx_basis_memories_source ON basis_memories(source_id);
+CREATE TABLE memory_occurrences (
+    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    event_uid TEXT NOT NULL,
+    PRIMARY KEY(memory_id,event_uid)
+);
+"#;
+
 pub const GUARD_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS tombstones (
     memory_id TEXT PRIMARY KEY,
@@ -223,7 +259,7 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
             tables.join(", ")
         )));
     }
-    if version == SCHEMA_VERSION {
+    if version == 1 || version == SCHEMA_VERSION {
         for required in CORE_TABLES {
             if !tables.iter().any(|t| t == required) {
                 return Err(MemError::Incompatible(format!(
@@ -246,6 +282,20 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
             return Err(MemError::Incompatible(
                 "projects table has no stable project_key column".into(),
             ));
+        }
+        if version == 1 && !legacy_is_empty(&conn)? {
+            return Err(MemError::Incompatible("populated schema v1 has incomplete source/copy provenance; explicit re-ingestion is required, no automatic migration was attempted".into()));
+        }
+        if version == SCHEMA_VERSION {
+            for name in ["memory_bases", "basis_events", "basis_memories", "memory_occurrences"] {
+                if !tables.iter().any(|t| t == name) {
+                    return Err(MemError::Incompatible(format!("schema {version} is missing required table {name}")));
+                }
+            }
+            for name in ["user_event_uid", "user_authority", "global_allowed", "capture_suppressed", "control_json"] {
+                let found: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name=?1)", [name], |r| r.get(0))?;
+                if !found { return Err(MemError::Incompatible(format!("turns has no {name} column"))); }
+            }
         }
     }
     Ok(())
@@ -287,14 +337,26 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    if version != 0 {
+    if version != 0 && version != 1 {
         return Err(MemError::Incompatible(format!(
             "unsupported schema version {version}"
         )));
     }
+    if version == 1 && !legacy_is_empty(conn)? {
+        return Err(MemError::Incompatible("populated v1 provenance cannot be reconstructed; no DDL attempted".into()));
+    }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let result = (|| -> Result<()> {
-        tx.execute_batch(SCHEMA_SQL)?;
+        if version == 0 {
+            tx.execute_batch(SCHEMA_SQL)?;
+        } else {
+            tx.execute_batch("ALTER TABLE turns ADD COLUMN user_event_uid TEXT NOT NULL DEFAULT '';\
+                ALTER TABLE turns ADD COLUMN user_authority INTEGER NOT NULL DEFAULT 0;\
+                ALTER TABLE turns ADD COLUMN global_allowed INTEGER NOT NULL DEFAULT 0;\
+                ALTER TABLE turns ADD COLUMN capture_suppressed INTEGER NOT NULL DEFAULT 0;\
+                ALTER TABLE turns ADD COLUMN control_json TEXT;")?;
+        }
+        tx.execute_batch(PROVENANCE_SQL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('instance_id', ?1),\
@@ -313,6 +375,12 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         }
         Err(e) => Err(e),
     }
+}
+
+fn legacy_is_empty(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row("SELECT NOT(EXISTS(SELECT 1 FROM memories) OR EXISTS(SELECT 1 FROM events) \
+        OR EXISTS(SELECT 1 FROM turns) OR EXISTS(SELECT 1 FROM snapshots) OR EXISTS(SELECT 1 FROM memory_edges) \
+        OR EXISTS(SELECT 1 FROM delivery_items))", [], |r| r.get(0))?)
 }
 
 pub fn init_guard(path: &std::path::Path) -> Result<()> {
