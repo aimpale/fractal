@@ -1,0 +1,30 @@
+[package]
+name = "fractal-mem"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Fractal/mem: automatic project memory on SQLite/FTS5"
+license = "MIT"
+publish = false
+
+[lib]
+name = "fractal_mem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fractal-mem"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 8
