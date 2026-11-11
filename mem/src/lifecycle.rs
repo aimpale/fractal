@@ -555,8 +555,10 @@ impl super::Memory {
         Ok(epoch)
     }
 
-    fn delete_registered_snapshots(&mut self, memory_id: &str) -> Result<(Vec<String>, Vec<String>)> {
-        let _ = memory_id;
+    fn delete_registered_snapshots(
+        &mut self,
+        memory_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let mut stmt = self.conn.prepare(
             "SELECT id, path FROM snapshots WHERE state='registered' ORDER BY path",
         )?;
@@ -574,6 +576,40 @@ impl super::Memory {
                     "UPDATE snapshots SET state='missing' WHERE id=?1",
                     [&sid],
                 )?;
+                continue;
+            }
+            // Localize the effect: only a registered snapshot that actually
+            // contains this memory row is a dependent copy. An unrelated snapshot
+            // is preserved. If the copy cannot be inspected, it is marked tainted
+            // and is not used for restore claims.
+            let contains = match Connection::open_with_flags(
+                p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) {
+                Ok(c) => match c
+                    .query_row("SELECT 1 FROM memories WHERE id=?1", [memory_id], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()
+                {
+                    Ok(v) => v.is_some(),
+                    Err(e) => {
+                        self.conn.execute(
+                            "UPDATE snapshots SET state='tainted', note=?1 WHERE id=?2",
+                            params![format!("inspect failed: {e}"), sid],
+                        )?;
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    self.conn.execute(
+                        "UPDATE snapshots SET state='tainted', note=?1 WHERE id=?2",
+                        params![format!("open failed: {e}"), sid],
+                    )?;
+                    continue;
+                }
+            };
+            if !contains {
                 continue;
             }
             match secure_delete_file(p) {

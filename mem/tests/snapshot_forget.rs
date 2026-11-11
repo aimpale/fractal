@@ -30,7 +30,7 @@ fn snapshot_is_consistent_and_restores_to_a_new_file() {
     let target = dir.path().join("restored.db");
     let r = m.restore(&snap, &target, false).unwrap();
     assert!(r.ok);
-    let mut restored = Memory::open(&target).unwrap();
+    let restored = Memory::open(&target).unwrap();
     let block = restored
         .recall(&RecallRequest { project: pr, query: "alpha".into(), ..Default::default() })
         .unwrap();
@@ -210,6 +210,23 @@ fn forgetting_an_automatic_memory_also_scrubs_its_turn_text() {
             );
         }
     }
+}
+
+#[test]
+fn forget_does_not_delete_an_unrelated_registered_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mem(&dir);
+    let pr = p(&dir);
+    let empty = dir.path().join("before-a.db");
+    m.snapshot(&empty).unwrap();
+    let a = m
+        .remember(&RememberRequest { project: pr.clone(), text: "Snapshot membership A.".into(), ..Default::default() })
+        .unwrap();
+    let snap_a = dir.path().join("only-a.db");
+    m.snapshot(&snap_a).unwrap();
+    m.forget(&a.id, "targeted forget").unwrap();
+    assert!(empty.exists(), "unrelated snapshot was removed");
+    assert!(!snap_a.exists(), "snapshot containing the forgotten row survived");
 }
 
 #[test]
