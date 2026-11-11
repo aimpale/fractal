@@ -4,4 +4,4 @@
 
 Последнее прямое сообщение пользователя выше старой записи. Сохранение источника/варианта не утверждает его. Старое слово «инвариант» не назначает вечного технического запрета; прямые пользовательские цели/права не исчезают при консолидации. При изменении смысла поправляется его каноническая запись, а не копия здесь.
 
-Текущее действие — [dev:NEXT](https://github.com/aimpale/fractal/blob/dev/NEXT.md); полномочия — [AGENTS](AGENTS.md)/[PARTICIPANTS](PARTICIPANTS.md); метод и один источник — [method](method/README.md). Прежний полный CONTEXT доступен [как первичка своего commit](https://github.com/aimpale/fractal/blob/cef620a0f481a769301914f40db57bfdedaae911/CONTEXT.md).
+Текущее действие — [dev:NEXT](NEXT.md); полномочия — [AGENTS](AGENTS.md)/[PARTICIPANTS](PARTICIPANTS.md); метод и один источник — [method](method/README.md). Прежний полный CONTEXT доступен [как первичка своего commit](https://github.com/aimpale/fractal/blob/cef620a0f481a769301914f40db57bfdedaae911/CONTEXT.md).
