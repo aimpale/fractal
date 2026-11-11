@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS memories (
     valid_until INTEGER,
     retracted_reason TEXT,
     search_text TEXT NOT NULL,
+    dedup_text TEXT NOT NULL DEFAULT '',
     CHECK((scope = 'global' AND project_id IS NULL) OR (scope = 'project' AND project_id IS NOT NULL))
 );
 
@@ -68,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_memories_scope_project
     ON memories(scope, project_id, status, revision);
 CREATE INDEX IF NOT EXISTS idx_memories_source
     ON memories(source_event_uid);
+CREATE INDEX IF NOT EXISTS idx_memories_dedup
+    ON memories(scope,project_id,kind,dedup_text,status);
 
 CREATE TABLE IF NOT EXISTS memory_edges (
     from_id TEXT NOT NULL,
@@ -259,7 +262,7 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
             tables.join(", ")
         )));
     }
-    if version == 1 || version == SCHEMA_VERSION {
+    if version == 1 || version == 2 || version == SCHEMA_VERSION {
         for required in CORE_TABLES {
             if !tables.iter().any(|t| t == required) {
                 return Err(MemError::Incompatible(format!(
@@ -283,10 +286,10 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
                 "projects table has no stable project_key column".into(),
             ));
         }
-        if version == 1 && !legacy_is_empty(&conn)? {
-            return Err(MemError::Incompatible("populated schema v1 has incomplete source/copy provenance; explicit re-ingestion is required, no automatic migration was attempted".into()));
+        if version < SCHEMA_VERSION && !legacy_is_empty(&conn)? {
+            return Err(MemError::Incompatible(format!("populated schema v{version} has legacy provenance/content-derived identifiers; explicit re-ingestion is required, no automatic migration was attempted")));
         }
-        if version == SCHEMA_VERSION {
+        if version >= 2 {
             for name in ["memory_bases", "basis_events", "basis_memories", "memory_occurrences"] {
                 if !tables.iter().any(|t| t == name) {
                     return Err(MemError::Incompatible(format!("schema {version} is missing required table {name}")));
@@ -296,6 +299,10 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
                 let found: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name=?1)", [name], |r| r.get(0))?;
                 if !found { return Err(MemError::Incompatible(format!("turns has no {name} column"))); }
             }
+        }
+        if version == SCHEMA_VERSION {
+            let found: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name='dedup_text')", [], |r| r.get(0))?;
+            if !found { return Err(MemError::Incompatible("memories has no erasable dedup_text column".into())); }
         }
     }
     Ok(())
@@ -337,26 +344,33 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    if version != 0 && version != 1 {
+    if version != 0 && version != 1 && version != 2 {
         return Err(MemError::Incompatible(format!(
             "unsupported schema version {version}"
         )));
     }
-    if version == 1 && !legacy_is_empty(conn)? {
-        return Err(MemError::Incompatible("populated v1 provenance cannot be reconstructed; no DDL attempted".into()));
+    if version > 0 && !legacy_is_empty(conn)? {
+        return Err(MemError::Incompatible(format!("populated v{version} provenance/content-derived identifiers cannot be rewritten; no DDL attempted")));
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let result = (|| -> Result<()> {
+        if version > 0 && !legacy_is_empty(&tx)? {
+            return Err(MemError::Incompatible("legacy store became populated before migration; no DDL attempted".into()));
+        }
         if version == 0 {
             tx.execute_batch(SCHEMA_SQL)?;
-        } else {
+        } else if version == 1 {
             tx.execute_batch("ALTER TABLE turns ADD COLUMN user_event_uid TEXT NOT NULL DEFAULT '';\
                 ALTER TABLE turns ADD COLUMN user_authority INTEGER NOT NULL DEFAULT 0;\
                 ALTER TABLE turns ADD COLUMN global_allowed INTEGER NOT NULL DEFAULT 0;\
                 ALTER TABLE turns ADD COLUMN capture_suppressed INTEGER NOT NULL DEFAULT 0;\
                 ALTER TABLE turns ADD COLUMN control_json TEXT;")?;
         }
-        tx.execute_batch(PROVENANCE_SQL)?;
+        if version != 2 { tx.execute_batch(PROVENANCE_SQL)?; }
+        if version > 0 {
+            tx.execute_batch("ALTER TABLE memories ADD COLUMN dedup_text TEXT NOT NULL DEFAULT '';\
+                CREATE INDEX idx_memories_dedup ON memories(scope,project_id,kind,dedup_text,status);")?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('instance_id', ?1),\
@@ -383,18 +397,50 @@ fn legacy_is_empty(conn: &Connection) -> Result<bool> {
         OR EXISTS(SELECT 1 FROM delivery_items))", [], |r| r.get(0))?)
 }
 
+pub fn preflight_guard(path: &std::path::Path) -> Result<()> {
+    if !path.exists() || std::fs::metadata(path)?.len() == 0 { return Ok(()); }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(MemError::FutureSchema {found:version,supported:SCHEMA_VERSION});
+    }
+    if version == SCHEMA_VERSION { return Ok(()); }
+    if version != 0 {
+        return Err(MemError::Incompatible(format!("legacy guard schema {version} requires an explicitly new guard")));
+    }
+    let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if tables.is_empty() { return Ok(()); }
+    if tables != ["event_cancellations", "meta", "tombstones"] {
+        return Err(MemError::Incompatible("unrecognized legacy guard; no DDL attempted".into()));
+    }
+    let empty: bool = conn.query_row("SELECT NOT(EXISTS(SELECT 1 FROM tombstones) OR EXISTS(SELECT 1 FROM event_cancellations) \
+        OR EXISTS(SELECT 1 FROM meta WHERE key!='epoch' OR CAST(value AS INTEGER)!=0))",[],|r|r.get(0))?;
+    if !empty {
+        return Err(MemError::Incompatible("populated unversioned guard may retain content-derived IDs; no automatic rewrite or DDL attempted".into()));
+    }
+    Ok(())
+}
+
 pub fn init_guard(path: &std::path::Path) -> Result<()> {
+    preflight_guard(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\
          PRAGMA synchronous=FULL;\
          PRAGMA secure_delete=1;",
     )?;
-    conn.execute_batch(GUARD_SQL)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Recheck under the writer lock: a legacy writer must not slip a digest ID
+    // between the read-only preflight and the versioned guard initialization.
+    preflight_guard(path)?;
+    tx.execute_batch(GUARD_SQL)?;
+    tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 

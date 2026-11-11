@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const ENGINE_MIN_VERSION_NUMBER: i64 = 3_051_003; // 3.51.3: WAL-reset fix
 pub const DEFAULT_MAX_ITEMS: usize = 5;
 pub const DEFAULT_MAX_CHARS: usize = 2200;
@@ -385,6 +385,8 @@ pub struct ToolObservation {
     pub output: String,
     /// Stable short signature of the failure class, e.g. "type:missing-file".
     pub error_signature: String,
+    /// Opaque stable identity assigned by the trusted host, never user/tool text
+    /// or a digest of that text. It remains in revocation metadata after forget.
     pub source_event_id: String,
 }
 
@@ -445,6 +447,7 @@ pub struct RememberRequest {
     pub evidence: String,
     pub conditions: String,
     pub tags: String,
+    /// Trusted opaque event identity; do not derive it from the remembered text.
     pub source_event_id: String,
     pub source_kind: String,
     pub global_allowed: bool,

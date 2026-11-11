@@ -2,7 +2,7 @@ use crate::error::{MemError, Result};
 use crate::model::*;
 use crate::schema;
 use crate::{
-    clean_text, correct_tx, hash_event_uid, insert_memory_tx, load_memory_tx, memory_identity,
+    clean_text, correct_tx, hash_event_uid, insert_memory_tx, load_memory_tx,
     now_ms, redact_secrets, stale_dependents_tx, NewMemory, TurnState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -49,7 +49,6 @@ impl super::Memory {
             } else {
                 Some(project.id.clone())
             },
-            project_key: project.key.clone(),
             scope,
             kind,
             title: req.title.clone(),
@@ -65,7 +64,6 @@ impl super::Memory {
             source_event_uid: source_uid.clone(),
             evidence,
             allow_revive: true,
-            revive_salt: source_uid,
             independent_basis,
             ..Default::default()
         };
@@ -141,7 +139,6 @@ impl super::Memory {
             } else {
                 Some(project.id.clone())
             },
-            project_key: project.key.clone(),
             scope,
             kind,
             title: req.title.clone(),
@@ -153,7 +150,6 @@ impl super::Memory {
             source_event_uid: source_uid.clone(),
             evidence: parse_evidence(&req.evidence),
             allow_revive: true,
-            revive_salt: source_uid,
             bases: Some(crate::provenance::from_memory(&self.conn, &source.id)?),
             independent_basis: true,
             ..Default::default()
@@ -502,7 +498,7 @@ impl super::Memory {
             let p = Path::new(&path);
             if !p.exists() {
                 missing.push(path.clone());
-                self.conn.execute("UPDATE snapshots SET state='missing' WHERE id=?1", [&sid])?;
+                self.conn.execute("UPDATE snapshots SET state='missing',sha256='' WHERE id=?1", [&sid])?;
                 continue;
             }
             let inspected = (|| -> Result<bool> {
@@ -527,10 +523,10 @@ impl super::Memory {
             };
             if let Some(error) = error {
                 pending.push(path.clone());
-                self.conn.execute("UPDATE snapshots SET state='tainted',note=?1 WHERE id=?2",params![error,sid])?;
+                self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note=?1 WHERE id=?2",params![error,sid])?;
             } else {
                 deleted.push(path.clone());
-                self.conn.execute("UPDATE snapshots SET state='deleted',note='' WHERE id=?1",[&sid])?;
+                self.conn.execute("UPDATE snapshots SET state='deleted',sha256='',note='' WHERE id=?1",[&sid])?;
             }
         }
         Ok((deleted,missing,pending))
@@ -601,7 +597,7 @@ pub(crate) fn scrub_source_text_tx(tx: &rusqlite::Transaction<'_>, source_uid: &
             "UPDATE events SET content='', status='forgotten' WHERE turn_id=?1",
             [&turn_id],
         )?;
-        tx.execute("UPDATE turns SET prompt='',outcome_evidence='',capture_suppressed=1 WHERE id=?1", [&turn_id])?;
+        tx.execute("UPDATE turns SET prompt='',outcome_evidence='',context_hash=NULL,capture_suppressed=1 WHERE id=?1", [&turn_id])?;
     }
     tx.execute(
         "UPDATE events SET content='', status='forgotten' WHERE uid=?1",
@@ -709,7 +705,6 @@ pub fn remove_controlled_file(path: &Path) -> Result<()> {
 // Keep these names used by the library; they are part of the provenance helpers.
 #[allow(dead_code)]
 fn _unused(_: &TurnState, _: &str, _: &str) {
-    let _ = memory_identity;
     let _ = redact_secrets;
     let _ = stale_dependents_tx;
 }

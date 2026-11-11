@@ -312,6 +312,7 @@ fn failed_restore_never_publishes_raw_target_or_clobbers_existing_file() {
 fn downgrade_fixture(path: &Path) {
     let c = Connection::open(path).unwrap();
     c.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE memory_occurrences; DROP TABLE basis_events; DROP TABLE basis_memories; DROP TABLE memory_bases;
+        DROP INDEX idx_memories_dedup; ALTER TABLE memories DROP COLUMN dedup_text;
         ALTER TABLE turns DROP COLUMN user_event_uid; ALTER TABLE turns DROP COLUMN user_authority;
         ALTER TABLE turns DROP COLUMN global_allowed; ALTER TABLE turns DROP COLUMN capture_suppressed; ALTER TABLE turns DROP COLUMN control_json;
         PRAGMA user_version=1;").unwrap();

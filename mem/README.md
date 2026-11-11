@@ -46,7 +46,7 @@ cargo build --release --locked
 | `synchronous` | `FULL` (2) |
 | core `secure_delete` | `1` |
 | FTS5 `secure-delete` | `1` (persistent FTS config; не CREATE-опция) |
-| schema | `user_version=2`, проверяется до изменяющего DDL |
+| schema | main и guard `user_version=3`, проверяется до изменяющего DDL |
 
 Версия `rusqlite` сама по себе не является runtime-evidence; эти значения читаются
 из живого соединения и проверяются в тестах. Context7 сверены
@@ -56,7 +56,7 @@ cargo build --release --locked
 `INSERT INTO memory_fts(memory_fts, rank) VALUES('secure-delete', 1)`, а не
 CREATE-опция; `integrity-check` выполняется с `rank=1` на external-content FTS.
 
-## Схема v2
+## Схема v3
 
 Один authoritative store:
 
@@ -68,6 +68,9 @@ CREATE-опция; `integrity-check` выполняется с `rank=1` на ext
   (`fact`/`preference`/`lesson`/`hypothesis`/`decision`), evidence
   (`verified_tool`/`user_asserted`/`model_asserted`/`inferred`), status, revision,
   условия, tags, источник/event uid, `supersedes_id`, `valid_until`.
+  ID создаётся независимо от содержимого через `new_id("m")`: tombstone не
+  содержит перебираемого digest короткого значения. Индексированный `dedup_text`
+  — очищаемая нормализованная часть payload, не постоянная идентичность.
 - `memory_bases` → `basis_events` / `basis_memories` — малый ledger: корни одного
   basis требуются вместе, явно зарегистрированные basis являются альтернативами.
   Унаследованные event UID и memory revisions фиксируются при вставке. Два события
@@ -79,6 +82,9 @@ CREATE-опция; `integrity-check` выполняется с `rank=1` на ext
   свидетельство не объявляется копией последующего derived-утверждения: забывание
   утверждения сохраняет его независимых предков. Явное новое свидетельство передаётся
   через trusted `remember_independent`; `remember_derived` указывает реальную опору.
+- Bundle fingerprint зависит только от opaque memory IDs/revisions. При forget
+  очищаются относящиеся `turns.context_hash` и SHA удаляемых/непроверяемых snapshots;
+  отставленные metadata не сохраняют content digest забытого payload.
 - `events` — нормализованные входы/ответ/наблюдения с уникальным event uid;
   сырой текст ограничен и имеет TTL.
 - `turns` + `delivery_items` — prepared/delivered/completed/cancelled/unknown,
@@ -135,6 +141,8 @@ Code fences, blockquotes, tool/model payload не становятся кома�
   другая действительная опора и независимые записи сохраняются. Raw events,
   `turns.prompt`, outcome evidence и отслеженные delivery echoes очищаются.
   Повтор/поздний worker не может повторно захватить запрещённые roots.
+  `dedup_text` зависимого payload тоже очищается. Свежий разрешённый источник
+  может записать тот же текст с новым opaque ID: вечного content blacklist нет.
 - После SQL commit удаляются зарегистрированные копии с зависимым payload и
   выполняется `PRAGMA main.wal_checkpoint(TRUNCATE)`. `ForgetReport` отдельно
   показывает busy/WAL и `snapshots_pending`; `engine_physical_commit=true` возможен
@@ -163,12 +171,14 @@ source/target guard и санитизирует memory, зависимые raw e
 
 ## Импорт legacy
 
-Пустая v1 мигрирует атомарно в v2. Заполненная v1 и v1 snapshot отвергаются до
-DDL: прежняя форма потеряла дополнительные roots и происхождение сырых повторов;
-восстановить их по совпадению текста нельзя. Нужна отдельная явно назначенная
-re-ingestion; реального импортёра нет. Future schema проверяется до DDL основного
-store **и** guard. Синтетические проверки покрывают отказ без изменения файла
-и rollback частично начатого schema migration.
+Пустые v1/v2 мигрируют атомарно в v3. Заполненные v1/v2 и их snapshots отвергаются
+до DDL: v1 потеряла roots/копии, обе формы сохраняли content-derived memory IDs,
+которые нельзя честно переписать вместе с неизвестными внешними ссылками.
+Заполненный unversioned guard также отвергается без изменения; только пустой
+guard с нулевым epoch может быть помечен v3. Нужна отдельная явно назначенная
+re-ingestion; реального импортёра нет. Future schema проверяется до DDL main
+**и** guard. Синтетические проверки покрывают отказ без изменения файла и
+rollback частично начатого schema migration.
 
 `inspect_legacy(path)` открывает чужую базу только read-only, перечисляет
 `user_version`/таблицы и отказывается импортировать без явно назначенного
@@ -182,6 +192,8 @@ store **и** guard. Синтетические проверки покрываю
   persistence; содержимое private CLI home не сохраняется как память.
 - Пользовательский текст не становится SQL: все значения параметризованы,
   FTS-запрос собирается только из alphanumeric-токенов.
+- Source event IDs — непрозрачные stable identities доверенного host. Не подставлять
+  туда user/tool text либо его digest: source IDs остаются в revocation metadata.
 - Блок памяти отдаётся как reference data с явным заголовком; он не расширяет
   права, цель, бюджет и не исполняет свои советы. Память не является системной
   инструкцией.
@@ -203,7 +215,7 @@ raw+FTS+byte restore, pre-recall controls, unknown без ACK и честный 
 fixture прежней v1 (700 записей + 30 capture-циклов, Windows, release) дал:
 `recall_p50≈1.10 ms`, `recall_p95≈1.78 ms`, `capture_p50≈5.47 ms`,
 `capture_p95≈5.85 ms`, `~1.6 KB` основного DB на seed. Это измерение конкретного
-fixture v1, не измерение нового ledger v2 и не обещание универсального SLA.
+fixture v1, не измерение нового ledger v3 и не обещание универсального SLA.
 
 ## Известные границы
 
