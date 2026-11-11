@@ -72,11 +72,10 @@ LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
-HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-ENTRY_FENCE_RE = re.compile(
-    r"^[ \t]{0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n"
-    r".*?(?:^[ \t]{0,3}(?P=fence)[ \t]*(?:\n|\Z)|\Z)",
-    re.MULTILINE | re.DOTALL,
+CODE_SPAN_RE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)", re.DOTALL)
+FENCE_START_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+HTML_CODE_RE = re.compile(
+    r"<(code|pre|script|style)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.IGNORECASE | re.DOTALL,
 )
 ENTRY_ROUTE_DOCS = ("AGENTS.md", "README.md", ".github/pull_request_template.md")
 ENTRY_TARGET = "method/README.md"
@@ -101,8 +100,44 @@ def read_text(path: str) -> str:
 
 
 def strip_code(text: str) -> str:
-    text = FENCE_RE.sub("", text)
-    return INLINE_CODE_RE.sub("", text)
+    """Exclude comments and code from the supported Markdown link/heading scan."""
+    visible = []
+    fence = None
+    in_comment = False
+    for line in text.splitlines(keepends=True):
+        marker = FENCE_START_RE.match(line.rstrip("\r\n"))
+        if fence:
+            if (marker and marker.group(1)[0] == fence[0]
+                    and len(marker.group(1)) >= fence[1] and not marker.group(2).strip()):
+                fence = None
+            visible.append("\n")
+            continue
+        parts = []
+        rest = line
+        while rest:
+            if in_comment:
+                end = rest.find("-->")
+                if end < 0:
+                    break
+                rest = rest[end + 3:]
+                in_comment = False
+            else:
+                start = rest.find("<!--")
+                if start < 0:
+                    parts.append(rest)
+                    break
+                parts.append(rest[:start])
+                rest = rest[start + 4:]
+                in_comment = True
+        line = "".join(parts)
+        marker = FENCE_START_RE.match(line.rstrip("\r\n"))
+        if marker:
+            fence = (marker.group(1)[0], len(marker.group(1)))
+        if marker or line.startswith(("    ", "\t")):
+            visible.append("\n")
+        else:
+            visible.append(line if line.endswith("\n") else line + "\n")
+    return CODE_SPAN_RE.sub("", HTML_CODE_RE.sub("", "".join(visible)))
 
 
 def slug(heading: str) -> str:
@@ -169,13 +204,15 @@ def check_entry_routes(root: str, result: Result) -> None:
         if not os.path.isfile(path):
             result.error(rel_doc, "conditional entry route input is missing")
             continue
-        text = HTML_COMMENT_RE.sub("", read_text(path))
-        text = strip_code(ENTRY_FENCE_RE.sub("", text))
+        text = strip_code(read_text(path))
         here = os.path.dirname(rel_doc)
         found = False
         for match in LINK_RE.finditer(text):
             # An image or an empty label is not a visible navigation link.
             if match.start() and text[match.start() - 1] == "!":
+                continue
+            preceding = text[:match.start()]
+            if (len(preceding) - len(preceding.rstrip("\\"))) % 2:
                 continue
             label = match.group(0).split("]", 1)[0][1:].strip()
             if not label:
