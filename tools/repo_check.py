@@ -14,6 +14,8 @@ It checks formal, deterministic things:
   (regular none). A declared task must exist, be non-empty and joins the active
   route; pinned/frozen issued history never becomes active and needs no local
   copy. A missing or ambiguous declaration is an error, never a silent green;
+* AGENTS, README and the PR template visibly link to the canonical conditional
+  entry section (presence of a route, not evidence of reading or compliance);
 * every hash record in the active hash manifests is formally a SHA256
   (64 hex characters, optional size, then a path).
 
@@ -44,6 +46,7 @@ ACTIVE_DOCS = [
     "RECON.md",
     "SOURCES.md",
     "method/README.md",
+    ".github/pull_request_template.md",
 ]
 REQUIRED_NONEMPTY = [
     "AGENTS.md",
@@ -69,6 +72,15 @@ LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
+HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+ENTRY_FENCE_RE = re.compile(
+    r"^[ \t]{0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n"
+    r".*?(?:^[ \t]{0,3}(?P=fence)[ \t]*(?:\n|\Z)|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+ENTRY_ROUTE_DOCS = ("AGENTS.md", "README.md", ".github/pull_request_template.md")
+ENTRY_TARGET = "method/README.md"
+ENTRY_ANCHOR = "обязательный-вход-по-условию"
 SHA256_LINE_RE = re.compile(r"^([0-9A-Fa-f]{64})\s+(\d+)?\s*(\S.*)?$")
 
 
@@ -144,6 +156,46 @@ def check_links(root: str, rel_doc: str, result: Result) -> None:
             if os.path.isfile(absolute) and absolute.lower().endswith(".md"):
                 if frag not in anchors_of(read_text(absolute)):
                     result.error(f"{rel_doc}:{line}", f"anchor not found: {target}")
+
+
+def check_entry_routes(root: str, result: Result) -> None:
+    """Require visible inline Markdown routes; reading is not attested.
+
+    check_links validates each route's target and anchor through ACTIVE_DOCS.
+    Comments and code examples cannot stand in for a user-visible entry link.
+    """
+    for rel_doc in ENTRY_ROUTE_DOCS:
+        path = os.path.join(root, rel_doc)
+        if not os.path.isfile(path):
+            result.error(rel_doc, "conditional entry route input is missing")
+            continue
+        text = HTML_COMMENT_RE.sub("", read_text(path))
+        text = strip_code(ENTRY_FENCE_RE.sub("", text))
+        here = os.path.dirname(rel_doc)
+        found = False
+        for match in LINK_RE.finditer(text):
+            # An image or an empty label is not a visible navigation link.
+            if match.start() and text[match.start() - 1] == "!":
+                continue
+            label = match.group(0).split("]", 1)[0][1:].strip()
+            if not label:
+                continue
+            target = match.group(1)
+            path_part, separator, fragment = target.partition("#")
+            if (not separator or fragment != ENTRY_ANCHOR
+                    or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", path_part)
+                    or path_part.startswith(("/", "\\"))):
+                continue
+            path_part = path_part.split("?", 1)[0]
+            resolved = os.path.normpath(os.path.join(here, path_part))
+            if resolved == ENTRY_TARGET:
+                found = True
+                break
+        if not found:
+            result.error(
+                rel_doc,
+                f"missing visible relative entry link to {ENTRY_TARGET}#{ENTRY_ANCHOR}",
+            )
 
 
 def check_required(root: str, result: Result) -> None:
@@ -266,6 +318,7 @@ def main() -> int:
     for rel in documents:
         if os.path.exists(os.path.join(root, rel)):
             check_links(root, rel, result)
+    check_entry_routes(root, result)
     check_required(root, result)
     check_hashes(root, result)
     check_workflow_files(root, result)
@@ -284,3 +337,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
