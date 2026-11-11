@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Cheap repository check for the Fractal repo — DSH-06.
+"""Local repository check for the Fractal repo — DSH-06.
 
-Runs on the standard library only (no pip packages, no dsh, no network) and is
-used both locally and by .github/workflows/repo-check.yml.
+Runs on the standard library only (no pip packages, no dsh, no network). It is
+the local gate; GitHub workflows, pull requests and the former PR template are
+not inputs and are not required.
 
 It checks formal, deterministic things:
 
 * relative Markdown links in the *active* documents resolve to existing targets;
 * local anchors (#fragment) of those links resolve to a heading in the target;
-* the required active inputs exist and are not empty;
+* the required active inputs exist and are not empty — including PRODUCT,
+  DEPENDENCIES, the design catalogue entry, the submission form and the current
+  method subdocuments;
 * NEXT declares the active task explicitly with one row
   `| Активное поручение | ... |`: either a local `tasks/<file>` or `нет`
   (regular none). A declared task must exist, be non-empty and joins the active
   route; pinned/frozen issued history never becomes active and needs no local
   copy. A missing or ambiguous declaration is an error, never a silent green;
-* AGENTS, README and the PR template visibly link to the canonical conditional
-  entry section (presence of a route, not evidence of reading or compliance);
+* AGENTS, README and the submission form visibly link to the canonical
+  conditional entry section (presence of a route, not evidence of reading or
+  compliance);
 * every hash record in the active hash manifests is formally a SHA256
   (64 hex characters, optional size, then a path).
 
@@ -37,26 +41,39 @@ import sys
 ACTIVE_DOCS = [
     "AGENTS.md",
     "CONTEXT.md",
+    "DEPENDENCIES.md",
     "MIGRATION-REVIEW.md",
     "NEXT.md",
     "OBLIGATIONS.md",
     "PARTICIPANTS.md",
+    "PRODUCT.md",
     "PROPOSAL.md",
     "README.md",
     "RECON.md",
     "SOURCES.md",
+    "design/README.md",
     "method/README.md",
-    ".github/pull_request_template.md",
+    "method/local-acceptance.md",
+    "method/session-policy.md",
+    "method/sol.md",
+    "method/submission.md",
 ]
 REQUIRED_NONEMPTY = [
     "AGENTS.md",
     "CONTEXT.md",
+    "DEPENDENCIES.md",
     "NEXT.md",
     "OBLIGATIONS.md",
     "PARTICIPANTS.md",
+    "PRODUCT.md",
     "README.md",
     "SOURCES.md",
+    "design/README.md",
     "method/README.md",
+    "method/local-acceptance.md",
+    "method/session-policy.md",
+    "method/sol.md",
+    "method/submission.md",
 ]
 # Directories that are history or frozen snapshots, not an active route.
 # Link checking runs over ACTIVE_DOCS plus the one task *declared* active in
@@ -77,7 +94,7 @@ FENCE_START_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 HTML_CODE_RE = re.compile(
     r"<(code|pre|script|style)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.IGNORECASE | re.DOTALL,
 )
-ENTRY_ROUTE_DOCS = ("AGENTS.md", "README.md", ".github/pull_request_template.md")
+ENTRY_ROUTE_DOCS = ("AGENTS.md", "README.md", "method/submission.md")
 ENTRY_TARGET = "method/README.md"
 ENTRY_ANCHOR = "обязательный-вход-по-условию"
 SHA256_LINE_RE = re.compile(r"^([0-9A-Fa-f]{64})\s+(\d+)?\s*(\S.*)?$")
@@ -310,28 +327,6 @@ def check_hashes(root: str, result: Result) -> None:
                 result.error(f"{rel}:{number}", "hash record has no path")
 
 
-def check_workflow_files(root: str, result: Result) -> None:
-    workflows = os.path.join(root, ".github", "workflows")
-    if not os.path.isdir(workflows):
-        result.error(".github/workflows", "workflow directory is missing")
-        return
-    names = [n for n in sorted(os.listdir(workflows)) if n.endswith((".yml", ".yaml"))]
-    if not names:
-        result.error(".github/workflows", "no workflow file")
-        return
-    for name in names:
-        path = os.path.join(workflows, name)
-        text = read_text(path)
-        if len(text) < 100:
-            result.error(f".github/workflows/{name}", "workflow is suspiciously small")
-        for key in ("on:", "jobs:", "permissions:"):
-            if key not in text:
-                result.error(f".github/workflows/{name}", f"workflow has no {key}")
-    template = os.path.join(root, ".github", "pull_request_template.md")
-    if not os.path.exists(template) or os.path.getsize(template) < 100:
-        result.error(".github/pull_request_template.md", "PR template is missing or too small")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cheap formal check of the Fractal repo")
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -358,7 +353,6 @@ def main() -> int:
     check_entry_routes(root, result)
     check_required(root, result)
     check_hashes(root, result)
-    check_workflow_files(root, result)
 
     if result.errors:
         print(f"repo-check: {len(result.errors)} violation(s)")
