@@ -3,6 +3,7 @@ pub mod host;
 pub mod legacy;
 pub mod lifecycle;
 pub mod model;
+mod provenance;
 pub mod schema;
 pub mod search;
 pub mod snapshot;
@@ -64,6 +65,8 @@ struct NewMemory {
     valid_until: Option<i64>,
     allow_revive: bool,
     revive_salt: String,
+    bases: Option<Vec<provenance::Basis>>,
+    independent_basis: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,7 +82,6 @@ struct DirectiveOutcome {
     deduplicated: Vec<String>,
     skipped: Vec<String>,
     retracted: Vec<String>,
-    forgotten: Vec<String>,
     corrected: Vec<String>,
 }
 
@@ -90,6 +92,10 @@ struct TurnRow {
     state: TurnState,
     revision: i64,
     prompt: String,
+    user_authority: bool,
+    global_allowed: bool,
+    capture_suppressed: bool,
+    control_json: Option<String>,
 }
 
 impl Memory {
@@ -107,11 +113,11 @@ impl Memory {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let db_path = path.as_ref().to_path_buf();
         let guard_path = guard_path.as_ref().to_path_buf();
+        schema::preflight(&db_path)?;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         schema::init_guard(&guard_path)?;
-        schema::preflight(&db_path)?;
         let conn = schema::open_store(&db_path)?;
         schema::attach_guard(&conn, &guard_path)?;
         schema::check_engine(&conn)?;
@@ -287,83 +293,68 @@ impl Memory {
     }
 
     pub fn begin_turn(&mut self, req: &BeginTurn) -> Result<PreparedTurn> {
-        let prompt = clean_text(&req.prompt, MAX_PROMPT_CHARS);
-        let prompt = redact_secrets(&prompt).0;
+        let (prompt, _, private) = redact_secrets(&clean_text(&req.prompt, MAX_PROMPT_CHARS));
         let project = self.resolve_project(&req.project)?;
-        let max_items = if req.max_items == 0 {
-            DEFAULT_MAX_ITEMS
-        } else {
-            req.max_items.clamp(1, 20)
-        };
-        let max_chars = if req.max_chars == 0 {
-            DEFAULT_MAX_CHARS
-        } else {
-            req.max_chars.clamp(200, 8000)
-        };
-        let items = recall_items(
-            &self.conn,
-            &project.id,
-            &prompt,
-            req.global_allowed,
-            max_items,
-            now_ms(),
-        )?;
-        let block = render_block(&items, max_chars);
         let turn_id = new_id("turn");
+        let user_uid = hash_event_uid(&project.id, &format!("{turn_id}/user"));
+        let control = req.user_authority && !private && has_privacy_control(&prompt);
+        let mut controls = if control {
+            self.control_forgets(&project.id, &prompt, req.global_allowed)?
+        } else { CompletionResult::default() };
+        controls.turn_id = turn_id.clone();
+        let max_items = if req.max_items == 0 { DEFAULT_MAX_ITEMS } else { req.max_items.clamp(1,20) };
+        let max_chars = if req.max_chars == 0 { DEFAULT_MAX_CHARS } else { req.max_chars.clamp(200,8000) };
         let session = clean_text(&req.session_key, 400);
         let consumer = clean_text(&req.consumer, 100);
-        let prompt_for_db = prompt.clone();
-        let project_id = project.id.clone();
-        let block_for_db = block.clone();
         let now = now_ms();
-        let revision = 1i64;
-        let turn_for_db = turn_id.clone();
-        self.write_tx(move |tx| {
-            tx.execute(
-                "INSERT INTO turns(id,project_id,session_key,consumer,state,revision,prompt,\
-                 context_hash,created_at) VALUES(?1,?2,?3,?4,'prepared',?5,?6,?7,?8)",
-                params![
-                    turn_for_db,
-                    project_id,
-                    session,
-                    consumer,
-                    revision,
-                    prompt_for_db,
-                    block_for_db.as_ref().map(|b| b.bundle_hash.clone()),
-                    now
-                ],
-            )?;
-            if let Some(b) = &block_for_db {
-                for (i, item) in b.items.iter().enumerate() {
-                    tx.execute(
-                        "INSERT INTO delivery_items(turn_id,memory_id,revision_at_delivery,scope,\
-                         rank,delivered) VALUES(?1,?2,?3,?4,?5,0)",
-                        params![
-                            turn_for_db,
-                            item.id,
-                            item.revision,
-                            item.scope,
-                            i as i64
-                        ],
-                    )?;
+        let (block, controls) = self.write_tx(|tx| {
+            let mut controls = controls.clone();
+            if control {
+                merge_directives(&mut controls, apply_directives_tx(tx, &project.id, &project.key, &prompt, &user_uid, req.global_allowed, now)?);
+                controls.state = "controls_applied".into();
+            }
+            // Mutation and bounded selection share the same transaction. A target
+            // revoked/corrected by this input cannot be delivered once more.
+            let items = recall_items(tx, &project.id, &prompt, req.global_allowed, max_items, now)?;
+            let block = render_block(&items, max_chars);
+            tx.execute("INSERT INTO turns(id,project_id,session_key,consumer,state,revision,prompt,user_event_uid,user_authority,global_allowed,capture_suppressed,control_json,context_hash,created_at) \
+                VALUES(?1,?2,?3,?4,'prepared',1,?5,?6,?7,?8,?9,?10,?11,?12)", params![
+                    turn_id,project.id,session,consumer,if control { "[memory control]" } else { &prompt },
+                    user_uid,req.user_authority,req.global_allowed,control,
+                    if control { Some(serde_json::to_string(&controls)?) } else { None },
+                    block.as_ref().map(|b| &b.bundle_hash),now])?;
+            if let Some(b) = &block {
+                for (i,item) in b.items.iter().enumerate() {
+                    tx.execute("INSERT INTO delivery_items(turn_id,memory_id,revision_at_delivery,scope,rank,delivered) VALUES(?1,?2,?3,?4,?5,0)", params![turn_id,item.id,item.revision,item.scope,i as i64])?;
                 }
             }
-            Ok(())
+            Ok((block, if control { Some(controls) } else { None }))
         })?;
         Ok(PreparedTurn {
-            turn_id,
-            revision,
-            state: TurnState::Prepared.as_str().to_string(),
-            memory_ids: block
-                .as_ref()
-                .map(|b| b.memory_ids.clone())
-                .unwrap_or_default(),
-            revisions: block
-                .as_ref()
-                .map(|b| b.revisions.clone())
-                .unwrap_or_default(),
-            block,
+            turn_id, revision: 1, state: "prepared".into(),
+            memory_ids: block.as_ref().map(|b| b.memory_ids.clone()).unwrap_or_default(),
+            revisions: block.as_ref().map(|b| b.revisions.clone()).unwrap_or_default(),
+            block,controls,
         })
+    }
+
+    fn control_forgets(&mut self, project_id: &str, text: &str, global_allowed: bool) -> Result<CompletionResult> {
+        let mut out = CompletionResult::default();
+        for directive in parse_directives(text) {
+            if let Directive::Forget(target) = directive {
+                if let Some(id) = find_target_memory(&self.conn, project_id, &target, global_allowed)? {
+                    let report = self.forget(&id, "trusted user memory control")?;
+                    if !report.engine_physical_commit {
+                        out.skipped.push("forget revoked; physical completion pending".into());
+                    }
+                    out.forgotten_ids.push(id);
+                    out.forget_reports.push(report);
+                } else {
+                    out.skipped.push("forget target ambiguous or not found".into());
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn mark_delivered(&mut self, turn_id: &str, expected_revision: i64) -> Result<i64> {
@@ -409,6 +400,20 @@ impl Memory {
         })
     }
 
+    /// The host cannot confirm the external outcome/start. This records the
+    /// uncertainty without inventing delivery, success, or a compensating retry.
+    pub fn mark_unknown(&mut self, turn_id: &str, expected_revision: i64, reason: &str) -> Result<i64> {
+        let id = turn_id.to_string();
+        let reason = redact_secrets(&clean_text(reason,400)).0;
+        self.write_tx(|tx| {
+            let changed = tx.execute("UPDATE turns SET state='unknown',outcome='unknown',completed_at=?1,\
+                outcome_evidence=?2,revision=revision+1 WHERE id=?3 AND revision=?4 AND state IN ('prepared','delivered')",
+                params![now_ms(),reason,id,expected_revision])?;
+            if changed != 1 { return Err(version_or_state(tx,&id,expected_revision,"turn")?); }
+            Ok(expected_revision+1)
+        })
+    }
+
     pub fn complete_turn(&mut self, req: &TurnCompletion) -> Result<CompletionResult> {
         let turn = self.load_turn(&req.turn_id)?;
         if turn.state == TurnState::Completed {
@@ -440,53 +445,55 @@ impl Memory {
             return Err(MemError::NotDelivered);
         }
 
-        let user_text = req
-            .user_message
-            .clone()
-            .unwrap_or_else(|| turn.prompt.clone());
-        let (user_text_clean, user_had_secret, user_had_private) =
-            redact_secrets(&clean_text(&user_text, MAX_PROMPT_CHARS));
-        let (assistant_text_clean, _, _) =
-            redact_secrets(&clean_text(&req.assistant_text, MAX_BODY_CHARS));
-        let mut directives = DirectiveOutcome::default();
-
-        // Forget is applied before the capture transaction: the revocation register
-        // must win even if later capture fails. It is idempotent on retry.
-        if req.user_authority {
-            for d in parse_directives(&user_text_clean) {
-                if let Directive::Forget(target) = d {
-                    match self.resolve_directive_target(&turn.project_id, &target) {
-                        Ok(Some(id)) => match self.forget(&id, "user directive in turn") {
-                            Ok(_) => directives.forgotten.push(id),
-                            Err(MemError::NotFound { .. }) => {
-                                directives.skipped.push(format!("forget target not found: {id}"));
-                            }
-                            Err(e) => return Err(e),
-                        },
-                        Ok(None) => directives
-                            .skipped
-                            .push(format!("ambiguous forget target: {target}")),
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
+        let user_text = if turn.user_authority { turn.prompt.clone() } else {
+            req.user_message.clone().unwrap_or_else(|| turn.prompt.clone())
+        };
+        let authority = turn.user_authority || req.user_authority;
+        let (user_text_clean, user_had_secret, user_had_private) = redact_secrets(&clean_text(&user_text, MAX_PROMPT_CHARS));
+        let (assistant_text_clean, _, _) = redact_secrets(&clean_text(&req.assistant_text, MAX_BODY_CHARS));
+        let controls_processed = turn.control_json.is_some();
+        let privacy_control = !controls_processed && authority && !user_had_private && has_privacy_control(&user_text_clean);
+        let mut controls = if let Some(json) = &turn.control_json { serde_json::from_str(json)? } else { CompletionResult::default() };
+        if privacy_control {
+            controls = self.control_forgets(&turn.project_id, &user_text_clean, turn.global_allowed)?;
         }
+        let suppress_capture = turn.capture_suppressed || privacy_control;
+        let global_allowed = turn.global_allowed;
 
         let project_key = self.project_key_for_id(&turn.project_id)?;
-        let completion = req.clone();
+        let mut completion = req.clone();
+        completion.user_authority = authority;
         let turn_id = turn.id.clone();
         let expected_revision = turn.revision;
         let project_id = turn.project_id.clone();
         let now = now_ms();
         let fail_after_memory = self.failpoint.as_deref() == Some("after_memory_insert");
         let result = self.write_tx(move |tx| {
-            let mut result = CompletionResult {
-                turn_id: turn_id.clone(),
-                state: TurnState::Completed.as_str().to_string(),
-                ..Default::default()
-            };
-            result.forgotten_ids = directives.forgotten.clone();
-            result.skipped = directives.skipped.clone();
+            let mut result = controls.clone();
+            result.turn_id = turn_id.clone();
+            result.state = TurnState::Completed.as_str().to_string();
+            let known_user_uid = hash_event_uid(&project_id, &format!("{turn_id}/user"));
+            let user_cancelled = event_cancelled(tx, &known_user_uid)?;
+            // Re-read after the guard commit: a late worker may hold an older
+            // in-memory TurnRow while forgetting has already scrubbed its turn.
+            let stored_suppressed: bool = tx.query_row("SELECT capture_suppressed FROM turns WHERE id=?1", [&turn_id], |r| r.get(0))?;
+            let mut suppress_raw = suppress_capture || stored_suppressed || user_cancelled;
+            for (i,t) in completion.tool_results.iter().enumerate() {
+                let eid = if t.source_event_id.trim().is_empty() { format!("{turn_id}/tool/{i}") } else { clean_text(&t.source_event_id,300) };
+                let uid = hash_event_uid(&project_id,&eid);
+                if event_cancelled(tx, &uid)? { suppress_raw = true; }
+                // A stable event replay in another turn is the same observation.
+                // Do not create an unlinked second raw assistant/prompt copy.
+                let replay: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE uid=?1 AND turn_id!=?2)",params![uid,turn_id],|r|r.get(0))?;
+                if replay { suppress_raw = true; }
+            }
+            if privacy_control && !user_cancelled {
+                merge_directives(&mut result, apply_directives_tx(tx, &project_id, &project_key, &user_text_clean, &known_user_uid, global_allowed, now)?);
+            }
+            if suppress_raw {
+                tx.execute("UPDATE turns SET prompt='',capture_suppressed=1,outcome_evidence='' WHERE id=?1", [&turn_id])?;
+                tx.execute("UPDATE events SET content='',status='forgotten' WHERE turn_id=?1", [&turn_id])?;
+            }
 
             let user_uid = insert_event(
                 tx,
@@ -496,11 +503,10 @@ impl Memory {
                 "user",
                 "user",
                 "host",
-                &user_text_clean,
+                if suppress_raw { "" } else { &user_text_clean },
                 now,
                 EVENT_TTL_MS,
             )?;
-            let user_cancelled = event_cancelled(tx, &user_uid)?;
             insert_event(
                 tx,
                 &project_id,
@@ -509,7 +515,7 @@ impl Memory {
                 "assistant",
                 "assistant",
                 "host",
-                &assistant_text_clean,
+                if suppress_raw { "" } else { &assistant_text_clean },
                 now,
                 EVENT_TTL_MS,
             )?;
@@ -528,7 +534,7 @@ impl Memory {
                     "tool",
                     "tool",
                     "host",
-                    &tool_event_text(t),
+                    &if suppress_raw { String::new() } else { tool_event_text(t) },
                     now,
                     EVENT_TTL_MS,
                 )?;
@@ -541,7 +547,7 @@ impl Memory {
                      outcome_evidence=?2, revision=revision+1 WHERE id=?3 AND revision=?4",
                     params![
                         now,
-                        clean_text(&completion.outcome_evidence, 400),
+                        if suppress_raw { String::new() } else { clean_text(&completion.outcome_evidence, 400) },
                         turn_id,
                         expected_revision
                     ],
@@ -564,7 +570,7 @@ impl Memory {
                      outcome_evidence=?2, revision=revision+1 WHERE id=?3 AND revision=?4",
                     params![
                         now,
-                        clean_text(&completion.outcome_evidence, 400),
+                        if suppress_raw { String::new() } else { clean_text(&completion.outcome_evidence, 400) },
                         turn_id,
                         expected_revision
                     ],
@@ -583,13 +589,14 @@ impl Memory {
 
             // Explicit user authority: directives are taken only from the trusted
             // user-message path, never from tool output or retrieved memory text.
-            if completion.user_authority && !user_had_private && !user_cancelled {
+            if completion.user_authority && !user_had_private && !user_cancelled && !suppress_capture && !stored_suppressed {
                 let ds = apply_directives_tx(
                     tx,
                     &project_id,
                     &project_key,
                     &user_text_clean,
                     &user_uid,
+                    global_allowed,
                     now,
                 )?;
                 result.created_ids.extend(ds.created);
@@ -600,7 +607,7 @@ impl Memory {
             }
 
             // Deterministic extraction from user statements.
-            if completion.user_authority && !user_had_private && !user_had_secret && !user_cancelled {
+            if completion.user_authority && !user_had_private && !user_had_secret && !user_cancelled && !suppress_capture && !stored_suppressed {
                 for cand in extract_user_candidates(&user_text_clean) {
                     let m = NewMemory {
                         project_id: Some(project_id.clone()),
@@ -632,7 +639,7 @@ impl Memory {
 
             // Observed tool sequence: a failure followed by a different successful
             // action. The record states the sequence, not a proven causal remedy.
-            if completion.outcome != Outcome::Unknown {
+            if completion.outcome != Outcome::Unknown && !suppress_capture && !stored_suppressed && !user_cancelled {
                 for lesson in tool_lessons(&completion.tool_results, &turn_id, &tool_uids) {
                     if event_cancelled(tx, &lesson.source_event_uid)? {
                         continue;
@@ -650,6 +657,7 @@ impl Memory {
                         source_event_id: lesson.source_event_id,
                         source_event_uid: lesson.source_event_uid,
                         evidence: Evidence::VerifiedTool,
+                        bases: Some(vec![provenance::Basis {events: lesson.roots, memories: Vec::new()}]),
                         ..Default::default()
                     };
                     let out = insert_memory_tx(tx, &m, now)?;
@@ -687,7 +695,7 @@ impl Memory {
                 params![
                     now,
                     completion.outcome.as_str(),
-                    clean_text(&completion.outcome_evidence, 400),
+                    if suppress_raw { String::new() } else { clean_text(&completion.outcome_evidence, 400) },
                     result_json,
                     turn_id,
                     expected_revision
@@ -796,7 +804,7 @@ impl Memory {
     fn load_turn(&self, turn_id: &str) -> Result<TurnRow> {
         self.conn
             .query_row(
-                "SELECT id, project_id, state, revision, prompt FROM turns WHERE id=?1",
+                "SELECT id, project_id, state, revision, prompt,user_authority,global_allowed,capture_suppressed,control_json FROM turns WHERE id=?1",
                 [turn_id],
                 |r| {
                     Ok(TurnRow {
@@ -805,6 +813,10 @@ impl Memory {
                         state: TurnState::parse(&r.get::<_, String>(2)?).unwrap_or(TurnState::Unknown),
                         revision: r.get(3)?,
                         prompt: r.get(4)?,
+                        user_authority: r.get(5)?,
+                        global_allowed: r.get(6)?,
+                        capture_suppressed: r.get(7)?,
+                        control_json: r.get(8)?,
                     })
                 },
             )
@@ -825,41 +837,7 @@ impl Memory {
             .flatten())
     }
 
-    fn resolve_directive_target(
-        &self,
-        project_id: &str,
-        target: &str,
-    ) -> Result<Option<String>> {
-        let target = target.trim();
-        if target.is_empty() {
-            return Ok(None);
-        }
-        if target.starts_with("m-") && target.len() >= 8 {
-            let exists: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT 1 FROM memories WHERE id=?1 AND status='active'",
-                    [target],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            return Ok(exists.map(|_| target.to_string()));
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM memories WHERE status='active' AND \
-             (project_id=?1 OR scope='global') AND \
-             (lower(trim(title))=lower(trim(?2)) OR lower(trim(body))=lower(trim(?2))) \
-             ORDER BY id LIMIT 3",
-        )?;
-        let ids: Vec<String> = stmt
-            .query_map(params![project_id, target], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if ids.len() == 1 {
-            Ok(Some(ids[0].clone()))
-        } else {
-            Ok(None)
-        }
-    }
+
 }
 
 fn version_or_state(
@@ -1102,10 +1080,30 @@ enum Directive {
     Correct { target: String, text: String },
 }
 
+fn has_privacy_control(text: &str) -> bool {
+    parse_directives(text).iter().any(|d| !matches!(d, Directive::Remember { .. }))
+}
+
+fn merge_directives(out: &mut CompletionResult, directives: DirectiveOutcome) {
+    out.created_ids.extend(directives.created);
+    out.deduplicated_ids.extend(directives.deduplicated);
+    out.skipped.extend(directives.skipped);
+    out.retracted_ids.extend(directives.retracted);
+    out.corrected_ids.extend(directives.corrected);
+}
+
 fn parse_directives(text: &str) -> Vec<Directive> {
     let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
     for raw in text.lines().take(80) {
         let line = raw.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = &line[..3];
+            if fence == Some(marker) { fence = None; }
+            else if fence.is_none() { fence = Some(marker); }
+            continue;
+        }
+        if fence.is_some() || line.starts_with('>') { continue; }
         if line.is_empty() {
             continue;
         }
@@ -1191,6 +1189,7 @@ fn apply_directives_tx(
     project_key: &str,
     text: &str,
     user_uid: &str,
+    global_allowed: bool,
     now: i64,
 ) -> Result<DirectiveOutcome> {
     let mut out = DirectiveOutcome::default();
@@ -1201,6 +1200,10 @@ fn apply_directives_tx(
                 global,
                 kind,
             } => {
+                if global && !global_allowed {
+                    out.skipped.push("global memory requires host authorization".into());
+                    continue;
+                }
                 let scope = if global { Scope::Global } else { Scope::Project };
                 let m = NewMemory {
                     project_id: if global { None } else { Some(project_id.to_string()) },
@@ -1236,36 +1239,17 @@ fn apply_directives_tx(
                 if target.trim().is_empty() {
                     continue;
                 }
-                let id = find_target_memory(tx, project_id, &target)?;
+                let id = find_target_memory(tx, project_id, &target, global_allowed)?;
                 if let Some(id) = id {
                     retract_tx(tx, &id, None, "user asked not to use", now)?;
                     out.retracted.push(id);
                 } else {
-                    let m = NewMemory {
-                        project_id: Some(project_id.to_string()),
-                        project_key: project_key.to_string(),
-                        scope: Scope::Project,
-                        kind: Kind::Preference,
-                        title: "User stated not to use".into(),
-                        body: format!("The user asked not to use: {target}"),
-                        tags: "preference,do-not-use".into(),
-                        source_kind: "user_directive".into(),
-                        source_event_id: "user_directive".into(),
-                        source_event_uid: user_uid.to_string(),
-                        evidence: Evidence::UserAsserted,
-                        allow_revive: true,
-                        revive_salt: user_uid.to_string(),
-                        ..Default::default()
-                    };
-                    let ins = insert_memory_tx(tx, &m, now)?;
-                    if let Some(id) = ins.id {
-                        out.created.push(id);
-                    }
+                    out.skipped.push("do-not-use target ambiguous or not found".into());
                 }
             }
             Directive::Correct { target, text } => {
-                let Some(id) = find_target_memory(tx, project_id, &target)? else {
-                    out.skipped.push(format!("correct target not found: {target}"));
+                let Some(id) = find_target_memory(tx, project_id, &target, global_allowed)? else {
+                    out.skipped.push("correct target ambiguous or not found".into());
                     continue;
                 };
                 let old = load_memory_tx(tx, &id)?;
@@ -1285,25 +1269,25 @@ fn apply_directives_tx(
     Ok(out)
 }
 
-fn find_target_memory(tx: &Transaction<'_>, project_id: &str, target: &str) -> Result<Option<String>> {
+fn find_target_memory(tx: &Connection, project_id: &str, target: &str, global_allowed: bool) -> Result<Option<String>> {
     let target = target.trim();
     if target.starts_with("m-") {
         let exists: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM memories WHERE id=?1 AND status='active'",
-                [target],
+                "SELECT 1 FROM memories WHERE id=?1 AND status='active' AND (project_id=?2 OR (scope='global' AND ?3=1))",
+                params![target,project_id,global_allowed],
                 |r| r.get(0),
             )
             .optional()?;
         return Ok(exists.map(|_| target.to_string()));
     }
     let mut stmt = tx.prepare(
-        "SELECT id FROM memories WHERE status='active' AND (project_id=?1 OR scope='global') \
+        "SELECT id FROM memories WHERE status='active' AND (project_id=?1 OR (scope='global' AND ?3=1)) \
          AND (lower(trim(title))=lower(trim(?2)) OR lower(trim(body))=lower(trim(?2))) \
          ORDER BY id LIMIT 2",
     )?;
     let ids: Vec<String> = stmt
-        .query_map(params![project_id, target], |r| r.get(0))?
+        .query_map(params![project_id, target, global_allowed], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(if ids.len() == 1 { Some(ids[0].clone()) } else { None })
 }
@@ -1388,6 +1372,7 @@ struct Lesson {
     conditions: String,
     source_event_id: String,
     source_event_uid: String,
+    roots: Vec<String>,
 }
 
 fn tool_lessons(tools: &[ToolObservation], turn_id: &str, uids: &[String]) -> Vec<Lesson> {
@@ -1401,7 +1386,8 @@ fn tool_lessons(tools: &[ToolObservation], turn_id: &str, uids: &[String]) -> Ve
         }
         if let Some((fi, f)) = failure {
             let f_uid = uids.get(fi).cloned().unwrap_or_default();
-            if f_uid.is_empty() {
+            let later_uid = uids.get(i).cloned().unwrap_or_default();
+            if f_uid.is_empty() || later_uid.is_empty() || later_uid == f_uid {
                 failure = None;
                 continue;
             }
@@ -1433,7 +1419,8 @@ fn tool_lessons(tools: &[ToolObservation], turn_id: &str, uids: &[String]) -> Ve
                     } else {
                         f.source_event_id.clone()
                     },
-                    source_event_uid: f_uid,
+                    source_event_uid: f_uid.clone(),
+                    roots: vec![f_uid, later_uid],
                 });
             }
             failure = None;
@@ -1561,6 +1548,14 @@ fn memory_identity(project_key: &str, scope: Scope, kind: Kind, body: &str) -> S
 }
 
 fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<InsertOutcome> {
+    let proposed = m.bases.clone().unwrap_or_else(|| vec![provenance::Basis::event(&m.source_event_uid)]);
+    let mut bases = Vec::new();
+    for basis in proposed {
+        if basis.valid(tx)? { bases.push(basis); }
+    }
+    if bases.is_empty() || event_cancelled(tx, &m.source_event_uid)? {
+        return Ok(InsertOutcome {skipped: Some("source has no valid basis".into()), ..Default::default()});
+    }
     if m.body.trim().is_empty() {
         return Ok(InsertOutcome {
             skipped: Some("empty body".into()),
@@ -1626,6 +1621,13 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
         .optional()?;
     if let Some((existing_id, status)) = existing {
         if status == "active" {
+            if m.independent_basis {
+                provenance::register(tx, &existing_id, &bases)?;
+            } else {
+                let valid: bool = tx.query_row(&format!("SELECT {} FROM memories m WHERE m.id=?1", provenance::valid_memory("m")), [&existing_id], |r| r.get(0))?;
+                if !valid { return Ok(InsertOutcome {skipped: Some("existing source has been revoked".into()), ..Default::default()}); }
+            }
+            provenance::record_occurrences(tx, &existing_id, &bases, &m.source_event_uid, m.source_kind != "derived")?;
             tx.execute(
                 "UPDATE memories SET last_seen_at=?1 WHERE id=?2",
                 params![now, existing_id],
@@ -1682,6 +1684,8 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
             search_text
         ],
     )?;
+    provenance::register(tx, &id, &bases)?;
+    provenance::record_occurrences(tx, &id, &bases, &m.source_event_uid, m.source_kind != "derived")?;
     Ok(InsertOutcome {
         id: Some(id),
         ..Default::default()
@@ -1765,14 +1769,9 @@ fn retract_tx(
 
 fn stale_dependents_tx(tx: &Transaction<'_>, source_id: &str, now: i64) -> Result<usize> {
     let changed = tx.execute(
-        "WITH RECURSIVE dep(id) AS ( \
-            SELECT from_id FROM memory_edges WHERE to_id=?1 AND relation='derived_from' \
-            UNION \
-            SELECT e.from_id FROM memory_edges e JOIN dep d ON e.to_id=d.id \
-              WHERE e.relation='derived_from' \
-         ) \
-         UPDATE memories SET status='stale', revision=revision+1, updated_at=?2 \
-         WHERE status='active' AND id IN (SELECT id FROM dep)",
+        &format!("UPDATE memories AS m SET status='stale',revision=revision+1,updated_at=?2 \
+         WHERE status='active' AND EXISTS(SELECT 1 FROM basis_memories bm WHERE bm.memory_id=m.id AND bm.source_id=?1) \
+         AND NOT ({})", provenance::valid_memory("m")),
         params![source_id, now],
     )?;
     Ok(changed)
@@ -1816,7 +1815,7 @@ fn correct_tx(
         project_key,
         scope,
         kind,
-        title: old.title.clone(),
+        title: String::new(),
         body,
         conditions: old.conditions.clone(),
         tags: old.tags.clone(),
@@ -1864,7 +1863,7 @@ fn recall_items(
         return Ok(Vec::new());
     };
     let limit = limit.clamp(1, 20) as i64;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT m.id,m.revision,m.kind,m.scope,m.evidence,m.title,m.body,m.conditions,m.tags,\
          bm25(memory_fts, 0.0, 1.0, 0.5, 0.8) AS score,m.source_kind,m.source_event_id,m.supersedes_id \
          FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid \
@@ -1872,12 +1871,8 @@ fn recall_items(
            AND m.status='active' \
            AND (m.valid_until IS NULL OR m.valid_until > ?2) \
            AND ((m.scope='global' AND ?3=1) OR (m.scope='project' AND m.project_id=?4)) \
-           AND NOT EXISTS (SELECT 1 FROM guard.tombstones t WHERE t.memory_id=m.id) \
-           AND NOT EXISTS (SELECT 1 FROM memory_edges e JOIN memories s ON s.id=e.to_id \
-                WHERE e.from_id=m.id AND e.relation='derived_from' \
-                  AND (s.status!='active' OR s.revision!=e.source_revision)) \
-         ORDER BY score ASC, m.id ASC LIMIT ?5",
-    )?;
+           AND {} \
+         ORDER BY score ASC, m.id ASC LIMIT ?5", provenance::valid_memory("m")))?;
     let rows = stmt.query_map(
         params![
             match_query,
@@ -1914,8 +1909,9 @@ fn recall_items(
         // only an SQL WHERE: a version may have changed while rows were produced.
         let check: Option<(String, i64, String, Option<String>)> = conn
             .query_row(
-                "SELECT status,revision,scope,project_id FROM memories WHERE id=?1",
-                [&item.id],
+                &format!("SELECT status,revision,scope,project_id FROM memories m WHERE id=?1 AND {} \
+                    AND (valid_until IS NULL OR valid_until > ?2)", provenance::valid_memory("m")),
+                params![item.id, now_ms()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;

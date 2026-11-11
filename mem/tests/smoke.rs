@@ -23,7 +23,7 @@ fn engine_and_fresh_store_are_real() {
     assert_eq!(st.engine.synchronous, 2);
     assert_eq!(st.engine.secure_delete, 1);
     assert!(st.engine.fts_secure_delete);
-    assert_eq!(st.schema_version, 1);
+    assert_eq!(st.schema_version, SCHEMA_VERSION);
     let v = mem.verify().unwrap();
     assert!(v.ok, "{v:?}");
 }

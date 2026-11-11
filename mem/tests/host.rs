@@ -11,9 +11,11 @@ fn host_session_separates_prepare_start_capture_and_finish() {
         .prepare("Запомни: предпочитаю короткие отчёты.")
         .unwrap();
     assert!(first.is_none());
-    // Prepared, not delivered: finish must not claim a memory.
-    let none = host.finish(Outcome::Success, "test").unwrap();
-    assert!(none.is_none());
+    // Prepared, not delivered: effects are unconfirmed, with no captured claims.
+    let unconfirmed = host.finish(Outcome::Success, "test").unwrap().unwrap();
+    assert_eq!(unconfirmed.state,"unknown");
+    assert_eq!(unconfirmed.delivery_state,"unconfirmed");
+    assert!(unconfirmed.created_ids.is_empty());
     host.prepare("Запомни: предпочитаю короткие отчёты.").unwrap();
     host.started().unwrap();
     host.assistant("ok");

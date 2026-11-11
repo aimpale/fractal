@@ -28,7 +28,10 @@ cargo build --release --locked
 Библиотечный вход для хоста — `HostSession` (см. `src/host.rs`): `prepare(prompt)`,
 `started()` только после реального старта native turn, `assistant`/`tool` по
 фактическим событиям, `finish(outcome)` после завершения. `started` не вызывается
-до prepare/spawn; ошибка/unknown не выдаются за полезный исход.
+до подтверждения native-старта; запись в stdin и успешный RPC send не являются
+подтверждением. Без ACK `finish` фиксирует `unknown/unconfirmed`, сохраняет
+`delivery_items.delivered=0` и не захватывает пользовательские/модельные/tool claims.
+Явная отмена остаётся `cancelled`, без утверждения, что внешний процесс не запускался.
 
 ## Фактический engine
 
@@ -43,7 +46,7 @@ cargo build --release --locked
 | `synchronous` | `FULL` (2) |
 | core `secure_delete` | `1` |
 | FTS5 `secure-delete` | `1` (persistent FTS config; не CREATE-опция) |
-| schema | `user_version=1`, проверяется до изменяющего DDL |
+| schema | `user_version=2`, проверяется до изменяющего DDL |
 
 Версия `rusqlite` сама по себе не является runtime-evidence; эти значения читаются
 из живого соединения и проверяются в тестах. Context7 сверены
@@ -53,7 +56,7 @@ cargo build --release --locked
 `INSERT INTO memory_fts(memory_fts, rank) VALUES('secure-delete', 1)`, а не
 CREATE-опция; `integrity-check` выполняется с `rank=1` на external-content FTS.
 
-## Схема v1
+## Схема v2
 
 Один authoritative store:
 
@@ -65,8 +68,17 @@ CREATE-опция; `integrity-check` выполняется с `rank=1` на ext
   (`fact`/`preference`/`lesson`/`hypothesis`/`decision`), evidence
   (`verified_tool`/`user_asserted`/`model_asserted`/`inferred`), status, revision,
   условия, tags, источник/event uid, `supersedes_id`, `valid_until`.
-- `memory_edges` — `derived_from`/`supports`/`mention`; invalidation идёт по
-  `derived_from` с зафиксированной revision опоры, а не по текстовому сходству.
+- `memory_bases` → `basis_events` / `basis_memories` — малый ledger: корни одного
+  basis требуются вместе, явно зарегистрированные basis являются альтернативами.
+  Унаследованные event UID и memory revisions фиксируются при вставке. Два события
+  failure→success записываются одним basis; отзыв любого закрывает последовательность.
+  `memory_edges` сохраняет совместимую проекцию, одиночный `source_event_uid` —
+  совместимое поле; полная eligibility проверяется по ledger.
+- `memory_occurrences` — происхождение контролируемых текстовых копий, включая
+  автоматические повторы. Повтор не добавляет независимый basis. Поддерживающее
+  свидетельство не объявляется копией последующего derived-утверждения: забывание
+  утверждения сохраняет его независимых предков. Явное новое свидетельство передаётся
+  через trusted `remember_independent`; `remember_derived` указывает реальную опору.
 - `events` — нормализованные входы/ответ/наблюдения с уникальным event uid;
   сырой текст ограничен и имеет TTL.
 - `turns` + `delivery_items` — prepared/delivered/completed/cancelled/unknown,
@@ -77,7 +89,7 @@ CREATE-опция; `integrity-check` выполняется с `rank=1` на ext
   основным store и проверяется после restore; это отдельный свежий реестр отказов,
   а не копия внутри старого snapshot.
 
-Запись одной логической операции — одна короткая `BEGIN IMMEDIATE` транзакция;
+Запись memory и полного basis — одна короткая `BEGIN IMMEDIATE` транзакция;
 ACK только после commit. Внутрипроцессные writers сериализуются коротким mutex,
 межпроцессные — SQLite WAL/busy. Никакой SQL-lock не держится во время вызова
 модели/сети. Внутрипроцессный mutex — не отдельный продуктовый daemon и не
@@ -90,8 +102,8 @@ ACK только после commit. Внутрипроцессные writers с�
 1. `begin_turn` — bounded recall **до** хода; eligibility (status, scope, project,
    revision, support, tombstones) проверяется в SQL **до** LIMIT и повторно на
    границе подачи. Пустая память не создаёт блок и не оплачивает шаг.
-2. `mark_delivered` — только после фактического старта native turn. Если turn не
-   стартовал, `finish` отменяет его и не записывает опыт.
+2. `mark_delivered` — только после подтверждённого старта native turn. Без ACK
+   `finish` сохраняет неизвестный внешний исход и не записывает опыт/доставку.
 3. `complete_turn` — одна транзакция: события, детерминированные пользовательские
    кандидаты, наблюдаемая последовательность tool failure→success, обновление
    turn. Повтор completion идемпотентен; повторная model claim не добавляет
@@ -101,8 +113,15 @@ ACK только после commit. Внутрипроцессные writers с�
 
 Пользовательские «запомни / исправь / не используй / забудь» принимаются только
 из доверенного user-канала (`user_authority`), не из tool-output, цитаты или
-памяти. «Забудь» с неоднозначной целью не делает blanket delete; «не используй»
-с неоднозначной целью сохраняет предпочтение, а не удаляет похожие записи.
+памяти. Для прямого входа `BeginTurn.user_authority=true` применяет «исправь /
+не используй / забудь» перед recall; `HostSession::prepare` выставляет флаг сам.
+`HostSession::take_controls()` возвращает нейтральные IDs/skips и `forget_reports`.
+При прямом CLI-вызове `begin` нужен `--authority`; авторизация только в `complete`
+остаётся совместимым post-turn fallback и не исправляет уже прошедшую подачу.
+Цель — точный ID либо однозначный полный title/body в разрешённом scope.
+Неоднозначная цель даёт нейтральный skip без удаления/новой текстовой копии.
+Code fences, blockquotes, tool/model payload не становятся командами. Control turn
+и подтверждение не сохраняют target как новый prompt/event/tool lesson.
 
 ## Исправление, отзыв, забывание
 
@@ -110,26 +129,46 @@ ACK только после commit. Внутрипроцессные writers с�
   `superseded`, новая — отдельная активная; зависимые от старой опоры становятся
   `stale`, независимая альтернатива остаётся.
 - `retract` — CAS и `retracted`; reader не выдаёт.
-- `forget` — guard-tombstone фиксируется **до** физического удаления. Затем в
-  одной транзакции: stale зависимых, удаление памяти/FTS/delivery, scrub
-  source-событий и `turns.prompt` этого хода. После commit — `wal_checkpoint(TRUNCATE)`
-  и удаление зарегистрированных снимков, которые действительно содержат эту строку;
-  несвязанные снимки сохраняются. Busy/остаток WAL указывается как остаток, а не
-  физическое завершение. Core secure_delete + FTS secure-delete проверяются
-  NTFS-канарейкой в тестах.
+- `forget` — tombstone и запрет корней текстовых копий фиксируются в guard
+  **до** физического удаления. `forget_event` запрещает конкретный источник.
+  Зависимая единица без действительного basis теряет тело/title/search/FTS;
+  другая действительная опора и независимые записи сохраняются. Raw events,
+  `turns.prompt`, outcome evidence и отслеженные delivery echoes очищаются.
+  Повтор/поздний worker не может повторно захватить запрещённые roots.
+- После SQL commit удаляются зарегистрированные копии с зависимым payload и
+  выполняется `PRAGMA main.wal_checkpoint(TRUNCATE)`. `ForgetReport` отдельно
+  показывает busy/WAL и `snapshots_pending`; `engine_physical_commit=true` возможен
+  только без этих остатков. Повтор forget завершает ранее неудавшуюся очистку.
+  Core secure_delete + FTS secure-delete проверяются NTFS-канарейками.
 - Зарегистрированные snapshot, содержащие забытую строку, удаляются; чужие
   backups, уже переданный внешнему CLI контекст и внешние истории не обещаются
   удалёнными.
 
 ## Snapshot / restore
 
-`snapshot` делает `VACUUM INTO` (не копирует db/wal/shm по отдельности), проверяет
-integrity/FK/FTS и регистрирует файл. `restore` пишет только в **другой** файл,
-отказывается молча перезаписывать живой store, переносит текущий guard и
-переигрывает tombstones/event cancellations поверх старой копии. Внешняя старая
-копия не оживляет забытое.
+`snapshot` санитизирует текущие отказы, делает `VACUUM INTO` (не копирует живые
+db/wal/shm по отдельности), проверяет integrity/FK/FTS и регистрирует файл.
+Guard writer lock упорядочивает регистрацию с конкурентным forget.
+
+`restore` проверяет вход read-only, создаёт приватный staging, объединяет свежий
+source/target guard и санитизирует memory, зависимые raw events/turns и FTS.
+После checkpoint и проверки `VACUUM INTO` создаёт очищенный файл; raw staging
+удаляется **до** публикации target. В текущем NTFS-пути публикация — hard link
+в том же каталоге, с отказом при существующем target. Даже исторический
+`overwrite=true` не удаляет существующий файл; нужен новый путь. Отсутствие
+поддержки hard links даёт ошибку. Guard cutoff фиксируется до публикации;
+независимая восстановленная копия не является live-синхронизацией других store.
+Входной внешний архив не редактируется. Ошибка очистки staging явно сообщает
+остаток и не называется успешным restore.
 
 ## Импорт legacy
+
+Пустая v1 мигрирует атомарно в v2. Заполненная v1 и v1 snapshot отвергаются до
+DDL: прежняя форма потеряла дополнительные roots и происхождение сырых повторов;
+восстановить их по совпадению текста нельзя. Нужна отдельная явно назначенная
+re-ingestion; реального импортёра нет. Future schema проверяется до DDL основного
+store **и** guard. Синтетические проверки покрывают отказ без изменения файла
+и rollback частично начатого schema migration.
 
 `inspect_legacy(path)` открывает чужую базу только read-only, перечисляет
 `user_version`/таблицы и отказывается импортировать без явно назначенного
@@ -156,16 +195,27 @@ integrity/FK/FTS и регистрирует файл. `restore` пишет то
 одинаковые имена; RU/EN/synonym и неприменимый случай; duplicate/replay; поздний
 cancel; конкурентные writers; инъецированный сбой составной записи; FTS
 rank=1 corruption→repair; forget→FTS/events/turn/snapshot/canary; restore без
-оживления; busy limit; Unicode/Windows path; CLI JSON.
+оживления; busy limit; Unicode/Windows path; CLI JSON. `tests/memory_lifecycle.rs`
+добавляет совместные roots/альтернативы/контролируемые повторы, late/replay,
+raw+FTS+byte restore, pre-recall controls, unknown без ACK и честный busy/copy остаток.
 
 `cargo test --release --test cost -- --ignored --nocapture` на объявленном
-fixture (700 записей + 30 capture-циклов, Windows, release) дал:
+fixture прежней v1 (700 записей + 30 capture-циклов, Windows, release) дал:
 `recall_p50≈1.10 ms`, `recall_p95≈1.78 ms`, `capture_p50≈5.47 ms`,
 `capture_p95≈5.85 ms`, `~1.6 KB` основного DB на seed. Это измерение конкретного
-fixture, не обещание универсального SLA.
+fixture v1, не измерение нового ledger v2 и не обещание универсального SLA.
 
 ## Известные границы
 
+- Гарантия условна: host указывает все известные необходимые roots и реальные
+  независимые основания. Неучтённая внешняя копия/скрытая derivation либо нарушенный
+  trusted input не становятся доказанными источниками по текстовому сходству.
+  Raw scrub имеет гранулярность отслеженного source/delivery turn. Уже переданный
+  внешнему CLI контекст, его история и входные внешние архивы не отзываются.
+- После аварии процесса до успешного restore может остаться приватный staging;
+  завершённой физической очистки без успешного результата не заявляется.
+- Библиотека/CLI — локальный operator seam, не sandbox от программ того же
+  OS-пользователя с доступом к файлам или публичному connection() API.
 - Поиск лексический: FTS5/prefix + фиксированная небольшая таблица RU/EN
   синонимов. Пары вне таблицы могут не найтись; embeddings/reranker не ставились.
 - `global` используется только при `global_allowed`, который задаёт доверенный

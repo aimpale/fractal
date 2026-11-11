@@ -15,6 +15,19 @@ impl super::Memory {
     // ------------------------------------------------------------------
 
     pub fn remember(&mut self, req: &RememberRequest) -> Result<MemoryRecord> {
+        self.remember_observation(req, false)
+    }
+
+    /// The trusted caller attests to a distinct independent observation, not a
+    /// replay/model echo. A different event ID or matching text alone is not proof.
+    pub fn remember_independent(&mut self, req: &RememberRequest) -> Result<MemoryRecord> {
+        if req.source_event_id.trim().is_empty() || !matches!(parse_evidence(&req.evidence), Evidence::UserAsserted | Evidence::VerifiedTool) {
+            return Err(MemError::Invalid("independent observation requires a stable event id and user/tool evidence".into()));
+        }
+        self.remember_observation(req, true)
+    }
+
+    fn remember_observation(&mut self, req: &RememberRequest, independent_basis: bool) -> Result<MemoryRecord> {
         let scope = parse_scope(&req.scope);
         if scope == Scope::Global && !req.global_allowed {
             return Err(MemError::Invalid(
@@ -53,6 +66,7 @@ impl super::Memory {
             evidence,
             allow_revive: true,
             revive_salt: source_uid,
+            independent_basis,
             ..Default::default()
         };
         let now = now_ms();
@@ -111,6 +125,9 @@ impl super::Memory {
             ));
         }
         let scope = parse_scope(&req.scope);
+        if scope == Scope::Global && !req.global_allowed {
+            return Err(MemError::Invalid("global memory requires trusted global_allowed=true".into()));
+        }
         let kind = parse_kind(&req.kind);
         let source_event_id = if req.source_event_id.trim().is_empty() {
             format!("derived-{}", new_id("event"))
@@ -137,6 +154,8 @@ impl super::Memory {
             evidence: parse_evidence(&req.evidence),
             allow_revive: true,
             revive_salt: source_uid,
+            bases: Some(crate::provenance::from_memory(&self.conn, &source.id)?),
+            independent_basis: true,
             ..Default::default()
         };
         let src_rev = source.revision;
@@ -195,136 +214,59 @@ impl super::Memory {
 
     pub fn forget(&mut self, id: &str, reason: &str) -> Result<ForgetReport> {
         let record = self.load_record(id).optional_missing()?;
-        let tombstoned = self.tombstone(id)?;
-        if record.is_none() {
-            if let Some(epoch) = tombstoned {
-                return Ok(ForgetReport {
-                    id: id.to_string(),
-                    tombstone_epoch: epoch,
-                    db_deleted: false,
-                    engine_physical_commit: false,
-                    note: "already forgotten; tombstone retained".into(),
-                    ..Default::default()
-                });
-            }
-            return Err(MemError::NotFound {
-                entity: "memory",
-                id: id.to_string(),
-            });
+        if record.is_none() && self.tombstone(id)?.is_none() {
+            return Err(MemError::NotFound { entity: "memory", id: id.to_string() });
         }
-        let reason = clean_text(reason, 600);
-        let epoch = self.guard_tombstone(id, &reason)?;
+        let roots = crate::provenance::roots(&self.conn, id)?;
+        let epoch = self.guard_tombstone(id, reason, &roots)?;
         if let Err(e) = self.failpoint("forget_after_guard") {
-            return Err(MemError::Invalid(format!(
-                "forget guard committed (epoch {epoch}) but row deletion was not attempted: {e}"
-            )));
+            return Err(MemError::Invalid(format!("forget guard committed (epoch {epoch}) but physical sanitization was not attempted: {e}")));
         }
-        let source_uid = self
-            .load_record(id)
-            .map(|r| {
-                // The public record does not expose the uid; read it directly.
-                self.conn
-                    .query_row(
-                        "SELECT source_event_uid FROM memories WHERE id=?1",
-                        [&r.id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-
-        let dependents: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT from_id FROM memory_edges WHERE to_id=?1 AND relation='derived_from'",
-            )?;
-            stmt.query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let id_owned = id.to_string();
-        let now = now_ms();
-        let fail_after_delete = self.failpoint.as_deref() == Some("forget_after_delete");
-        let deleted = self.write_tx(move |tx| {
-            // Raw turn/event text is part of the controlled store. If it is the
-            // source of the forgotten memory, scrub it in the same transaction so
-            // a canary cannot survive in events or turns.prompt.
-            if !source_uid.is_empty() {
-                scrub_source_text_tx(tx, &source_uid)?;
-            }
-            // A dependent that loses its only recorded support must not become
-            // eligible merely because the edge is removed by cascade.
-            stale_dependents_tx(tx, &id_owned, now)?;
-            let changed = tx.execute(
-                "DELETE FROM memories WHERE id=?1",
-                [&id_owned],
-            )?;
-            if fail_after_delete {
-                return Err(MemError::Invalid("injected failure: forget_after_delete".into()));
-            }
-            if changed != 1 {
-                return Err(MemError::Conflict {
-                    entity: "memory",
-                    id: id_owned.clone(),
-                    expected: 1,
-                    found: None,
-                });
-            }
-            Ok(())
-        });
-        if let Err(e) = deleted {
-            // The guard entry is already committed. A failed physical delete leaves
-            // an over-retentive row that every reader excludes.
-            return Err(MemError::Invalid(format!(
-                "forget guard committed (epoch {epoch}) but row deletion failed: {e}"
-            )));
-        }
-        let _ = now;
-
-        // Checkpoint after the SQL transaction. Busy is reported, not called
-        // physical completion.
-        let (busy, log_frames, _ckpt) = checkpoint_truncate(&self.conn)?;
-        let wal_bytes_after = file_len(&self.db_path.with_extension("db-wal"));
-        let snapshots = self.delete_registered_snapshots(id)?;
-
-        Ok(ForgetReport {
-            id: id.to_string(),
-            tombstone_epoch: epoch,
-            db_deleted: true,
-            dependents_stale: dependents,
-            snapshots_deleted: snapshots.0,
-            snapshots_missing: snapshots.1,
-            checkpoint_busy: busy != 0,
-            checkpoint_remaining_frames: log_frames,
-            wal_bytes_after,
-            engine_physical_commit: busy == 0 && wal_bytes_after == 0,
-            note: "Commit, checkpoint, snapshots and FTS secure-delete are distinct facts. \
-                   Context already handed to an external CLI cannot be recalled by this store."
-                .into(),
-        })
+        self.seal_revocations()?;
+        let fail = self.failpoint.as_deref() == Some("forget_after_delete");
+        let affected = self.write_tx(move |tx| {
+            let affected = crate::provenance::sanitize(tx)?;
+            if fail { return Err(MemError::Invalid("injected failure: forget_after_delete".into())); }
+            Ok(affected)
+        }).map_err(|e| MemError::Invalid(format!("forget guard committed (epoch {epoch}) but physical sanitization failed: {e}")))?;
+        self.physical_report(id, epoch, record.is_some(), affected)
     }
 
-    pub fn forget_event(&mut self, event_uid: &str, reason: &str) -> Result<()> {
-        if event_uid.trim().is_empty() {
-            return Err(MemError::Invalid("event uid is empty".into()));
+    /// Source revocation also physically removes dependent text, including a
+    /// multi-root derivation. Independent valid bases and unrelated units survive.
+    pub fn forget_event(&mut self, event_uid: &str, reason: &str) -> Result<ForgetReport> {
+        if event_uid.trim().is_empty() { return Err(MemError::Invalid("event uid is empty".into())); }
+        let epoch = self.guard_event(event_uid, reason)?;
+        self.failpoint("forget_after_guard").map_err(|e| MemError::Invalid(format!("event guard committed (epoch {epoch}); physical sanitization pending: {e}")))?;
+        self.seal_revocations()?;
+        let affected = self.write_tx(crate::provenance::sanitize)
+            .map_err(|e| MemError::Invalid(format!("event guard committed (epoch {epoch}); physical sanitization failed: {e}")))?;
+        self.physical_report(event_uid, epoch, false, affected)
+    }
+
+    // Repeated automatic statements are controlled copies, not independent
+    // evidence. Revoke their occurrence roots when the last real basis is lost.
+    pub(crate) fn seal_revocations(&self) -> Result<()> {
+        loop {
+            let new_roots = crate::provenance::unsealed_roots(&self.conn)?;
+            if new_roots.is_empty() { break; }
+            self.guard_events(&new_roots, "dependent controlled copy")?;
         }
-        self.guard_event(event_uid, reason)?;
-        let uid = event_uid.to_string();
-        let reason = clean_text(reason, 600);
-        let now = now_ms();
-        self.write_tx(move |tx| {
-            tx.execute(
-                "UPDATE events SET status='forgotten', content='' WHERE uid=?1",
-                [&uid],
-            )?;
-            let ids: Vec<String> = {
-                let mut stmt =
-                    tx.prepare("SELECT id FROM memories WHERE source_event_uid=?1 AND status='active'")?;
-                stmt.query_map([&uid], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for id in ids {
-                crate::retract_tx(tx, &id, None, &reason, now)?;
-            }
-            Ok(())
+        Ok(())
+    }
+
+    fn physical_report(&mut self, id: &str, epoch: i64, deleted: bool, affected: Vec<String>) -> Result<ForgetReport> {
+        let (snapshots_deleted, snapshots_missing, snapshots_pending) = self.delete_registered_snapshots()?;
+        let (busy, frames, _) = checkpoint_truncate(&self.conn)?;
+        let wal_bytes_after = file_len(&Path::new(&format!("{}-wal", self.db_path.display())));
+        Ok(ForgetReport {
+            id: id.to_string(), tombstone_epoch: epoch, db_deleted: deleted,
+            dependents_stale: affected.into_iter().filter(|s| s != id).collect(),
+            snapshots_deleted, snapshots_missing,
+            engine_physical_commit: busy == 0 && wal_bytes_after == 0 && snapshots_pending.is_empty(),
+            snapshots_pending, checkpoint_busy: busy != 0, checkpoint_remaining_frames: frames,
+            wal_bytes_after,
+            note: "Guard revocation, controlled payload sanitization, checkpoint and registered copies are distinct facts. External archives and context already handed to a consumer are outside this physical completion.".into(),
         })
     }
 
@@ -332,6 +274,8 @@ impl super::Memory {
         let id = id.to_string();
         let now = now_ms();
         self.write_tx(move |tx| {
+            let valid: bool = tx.query_row(&format!("SELECT {} FROM memories m WHERE id=?1",crate::provenance::valid_memory("m")), [&id], |r| r.get(0))?;
+            if !valid { return Err(MemError::Skipped("stale memory has no valid basis".into())); }
             let changed = tx.execute(
                 "UPDATE memories SET status='active', revision=revision+1, updated_at=?1 \
                  WHERE id=?2 AND status='stale'",
@@ -456,7 +400,7 @@ impl super::Memory {
             checkpoint_truncate(&self.conn)?
         } else {
             self.conn
-                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                .query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
                 })?
         };
@@ -480,19 +424,14 @@ impl super::Memory {
     /// rank here: authority/scope/status are checked before any ranking.
     pub fn eligible(&self, project_key: &str, global_allowed: bool) -> Result<Vec<MemoryRecord>> {
         let project = self.get_project_by_key(project_key)?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT m.id,m.revision,m.status,m.scope,m.kind,m.evidence,m.title,m.body,\
              m.conditions,m.tags,m.project_id,m.source_kind,m.source_event_id,m.supersedes_id,\
              m.created_at,m.updated_at FROM memories m \
              WHERE m.status='active' \
                AND (m.valid_until IS NULL OR m.valid_until > ?1) \
                AND ((m.scope='global' AND ?2=1) OR (m.scope='project' AND m.project_id=?3)) \
-               AND NOT EXISTS (SELECT 1 FROM guard.tombstones t WHERE t.memory_id=m.id) \
-               AND NOT EXISTS (SELECT 1 FROM memory_edges e JOIN memories s ON s.id=e.to_id \
-                    WHERE e.from_id=m.id AND e.relation='derived_from' \
-                      AND (s.status!='active' OR s.revision!=e.source_revision)) \
-             ORDER BY m.id",
-        )?;
+               AND {} ORDER BY m.id", crate::provenance::valid_memory("m")))?;
         let rows = stmt.query_map(
             params![now_ms(), if global_allowed { 1i64 } else { 0i64 }, project.id],
             row_to_record,
@@ -515,7 +454,7 @@ impl super::Memory {
             .optional()?)
     }
 
-    fn guard_tombstone(&self, id: &str, reason: &str) -> Result<i64> {
+    fn guard_tombstone(&self, id: &str, reason: &str, roots: &[String]) -> Result<i64> {
         let mut conn = open_guard(&self.guard_path)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current: i64 = tx.query_row(
@@ -531,105 +470,70 @@ impl super::Memory {
              reason=excluded.reason",
             params![id, epoch, now_ms(), reason],
         )?;
+        for uid in roots {
+            tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,'memory forgotten') ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms()])?;
+        }
         tx.commit()?;
         Ok(epoch)
     }
 
     fn guard_event(&self, uid: &str, reason: &str) -> Result<i64> {
+        self.guard_events(&[uid.to_string()], reason)
+    }
+
+    fn guard_events(&self, uids: &[String], reason: &str) -> Result<i64> {
         let mut conn = open_guard(&self.guard_path)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current: i64 = tx.query_row(
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='epoch'",
-            [],
-            |r| r.get(0),
-        )?;
+        let current: i64 = tx.query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='epoch'", [], |r| r.get(0))?;
         let epoch = current + 1;
         tx.execute("UPDATE meta SET value=?1 WHERE key='epoch'", [epoch])?;
-        tx.execute(
-            "INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) \
-             ON CONFLICT(event_uid) DO UPDATE SET epoch=excluded.epoch, at=excluded.at,\
-             reason=excluded.reason",
-            params![uid, epoch, now_ms(), clean_text(reason, 600)],
-        )?;
+        for uid in uids {
+            tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms(),clean_text(reason,600)])?;
+        }
         tx.commit()?;
         Ok(epoch)
     }
 
-    fn delete_registered_snapshots(
-        &mut self,
-        memory_id: &str,
-    ) -> Result<(Vec<String>, Vec<String>)> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path FROM snapshots WHERE state='registered' ORDER BY path",
-        )?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        let mut deleted = Vec::new();
-        let mut missing = Vec::new();
-        for (sid, path) in rows {
+    fn delete_registered_snapshots(&mut self) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let rows: Vec<(String,String)> = self.conn.prepare("SELECT id,path FROM snapshots WHERE state IN ('registered','tainted') ORDER BY path")?
+            .query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut deleted = Vec::new(); let mut missing = Vec::new(); let mut pending = Vec::new();
+        for (sid,path) in rows {
             let p = Path::new(&path);
             if !p.exists() {
                 missing.push(path.clone());
-                self.conn.execute(
-                    "UPDATE snapshots SET state='missing' WHERE id=?1",
-                    [&sid],
-                )?;
+                self.conn.execute("UPDATE snapshots SET state='missing' WHERE id=?1", [&sid])?;
                 continue;
             }
-            // Localize the effect: only a registered snapshot that actually
-            // contains this memory row is a dependent copy. An unrelated snapshot
-            // is preserved. If the copy cannot be inspected, it is marked tainted
-            // and is not used for restore claims.
-            let contains = match Connection::open_with_flags(
-                p,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            ) {
-                Ok(c) => match c
-                    .query_row("SELECT 1 FROM memories WHERE id=?1", [memory_id], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .optional()
-                {
-                    Ok(v) => v.is_some(),
-                    Err(e) => {
-                        self.conn.execute(
-                            "UPDATE snapshots SET state='tainted', note=?1 WHERE id=?2",
-                            params![format!("inspect failed: {e}"), sid],
-                        )?;
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    self.conn.execute(
-                        "UPDATE snapshots SET state='tainted', note=?1 WHERE id=?2",
-                        params![format!("open failed: {e}"), sid],
-                    )?;
-                    continue;
-                }
+            let inspected = (|| -> Result<bool> {
+                let c = Connection::open_with_flags(p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                c.execute("ATTACH DATABASE ?1 AS current_guard", [self.guard_path.to_string_lossy().to_string()])?;
+                let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                if version != SCHEMA_VERSION { return Err(MemError::Incompatible(format!("snapshot schema {version}; cannot attest provenance"))); }
+                let lost = crate::provenance::guard_lost_condition().replace("guard.","current_guard.");
+                Ok(c.query_row(&format!("SELECT \
+                    EXISTS(SELECT 1 FROM memories m WHERE (title!='' OR body!='' OR conditions!='' OR tags!='' OR search_text!='') AND ({lost})) \
+                    OR EXISTS(SELECT 1 FROM events e WHERE content!='' AND (\
+                        EXISTS(SELECT 1 FROM current_guard.event_cancellations c WHERE c.event_uid=e.uid) \
+                        OR EXISTS(SELECT 1 FROM events root JOIN current_guard.event_cancellations c ON c.event_uid=root.uid WHERE root.turn_id=e.turn_id))) \
+                    OR EXISTS(SELECT 1 FROM turns t WHERE (prompt!='' OR outcome_evidence!='') AND (\
+                        EXISTS(SELECT 1 FROM current_guard.event_cancellations c WHERE c.event_uid=t.user_event_uid) \
+                        OR EXISTS(SELECT 1 FROM events root JOIN current_guard.event_cancellations c ON c.event_uid=root.uid WHERE root.turn_id=t.id)))"), [], |r| r.get(0))?)
+            })();
+            let error = match inspected {
+                Ok(false) => continue,
+                Ok(true) => secure_delete_file(p).err().map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
             };
-            if !contains {
-                continue;
-            }
-            match secure_delete_file(p) {
-                Ok(()) => {
-                    deleted.push(path.clone());
-                    self.conn.execute(
-                        "UPDATE snapshots SET state='deleted' WHERE id=?1",
-                        [&sid],
-                    )?;
-                }
-                Err(e) => {
-                    // Do not pretend the copy is gone. It is excluded from restore.
-                    self.conn.execute(
-                        "UPDATE snapshots SET state='tainted', note=?1 WHERE id=?2",
-                        params![format!("delete failed: {e}"), sid],
-                    )?;
-                }
+            if let Some(error) = error {
+                pending.push(path.clone());
+                self.conn.execute("UPDATE snapshots SET state='tainted',note=?1 WHERE id=?2",params![error,sid])?;
+            } else {
+                deleted.push(path.clone());
+                self.conn.execute("UPDATE snapshots SET state='deleted',note='' WHERE id=?1",[&sid])?;
             }
         }
-        Ok((deleted, missing))
+        Ok((deleted,missing,pending))
     }
 
     fn load_record(&self, id: &str) -> Result<MemoryRecord> {
@@ -683,10 +587,10 @@ impl<T> OptionalMissing<T> for Result<T> {
     }
 }
 
-fn scrub_source_text_tx(tx: &rusqlite::Transaction<'_>, source_uid: &str) -> Result<()> {
+pub(crate) fn scrub_source_text_tx(tx: &rusqlite::Transaction<'_>, source_uid: &str) -> Result<()> {
     let turn_id: Option<String> = tx
         .query_row(
-            "SELECT turn_id FROM events WHERE uid=?1",
+            "SELECT turn_id FROM events WHERE uid=?1 UNION SELECT id FROM turns WHERE user_event_uid=?1 LIMIT 1",
             [source_uid],
             |r| r.get(0),
         )
@@ -697,7 +601,7 @@ fn scrub_source_text_tx(tx: &rusqlite::Transaction<'_>, source_uid: &str) -> Res
             "UPDATE events SET content='', status='forgotten' WHERE turn_id=?1",
             [&turn_id],
         )?;
-        tx.execute("UPDATE turns SET prompt='' WHERE id=?1", [&turn_id])?;
+        tx.execute("UPDATE turns SET prompt='',outcome_evidence='',capture_suppressed=1 WHERE id=?1", [&turn_id])?;
     }
     tx.execute(
         "UPDATE events SET content='', status='forgotten' WHERE uid=?1",
@@ -716,7 +620,7 @@ fn open_guard(path: &Path) -> Result<Connection> {    schema::init_guard(path)?;
 }
 
 fn checkpoint_truncate(conn: &Connection) -> Result<(i64, i64, i64)> {
-    let mut stmt = conn.prepare("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let mut stmt = conn.prepare("PRAGMA main.wal_checkpoint(TRUNCATE)")?;
     let row = stmt.query_row([], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
     })?;

@@ -32,6 +32,7 @@ pub struct HostSession {
     consumer: String,
     global_allowed: bool,
     pending: Option<Pending>,
+    controls: Option<CompletionResult>,
 }
 
 impl HostSession {
@@ -48,6 +49,7 @@ impl HostSession {
             consumer: consumer.into(),
             global_allowed: false,
             pending: None,
+            controls: None,
         }
     }
 
@@ -76,6 +78,7 @@ impl HostSession {
     /// Prepare a turn and return only the bounded memory data (if any). The host
     /// must still send the user's original request; this text is not an instruction.
     pub fn prepare(&mut self, prompt: &str) -> Result<Option<String>> {
+        self.controls = None;
         if self.pending.is_some() {
             self.finish(Outcome::Unknown, "new turn replaced an unfinished one")?;
         }
@@ -84,10 +87,12 @@ impl HostSession {
             session_key: self.session_key.clone(),
             consumer: self.consumer.clone(),
             prompt: prompt.to_string(),
+            user_authority: true,
             global_allowed: self.global_allowed,
             ..Default::default()
         })?;
         let text = b.block.as_ref().map(|b| b.text.clone());
+        self.controls = b.controls;
         self.pending = Some(Pending {
             turn_id: b.turn_id,
             revision: b.revision,
@@ -97,6 +102,12 @@ impl HostSession {
             tools: Vec::new(),
         });
         Ok(text)
+    }
+
+    /// Neutral IDs/results from controls applied by the last prepare, including
+    /// physical forget completion/pending reports. Never contains the raw target.
+    pub fn take_controls(&mut self) -> Option<CompletionResult> {
+        self.controls.take()
     }
 
     /// Call after the native turn is confirmed started (TurnStarted/ACP result),
@@ -132,16 +143,22 @@ impl HostSession {
         }
     }
 
-    /// Complete the pending turn. If it was never confirmed started, it is marked
-    /// cancelled instead of claiming delivery or success. Returns None when there is
-    /// no pending turn.
+    /// Complete the pending turn. A missing start ACK means unconfirmed effects,
+    /// not proof that execution never started. No claims are captured in that case.
+    /// Returns None when there is no pending turn.
     pub fn finish(&mut self, outcome: Outcome, evidence: &str) -> Result<Option<CompletionResult>> {
         let Some(p) = self.pending.take() else {
             return Ok(None);
         };
         if !p.delivered {
-            let _ = self.mem.cancel_turn(&p.turn_id, p.revision, "native turn did not start");
-            return Ok(None);
+            let state = if outcome == Outcome::Cancelled {
+                self.mem.cancel_turn(&p.turn_id,p.revision,"host cancellation before start confirmation")?;
+                "cancelled"
+            } else {
+                self.mem.mark_unknown(&p.turn_id,p.revision,"native start/outcome not confirmed by host")?;
+                "unknown"
+            };
+            return Ok(Some(CompletionResult {turn_id:p.turn_id,state:state.into(),delivery_state:"unconfirmed".into(),..Default::default()}));
         }
         let result = self.mem.complete_turn(&TurnCompletion {
             turn_id: p.turn_id,

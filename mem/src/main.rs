@@ -174,6 +174,7 @@ fn run(cli: &Cli) -> Result<()> {
                 session_key: cli.flag("session").unwrap_or("default").into(),
                 consumer: cli.flag("consumer").unwrap_or("cli").into(),
                 prompt,
+                user_authority: cli.has("authority"),
                 global_allowed: cli.has("global"),
                 ..Default::default()
             };
@@ -284,8 +285,8 @@ fn run(cli: &Cli) -> Result<()> {
         }
         "forget-event" => {
             let mut m = open_mem(cli)?;
-            m.forget_event(cli.required("uid")?, cli.flag("reason").unwrap_or("cancelled"))?;
-            print_data(cli, json!({"forgotten_event": cli.flag("uid")}))
+            let report = m.forget_event(cli.required("uid")?, cli.flag("reason").unwrap_or("cancelled"))?;
+            print_data(cli, serde_json::to_value(report)?)
         }
         "event-uid" => {
             let m = open_mem(cli)?;

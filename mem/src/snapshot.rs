@@ -1,7 +1,7 @@
 use crate::error::{MemError, Result};
 use crate::model::*;
 use crate::schema;
-use crate::{now_ms, sha256_hex, stale_dependents_tx};
+use crate::{now_ms, sha256_hex};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,13 @@ impl super::Memory {
     /// SQLite-consistent snapshot via `VACUUM INTO`, then integrity/schema/FTS
     /// checks and registration. It never copies a live db/wal/shm separately.
     pub fn snapshot(&mut self, out: impl AsRef<Path>) -> Result<SnapshotInfo> {
+        self.seal_revocations()?;
+        let guard_lock = Connection::open(&self.guard_path)?;
+        guard_lock.busy_timeout(std::time::Duration::from_millis(5000))?;
+        guard_lock.execute_batch("BEGIN IMMEDIATE")?;
+        let tx = self.conn.transaction()?;
+        crate::provenance::sanitize(&tx)?;
+        tx.commit()?;
         let out = absolute(out.as_ref())?;
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
@@ -87,102 +94,100 @@ impl super::Memory {
         &mut self,
         snapshot: impl AsRef<Path>,
         target: impl AsRef<Path>,
-        overwrite: bool,
+        _overwrite: bool,
     ) -> Result<RestoreReport> {
         let snapshot = absolute(snapshot.as_ref())?;
         let target = absolute(target.as_ref())?;
-        if same_path(&target, &self.db_path) {
-            return Err(MemError::Invalid(
-                "restore target is the live store; use a distinct file".into(),
-            ));
+        if same_path(&target, &self.db_path) || same_path(&target, &snapshot) {
+            return Err(MemError::Invalid("restore requires a distinct new target file".into()));
         }
-        if target.exists() {
-            if !overwrite {
-                return Err(MemError::Invalid(format!(
-                    "restore target exists: {}",
-                    target.display()
-                )));
-            }
-            std::fs::remove_file(&target)?;
-        }
+        // Retain an existing target, even when a historical caller sets overwrite.
+        // Deleting it before validating/sanitizing an archive is not safe restore.
+        if target.exists() { return Err(MemError::Invalid("restore target exists; choose a new file".into())); }
+        schema::preflight(&snapshot)?;
         let src = Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version: i64 = src.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version != SCHEMA_VERSION {
-            return Err(MemError::Incompatible(format!(
-                "snapshot schema {version} != {SCHEMA_VERSION}"
-            )));
+            return Err(MemError::Incompatible(format!("snapshot schema {version} != {SCHEMA_VERSION}; v1 lost multi-root provenance, migrate explicitly before making a new snapshot")));
         }
         let integrity: String = src.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if integrity != "ok" {
-            return Err(MemError::Verify(format!(
-                "snapshot integrity_check: {integrity}"
-            )));
-        }
-        let target_text = target.to_string_lossy().to_string();
-        src.execute("VACUUM INTO ?1", [&target_text])?;
-        drop(src);
-
+        if integrity != "ok" { return Err(MemError::Verify(format!("snapshot integrity_check: {integrity}"))); }
+        let parent = target.parent().ok_or_else(|| MemError::Invalid("restore target has no parent".into()))?;
+        std::fs::create_dir_all(parent)?;
+        let nonce = new_id("restore");
+        let stage = parent.join(format!(".{nonce}-private.db"));
+        let ready = parent.join(format!(".{nonce}-sanitized.db"));
         let target_guard = target.with_file_name("guard.db");
-        schema::init_guard(&target_guard)?;
-        self.copy_guard_to(&target_guard)?;
-
-        let mut conn = schema::open_store(&target)?;
-        schema::attach_guard(&conn, &target_guard)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let tombstones: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT memory_id FROM guard.tombstones ORDER BY memory_id")?;
-            stmt.query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut removed = 0u64;
-        let mut stale = 0u64;
-        for id in &tombstones {
-            stale += stale_dependents_tx(&tx, id, now_ms())? as u64;
-            removed += tx.execute("DELETE FROM memories WHERE id=?1", [id])? as u64;
-        }
-        let cancelled: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT event_uid FROM guard.event_cancellations")?;
-            stmt.query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for uid in &cancelled {
-            tx.execute(
-                "UPDATE events SET status='forgotten', content='' WHERE uid=?1",
-                [uid],
-            )?;
-            let ids: Vec<String> = {
-                let mut stmt =
-                    tx.prepare("SELECT id FROM memories WHERE source_event_uid=?1 AND status='active'")?;
-                stmt.query_map([uid], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for id in ids {
-                tx.execute(
-                    "UPDATE memories SET status='retracted', revision=revision+1, updated_at=?1 \
-                     WHERE id=?2 AND status='active'",
-                    params![now_ms(), id],
-                )?;
+        let same_guard = same_path(&target_guard, &self.guard_path);
+        let result = (|| -> Result<RestoreReport> {
+            src.execute("VACUUM INTO ?1", [stage.to_string_lossy().to_string()])?;
+            schema::init_guard(&target_guard)?;
+            if !same_guard { self.copy_guard_to(&target_guard)?; }
+            let mut staged = super::Memory::open_with_guard(&stage, &target_guard)?;
+            // Seal archive-only duplicate copies into the fresh guard. Hold the
+            // guard writer lock(s) from the final check through publication, so a
+            // concurrent revocation cannot land between sanitization and publish.
+            let mut locks = Vec::new();
+            for _ in 0..4 {
+                staged.seal_revocations()?;
+                let source_lock = Connection::open(&self.guard_path)?;
+                source_lock.busy_timeout(std::time::Duration::from_millis(5000))?;
+                source_lock.execute_batch("BEGIN IMMEDIATE")?;
+                locks.push(source_lock);
+                if !same_guard {
+                    self.copy_guard_to(&target_guard)?;
+                    let target_lock = Connection::open(&target_guard)?;
+                    target_lock.busy_timeout(std::time::Duration::from_millis(5000))?;
+                    target_lock.execute_batch("BEGIN IMMEDIATE")?;
+                    locks.push(target_lock);
+                }
+                if crate::provenance::unsealed_roots(staged.connection())?.is_empty() { break; }
+                locks.clear();
             }
+            if locks.is_empty() { return Err(MemError::Busy("guard changed during restore; target unpublished".into())); }
+            let tombstones = staged.connection().query_row("SELECT count(*) FROM guard.tombstones", [], |r| r.get::<_, i64>(0))? as u64;
+            let removed = staged.connection().query_row("SELECT count(*) FROM memories WHERE id IN (SELECT memory_id FROM guard.tombstones)", [], |r| r.get::<_, i64>(0))? as u64;
+            let affected = {
+                // The separate guard writer lock is already held. DEFERRED
+                // obtains a writer only on main; BEGIN IMMEDIATE would also try
+                // to lock the attached guard and wait on our own cutoff lock.
+                let tx = staged.conn.transaction()?;
+                let ids = crate::provenance::sanitize(&tx)?;
+                tx.execute("DELETE FROM snapshots", [])?;
+                tx.commit()?;
+                ids
+            };
+            self.failpoint("restore_after_sanitize")?;
+            let checkpoint = staged.checkpoint()?;
+            if checkpoint.0 != 0 { return Err(MemError::Busy("restore staging checkpoint busy; target unpublished".into())); }
+            staged.connection().execute("VACUUM INTO ?1", [ready.to_string_lossy().to_string()])?;
+            let checked = verify_snapshot(&ready)?;
+            if !checked.ok { return Err(MemError::Verify(format!("sanitized restore failed verification: {} / {}", checked.integrity, checked.fts_integrity))); }
+            drop(staged);
+            // Wipe the raw staging files BEFORE the requested name exists.
+            cleanup_private_stage(&stage)?;
+            std::fs::OpenOptions::new().read(true).write(true).open(&ready)?.sync_all()?;
+            // Same-directory hard-link publication refuses to clobber a target
+            // created concurrently. The ready file already contains sanitized data.
+            std::fs::hard_link(&ready, &target)?;
+            std::fs::remove_file(&ready)?;
+            Ok(RestoreReport {
+                from: snapshot.to_string_lossy().to_string(),
+                to: target.to_string_lossy().to_string(),
+                schema_version: SCHEMA_VERSION, integrity: checked.integrity,
+                tombstones_replayed: tombstones, forgotten_rows_removed: removed,
+                dependents_stale: (affected.len() as u64).saturating_sub(removed), ok: true,
+            })
+        })();
+        if result.is_err() {
+            if let Err(cleanup) = cleanup_private_stage(&stage) {
+                return Err(MemError::Invalid(format!("restore failed: {}; private staging cleanup pending: {cleanup}", result.as_ref().unwrap_err())));
+            }
+            // This file was produced only from sanitized rows. Never overwrite
+            // its bytes: after publication it may be a hard link to the target.
+            if ready.exists() { std::fs::remove_file(&ready)?; }
         }
-        tx.execute("DELETE FROM snapshots", [])?;
-        tx.commit()?;
-        let checked = crate::lifecycle::verify_path(&target)?;
-        if !checked.ok {
-            return Err(MemError::Verify(format!(
-                "restored store failed verification: {} / fk {:?} / fts {}",
-                checked.integrity, checked.foreign_key_errors, checked.fts_integrity
-            )));
-        }
-        Ok(RestoreReport {
-            from: snapshot.to_string_lossy().to_string(),
-            to: target_text,
-            schema_version: version,
-            integrity: checked.integrity,
-            tombstones_replayed: tombstones.len() as u64,
-            forgotten_rows_removed: removed,
-            dependents_stale: stale,
-            ok: true,
-        })
+        result
     }
 
     fn copy_guard_to(&self, target_guard: &Path) -> Result<()> {
@@ -202,8 +207,7 @@ impl super::Memory {
         for (id, epoch, at, reason) in rows {
             tx.execute(
                 "INSERT INTO tombstones(memory_id,epoch,at,reason) VALUES(?1,?2,?3,?4) \
-                 ON CONFLICT(memory_id) DO UPDATE SET epoch=excluded.epoch, at=excluded.at,\
-                 reason=excluded.reason",
+                 ON CONFLICT(memory_id) DO UPDATE SET epoch=MAX(epoch,excluded.epoch)",
                 params![id, epoch, at, reason],
             )?;
         }
@@ -217,8 +221,7 @@ impl super::Memory {
         for (uid, epoch, at, reason) in cancelled {
             tx.execute(
                 "INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) \
-                 ON CONFLICT(event_uid) DO UPDATE SET epoch=excluded.epoch, at=excluded.at,\
-                 reason=excluded.reason",
+                 ON CONFLICT(event_uid) DO UPDATE SET epoch=MAX(epoch,excluded.epoch)",
                 params![uid, epoch, at, reason],
             )?;
         }
@@ -228,7 +231,7 @@ impl super::Memory {
             |r| r.get(0),
         )?;
         tx.execute(
-            "UPDATE meta SET value=?1 WHERE key='epoch'",
+            "UPDATE meta SET value=MAX(CAST(value AS INTEGER),?1) WHERE key='epoch'",
             [epoch],
         )?;
         tx.commit()?;
@@ -335,4 +338,13 @@ fn verify_snapshot(path: &Path) -> Result<VerifyReport> {
         schema_version: version,
         checked_at: now_ms(),
     })
+}
+
+fn cleanup_private_stage(stage: &Path) -> Result<()> {
+    for path in [stage.to_path_buf(), PathBuf::from(format!("{}-wal",stage.display())), PathBuf::from(format!("{}-shm",stage.display()))] {
+        if path.exists() {
+            crate::lifecycle::secure_delete_file(&path).map_err(|e| MemError::Invalid(format!("{}: {e}",path.display())))?;
+        }
+    }
+    Ok(())
 }
