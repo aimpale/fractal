@@ -1,0 +1,443 @@
+import { Palette } from "ink.slint";
+import { EventSamples, EventExample, ToolExample, DiffLine, PlanItem } from "event-samples.slint";
+
+// Presentation state only. The backend owns tool lifecycles and all event data.
+export global EventState {
+    in-out property <string> expanded-call: "";
+}
+
+global EventInk {
+    out property <color> success: #3F7052.mix(#A3C7AE, 1 - Palette.phase);
+    out property <color> attention: #856334.mix(#C8AD83, 1 - Palette.phase);
+    out property <color> error: #A34747.mix(#E1A0A0, 1 - Palette.phase);
+    // Approved diff paint stays fixed across themes.
+    out property <color> removed: #C04545;
+    out property <color> removed-fill: #C0454517;
+    out property <color> added: #2F8F5B;
+    out property <color> added-fill: #2F8F5B19;
+}
+
+component EventText inherits Text {
+    color: Palette.fg; font-family: "Inter"; font-weight: 450;
+    font-size: 1.077rem; line-height-factor: 1.28;
+    wrap: word-wrap; overflow: clip; vertical-alignment: top;
+    horizontal-stretch: 1; min-width: 0px;
+    height: self.preferred-height; vertical-stretch: 0;
+}
+component QuietText inherits EventText { color: Palette.secondary; font-size: 0.923rem; line-height-factor: 1.2; }
+component CaptionText inherits QuietText { font-size: 0.846rem; }
+component CodeText inherits EventText { font-family: "JetBrains Mono"; font-size: 0.923rem; line-height-factor: 1.22; }
+
+// Feed controls are local: shell buttons, metrics and motion remain untouched.
+component FeedButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> tab: false;
+    callback activated();
+    height: 30px; min-width: 0px; border-radius: root.tab ? 6px : 7px;
+    border-width: root.tab ? 0px : 1px;
+    border-color: root.selected ? Palette.secondary : Palette.line;
+    background: hit-area.pressed ? Palette.pressed : hit-area.has-hover ? Palette.hover : root.selected || !root.tab ? Palette.surface : transparent;
+    accessible-role: button; accessible-label: root.label;
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    QuietText {
+        x: 10px; width: max(0px, parent.width - 20px); height: parent.height;
+        text: root.label; wrap: no-wrap; overflow: elide;
+        vertical-alignment: center; horizontal-alignment: center;
+        font-weight: root.selected ? 600 : 450;
+        color: root.selected ? Palette.fg : Palette.secondary;
+    }
+    if root.selected && root.tab: Rectangle {
+        x: 12px; y: parent.height - 2px; width: max(0px, parent.width - 24px); height: 2px; background: Palette.fg;
+    }
+    if keyboard.has-focus: Rectangle {
+        width: parent.width; height: parent.height; border-radius: 7px;
+        border-width: 1px; border-color: Palette.focus-ring; background: transparent;
+    }
+    hit-area := TouchArea { mouse-cursor: pointer; clicked => { keyboard.focus(); root.activated(); } }
+}
+
+component Disclosure inherits Rectangle {
+    in property <string> label;
+    in property <bool> expanded: false;
+    callback activated();
+    min-height: 30px; border-radius: 6px;
+    background: hit-area.pressed ? Palette.pressed : hit-area.has-hover ? Palette.hover : transparent;
+    accessible-role: button; accessible-label: root.label; accessible-expanded: root.expanded;
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
+            if e.text == Key.RightArrow && !root.expanded { root.activated(); return accept; }
+            if e.text == Key.LeftArrow && root.expanded { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    @children
+    if keyboard.has-focus: Rectangle {
+        width: parent.width; height: parent.height; border-radius: 6px;
+        border-width: 1px; border-color: Palette.focus-ring; background: transparent;
+    }
+    hit-area := TouchArea { mouse-cursor: pointer; clicked => { keyboard.focus(); root.activated(); } }
+}
+
+component DiffPreview inherits Rectangle {
+    in property <string> path;
+    in property <[DiffLine]> changes;
+    height: lines.preferred-height; border-radius: 8px; background: Palette.bg; clip: true;
+    lines := VerticalLayout {
+        spacing: 2px; padding-bottom: 4px;
+        Rectangle {
+            height: max(30px, heading.preferred-height); background: Palette.recess;
+            heading := HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
+                CodeText { text: root.path; }
+                CaptionText { text: "Строк: " + root.changes.length; horizontal-stretch: 0; wrap: no-wrap; }
+            }
+        }
+        for change in root.changes: Rectangle {
+            height: max(26px, code.preferred-height + 10px);
+            background: change.added ? EventInk.added-fill : EventInk.removed-fill;
+            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: change.added ? EventInk.added : EventInk.removed; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 5px; padding-bottom: 5px; spacing: 10px;
+                CodeText { text: change.added ? "+" : "−"; width: 10px; horizontal-stretch: 0; }
+                code := CodeText { text: change.text; }
+            }
+        }
+    }
+}
+
+component ToolRow inherits Rectangle {
+    in property <ToolExample> tool;
+    private property <bool> expanded: EventState.expanded-call == root.tool.call-id;
+    private property <bool> complete: root.tool.state == "completed" || root.tool.state == "done" || root.tool.state == "success";
+    private property <bool> failed: root.tool.state == "failed" || root.tool.state == "error";
+    private property <bool> running: root.tool.state == "running" || root.tool.state == "in_progress" || root.tool.state == "inProgress";
+    private property <bool> cancelled: root.tool.state == "cancelled" || root.tool.state == "canceled" || root.tool.state == "interrupted" || root.tool.state == "declined";
+    private property <string> status: root.tool.state-label != "" && root.tool.state-label != "состояние" ? root.tool.state-label : root.tool.state == "" || root.tool.state == "unknown" ? "неизвестно" : root.tool.state;
+    private property <color> status-ink: root.failed ? EventInk.error : root.complete ? EventInk.success : root.running ? Palette.fg : Palette.secondary;
+    height: stack.preferred-height;
+    stack := VerticalLayout {
+        spacing: 0px;
+        Disclosure {
+            height: 40px; label: root.tool.name + " · " + root.tool.path + " · " + root.status; expanded: root.expanded;
+            activated => { EventState.expanded-call = root.expanded ? "" : root.tool.call-id; }
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px; spacing: 9px;
+                QuietText { text: root.expanded ? "⌄" : "›"; width: 10px; height: 40px; horizontal-stretch: 0; vertical-alignment: center; }
+                EventText {
+                    text: root.failed ? "×" : root.complete ? "✓" : root.running ? "◌" : root.cancelled ? "–" : root.tool.state == "pending" ? "○" : "?";
+                    color: root.status-ink; width: 15px; height: 40px; horizontal-stretch: 0; vertical-alignment: center;
+                }
+                CodeText { text: root.tool.name; height: 40px; preferred-width: 64px; max-width: 96px; horizontal-stretch: 0; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                QuietText { text: root.tool.path; height: 40px; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                CaptionText { text: root.status; height: 40px; color: root.status-ink; preferred-width: 108px; max-width: 126px; horizontal-stretch: 0; horizontal-alignment: right; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+            }
+        }
+        if root.expanded: Rectangle {
+            height: details.preferred-height; background: Palette.bg; border-radius: 7px;
+            details := VerticalLayout {
+                padding: 12px; spacing: 9px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    CaptionText { text: root.status; color: root.status-ink; }
+                    CodeText { text: root.tool.call-id; font-size: 0.846rem; color: Palette.secondary; horizontal-alignment: right; }
+                }
+                if root.tool.path != "": CodeText { text: root.tool.path; }
+                if root.tool.args != "": VerticalLayout {
+                    spacing: 4px;
+                    CaptionText { text: "Аргументы"; }
+                    CodeText { text: root.tool.args; }
+                }
+                if root.tool.result != "": VerticalLayout {
+                    spacing: 4px;
+                    CaptionText { text: "Получено"; }
+                    CodeText { text: root.tool.result; }
+                }
+                if root.tool.changes.length > 0: DiffPreview { path: root.tool.path; changes: root.tool.changes; }
+            }
+        }
+    }
+}
+
+component GroupedTools inherits Rectangle {
+    in property <[ToolExample]> tools;
+    height: rows.preferred-height; background: root.tools.length > 1 ? Palette.surface : transparent; border-radius: 10px;
+    rows := VerticalLayout {
+        padding: root.tools.length > 1 ? 5px : 0px; spacing: 1px;
+        if root.tools.length > 1: HorizontalLayout {
+            height: 26px; padding-left: 10px; padding-right: 10px; spacing: 10px;
+            CaptionText { text: "Действия"; height: 26px; vertical-alignment: center; }
+            CaptionText { text: root.tools.length; height: 26px; horizontal-stretch: 0; vertical-alignment: center; }
+        }
+        for tool[index] in root.tools: VerticalLayout {
+            spacing: 1px;
+            if index > 0: Rectangle { height: 1px; background: Palette.line.transparentize(0.55); }
+            ToolRow { tool: tool; }
+        }
+    }
+}
+
+component ReasoningView inherits Rectangle {
+    in property <EventExample> data;
+    private property <bool> expanded: root.data.expanded;
+    height: thought.preferred-height;
+    thought := VerticalLayout {
+        spacing: 4px;
+        Disclosure {
+            height: max(30px, reason-title.preferred-height + 12px); label: root.data.title; expanded: root.expanded;
+            activated => { root.expanded = !root.expanded; }
+            HorizontalLayout {
+                spacing: 9px; padding-left: 10px; padding-right: 10px;
+                QuietText { text: root.expanded ? "⌄" : "›"; width: 10px; height: 30px; horizontal-stretch: 0; vertical-alignment: center; }
+                reason-title := QuietText { text: root.data.title; vertical-alignment: center; }
+            }
+        }
+        if root.expanded: Rectangle {
+            height: explanation.preferred-height;
+            Rectangle { x: 14px; width: 1px; height: parent.height; background: Palette.line; }
+            explanation := VerticalLayout {
+                padding-left: 30px; padding-right: 12px; padding-top: 2px; padding-bottom: 6px;
+                QuietText { text: root.data.body != "" ? root.data.body : "Текст не получен."; }
+            }
+        }
+    }
+}
+
+component CompactPlan inherits Rectangle {
+    in property <[PlanItem]> items;
+    height: plan.preferred-height;
+    plan := VerticalLayout {
+        spacing: 8px;
+        for item in root.items: HorizontalLayout {
+            spacing: 10px;
+            QuietText {
+                width: 16px; horizontal-stretch: 0;
+                text: item.state == "completed" ? "✓" : item.state == "in_progress" || item.state == "running" ? "◌" : item.state == "cancelled" ? "–" : item.state == "pending" ? "○" : "?";
+                color: item.state == "completed" ? EventInk.success : Palette.secondary;
+            }
+            QuietText { text: item.text; color: Palette.fg; }
+            CaptionText {
+                preferred-width: 82px; max-width: 92px; horizontal-stretch: 0; horizontal-alignment: right;
+                text: item.state == "completed" ? "готово" : item.state == "in_progress" || item.state == "running" ? "в работе" : item.state == "cancelled" ? "отменено" : item.state == "pending" ? "ожидает" : item.state != "" ? item.state : "неизвестно";
+            }
+        }
+    }
+}
+
+component EventEntry inherits Rectangle {
+    in property <EventExample> data;
+    callback action(string);
+    height: entry.preferred-height;
+    entry := VerticalLayout {
+        spacing: 0px;
+        if root.data.kind == "user": VerticalLayout {
+            padding-top: 8px; padding-bottom: 6px;
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; min-width: 24px; }
+                Rectangle {
+                    preferred-width: root.width * 0.82; max-width: 548px; min-width: 0px;
+                    horizontal-stretch: 1; height: bubble.preferred-height;
+                    background: Palette.bubble; border-radius: 12px;
+                    bubble := VerticalLayout {
+                        padding: 16px; spacing: 9px;
+                        CaptionText { text: root.data.title; }
+                        EventText { text: root.data.body; }
+                        if root.data.detail != "": Rectangle {
+                            height: attachment.preferred-height; background: Palette.recess; border-radius: 6px;
+                            attachment := HorizontalLayout {
+                                padding-left: 9px; padding-right: 9px; padding-top: 7px; padding-bottom: 7px; spacing: 7px;
+                                CaptionText { text: "▧"; width: 12px; horizontal-stretch: 0; }
+                                CaptionText { text: root.data.detail; color: Palette.fg; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.data.kind == "text": Rectangle {
+            height: response.preferred-height; background: Palette.surface; border-radius: 12px;
+            response := VerticalLayout {
+                padding: 16px; spacing: 11px;
+                if root.data.title != "": CaptionText { text: root.data.title; }
+                EventText { text: root.data.body; }
+            }
+        }
+        if root.data.kind == "reasoning": ReasoningView { data: root.data; }
+        if root.data.kind == "tools": GroupedTools { tools: root.data.tools; }
+        if root.data.kind == "plan": Rectangle {
+            height: planning.preferred-height;
+            planning := VerticalLayout {
+                padding: 12px; spacing: 12px;
+                QuietText { text: root.data.title; font-weight: 600; }
+                CompactPlan { items: root.data.items; }
+            }
+        }
+        if root.data.kind == "diff": VerticalLayout {
+            spacing: 8px; padding-top: 4px; padding-bottom: 4px;
+            CaptionText { text: root.data.title; }
+            DiffPreview { path: root.data.path; changes: root.data.changes; }
+        }
+        if root.data.kind == "terminal": Rectangle {
+            height: terminal.preferred-height; background: Palette.surface; border-radius: 9px;
+            terminal := VerticalLayout {
+                padding: 12px; spacing: 10px;
+                CaptionText { text: root.data.title; }
+                CodeText { text: root.data.body; }
+            }
+        }
+        if root.data.kind == "compaction": Rectangle {
+            height: summary.preferred-height;
+            Rectangle { x: 8px; width: 2px; height: parent.height; background: Palette.line; border-radius: 1px; }
+            summary := VerticalLayout {
+                padding-left: 22px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 6px;
+                QuietText { text: root.data.title; font-weight: 600; }
+                if root.data.body != "": QuietText { text: root.data.body; color: Palette.fg; }
+            }
+        }
+        if root.data.kind == "quota" || root.data.kind == "auth": Rectangle {
+            height: problem.preferred-height; background: Palette.surface; border-radius: 9px;
+            Rectangle { x: 0px; y: 12px; width: 2px; height: max(0px, parent.height - 24px); background: EventInk.error; }
+            problem := VerticalLayout {
+                padding: 14px; spacing: 9px;
+                QuietText { text: root.data.title; color: EventInk.error; font-weight: 600; }
+                if root.data.body != "": QuietText { text: root.data.body; color: Palette.fg; }
+                HorizontalLayout {
+                    FeedButton { width: 164px; label: "Подготовить повтор"; activated => { root.action("retry"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        if root.data.kind == "interrupted": Rectangle {
+            height: interrupted.preferred-height;
+            interrupted := VerticalLayout {
+                padding: 12px; spacing: 7px;
+                QuietText { text: root.data.title; }
+                EventText { text: root.data.body; }
+            }
+        }
+        if root.data.kind == "permission": Rectangle {
+            height: permission.preferred-height; background: Palette.surface; border-radius: 10px;
+            Rectangle { x: 0px; y: 14px; width: 2px; height: max(0px, parent.height - 28px); background: EventInk.attention; }
+            permission := VerticalLayout {
+                padding: 14px; spacing: 10px;
+                CaptionText { text: "Требуется решение"; color: EventInk.attention; }
+                EventText { text: root.data.title; font-weight: 600; }
+                if root.data.body != "": QuietText { text: root.data.body; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    FeedButton { preferred-width: 168px; max-width: 168px; selected: true; label: "Разрешить один раз"; activated => { root.action("allow-once"); } }
+                    FeedButton { preferred-width: 104px; max-width: 104px; label: "Отклонить"; activated => { root.action("deny"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        if root.data.kind == "ask": Rectangle {
+            height: question.preferred-height; background: Palette.surface; border-radius: 10px;
+            question := VerticalLayout {
+                padding: 14px; spacing: 10px;
+                CaptionText { text: root.data.title; }
+                EventText { text: root.data.body; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    FeedButton { width: 84px; label: "Быстрая"; activated => { root.action("quick"); } }
+                    FeedButton { width: 84px; label: "Полная"; activated => { root.action("full"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        if root.data.kind == "queue": Rectangle {
+            height: queue.preferred-height;
+            queue := VerticalLayout {
+                padding: 12px; spacing: 8px;
+                QuietText { text: root.data.title; color: Palette.fg; }
+                if root.data.body != "": QuietText { text: root.data.body; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    FeedButton { width: 72px; label: "Далее"; activated => { root.action("queue-next"); } }
+                    FeedButton { width: 72px; label: "Убрать"; activated => { root.action("queue-remove"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        if root.data.kind == "divider": HorizontalLayout {
+            height: 32px; spacing: 12px;
+            CaptionText { text: root.data.title; height: 32px; horizontal-stretch: 0; vertical-alignment: center; }
+            Rectangle { height: 1px; background: Palette.line; vertical-stretch: 0; }
+        }
+        if root.data.kind == "meta" || root.data.kind == "source" || root.data.kind == "notice" || root.data.kind == "status" || root.data.kind == "subagent" || root.data.kind == "steering" || root.data.kind == "stopped": VerticalLayout {
+            padding-left: 12px; padding-right: 12px; padding-top: 4px; padding-bottom: 4px; spacing: 5px;
+            QuietText {
+                text: root.data.title;
+                font-size: root.data.kind == "meta" || root.data.kind == "source" || root.data.kind == "notice" ? 0.846rem : 0.923rem;
+                color: root.data.kind == "steering" || root.data.kind == "stopped" ? Palette.fg : Palette.secondary;
+            }
+            if root.data.body != "": QuietText { text: root.data.body; }
+        }
+        if root.data.kind != "user" && root.data.kind != "text" && root.data.kind != "reasoning" && root.data.kind != "tools" && root.data.kind != "plan" && root.data.kind != "diff" && root.data.kind != "terminal" && root.data.kind != "compaction" && root.data.kind != "quota" && root.data.kind != "auth" && root.data.kind != "interrupted" && root.data.kind != "permission" && root.data.kind != "ask" && root.data.kind != "queue" && root.data.kind != "divider" && root.data.kind != "meta" && root.data.kind != "source" && root.data.kind != "notice" && root.data.kind != "status" && root.data.kind != "subagent" && root.data.kind != "steering" && root.data.kind != "stopped": VerticalLayout {
+            padding: 12px; spacing: 6px;
+            QuietText { text: root.data.title != "" ? root.data.title : "Событие · " + root.data.kind; }
+            if root.data.body != "": EventText { text: root.data.body; }
+        }
+    }
+}
+
+export component EventFeed inherits Rectangle {
+    in-out property <int> page: 1;
+    in property <bool> motion: true;
+    in property <bool> live: false;
+    in property <string> provider: "";
+    in property <[EventExample]> live-page1;
+    in property <[EventExample]> live-page2;
+    in property <[EventExample]> live-page3;
+    callback action(string);
+    out property <length> content-height: event-list.preferred-height;
+    public function scroll-bottom() { scrolling.content-y = min(0px, scrolling.height - scrolling.content-height); }
+    max-width: 660px;
+    // Static presentation also respects motion=false without introducing new timers.
+    feed-keys := FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(e) => {
+            if e.text == Key.PageDown {
+                scrolling.content-y = max(min(0px, scrolling.height - scrolling.content-height), scrolling.content-y - scrolling.height * 0.85); return accept;
+            }
+            if e.text == Key.PageUp {
+                scrolling.content-y = min(0px, scrolling.content-y + scrolling.height * 0.85); return accept;
+            }
+            if e.text == Key.Home { scrolling.content-y = 0px; return accept; }
+            if e.text == Key.End { root.scroll-bottom(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 4px; height: 32px;
+                FeedButton { width: 94px; tab: true; label: "Диалог"; selected: root.page == 1; activated => { root.page = 1; scrolling.content-y = 0px; } }
+                FeedButton { width: 102px; tab: true; label: "Действия"; selected: root.page == 2; activated => { root.page = 2; scrolling.content-y = 0px; } }
+                FeedButton { width: 108px; tab: true; label: "Состояние"; selected: root.page == 3; activated => { root.page = 3; scrolling.content-y = 0px; root.action("page-3"); } }
+                CaptionText {
+                    text: root.live ? (root.provider != "" ? root.provider : "События") : "Локальные примеры";
+                    horizontal-alignment: right; vertical-alignment: center; wrap: no-wrap; overflow: elide;
+                }
+            }
+            scrolling := Flickable {
+                width: root.width;
+                content-width: self.width; content-height: event-list.preferred-height;
+                event-list := VerticalLayout {
+                    width: scrolling.width; height: self.preferred-height;
+                    spacing: 10px; padding-top: 2px; padding-bottom: 20px;
+                    for card in (root.live ? (root.page == 1 ? root.live-page1 : root.page == 2 ? root.live-page2 : root.live-page3) : (root.page == 1 ? EventSamples.page1 : root.page == 2 ? EventSamples.page2 : EventSamples.page3)): EventEntry {
+                        data: card; action(a) => { root.action(a); }
+                    }
+                }
+            }
+        }
+    }
+}
