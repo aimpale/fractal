@@ -8,6 +8,7 @@ specific violation, not only that some error was printed.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -16,6 +17,16 @@ import unittest
 from pathlib import Path
 
 CHECKER = Path(__file__).with_name("repo_check.py")
+
+
+def load_checker():
+    spec = importlib.util.spec_from_file_location("repo_check_under_test", CHECKER)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
 PAD = ("fixture padding " * 20) + "\n"
 ENTRY = "[entry](method/README.md#обязательный-вход-по-условию)"
 EXPANDED_DOCS = (
@@ -50,9 +61,6 @@ BASE_FILES = {
         "# SUBMISSION\n\n[entry](README.md#обязательный-вход-по-условию)\n\n" + PAD
     ),
     "tasks/active.md": f"# ACTIVE TASK\n\n{PAD}",
-    "reports/fixture/restore/expected-SHA256.txt": (
-        "a" * 64 + " 123 reports/fixture.txt\n"
-    ),
 }
 
 
@@ -80,11 +88,12 @@ class RepoCheckTests(unittest.TestCase):
     def append(self, rel: str, text: str) -> None:
         self.write(rel, self.read(rel) + text)
 
-    def run_check(self) -> subprocess.CompletedProcess:
+    def run_check(self, extra_args: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         return subprocess.run(
-            [sys.executable, str(CHECKER), "--root", str(self.root)],
+            [sys.executable, "-B", str(CHECKER), "--root", str(self.root), *extra_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -94,8 +103,8 @@ class RepoCheckTests(unittest.TestCase):
             check=False,
         )
 
-    def assert_clean(self) -> None:
-        proc = self.run_check()
+    def assert_clean(self, extra_args: tuple[str, ...] = ()) -> None:
+        proc = self.run_check(extra_args)
         self.assertEqual(
             proc.returncode,
             0,
@@ -103,8 +112,10 @@ class RepoCheckTests(unittest.TestCase):
         )
         self.assertIn("repo-check: ok", proc.stdout)
 
-    def assert_violation(self, message: str) -> subprocess.CompletedProcess:
-        proc = self.run_check()
+    def assert_violation(
+        self, message: str, extra_args: tuple[str, ...] = ()
+    ) -> subprocess.CompletedProcess:
+        proc = self.run_check(extra_args)
         self.assertEqual(
             proc.returncode,
             1,
@@ -174,16 +185,76 @@ class RepoCheckTests(unittest.TestCase):
         self.write("tasks/active.md", "\n")
         self.assert_violation("tasks/active.md: active task is empty")
 
-    def test_corrupted_hash_record_fails(self) -> None:
-        self.write(
-            "reports/fixture/restore/expected-SHA256.txt",
-            "not-a-hash\n",
-        )
-        self.assert_violation("hash record is not '<64 hex> [size] <path>'")
+    def test_no_hash_manifests_are_required(self) -> None:
+        self.assertFalse((self.root / "reports").exists())
+        self.assert_clean()
 
-    def test_missing_hash_manifest_fails(self) -> None:
-        (self.root / "reports/fixture/restore/expected-SHA256.txt").unlink()
-        self.assert_violation("no active hash manifest found")
+    def test_historical_hash_and_doc_failures_are_out_of_scope(self) -> None:
+        self.write("reports/old/hashes/bad.txt", "not-a-hash\n")
+        self.write("reports/old/doc.md", "# OLD\n\n[broken](missing.md)\n")
+        self.assert_clean()
+
+    def test_explicit_missing_hash_manifest_fails(self) -> None:
+        self.assert_violation(
+            "reports/old/hashes/missing.txt: explicit hash manifest is missing",
+            ("--hash-manifest", "reports/old/hashes/missing.txt"),
+        )
+
+    def test_explicit_malformed_hash_manifest_fails(self) -> None:
+        self.write("reports/old/hashes/bad.txt", "not-a-hash\n")
+        self.assert_violation(
+            "hash record is not '<64 hex> [size] <path>'",
+            ("--hash-manifest", "reports/old/hashes/bad.txt"),
+        )
+
+    def test_explicit_valid_hash_manifest_is_syntax_only(self) -> None:
+        self.write(
+            "reports/old/hashes/ok.txt",
+            "a" * 64 + " 123 reports/not-present.txt\n",
+        )
+        self.assert_clean(("--hash-manifest", "reports/old/hashes/ok.txt"))
+
+    def test_check_hashes_api_default_and_opt_in(self) -> None:
+        module = load_checker()
+        result = module.Result()
+        module.check_hashes(str(self.root), result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.checked_hashes, 0)
+        self.write("reports/old/hashes/bad.txt", "not-a-hash\n")
+        result = module.Result()
+        module.check_hashes(
+            str(self.root), result, ["reports/old/hashes/bad.txt"]
+        )
+        self.assertEqual(result.checked_hashes, 1)
+        self.assertTrue(any("hash record" in error for error in result.errors))
+
+    def test_module_readmes_are_optional_when_module_is_absent(self) -> None:
+        self.assert_clean()
+
+    def test_broken_link_in_existing_module_readme_fails(self) -> None:
+        self.write(
+            "window/README.md",
+            f"# WINDOW\n\n[broken](missing-window.md)\n\n{PAD}",
+        )
+        proc = self.assert_violation("missing target: missing-window.md")
+        self.assertIn("window/README.md:", proc.stdout)
+
+    def test_missing_readme_in_existing_module_fails(self) -> None:
+        (self.root / "mem").mkdir()
+        (self.root / "mem" / "src.rs").write_text("fn main() {}\n", encoding="utf-8")
+        self.assert_violation("mem/README.md: module README is missing")
+
+    def test_empty_module_readme_fails(self) -> None:
+        self.write("graph/README.md", "\n")
+        self.assert_violation("graph/README.md: module README is empty")
+
+    def test_control_examples_readme_is_conditional(self) -> None:
+        self.write("control/README.md", f"# CONTROL\n\n{PAD}")
+        self.assert_clean()
+        (self.root / "control/examples").mkdir()
+        self.assert_violation("control/examples/README.md: module README is missing")
+        self.write("control/examples/README.md", f"# EXAMPLES\n\n{PAD}")
+        self.assert_clean()
 
     def test_missing_submission_entry_route_fails(self) -> None:
         self.write("method/submission.md", f"# SUBMISSION\n\n{PAD}")
