@@ -13,22 +13,22 @@ library/CLI; окно, память, model loop, авторизация и UI н
 
 ```powershell
 cargo build --release --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\graph-runtime\graph-impact-20261112\target
+  --target-dir C:\Users\admin\fractal\dev\graph-runtime\build-cache
 ```
 
 Готовый исполняемый файл:
-`C:\Users\admin\fractal\dev\graph-runtime\graph-impact-20261112\target\release\fgraph.exe`
-(копия `...\bin\fgraph.exe` кладётся туда же при сдаче).
+`C:\Users\admin\fractal\dev\graph-runtime\bin\fgraph.exe`.
+Пересоздаваемый build-cache не является местом поставки; готовый executable
+копируется из `build-cache/release` в `bin` с фиксацией source/SHA при приёмке.
 
 ```powershell
-$fgraph = 'C:\Users\admin\fractal\dev\graph-runtime\graph-impact-20261112\bin\fgraph.exe'
-$root   = 'C:\Users\admin\fractal\dev\dsh\work\graph-impact-20261112'
-$data   = 'C:\Users\admin\fractal\dev\graph-runtime\graph-impact-20261112\data'
-$policy = 'C:\Users\admin\fractal\dev\graph-runtime\graph-impact-20261112\policy.json'
+$fgraph = 'C:\Users\admin\fractal\dev\graph-runtime\bin\fgraph.exe'
+$root   = 'C:\Users\admin\fractal\repo'
+$data   = 'C:\Users\admin\fractal\dev\graph-runtime\current'
 
-& $fgraph index  --root $root --data $data --policy $policy --json
-& $fgraph status --root $root --data $data --policy $policy --json
-& $fgraph impact --root $root --data $data --policy $policy `
+& $fgraph index  --root $root --data $data --json
+& $fgraph status --root $root --data $data --json
+& $fgraph impact --root $root --data $data `
     --target window/src/model.rs --depth 2 --limit 200 --json
 ```
 
