@@ -63,9 +63,10 @@ model-reported use and independent usefulness acceptance remain different.
 ## Use and integration
 
 ```powershell
-$env:CARGO_TARGET_DIR='C:\Users\admin\fractal\dev\control-runtime\build-cache'
-cargo test --manifest-path control\Cargo.toml
-cargo build --release --manifest-path control\Cargo.toml
+cargo test --locked --manifest-path control\Cargo.toml `
+  --target-dir C:\Users\admin\fractal\dev\control-runtime\build-cache
+cargo build --release --locked --manifest-path control\Cargo.toml `
+  --target-dir C:\Users\admin\fractal\dev\control-runtime\build-cache
 fractal-control start --home CONTROL_HOME --project invoice --cwd PROJECT `
   --task-file TASK --extra-file INSTRUCTIONS `
   --dsh-permission-mode workspace-write --timeout-secs 180 `
@@ -86,5 +87,8 @@ direct-user memory-command preparation path. Window projects state and sends
 trusted commands; one authority owns execution independently of viewers.
 
 Exact candidate/proof/review/checks/retention are indexed by
-`dev/sol/control-backend-20261112/RESULT-Sol.md` outside this worktree. Root owns
-integration/acceptance. No deployment or main movement is implied.
+`dev/sol/control-backend-20261112/RESULT-Sol.md` outside this worktree. Root accepted
+d7b1d1b and merged it into dev as13f761e2; executable is outside the build cache.
+The current launcher still contains the invoice proof scenario and its expected
+output contract. Its reusable owner/outbox is a foundation for a general runner,
+not evidence that arbitrary work or window integration already works. Main is unchanged.

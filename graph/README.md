@@ -6,7 +6,7 @@
 пакетные/файловые связи и явное непокрытое. Это самостоятельный Rust
 library/CLI; окно, память, model loop, авторизация и UI не меняются.
 
-Модуль — `graph/**` этой task-ветки. Индекс — производная SQLite-проекция;
+Модуль — `graph/**` локального dev; принят2e8a816, сведён379b2c6. Индекс — производная SQLite-проекция;
 исходники проекта и Git не переписываются.
 
 ## Сборка и запуск (Windows)
@@ -257,9 +257,10 @@ MIT/Apache-2.0. Context7: `/websites/rs_tree-sitter` (unversioned index,
 ## Проверки
 
 ```powershell
-cargo test --locked --manifest-path graph/Cargo.toml
+cargo test --locked --manifest-path graph/Cargo.toml `
+  --target-dir C:\Users\admin\fractal\dev\graph-runtime\build-cache
 cargo build --release --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\graph-runtime\graph-impact-20261112\target
+  --target-dir C:\Users\admin\fractal\dev\graph-runtime\build-cache
 ```
 
 Unit-тесты покрывают extractors, policy/glob/deny, scan/gitignore, store
@@ -306,11 +307,10 @@ Consumer/check: запрос `impact mem/src/host.rs` дал checks из `mem/RE
 - `FRESH` не обещает semantic completeness; `empty` при наличии unknown не
   означает «связей нет».
 
-## Дельта для интеграции Sol (root-документы не менялись)
+## Принятие и зависимости
 
-Предлагаемая строка реестра (внести Sol при приёмке):
-
-`| D16 — graph-модуль fgraph (graph/**, task dsh/graph-impact-20261112) | окно/mem consumers через CLI JSON; index/status/impact; policy/coverage/unknown | Sol / изменение API-конверта, прав или extractor-версии | cargo test --manifest-path graph/Cargo.toml; реальные запросы model.rs/app.slint/host.rs; FRESH по raw bytes, fallback/unknown честны |`
-
-`DEPENDENCIES.md`, `PRODUCT.md`, `MEMORY.md`, `method/README.md` и прочие
-root-документы этой работой не переписаны.
+Текущая связь — D16 в [DEPENDENCIES](../DEPENDENCIES.md). Приёмка, точные
+проверки, источники и поставленный executable —
+`dev/sol/ACCEPTANCE-graph-20261112.md` и GRAPH-build-20261112.json.
+Они относятся к своему проверенному составу; отдельная CLI-поставка не означает
+встроенный граф в окне или полную смысловую зависимость каждого языка.

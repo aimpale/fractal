@@ -25,7 +25,8 @@ native-профиля. Это CODEX_HOME только дочернего Codex, 
 Сборка из локального repo:
 
 ```powershell
-cargo build --release --locked --manifest-path window/Cargo.toml
+cargo build --release --locked --manifest-path window/Cargo.toml `
+  --target-dir C:\Users\admin\fractal\dev\dsh\work\windows-prototype-20261112\window\target
 ```
 
 Вид реализован по принятому `tabs-grain.png` и брифу событий/вкладок12.11;
@@ -178,7 +179,8 @@ non-UTF8 stdout, EOF/read/write failure, flood/loss, stage-замеры, busy th
 ## Проверка
 
 ```powershell
-cargo test --locked --manifest-path window/Cargo.toml
+cargo test --locked --manifest-path window/Cargo.toml `
+  --target-dir C:\Users\admin\fractal\dev\dsh\work\windows-prototype-20261112\window\target
 ```
 
 Реальная проверка трёх CLI находится в `tests/native_memory.rs` и штатно ignored.

@@ -6,7 +6,7 @@
 |---|---|
 | Цель хода | Принятый аудит и редакция бумаги main/dev, минимальная полезная машиночитаемость и доставка, полный цикл гигиены и причинный разбор policy-отказов. UI-бриф на Desktop первым достаточным результатом; UI и Python не менять |
 | Активное поручение | [SOL-paper-delivery-hygiene-20261112](tasks/SOL-paper-delivery-hygiene-20261112.md) |
-| Принятое направление | Общий пользовательский и технический CLI-вход Fractal с роутингом. Агностичные функции/критерии и неизбежный native diff в адаптерах; общий ACP/MCP не назначен. Дальнейшая инженерия этого входа — после возобновления |
+| Принятое направление | Общий пользовательский и технический CLI-вход Fractal с роутингом. Агностичные функции/критерии и неизбежный native diff в адаптерах; общий ACP/MCP не назначен. Договор вошёл в PRODUCT; dev tooling нынешнего этапа не общий product runner |
 | Диагностика | Dsh182d8a5→Grok15d6d2e→Sol05b2832→Root1fa8a642dfb40ee3a5f3bf237a91f20e4b9431b4. Root139passed/4ignored/release; retired RPC error/ACK не завершает/не продвигает новую локальную попытку. ACCEPTANCE-diagnostics-20261112.md |
 | Запуск окна | Desktop Fractal.lnk→dev/window-prototype/Fractal-diagnostics-20261112/Fractal.exe, SHA494884ec61c62c2750e5463027372aed7f0b37344330cd6bb5be161317bd10d8. Прежние data home/cwd/child-only Codex home сохранены. Live окно не останавливалось, user data не читались; новая сборка при обычном следующем запуске. PRODUCT-build-20261112.json |
 | Backend MVP | Принят d7b1d1b5591ba98897a14a42e43b9acbf6e87fc5, dev merge13f761e2f9845a3b119b10f516d98fdc859915b6. Root60tests и независимая сверка native артефакта/Decimal304.30/result ID/same-thread continuation. [control](control/README.md), ACCEPTANCE-control-backend-20261112.md |

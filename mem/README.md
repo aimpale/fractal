@@ -19,10 +19,12 @@ retraction / forget, с проектным scope по умолчанию.
   логике нет.
 
 ```powershell
-cargo build --release --locked
-.\target\release\fractal-mem.exe init --db C:\...\mem-runtime\store.db --json
-.\target\release\fractal-mem.exe remember --db ... --project C:\work\p --text "..." --json
-.\target\release\fractal-mem.exe recall --db ... --project C:\work\p --query "..." --json
+cargo build --release --locked --manifest-path mem/Cargo.toml `
+  --target-dir C:\Users\admin\fractal\dev\mem-runtime\build-cache
+$memCli = 'C:\Users\admin\fractal\dev\mem-runtime\build-cache\release\fractal-mem.exe'
+& $memCli init --db C:\...\mem-runtime\store.db --json
+& $memCli remember --db ... --project C:\work\p --text "..." --json
+& $memCli recall --db ... --project C:\work\p --query "..." --json
 ```
 
 Библиотечный вход для хоста — `HostSession` (см. `src/host.rs`): `prepare(prompt)`,
