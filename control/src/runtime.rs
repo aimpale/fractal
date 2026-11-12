@@ -998,7 +998,7 @@ impl<'a> Runtime<'a> {
                 text,
                 output_text,
             } => {
-                if !matches!(item_type.as_str(), "agentMessage"|"functionCallOutput"|"dynamicToolCall"|"reasoning") {
+                if !private_origin_item_supported(&item_type) {
                     return Err("unsupported_native_activity_in_private_origin".into());
                 }
                 if let Some(binding) = &self.state.binding {
@@ -2788,5 +2788,21 @@ fn check(name: &str, passed: bool, detail: String) -> Check {
         name: name.to_string(),
         passed,
         detail,
+    }
+}
+
+fn private_origin_item_supported(kind: &str) -> bool {
+    matches!(kind, "userMessage"|"agentMessage"|"functionCallOutput"|"dynamicToolCall"|"reasoning")
+}
+
+#[cfg(test)]
+mod private_origin_tests {
+    use super::*;
+    #[test]
+    fn ordinary_native_input_is_not_autonomous_activity() {
+        assert!(private_origin_item_supported("userMessage"));
+        assert!(private_origin_item_supported("dynamicToolCall"));
+        assert!(!private_origin_item_supported("collabAgentToolCall"));
+        assert!(!private_origin_item_supported("unknown"));
     }
 }
