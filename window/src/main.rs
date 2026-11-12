@@ -6,6 +6,8 @@ mod mascot;
 mod model;
 mod memory;
 mod store;
+#[path = "../ui/session-tabs.rs"]
+mod session_tabs;
 #[cfg(test)]
 mod ux_tests;
 
@@ -43,6 +45,12 @@ fn empty_items() -> ModelRc<PlanItem> {
 
 fn empty_changes() -> ModelRc<DiffLine> {
     ModelRc::from(Rc::new(VecModel::<DiffLine>::from(Vec::new())))
+}
+
+// Retain unchanged menu/tab models so the periodic sync preserves keyboard focus.
+fn ui_choices(current: ModelRc<ChoiceEntry>, entries: Vec<ChoiceEntry>) -> ModelRc<ChoiceEntry> {
+    if current.iter().eq(entries.iter().cloned()) { current }
+    else { ModelRc::new(VecModel::from(entries)) }
 }
 
 fn card(kind: &str, title: impl Into<String>, body: impl Into<String>, detail: impl Into<String>) -> EventExample {
@@ -1759,19 +1767,27 @@ impl Ui {
     }
 
     fn sync(&mut self, ui: &AppWindow) {
-        ui.set_available_models(ModelRc::new(VecModel::from(self.models.iter().map(|model| ChoiceEntry {
+        ui.set_available_models(ui_choices(ui.get_available_models(), self.models.iter().map(|model| ChoiceEntry {
             id: model.id.clone().into(), title: model.label.clone().into(), detail: model.detail.clone().into(),
-        }).collect::<Vec<_>>())));
-        ui.set_available_efforts(ModelRc::new(VecModel::from(self.efforts.iter().map(|effort| ChoiceEntry {
+        }).collect::<Vec<_>>()));
+        ui.set_available_efforts(ui_choices(ui.get_available_efforts(), self.efforts.iter().map(|effort| ChoiceEntry {
             id: effort.id.clone().into(), title: effort.label.clone().into(), detail: effort.detail.clone().into(),
-        }).collect::<Vec<_>>())));
-        ui.set_available_projects(ModelRc::new(VecModel::from(self.state.projects.iter().map(|project| ChoiceEntry {
+        }).collect::<Vec<_>>()));
+        ui.set_available_projects(ui_choices(ui.get_available_projects(), self.state.projects.iter().map(|project| ChoiceEntry {
             id: project.path.clone().into(), title: project.name.clone().into(), detail: project.path.clone().into(),
-        }).collect::<Vec<_>>())));
+        }).collect::<Vec<_>>()));
         let sessions = self.state.active_project().map(|project| project.sessions.iter().map(|session| ChoiceEntry {
             id: session.id.clone().into(), title: session.display_title().into(), detail: session.provider.clone().into(),
         }).collect::<Vec<_>>()).unwrap_or_default();
-        ui.set_available_sessions(ModelRc::new(VecModel::from(sessions)));
+        // Closing a tab only hides its presentation, scoped to this exact project.
+        // An explicit session selection (including /session) restores that tab.
+        let project_key = self.state.active_project().map(|p| p.path.as_str()).unwrap_or("");
+        let (open, closed) = session_tabs::visible_tabs(&sessions,
+            &ui.get_closed_tabs().iter().collect::<Vec<_>>(), project_key,
+            self.state.active_session.as_deref().unwrap_or(""));
+        ui.set_closed_tabs(ui_choices(ui.get_closed_tabs(), closed));
+        ui.set_open_sessions(ui_choices(ui.get_open_sessions(), open));
+        ui.set_available_sessions(ui_choices(ui.get_available_sessions(), sessions));
         ui.set_selected_session(self.state.active_session.clone().unwrap_or_default().into());
         let Some(session) = self.active().cloned() else {
             return;
@@ -1784,6 +1800,15 @@ impl Ui {
         ui.set_stopping(self.stopping);
         ui.set_status(self.status.clone().into());
         ui.set_note(self.status.clone().into());
+        let thought = session.messages.iter().rev().take_while(|m| m.role != "you").find(|m| {
+            m.role == "tool" && (m.author.eq_ignore_ascii_case("thought") || m.author.eq_ignore_ascii_case("reasoning"))
+        });
+        let progress = if self.busy { thought.map(|m| m.body.as_str()).unwrap_or(&self.status) } else { &self.status };
+        ui.set_process_label(if self.busy && thought.is_some() { session.display_title() } else { String::new() }.into());
+        ui.set_process_text(short_chars(&progress.split_whitespace().collect::<Vec<_>>().join(" "), 360).into());
+        ui.set_permission_pending(self.current_permission().is_some());
+        ui.set_can_allow_once(self.current_permission().is_some_and(|p| pick_permission_option(p, "allow-once").is_some()));
+        ui.set_can_deny(self.current_permission().is_some_and(|p| pick_permission_option(p, "deny").is_some()));
         ui.set_session_title(session.display_title().into());
         ui.set_session_title_short(short_chars(&session.display_title(), 26).into());
         ui.set_status_short(short_chars(&self.status, 28).into());
@@ -1801,6 +1826,7 @@ impl Ui {
             0.0
         };
         ui.set_context(context);
+        ui.set_context_known(self.context_size > 0);
         ui.set_models_text(
             format!(
                 "модель · {}",
@@ -2085,6 +2111,26 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_session_picked(move |id| { if let Some(ui) = weak.upgrade() {
             state.borrow_mut().select_session(id.as_str()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_session_close(move |id| { if let Some(ui) = weak.upgrade() {
+            let plan = {
+                let st = state.borrow();
+                let Some(project) = st.state.active_project() else { return; };
+                session_tabs::plan_close(&ui.get_open_sessions().iter().collect::<Vec<_>>(),
+                    &ui.get_closed_tabs().iter().collect::<Vec<_>>(), &project.path,
+                    st.state.active_session.as_deref().unwrap_or(""), id.as_str(),
+                    st.busy, st.current_permission().is_some())
+            };
+            let Some(plan) = plan else { return; };
+            ui.set_closed_tabs(ModelRc::new(VecModel::from(plan.closed)));
+            match plan.action {
+                session_tabs::CloseAction::Select(next) => ui.invoke_session_picked(next.into()),
+                session_tabs::CloseAction::New => ui.invoke_new_session(),
+                session_tabs::CloseAction::Hide => state.borrow_mut().sync(&ui),
+            }
         }});
     }
 

@@ -17,7 +17,6 @@ export global Palette {
 }
 
 export component Copy inherits Text {
-    x: 0px; y: 0px;
     font-weight: 450;
     color: Palette.fg;
     font-family: "Inter";
@@ -29,7 +28,6 @@ export component Caption inherits Copy { color: Palette.secondary; font-size: 12
 export component Mono inherits Copy { font-family: "JetBrains Mono"; font-size: 12px; }
 
 export component QuietButton inherits Rectangle {
-    x: 0px; y: 0px;
     in property <string> label;
     in property <bool> selected: false;
     in property <bool> available: true;
@@ -39,6 +37,7 @@ export component QuietButton inherits Rectangle {
     height: 32px; width: 100px;
     border-radius: tab ? 9px : 7px;
     background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : selected ? Palette.surface : transparent;
+    opacity: root.available ? 1 : 0.45;
     animate background { duration: touch.pressed ? Palette.press-time : Palette.hover-time; }
     forward-focus: focus;
     focus := FocusScope {
@@ -56,8 +55,46 @@ export component QuietButton inherits Rectangle {
         animate opacity { duration: 150ms; }
 
     }
-    Copy { x: 8px; width: parent.width - 16px; height: parent.height; text: root.label; horizontal-alignment: center; color: root.selected || root.strong ? Palette.fg : Palette.secondary; font-weight: root.strong ? 600 : 450; }
+    Copy { x: 6px; width: parent.width - 12px; height: parent.height; text: root.label; horizontal-alignment: center; color: root.selected || root.strong ? Palette.fg : Palette.secondary; font-weight: root.strong ? 600 : 450; }
     if root.selected && root.tab: Rectangle { x: 12px; y: parent.height - 2px; width: parent.width - 24px; height: 2px; background: Palette.fg; }
     touch := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { focus.focus(); root.activated(); } }
+}
+
+// Text-sized controls keep the shared baseline and 16 px of horizontal air.
+export component TextButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    in property <bool> filled: false;
+    callback activated();
+    height: 32px;
+    preferred-width: measure.preferred-width + 32px;
+    horizontal-stretch: 0;
+    border-radius: 8px;
+    border-width: root.filled && !root.selected ? 1px : 0px;
+    border-color: Palette.line;
+    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : root.selected ? Palette.recess : root.filled ? #EEF1F6.mix(#263041, 1 - Palette.phase) : transparent;
+    opacity: root.available ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.label;
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.available;
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    measure := Copy {
+        x: 16px; y: 0px; height: parent.height;
+        width: max(0px, parent.width - 32px);
+        text: root.label; font-size: 13px; font-weight: root.filled ? 530 : 450;
+        color: root.selected || !root.filled ? Palette.fg : Palette.secondary;
+    }
+    if keyboard.has-focus: Rectangle {
+        width: parent.width; height: parent.height; border-radius: 8px;
+        border-width: 1px; border-color: Palette.focus-ring; background: transparent;
+    }
+    touch := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { keyboard.focus(); root.activated(); } }
 }
 
