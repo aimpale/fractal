@@ -2042,20 +2042,30 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
         return;
     };
     let error = v.get("error");
+    let active_attempt = match &*l {
+        Live::Codex(c) => c.current_attempt.as_deref(),
+        Live::Acp(a) => a.current_attempt.as_deref(),
+    };
+    let retired = epoch != l.epoch()
+        || (pending_stage(&pending) == DiagStage::Turn
+            && (attempt.is_none() || attempt.as_deref() != active_attempt));
+    if retired {
+        // The same immutable RPC identity fences both diagnostics and effects.
+        // A retired config result must not dispatch/abort a newer prompt, and
+        // a retired interrupt must not restart its cancellation deadline.
+        if let Some(err) = error {
+            emit_rpc_error(tx, diag, l.provider(), epoch, &pending,
+                safe_rpc_code(err), attempt, true);
+        }
+        return;
+    }
     if let Some(err) = error {
         let code = safe_rpc_code(err);
         let fallback = matches!(pending, Pending::CodexThread)
             && matches!(l, Live::Codex(c) if c.resume_attempted && !c.resume_fallback_done);
         if !fallback {
             let provider = l.provider().to_string();
-            let active_attempt = match &*l {
-                Live::Codex(c) => c.current_attempt.as_deref(),
-                Live::Acp(a) => a.current_attempt.as_deref(),
-            };
-            let history_only = epoch != l.epoch()
-                || (pending_stage(&pending) == DiagStage::Turn
-                    && (attempt.is_none() || attempt.as_deref() != active_attempt));
-            emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt, history_only);
+            emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt, false);
         }
         let safe_text = safe_rpc_error_text(&pending, code);
         match pending {
@@ -4207,7 +4217,7 @@ mod tests {
         codex.current_attempt = Some("old-attempt".into());
         codex.busy = true;
         let mut live = Live::Codex(codex);
-        let (tx, _rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Cancel { attempt_id: "old-attempt".into() }, &tx, &mut diag);
         if let Live::Codex(c) = &mut live {
@@ -4217,6 +4227,7 @@ mod tests {
         }
         handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
             text:"synthetic new request".into(), model:"test-model".into(), effort:"low".into() }, &tx, &mut diag);
+        while rx.try_recv().is_ok() {}
         let _ = diag.drain();
         handle_response(&mut live, 1, json!({"id":1,"error":{
             "code":-32603,"message":"SECRET_OLD_INTERRUPT"}}), &tx, &mut diag);
@@ -4225,6 +4236,11 @@ mod tests {
         assert_eq!(event.attempt.as_deref(), Some("old-attempt"),
             "old interrupt RPC was attributed to the newer attempt");
         assert!(event.history_only);
+        assert!(!rx.try_iter().any(|event| matches!(event, Event::Error(_))),
+            "retired interrupt changed the current UI/error path");
+        if let Live::Codex(c) = &live {
+            assert_eq!(c.current_attempt.as_deref(), Some("new-attempt"));
+        }
         drop(live);
         let _ = std::fs::remove_dir_all(home);
     }
@@ -4254,6 +4270,36 @@ mod tests {
         assert_eq!(event.attempt.as_deref(), Some("old-attempt"),
             "old configuration RPC was attributed to the newer attempt");
         assert!(event.history_only);
+        if let Live::Acp(a) = &live {
+            assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"),
+                "retired config failure ended a new attempt");
+            assert_eq!(a.pending_prompt.as_deref(), Some("synthetic new request"));
+        }
+        drop(live);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn root_retired_config_success_does_not_advance_a_new_attempt() {
+        let home = test_home("diag-rpc-old-success");
+        let mut acp = test_acp();
+        acp.proc = readable_stdin_peer(&home, 9);
+        let mut live = Live::Acp(acp);
+        let (tx, _rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
+            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into() }, &tx, &mut diag);
+        handle_command(&mut live, Command::Cancel { attempt_id:"old-attempt".into() }, &tx, &mut diag);
+        handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
+            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into() }, &tx, &mut diag);
+        let next = match &live { Live::Acp(a) => a.next_id, _ => unreachable!() };
+        handle_response(&mut live, 1, json!({"id":1,"result":{}}), &tx, &mut diag);
+        if let Live::Acp(a) = &live {
+            assert_eq!(a.next_id, next, "old config ACK dispatched a new native request");
+            assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"));
+            assert_eq!(a.pending_prompt.as_deref(), Some("synthetic new request"));
+            assert!(a.pending.contains_key(&2), "current configuration lost its response owner");
+        }
         drop(live);
         let _ = std::fs::remove_dir_all(home);
     }
