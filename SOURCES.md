@@ -15,6 +15,7 @@
 
 | Источник | Адрес и охват |
 |---|---|
+| Полученные3исследования12.11 | dev/design/fractal-recon-20261112.zip,122958байт,SHA256 e03f3ab73795b789f5daf10648d3ab6a257c5d5f8f02ecbd01ea6cda1fb5f78f.3REPORT прочитаны, относящиеся probe/outputs оценены;67 файлов в fractal-recon-inventory в dev/sol. Решения DECISIONS-recon-20261112.md и собственный SQL-контрпример recon-verification-20261112.json. Linux evidence не Windows-аттестация; первый graph-master выдан отдельно |
 | Текущая UX/backend-редакция12.11 | Source203c55d982cd91a1de6705e5c6d38a813a583a28, treee8a26963af3163f4fa7a09be92281c2cfb619dcf, dev merge0fea831a09cc4c6a63a7a8870c395d5a8addbec1. ACCEPTANCE-ux-backend-20261112.md, ux-runtime-check-20261112 и PRODUCT-build в dev/sol. Desktop design-handoff содержит именно этот source + исходный approved UI0eb1a6f; текущий render не эталон |
 | Принятый рабочий MVP12.11 | Source `bc0ccdebcd40c233c8584253b346ad95f484f9d8`, tree `2564cf078b76e986ab491db29629134f65ce3e84`; dev merge `fbc9479f147eb640414cce9d6f31b212b0adb834`. Приёмка dev/sol/ACCEPTANCE-product-20261112.md, artifact/build SHA — PRODUCT-build-20261112.json. Источники и выполнение проверялись отдельно от заявлений сдачи |
 | Исправления памяти и событий Sol | Memory `439a1ea1681dfcf46839570bad93bfd46f05b6d6` поверх4db8119, schema3; events `a5619de2926906d851ac6b803b145e5784ba1ee1`. Отчёты RESULT-memory-lifecycle / RESULT-events-aesthetics в dev/sol. Native final4turns — native-proof-20261112/accepted-bc0ccde; source/restore/dictionary — acceptance-memory-probes-20261112 |
