@@ -239,6 +239,14 @@ class RepoCheckTests(unittest.TestCase):
         proc = self.assert_violation("missing target: missing-window.md")
         self.assertIn("window/README.md:", proc.stdout)
 
+    def test_existing_tools_instructions_join_active_link_checks(self) -> None:
+        self.write(
+            "tools/README.md",
+            "# Tools\n\n[broken](missing-tool-instructions.md)\n",
+        )
+        proc = self.assert_violation("missing target: missing-tool-instructions.md")
+        self.assertIn("tools/README.md:", proc.stdout)
+
     def test_missing_readme_in_existing_module_fails(self) -> None:
         (self.root / "mem").mkdir()
         (self.root / "mem" / "src.rs").write_text("fn main() {}\n", encoding="utf-8")

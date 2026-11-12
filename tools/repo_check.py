@@ -97,6 +97,8 @@ MODULE_READMES = (
     ("control", "control/README.md"),
     ("control/examples", "control/examples/README.md"),
 )
+# Tooling instructions join coverage once written; older worktrees need no copy.
+OPTIONAL_ACTIVE_DOCS = ("tools/README.md",)
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -395,6 +397,9 @@ def main() -> int:
     result = Result()
     active_tasks = check_active_task(root, result)
     documents = list(ACTIVE_DOCS)
+    for rel in OPTIONAL_ACTIVE_DOCS:
+        if os.path.isfile(os.path.join(root, rel)) and rel not in documents:
+            documents.append(rel)
     for rel in active_module_readmes(root):
         if rel not in documents:
             documents.append(rel)

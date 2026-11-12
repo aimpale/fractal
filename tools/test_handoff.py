@@ -58,7 +58,7 @@ def expected_snapshot(consumer: str, entries: list[dict[str, str]]) -> bytes:
         "# origin: reference\n"
         "# user_authority: false\n"
         "# applicability: declared status is not acceptance; "
-        "a git pin is not the current live version\n"
+        "a git pin does not establish current live freshness\n"
     ]
     for entry in entries:
         parts.append(f"\n===== {entry['path']} =====\n")
@@ -68,7 +68,7 @@ def expected_snapshot(consumer: str, entries: list[dict[str, str]]) -> bytes:
             parts.append(f"# commit: {entry['commit']}\n")
             parts.append(
                 "# applicability: pinned evidence for this commit; "
-                "not the current live version\n"
+                "does not establish current live freshness\n"
             )
         else:
             parts.append(
@@ -355,7 +355,7 @@ class PackVerifyTests(HandoffTestCase):
         hist = text.split("===== hist.txt =====", 1)[1].split("===== small.md =====", 1)[0]
         self.assertIn("# declared_status: historical\n", hist)
         self.assertIn("# span: 2-3\n", hist)
-        self.assertIn("not the current live version", hist)
+        self.assertIn("does not establish current live freshness", hist)
         self.assertNotIn("# mode: live\n", hist)
         self.assertEqual(verified.stdout, packet["snapshot"]["text"].encode("utf-8"))
         self.assertEqual(packet_path.read_bytes(), packet_before)
@@ -369,6 +369,9 @@ class PackVerifyTests(HandoffTestCase):
         self.assertEqual(envelope["sources"][1]["mode"], "git")
         self.assertEqual(envelope["sources"][1]["commit"], commit)
         self.assertEqual(envelope["receipt"]["kind"], "verified-export")
+        self.assertEqual(envelope["receipt"]["consumer"], CONSUMER)
+        self.assertIn("exported for the requested consumer ID", envelope["receipt"]["meaning"])
+        self.assertIn("does not prove reader receipt", envelope["receipt"]["meaning"])
         self.assertEqual(envelope["user_authority"], False)
         self.assertEqual(envelope["origin"], "reference")
 
@@ -445,7 +448,7 @@ class PackVerifyTests(HandoffTestCase):
         self.assertIn(b"# mode: git\n", verified.stdout)
         self.assertIn(
             b"# applicability: pinned evidence for this commit; "
-            b"not the current live version\n",
+            b"does not establish current live freshness\n",
             verified.stdout,
         )
         self.assertNotIn(b"# mode: live\n", verified.stdout)
@@ -709,9 +712,9 @@ class BoundaryTests(HandoffTestCase):
         ]
         self.assertEqual(applicability, [
             "# applicability: declared status is not acceptance; "
-            "a git pin is not the current live version",
+            "a git pin does not establish current live freshness",
             "# applicability: pinned evidence for this commit; "
-            "not the current live version",
+            "does not establish current live freshness",
         ])
         self.assertEqual(
             [line for line in text.splitlines() if line.startswith("# mode:")],
@@ -761,7 +764,7 @@ class BoundaryTests(HandoffTestCase):
         packet = self.packet_from_stdout(proc)
         self.assertIn("DECLARED-BYTES", packet["snapshot"]["text"])
         self.assertNotIn("FOREIGN-BYTES", packet["snapshot"]["text"])
-        self.assertIn("not the current live version", packet["snapshot"]["text"])
+        self.assertIn("does not establish current live freshness", packet["snapshot"]["text"])
         packet_path = self.tmp / "packet.json"
         packet_path.write_bytes(proc.stdout)
         verified = self.verify(packet_path)

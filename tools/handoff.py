@@ -13,7 +13,7 @@ The module has three commands:
   embedded bytes and the live sources immediately before consumption.  On
   success it prints the exact verified snapshot text (or the same bytes inside
   a versioned JSON envelope).  That text carries each source's role, declared
-  status, basis, span and whether a git pin is the current live version.
+  status, basis, span and whether current live freshness was checked.
   It never rebuilds a packet silently.
 * ``retention inspect`` explains the lifecycle facts the author declared for an
   explicit target list.  It is strictly read-only: no delete, move, rebuild,
@@ -89,7 +89,7 @@ SNAPSHOT_HEADER = (
     "# origin: reference\n"
     "# user_authority: false\n"
     "# applicability: declared status is not acceptance; "
-    "a git pin is not the current live version\n"
+    "a git pin does not establish current live freshness\n"
 )
 
 SPEC_KEYS = {
@@ -625,7 +625,7 @@ def _snapshot_text(consumer: str, sources: list[dict[str, Any]]) -> str:
             parts.append(f"# commit: {source['commit']}\n")
             parts.append(
                 "# applicability: pinned evidence for this commit; "
-                "not the current live version\n"
+                "does not establish current live freshness\n"
             )
         else:
             parts.append(
@@ -671,7 +671,7 @@ def _git_child_env() -> dict[str, str]:
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_NO_REPLACE_OBJECTS": "1",
         # promisor-remote.c returns before any lazy fetch when this is set.
-        # Installed Git 2.55 also accepts the equivalent --no-lazy-fetch flag.
+        # The command-line flag below independently disables lazy fetching.
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -1037,7 +1037,7 @@ def _pack(root_abs: str, spec: dict[str, Any]) -> dict[str, Any]:
             "unknowns": spec["unknowns"],
             "note": (
                 "No repository-wide discovery or completeness claim is made. "
-                "Git refs are pinned evidence, not current live versions."
+                "Git refs are pinned evidence; they do not establish current live freshness."
             ),
         },
         "snapshot": {
@@ -1756,8 +1756,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 "kind": "verified-export",
                 "consumer": result["packet"]["consumer"],
                 "meaning": (
-                    "The expected consumer received exactly the verified snapshot bytes. "
-                    "This does not prove reading, understanding, application or usefulness."
+                    "Verified snapshot bytes exported for the requested consumer ID. "
+                    "This does not prove reader receipt, reading, understanding, application or usefulness."
                 ),
             },
         }
