@@ -1,37 +1,75 @@
 import "../assets/Inter.ttf";
 import "../assets/JetBrainsMono.ttf";
 import { MascotFrames } from "mascot-frames.slint";
-import { EventSamples, EventExample } from "event-samples.slint";
-import { Palette, Copy, Caption, Mono, QuietButton } from "ink.slint";
-import { EventFeed, EventState } from "event-feed.slint";
+import { EventExample } from "event-samples.slint";
+import { Palette, Copy, Caption, Mono, QuietButton, TextButton } from "ink.slint";
+import { EventFeed } from "event-feed.slint";
 export { Palette } from "ink.slint";
 export { EventState } from "event-feed.slint";
-export { EventSamples, EventExample, ToolExample, DiffLine, PlanItem } from "event-samples.slint";
-
-component Moonlight inherits Image {
-    x: 0px; y: 0px;
-    source: @image-url("../assets/moonlight.png");
-    colorize: Palette.surface; opacity: 0.55;
-}
+export { EventExample, ToolExample, DiffLine, PlanItem } from "event-samples.slint";
 
 component Grain inherits Rectangle {
     x: 0px; y: 0px;
     in property <image> a; in property <image> b; in property <float> amount: 0.06; in property <float> cross: 0;
-    Image { width: parent.width; height: parent.height; source: root.a; horizontal-tiling: repeat; vertical-tiling: repeat; opacity: root.amount * (1 - root.cross); }
-    Image { width: parent.width; height: parent.height; source: root.b; horizontal-tiling: repeat; vertical-tiling: repeat; opacity: root.amount * root.cross; }
+    Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.a; horizontal-tiling: repeat; vertical-tiling: repeat; opacity: root.amount * (1 - root.cross); }
+    Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.b; horizontal-tiling: repeat; vertical-tiling: repeat; opacity: root.amount * root.cross; }
 }
 
 export struct Message { author: string, body: string }
 export struct ChoiceEntry { id: string, title: string, detail: string }
+
+component ChoiceMenu inherits Rectangle {
+    in property <string> heading;
+    in property <[ChoiceEntry]> entries;
+    in property <string> selected;
+    in property <bool> available: true;
+    callback picked(string);
+    width: min(620px, max(220px, rows.preferred-width));
+    height: min(430px, rows.preferred-height);
+    background: Palette.surface; border-radius: 12px;
+    border-width: 1px; border-color: Palette.line;
+    clip: true;
+    Flickable {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        content-width: self.width; content-height: rows.preferred-height;
+        rows := VerticalLayout {
+            x: 0px; y: 0px; width: parent.width; height: self.preferred-height;
+            padding-left: 22px; padding-right: 22px; padding-top: 18px; padding-bottom: 18px; spacing: 6px;
+            Caption { text: root.heading; height: 23px; }
+            if root.entries.length == 0: Caption { text: "Список пока не получен"; height: 32px; }
+            for choice in root.entries: Rectangle {
+                height: max(34px, option.preferred-height + 14px);
+                background: hit.has-hover ? Palette.hover : choice.id == root.selected ? Palette.recess : transparent;
+                border-radius: 7px;
+                option := VerticalLayout {
+                    padding-left: 10px; padding-right: 10px; padding-top: 7px; padding-bottom: 7px; spacing: 5px;
+                    Copy { text: choice.title; font-weight: choice.id == root.selected ? 530 : 450; wrap: word-wrap; }
+                    if choice.detail != "": Caption { text: choice.detail; wrap: word-wrap; overflow: clip; }
+                }
+                accessible-role: button; accessible-label: choice.title;
+                forward-focus: keyboard;
+                keyboard := FocusScope {
+                    enabled: root.available;
+                    key-pressed(e) => {
+                        if e.text == " " || e.text == Key.Return { root.picked(choice.id); return accept; }
+                        return reject;
+                    }
+                }
+                if keyboard.has-focus: Rectangle { width: parent.width; height: parent.height; border-radius: 7px; background: transparent; border-width: 1px; border-color: Palette.focus-ring; }
+                hit := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { keyboard.focus(); root.picked(choice.id); } }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
-    title: "Fractal code · Moon Silver / локальный прототип";
+    title: "Fractal";
     icon: @image-url("../assets/icon.png");
     preferred-width: 1600px; preferred-height: 1000px;
     min-width: 1100px; min-height: 740px;
     no-frame: true;
     background: Palette.bg;
-    default-font-family: "Inter";
-    default-font-size: 13px;
+    default-font-family: "Inter"; default-font-size: 13px;
     in-out property <bool> event-demo: true;
     in-out property <int> event-page: 1;
     callback demo-action(string);
@@ -40,7 +78,8 @@ export component AppWindow inherits Window {
     in-out property <bool> moonlight: true;
     in-out property <bool> dark: false;
     in-out property <bool> motion: true;
-    in-out property <float> context: 14;
+    in-out property <float> context: 0;
+    in-out property <bool> context-known: false;
     in-out property <float> grain-intensity: 0.06;
     in-out property <float> grain-seconds: 2.8;
     in property <[image]> grain-tiles: [@image-url("../assets/grain0.png"), @image-url("../assets/grain1.png"), @image-url("../assets/grain2.png"), @image-url("../assets/grain3.png")];
@@ -48,13 +87,14 @@ export component AppWindow inherits Window {
     in-out property <image> grain-b: @image-url("../assets/grain1.png");
     in-out property <float> grain-mix: 0;
     in-out property <float> drift: 0;
+    // Kept for the existing ambient bridge; the accepted page has no side rails.
     in property <[image]> mascot-light-frames: MascotFrames.light;
     in property <[image]> mascot-dark-frames: MascotFrames.dark;
     in-out property <int> mascot-frame: 0;
     in-out property <int> active-tab: 0;
     in-out property <[Message]> messages;
     in-out property <string> draft <=> editor.text;
-    in-out property <string> note: "Локальный макет · ничего не отправляется в сеть";
+    in-out property <string> note: "";
     in-out property <bool> help-open: false;
     in-out property <bool> busy: false;
     in-out property <bool> connected: false;
@@ -70,221 +110,141 @@ export component AppWindow inherits Window {
     in-out property <string> project-name-short: "";
     in-out property <string> status-short: "";
     in-out property <string> native-note: "";
-    in-out property <string> status: "Запуск…";
+    in-out property <string> status: "";
     in-out property <string> models-text: "";
     in-out property <string> efforts-text: "";
+    in-out property <string> process-label: "";
+    in-out property <string> process-text: "";
+    in-out property <bool> can-allow-once: false;
+    in-out property <bool> can-deny: false;
+    in-out property <bool> permission-pending: false;
     in property <[ChoiceEntry]> available-models;
     in property <[ChoiceEntry]> available-efforts;
     in property <[ChoiceEntry]> available-projects;
     in property <[ChoiceEntry]> available-sessions;
+    in property <[ChoiceEntry]> open-sessions;
+    // Ephemeral UI state: exact session ID + exact project path, never persisted.
+    in-out property <[ChoiceEntry]> closed-tabs;
     in property <string> selected-session;
     in-out property <[EventExample]> live-page1;
     in-out property <[EventExample]> live-page2;
     in-out property <[EventExample]> live-page3;
-    callback submit(string);
-    callback stop();
-    callback draft-changed(string);
-    callback provider-picked(string);
-    callback new-session();
-    callback model-cycle();
-    callback effort-cycle();
-    callback model-picked(string);
-    callback effort-picked(string);
-    callback project-open(string);
-    callback session-picked(string);
-    callback compact();
-    callback clear-chat();
-    callback window-action(int);
+    callback submit(string); callback stop(); callback draft-changed(string);
+    callback provider-picked(string); callback new-session(); callback session-close(string);
+    callback model-cycle(); callback effort-cycle(); callback model-picked(string); callback effort-picked(string);
+    callback project-open(string); callback session-picked(string);
+    callback compact(); callback clear-chat(); callback window-action(int);
     public function focus-composer() { editor.focus(); }
-    public function scroll-bottom() { event-preview.scroll-bottom(); transcript.content-y = min(0px, transcript.height - transcript.content-height); }
-    property <length> left-col: 236px;
-    property <length> right-col: 240px;
-    property <length> center-x: root.left-col + 36px;
-    property <length> center-width: root.width - root.left-col - root.right-col - 72px;
+    public function scroll-bottom() { event-preview.scroll-bottom(); }
+    private property <length> center-x: max(40px, (root.width - 1056px) / 2);
+    private property <length> center-width: min(1056px, root.width - 80px);
+    in-out property <string> menu: "";
+    private property <string> provider-label: root.provider == "codex" ? "Codex" : root.provider == "grok" ? "Grok" : root.provider;
     forward-focus: editor;
 
     keys := FocusScope {
         width: parent.width; height: parent.height;
         capture-key-pressed(e) => {
-            if (e.modifiers.control && (e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш")) { root.dark = !root.dark; return accept; }
-            if (e.modifiers.control && (e.text == "m" || e.text == "M" || e.text == "ь")) { root.motion = !root.motion; return accept; }
-            if (e.modifiers.control && e.modifiers.shift && (e.text == "c" || e.text == "C")) { root.compact(); return accept; }
-            if (e.modifiers.control && e.modifiers.shift && (e.text == "l" || e.text == "L")) { root.clear-chat(); return accept; }
-            if (e.modifiers.control && (e.text == "l" || e.text == "L")) { editor.focus(); return accept; }
-            if (e.text == Key.Escape) { root.help-open = false; return accept; }
+            if e.modifiers.control && (e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш") { root.dark = !root.dark; return accept; }
+            if e.modifiers.control && (e.text == "m" || e.text == "M" || e.text == "ь") { root.motion = !root.motion; return accept; }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "c" || e.text == "C") { root.compact(); return accept; }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "l" || e.text == "L") { root.clear-chat(); return accept; }
+            if e.modifiers.control && (e.text == "l" || e.text == "L") { editor.focus(); return accept; }
+            if e.text == Key.Escape { root.menu = ""; root.help-open = false; return accept; }
             return reject;
         }
 
-        // The sea never occupies more than the bottom 19% of the window.
+        // The sea remains confined to the accepted bottom 19%.
         sea := Rectangle {
-            x: 0; y: parent.height - self.height; width: parent.width;
+            x: 0px; y: parent.height - self.height; width: parent.width;
             height: root.height * 0.19 * root.context / 100;
-            clip: true;
-            background: @linear-gradient(180deg, transparent, #9CABBE44);
+            clip: true; background: @linear-gradient(180deg, transparent, #9CABBE44);
             for layer in 3: Image {
                 x: layer == 2 ? -2048px + Math.mod(root.drift * 0.33, 2048) * 1px : -Math.mod(root.drift * (layer == 0 ? 1 : 0.57), 2048) * 1px;
-                y: -32px + layer * 11px;
-                width: root.width + 2048px; height: 240px;
+                y: -32px + layer * 11px; width: root.width + 2048px; height: 240px;
                 source: layer == 0 ? @image-url("../assets/wave0.png") : layer == 1 ? @image-url("../assets/wave1.png") : @image-url("../assets/wave2.png");
-                horizontal-tiling: repeat; image-rendering: pixelated;
-                opacity: 0.85;
+                horizontal-tiling: repeat; image-rendering: pixelated; opacity: 0.85;
             }
         }
+        Grain { width: parent.width; height: parent.height; a: root.grain-a; b: root.grain-b; amount: root.grain-intensity; cross: root.grain-mix; }
 
-        // The compiled loop sits below the same global grain as the rail:
-        // no rectangular patch of missing grain around the matched background.
-        Image {
-            x: root.width - root.right-col + 20px; y: 106px;
-            width: 200px; height: 200px;
-            source: root.mascot-light-frames[root.mascot-frame]; image-fit: contain;
-        }
-        Image {
-            x: root.width - root.right-col + 20px; y: 106px;
-            width: 200px; height: 200px;
-            source: root.mascot-dark-frames[root.mascot-frame]; image-fit: contain;
-            opacity: Palette.phase;
-        }
-
-        if root.moonlight: Grain { width: parent.width; height: parent.height; a: root.grain-a; b: root.grain-b; amount: root.grain-intensity; cross: root.grain-mix; }
-
-        // Quiet browser-style tab strip, drag the blank area to move the window.
+        // Session tabs form the chrome. Blank chrome remains a native drag target.
         Rectangle {
             x: 0px; y: 0px; height: 48px; width: parent.width; background: Palette.recess;
-            WindowMoveArea { x: 690px; width: max(1px, parent.width - 1058px); height: parent.height; }
-            Image { x: 12px; y: 9px; width: 29px; height: 29px; source: @image-url("../assets/icon.png"); image-fit: contain; }
-            QuietButton { x: 54px; y: 9px; width: 208px; height: 39px; label: "Codex" + (root.provider == "codex" ? "  ·  активен" : ""); selected: root.active-tab == 0; tab: true; activated => { root.active-tab = 0; root.provider-picked("codex"); } }
-            QuietButton { x: 266px; y: 11px; width: 194px; height: 37px; label: "Grok" + (root.provider == "grok" ? "  ·  активен" : ""); selected: root.active-tab == 1; tab: true; activated => { root.active-tab = 1; root.provider-picked("grok"); } }
-            QuietButton { x: 464px; y: 11px; width: 172px; height: 37px; label: "dsh" + (root.provider == "dsh" ? "  ·  активен" : ""); selected: root.active-tab == 2; tab: true; activated => { root.active-tab = 2; root.provider-picked("dsh"); } }
-            QuietButton { x: 644px; y: 10px; width: 32px; label: "+"; activated => { root.new-session(); } }
-            QuietButton { x: parent.width - 360px; y: 8px; width: 92px; label: root.motion ? "≈  Живо" : "≈  Статика"; activated => { root.motion = !root.motion; } }
-            QuietButton { x: parent.width - 260px; y: 8px; width: 92px; label: root.dark ? "◑  Светлая" : "◐  Ч/Б"; activated => { root.dark = !root.dark; } }
-            QuietButton { x: parent.width - 148px; y: 8px; width: 40px; label: "−"; activated => { root.window-action(0); } }
-            QuietButton { x: parent.width - 102px; y: 8px; width: 40px; label: "□"; activated => { root.window-action(1); } }
-            QuietButton { x: parent.width - 56px; y: 8px; width: 40px; label: "×"; activated => { root.window-action(2); } }
+            WindowMoveArea { x: 48px; width: parent.width - 180px; height: parent.height; }
+            Rectangle { y: 47px; width: parent.width; height: 1px; background: Palette.line; }
+            Image { x: 12px; y: 10px; width: 28px; height: 28px; source: @image-url("../assets/icon.png"); image-fit: contain; }
+            Rectangle { x: 48px; y: 10px; width: 1px; height: 28px; background: Palette.surface; }
+            tabs := Flickable {
+                x: 56px; y: 6px; width: min(tab-row.preferred-width, root.width - 204px); height: 42px;
+                content-width: tab-row.preferred-width; content-height: 42px;
+                tab-row := HorizontalLayout {
+                    x: 0px; y: 0px; width: self.preferred-width; height: 42px; spacing: 0px;
+                    for session in root.open-sessions: tab := Rectangle {
+                        private property <bool> selected: session.id == root.selected-session;
+                        private property <bool> closable: !tab.selected || (!root.busy && !root.permission-pending);
+                        private property <string> provider-name: session.detail == "codex" ? "Codex" : session.detail == "grok" ? "Grok" : session.detail;
+                        width: min(246px, max(126px, tab-label.preferred-width + 44px)); height: 42px;
+                        background: tab.selected ? Palette.bg : transparent;
+                        border-top-left-radius: 10px; border-top-right-radius: 10px;
+                        clip: true;
+                        if tab.selected: Grain {
+                            x: -56px - tab.x - tabs.content-x; y: -6px;
+                            width: root.width; height: root.height;
+                            a: root.grain-a; b: root.grain-b; amount: root.grain-intensity; cross: root.grain-mix;
+                        }
+                        tab-label := Copy {
+                            x: 12px; y: 0px; width: parent.width - 44px; height: 42px;
+                            text: tab.provider-name + ": " + session.title;
+                            font-size: 13px; font-weight: tab.selected ? 530 : 450;
+                            color: tab.selected ? Palette.fg : Palette.secondary;
+                        }
+                        accessible-role: button; accessible-label: tab-label.text;
+                        forward-focus: tab-keyboard;
+                        tab-keyboard := FocusScope {
+                            enabled: !root.busy;
+                            key-pressed(e) => {
+                                if e.text == " " || e.text == Key.Return { root.session-picked(session.id); return accept; }
+                                return reject;
+                            }
+                        }
+                        if tab-keyboard.has-focus: Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-radius: 8px; border-width: 1px; border-color: Palette.focus-ring; background: transparent; }
+                        TouchArea { width: parent.width - 31px; height: parent.height; enabled: !root.busy; mouse-cursor: pointer; clicked => { tab-keyboard.focus(); root.session-picked(session.id); } }
+                        QuietButton { x: parent.width - 29px; y: 7px; width: 24px; height: 28px; label: "×"; available: tab.closable; activated => { root.session-close(session.id); } }
+                    }
+                    QuietButton { width: 32px; height: 42px; label: "+"; available: !root.busy; activated => { root.new-session(); } }
+                }
+            }
+            QuietButton { x: parent.width - 116px; y: 8px; width: 36px; label: "−"; activated => { root.window-action(0); } }
+            QuietButton { x: parent.width - 78px; y: 8px; width: 36px; label: "□"; activated => { root.window-action(1); } }
+            QuietButton { x: parent.width - 40px; y: 8px; width: 36px; label: "×"; activated => { root.window-action(2); } }
         }
-        Rectangle { y: 48px; width: parent.width; height: 1px; background: Palette.line; }
-
-        // System / project surface.
-        Rectangle { x: 0; y: 49px; width: root.left-col; height: root.height - 235px; background: transparent;
-            if root.moonlight: Moonlight { x: -14px; y: 5px; width: 250px; height: 100px; }
-            if root.moonlight: Moonlight { x: 0px; y: 150px; width: 240px; height: 260px; }
-            Copy { x: 24px; y: 30px; text: "FRACTAL CODE"; font-weight: 650; font-size: 14px; }
-            Caption { x: 24px; y: 58px; text: "СИСТЕМА"; font-size: 11px; letter-spacing: 1px; }
-            QuietButton { x: 16px; y: 92px; width: 204px; label: root.busy ? "◉   Ход идёт" : "◉   Рабочее окно"; selected: true; strong: true; activated => { root.focus-composer(); } }
-            Caption { x: 26px; y: 146px; text: "ПРОЕКТ"; font-size: 11px; letter-spacing: 1px; }
-            Copy { x: 26px; y: 178px; text: "⌄   " + root.project-name-short; font-weight: 550; }
-            Caption { x: 44px; y: 212px; text: "⌄   " + root.provider; }
-            Mono { x: 60px; y: 242px; text: root.models-text; color: Palette.secondary; }
-            Mono { x: 60px; y: 272px; text: root.efforts-text; color: Palette.secondary; }
-            Mono { x: 60px; y: 302px; text: root.native-note; color: Palette.secondary; }
-            Caption { x: 44px; y: 338px; text: "›   " + root.session-title-short; }
-            Caption { x: 44px; y: 368px; text: "›   " + root.status-short; }
-            Rectangle { x: 24px; y: 420px; width: 188px; height: 1px; background: Palette.line; }
-            Caption { x: 26px; y: 444px; text: "ИСТОРИЯ"; font-size: 11px; letter-spacing: 1px; }
-            Copy { x: 26px; y: 477px; text: root.session-title-short; }
-            Caption { x: 26px; y: 506px; text: root.provider + " · " + root.selected-effort; font-size: 11px; }
-            if root.height > 880px: Caption { x: 26px; y: parent.height - 64px; text: "◌  " + root.project-path; }
-            if root.height > 880px: Caption { x: 26px; y: parent.height - 36px; text: root.connected ? "native подключено" : "нет соединения"; font-size: 11px; }
-        }
-        Rectangle { x: root.left-col; y: 80px; width: 1px; height: root.height - 330px; background: @linear-gradient(180deg, transparent, Palette.line 12%, Palette.line 80%, transparent); }
-
-        // Chat: generous space, actual editable composer below, no backend.
-        if root.moonlight: Moonlight { x: root.center-x - 50px; y: 52px; width: 440px; height: 100px; }
-        Copy { x: root.center-x; y: 79px; text: root.session-title; font-size: 16px; font-weight: 600; }
-        Caption { x: root.center-x; y: 108px; text: root.provider + "  /  " + root.selected-model + "  /  " + root.selected-effort; }
-        Mono { x: root.center-x + root.center-width - 132px; y: 87px; width: 132px; horizontal-alignment: right; text: root.connected ? "LIVE" : "OFFLINE"; font-size: 11px; color: Palette.tertiary; }
 
         event-preview := EventFeed {
-            visible: root.event-demo;
-            x: root.center-x + (root.center-width - self.width) / 2;
-            y: 151px; width: min(root.center-width, 660px); height: root.height - 390px;
+            x: root.center-x; y: 116px; width: root.center-width; height: root.height - 326px;
             page <=> root.event-page; motion: root.motion;
             live: root.live; provider: root.provider;
             live-page1: root.live-page1; live-page2: root.live-page2; live-page3: root.live-page3;
+            can-allow-once: root.can-allow-once; can-deny: root.can-deny;
             action(a) => { root.demo-action(a); }
         }
-        transcript := Flickable {
-            visible: !root.event-demo;
-            x: root.center-x; y: 151px; width: root.center-width; height: root.height - 390px;
-            content-width: self.width; content-height: conversation.preferred-height;
-            conversation := VerticalLayout {
-                height: self.preferred-height;
-                width: transcript.width; spacing: 18px;
-                padding-top: 8px; padding-bottom: 20px;
-                HorizontalLayout { Rectangle { horizontal-stretch: 1; }
-                    Rectangle { width: min(root.center-width * 0.78, 620px); height: 94px; border-radius: 13px; background: Palette.bubble;
-                        Caption { x: 16px; y: 10px; text: "ВЫ"; font-size: 10px; letter-spacing: 0.6px; }
-                        Copy { x: 16px; y: 34px; width: parent.width - 32px; height: 48px; vertical-alignment: top; wrap: word-wrap; text: "Светлая тема, заметное зерно и спокойное море.\nТекст темнее, композер — строго внизу."; font-size: 14px; }
-                    }
-                }
-                Rectangle { width: min(root.center-width * 0.92, 770px); height: 300px; border-radius: 13px; background: Palette.surface;
-                    Caption { x: 18px; y: 15px; text: "ДИЗАЙН  ·  MOON SILVER"; font-size: 10px; letter-spacing: 0.6px; }
-                    Copy { x: 18px; y: 44px; width: parent.width - 36px; height: 54px; wrap: word-wrap; vertical-alignment: top; text: "Оставили воздух. Зерно дышит, море дрейфует внизу.\nЕго уровень повторяет заполнение контекста."; font-size: 14px; }
-                    Rectangle { x: 18px; y: 108px; width: parent.width - 36px; height: 154px; border-radius: 8px; background: Palette.bg; clip: true;
-                        Rectangle { x: 0px; y: 0px; width: parent.width; height: 30px; background: Palette.recess; Mono { x: 12px; height: parent.height; text: "view / palette.slint"; font-size: 11px; color: Palette.secondary; } }
-                        Rectangle { y: 36px; width: parent.width; height: 24px; background: #C0454517;
-                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: #C04545; }
-                            Mono { x: 12px; height: parent.height; text: "−  background: #100C09;"; }
-                        }
-                        Rectangle { y: 62px; width: parent.width; height: 24px; background: #C0454517;
-                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: #C04545; }
-                            Mono { x: 12px; height: parent.height; text: "−  foreground: #F5E8D4;"; }
-                        }
-                        Rectangle { y: 88px; width: parent.width; height: 24px; background: #2F8F5B19;
-                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: #2F8F5B; }
-                            Mono { x: 12px; height: parent.height; text: "+  background: #E6EAF0;"; }
-                        }
-                        Rectangle { y: 114px; width: parent.width; height: 24px; background: #2F8F5B19;
-                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: #2F8F5B; }
-                            Mono { x: 12px; height: parent.height; text: "+  foreground: #1A2030;"; }
-                        }
-                    }
-                    Caption { x: 18px; y: 275px; text: "Цвет diff не участвует в инверсии"; font-size: 11px; }
-                }
-                for msg in root.messages: Rectangle {
-                    width: root.center-width * 0.9; height: max(80px, message-text.preferred-height + 52px);
-                    background: Palette.bubble; border-radius: 12px;
-                    Caption { x: 16px; y: 10px; text: msg.author; font-size: 10px; }
-                    message-text := Copy { x: 16px; y: 33px; width: parent.width - 32px; text: msg.body; wrap: word-wrap; overflow: clip; font-size: 14px; }
-                }
-            }
+
+        // One baseline, aligned with input ink, carries native progress.
+        HorizontalLayout {
+            x: root.center-x + 40px; y: root.height - 194px;
+            width: root.center-width - 48px; height: 20px; spacing: 0px;
+            Copy { text: root.process-label == "" ? "" : root.process-label + ":  "; font-size: 13px; color: Palette.tertiary; horizontal-stretch: 0; min-width: min(self.preferred-width, root.center-width * 0.4); max-width: min(self.preferred-width, root.center-width * 0.4); }
+            Copy { text: root.process-text; font-size: 13px; color: Palette.secondary; wrap: no-wrap; overflow: elide; horizontal-stretch: 0; min-width: 0px; max-width: self.preferred-width; }
+            if root.busy: Rectangle { width: 1px; height: 13px; vertical-stretch: 0; background: Palette.tertiary; }
+            Rectangle { horizontal-stretch: 1; }
         }
 
-        // Approved animated bust above the original assistant/info blocks.
-        Rectangle { x: root.width - root.right-col; y: 80px; width: 1px; height: root.height - 330px; background: @linear-gradient(180deg, transparent, Palette.line 12%, Palette.line 80%, transparent); }
-        Rectangle { x: root.width - root.right-col + 20px; y: 81px; width: root.right-col - 40px; height: 650px;
-            if root.moonlight: Moonlight { x: -20px; y: 238px; width: parent.width + 40px; height: 210px; }
-            if root.moonlight: Moonlight { x: -20px; y: 470px; width: parent.width + 40px; height: 110px; }
-            Copy { text: "АССИСТЕНТ"; y: 0px; font-size: 11px; font-weight: 600; letter-spacing: 0.8px; }
-            Rectangle { y: 240px; width: parent.width; height: 58px; background: Palette.surface; border-radius: 10px;
-                Copy { x: 14px; y: 10px; text: "◌   " + root.provider; font-weight: 550; }
-                Caption { x: 14px; y: 34px; text: root.connected ? "native подключено" : "нет соединения"; font-size: 11px; }
-            }
-            Caption { y: 322px; text: "ОБСЕРВАТОРИЯ"; font-size: 11px; letter-spacing: 0.8px; }
-            Caption { y: 350px; text: "Контекст"; }
-            Mono { y: 350px; x: 120px; width: 80px; horizontal-alignment: right; text: root.context > 0 ? round(root.context) + " %" : "?"; }
-            Rectangle { y: 378px; width: parent.width; height: 3px; border-radius: 2px; background: Palette.recess;
-                Rectangle { x: 0px; y: 0px; height: parent.height; width: parent.width * root.context / 100; background: Palette.fg; border-radius: 2px; }
-            }
-            Caption { y: 398px; text: root.models-text; font-size: 11px; }
-            Caption { y: 420px; text: root.efforts-text; font-size: 11px; }
-            Rectangle { y: 450px; width: parent.width; height: 1px; background: Palette.line; }
-            Caption { y: 470px; text: "МУЗЫКА"; font-size: 11px; letter-spacing: 0.8px; }
-            Copy { y: 497px; text: "Не подключено"; font-weight: 550; }
-            Caption { y: 521px; text: "вне прототипа"; font-size: 11px; }
-            for i in 18: Rectangle { x: i * 10px; y: 566px - (Math.mod(i * 7, 19)) * 1px; width: 3px; height: (8 + Math.mod(i * 7, 19)) * 1px; background: #8A93A3; border-radius: 1px; }
-            QuietButton { y: 600px; width: parent.width; label: "?   Как смотреть макет"; activated => { root.help-open = !root.help-open; } }
-        }
-
-        // Bottom composer: translucent shelter for text, a fading hairline, never a box border.
-        Rectangle {
+        // Accepted frameless composer, fading hairline and 32 × 36 side controls.
+        composer := Rectangle {
             x: root.center-x - 8px; y: root.height - 195px; width: root.center-width + 16px; height: 145px;
-            background: transparent;
-            if root.moonlight: Moonlight { x: -80px; y: -30px; width: parent.width + 160px; height: 200px; opacity: 0.6; }
-            if root.moonlight: Moonlight { x: 8px; y: 12px; width: parent.width - 16px; height: 100px; }
-            Caption { x: 8px; y: 4px; width: parent.width - 16px; text: root.note; font-size: 11px; }
-            QuietButton { x: 0px; y: 37px; width: 32px; height: 36px; label: "+"; activated => { root.new-session(); } }
-            input-shelter := Rectangle { x: 44px; y: 32px; width: parent.width - 88px; height: 48px; background: transparent; border-radius: 5px;
+            QuietButton { x: 0px; y: 37px; width: 32px; height: 36px; label: "+"; activated => { root.menu = root.menu == "workspace" ? "" : "workspace"; } }
+            input-shelter := Rectangle {
+                x: 44px; y: 32px; width: parent.width - 88px; height: 48px; background: transparent; border-radius: 5px;
                 if editor.text == "": Copy { x: 4px; width: parent.width - 8px; height: parent.height; text: "Напишите задачу"; font-size: 21px; color: Palette.secondary; }
                 editor := TextInput {
                     x: 4px; y: 3px; width: parent.width - 8px; height: parent.height - 6px;
@@ -293,38 +253,64 @@ export component AppWindow inherits Window {
                     vertical-alignment: center; single-line: false; wrap: word-wrap;
                     edited => { root.draft-changed(root.draft); }
                     key-pressed(e) => {
-                        if (e.text == Key.Return && !e.modifiers.shift) {
-                            if (root.busy) { return accept; }
-                            root.submit(root.draft);
-                            return accept;
+                        if e.text == Key.Return && !e.modifiers.shift {
+                            if root.busy { return accept; }
+                            root.submit(root.draft); return accept;
                         }
                         return reject;
                     }
                 }
-                Rectangle { y: parent.height + 2px; width: parent.width; height: 1px;
-                    background: @linear-gradient(90deg, transparent, Palette.fg.transparentize(editor.has-focus ? 0.35 : 0.7) 7%, Palette.line 65%, transparent);
-                }
+                Rectangle { y: parent.height + 2px; width: parent.width; height: 1px; background: @linear-gradient(90deg, transparent, Palette.fg.transparentize(editor.has-focus ? 0.35 : 0.7) 7%, Palette.line 65%, transparent); }
                 if editor.has-focus: Rectangle { y: parent.height + 3px; width: 36px; height: 1px; background: #F7F9FC; }
             }
             QuietButton { x: parent.width - 36px; y: 37px; width: 32px; height: 36px; label: root.busy ? "■" : "↑"; strong: true; activated => { if root.busy { root.stop(); } else { root.submit(editor.text); editor.focus(); } } }
-            Caption { x: 48px; y: 101px; text: root.center-width < 800px ? root.provider : root.provider + "   /   " + root.project-name; }
-            if root.center-width > 800px: Caption { x: 211px; y: 101px; text: root.connected ? "◈  native" : "◌  нет соединения"; }
-            QuietButton { x: parent.width - 394px; y: 92px; width: 74px; label: "Модель"; activated => { root.model-cycle(); } }
-            QuietButton { x: parent.width - 314px; y: 92px; width: 84px; label: "Усилие"; activated => { root.effort-cycle(); } }
-            Mono { x: parent.width - 216px; y: 101px; text: root.context > 0 ? round(root.context) + "%" : "ctx?"; color: Palette.secondary; font-size: 10px; }
-            Rectangle { x: parent.width - 128px; y: 107px; width: 62px; height: 4px; background: Palette.recess; border-radius: 2px;
-                Rectangle { x: 0px; y: 0px; height: 4px; width: parent.width * root.context / 100; background: Palette.fg; border-radius: 2px; }
+            HorizontalLayout {
+                x: 42px; y: 98px; width: self.preferred-width; height: 32px; spacing: 0px;
+                TextButton { label: root.provider-label; available: !root.busy; activated => { root.menu = "providers"; } }
+                Caption { text: "/"; width: 12px; horizontal-alignment: center; }
+                TextButton { label: root.selected-model == "" ? "Модель" : root.selected-model; available: !root.busy && root.available-models.length > 0; activated => { root.menu = "models"; } }
+                if root.available-efforts.length > 0: Caption { text: "/"; width: 12px; horizontal-alignment: center; }
+                if root.available-efforts.length > 0: TextButton { label: root.selected-effort == "" ? "Усилие" : root.selected-effort; available: !root.busy; activated => { root.menu = "efforts"; } }
             }
-            Mono { x: parent.width - 58px; y: 100px; width: 58px; horizontal-alignment: right; text: root.context > 0 ? round(root.context) + " %" : "?"; font-size: 11px; }
+            if root.context-known: Mono { x: parent.width - 94px; y: 104px; width: 90px; text: round(root.context) + " %"; horizontal-alignment: right; color: Palette.secondary; font-size: 11px; }
         }
-        Caption { x: root.center-x + 44px; y: root.height - 32px; width: root.center-width - 44px; text: "Enter — отправить   Shift+Enter — строка   /model /effort /project /session"; font-size: 10px; color: Palette.tertiary; }
+        Caption { x: root.center-x + 44px; y: root.height - 32px; text: "Enter — отправить    Shift+Enter — новая строка"; font-size: 10px; color: Palette.tertiary; }
 
-        if root.help-open: Rectangle { x: root.width - 420px; y: 610px; width: 380px; height: 170px; background: Palette.surface; border-radius: 12px; border-width: 1px; border-color: Palette.line;
-            Copy { x: 18px; y: 16px; text: "Живой прототип: CLI и лента"; font-weight: 600; }
-            Caption { x: 18px; y: 50px; width: parent.width - 36px; height: 106px; wrap: word-wrap; vertical-alignment: top; text: "Enter — отправить, Shift+Enter — новая строка.\nПока идёт ход: ■ — остановить, ввод сохраняется.\n/project <путь> · /session <n> · /new\n/model <id> · /effort <id> — точный выбор.\nCodex, Grok и dsh используют свои CLI и авторизацию."; }
+        if root.help-open: Rectangle {
+            x: root.center-x + 40px; y: root.height - 360px; width: 430px; height: 150px;
+            background: Palette.surface; border-radius: 12px; border-width: 1px; border-color: Palette.line;
+            VerticalLayout { padding: 22px; spacing: 10px;
+                Copy { text: "Работа в Fractal"; font-weight: 530; }
+                Caption { text: "Enter — отправить, Shift+Enter — новая строка.\nВо время хода ■ останавливает работу; ввод сохраняется.\nCtrl+L — ввод, Ctrl+I — тема, Ctrl+M — движение."; wrap: word-wrap; }
+            }
         }
-
-        // Baseline mode for the before/after readability crop only.
-        if !root.moonlight: Grain { width: parent.width; height: parent.height; a: root.grain-a; b: root.grain-b; amount: root.grain-intensity; cross: root.grain-mix; }
+        if root.menu != "": TouchArea { width: parent.width; height: parent.height; clicked => { root.menu = ""; } }
+        if root.menu == "workspace": Rectangle {
+            x: root.center-x; y: root.height - 418px; width: 260px; height: workspace.preferred-height;
+            background: Palette.surface; border-radius: 12px; border-width: 1px; border-color: Palette.line;
+            workspace := VerticalLayout {
+                padding-left: 22px; padding-right: 22px; padding-top: 18px; padding-bottom: 18px; spacing: 5px;
+                TextButton { label: "Сессии"; activated => { root.menu = "sessions"; } }
+                TextButton { label: "Проекты"; activated => { root.menu = "projects"; } }
+                TextButton { label: "Диалог"; activated => { root.event-page = 1; root.menu = ""; } }
+                TextButton { label: "Действия"; activated => { root.event-page = 2; root.menu = ""; } }
+                TextButton { label: "Состояние"; activated => { root.event-page = 3; root.menu = ""; } }
+            }
+        }
+        if root.menu == "providers" || root.menu == "models" || root.menu == "efforts" || root.menu == "sessions" || root.menu == "projects": ChoiceMenu {
+            x: root.center-x + 40px; y: max(60px, composer.y + 88px - self.height);
+            available: !root.busy;
+            heading: root.menu == "providers" ? "Поставщик" : root.menu == "models" ? "Модель" : root.menu == "efforts" ? "Усилие" : root.menu == "sessions" ? "Сессии" : "Проекты";
+            entries: root.menu == "providers" ? [{ id: "codex", title: "Codex", detail: "" }, { id: "grok", title: "Grok", detail: "" }, { id: "dsh", title: "dsh", detail: "" }] : root.menu == "models" ? root.available-models : root.menu == "efforts" ? root.available-efforts : root.menu == "sessions" ? root.available-sessions : root.available-projects;
+            selected: root.menu == "providers" ? root.provider : root.menu == "models" ? root.selected-model : root.menu == "efforts" ? root.selected-effort : root.menu == "sessions" ? root.selected-session : "";
+            picked(id) => {
+                if root.menu == "providers" { root.provider-picked(id); }
+                if root.menu == "models" { root.model-picked(id); }
+                if root.menu == "efforts" { root.effort-picked(id); }
+                if root.menu == "sessions" { root.session-picked(id); }
+                if root.menu == "projects" { root.project-open(id); }
+                root.menu = ""; editor.focus();
+            }
+        }
     }
 }
