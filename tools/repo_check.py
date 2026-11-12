@@ -12,6 +12,9 @@ It checks formal, deterministic things:
 * the required active inputs exist and are not empty — including PRODUCT,
   DEPENDENCIES, the design catalogue entry, the submission form and the current
   method subdocuments;
+* existing product modules expose a non-empty README that joins the active link
+  scan: window, mem, graph, control and control/examples. A missing module does
+  not require a README; an existing module with no/empty README is a finding;
 * NEXT declares the active task explicitly with one row
   `| Активное поручение | ... |`: either a local `tasks/<file>` or `нет`
   (regular none). A declared task must exist, be non-empty and joins the active
@@ -20,8 +23,11 @@ It checks formal, deterministic things:
 * AGENTS, README and the submission form visibly link to the canonical
   conditional entry section (presence of a route, not evidence of reading or
   compliance);
-* every hash record in the active hash manifests is formally a SHA256
-  (64 hex characters, optional size, then a path).
+* every hash record in an *explicitly named* hash manifest is formally a SHA256
+  (64 hex characters, optional size, then a path). Historical
+  `reports/*/hashes/*.txt` and `reports/*/restore/expected-SHA256.txt` files are
+  not discovered or required; pass `--hash-manifest RELPATH` to assign one.
+  These are syntax checks, never byte verification of the named targets.
 
 What it does NOT check: whether a document is true, complete or accepted, whether
 a Windows configuration works, or whether a pinned external address still serves
@@ -81,7 +87,18 @@ ACTIVE_ROW_RE = re.compile(r"^\|\s*Активное поручение\s*\|\s*(.
 TASK_REF_RE = re.compile(r"`?(tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)`?")
 TASK_LINK_RE = re.compile(r"\[[^\]]*\]\((tasks/[A-Za-z0-9._-]+\.[A-Za-z0-9]+)\)")
 ACTIVE_NONE = {"нет", "none", "—"}
-HASH_MANIFESTS = ("reports/*/hashes/*.txt", "reports/*/restore/expected-SHA256.txt")
+# Module READMEs are conditional: a module that exists must have a non-empty
+# README, and that README joins the same active link/anchor scan. The directory
+# itself is never used to activate historical reports, tasks or archives.
+MODULE_READMES = (
+    ("window", "window/README.md"),
+    ("mem", "mem/README.md"),
+    ("graph", "graph/README.md"),
+    ("control", "control/README.md"),
+    ("control/examples", "control/examples/README.md"),
+)
+# Tooling instructions join coverage once written; older worktrees need no copy.
+OPTIONAL_ACTIVE_DOCS = ("tools/README.md",)
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -258,6 +275,30 @@ def check_required(root: str, result: Result) -> None:
             result.error(rel, f"required input is suspiciously small ({os.path.getsize(path)} bytes)")
 
 
+def active_module_readmes(root: str) -> list[str]:
+    """Return READMEs required by modules that actually exist.
+
+    A minimal fixture without a module must not need that module's README. If
+    the module directory exists, however, its README is an active formal input,
+    not an optional historical file.
+    """
+    return [
+        rel for module, rel in MODULE_READMES
+        if os.path.isdir(os.path.join(root, module))
+    ]
+
+
+def check_module_readmes(root: str, result: Result) -> None:
+    for rel in active_module_readmes(root):
+        path = os.path.join(root, rel)
+        if not os.path.exists(path):
+            result.error(rel, "module README is missing")
+        elif not os.path.isfile(path):
+            result.error(rel, "module README is not a regular file")
+        elif not read_text(path).strip():
+            result.error(rel, "module README is empty")
+
+
 def check_active_task(root: str, result: Result) -> list:
     """Return the single declared active task (or [] for an explicit none).
 
@@ -298,18 +339,29 @@ def check_active_task(root: str, result: Result) -> list:
     return [rel]
 
 
-def check_hashes(root: str, result: Result) -> None:
-    import glob
+def check_hashes(root: str, result: Result, manifests=None) -> None:
+    """Check syntax of explicitly designated hash manifests only.
 
-    paths = set()
-    for pattern in HASH_MANIFESTS:
-        for p in glob.glob(os.path.join(root, pattern)):
-            paths.add(p)
-    if not paths:
-        result.error("hashes", "no active hash manifest found (expected-SHA256.txt / hashes/*.txt)")
+    No manifest is required by default. Historical ``reports/`` files are not
+    discovered by directory glob and are not active merely because they exist.
+    Pass one relative path or a sequence of relative paths to opt in. These
+    checks validate record syntax; they do not hash the named target files.
+    """
+    if manifests is None:
         return
-    for path in sorted(paths):
-        rel = os.path.relpath(path, root).replace(os.sep, "/")
+    if isinstance(manifests, str):
+        manifests = [manifests]
+    for raw in manifests:
+        rel = str(raw).replace("\\", "/")
+        parts = rel.split("/")
+        if (not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel)
+                or any(part in ("", ".", "..") for part in parts)):
+            result.error(str(raw), "explicit hash manifest must be a repo-relative path")
+            continue
+        path = os.path.join(root, *parts)
+        if not os.path.isfile(path):
+            result.error(rel, "explicit hash manifest is missing")
+            continue
         for number, line in enumerate(read_text(path).splitlines(), start=1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -329,6 +381,10 @@ def main() -> int:
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         help="repository root (default: parent of this script's directory)")
     parser.add_argument("--quiet", action="store_true", help="only print the final summary")
+    parser.add_argument(
+        "--hash-manifest", action="append", default=[], metavar="RELPATH",
+        help="explicit historical hash manifest to syntax-check (repeatable)",
+    )
     args = parser.parse_args()
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):
@@ -341,6 +397,12 @@ def main() -> int:
     result = Result()
     active_tasks = check_active_task(root, result)
     documents = list(ACTIVE_DOCS)
+    for rel in OPTIONAL_ACTIVE_DOCS:
+        if os.path.isfile(os.path.join(root, rel)) and rel not in documents:
+            documents.append(rel)
+    for rel in active_module_readmes(root):
+        if rel not in documents:
+            documents.append(rel)
     for rel in active_tasks:
         if rel not in documents:
             documents.append(rel)
@@ -349,7 +411,8 @@ def main() -> int:
             check_links(root, rel, result)
     check_entry_routes(root, result)
     check_required(root, result)
-    check_hashes(root, result)
+    check_module_readmes(root, result)
+    check_hashes(root, result, args.hash_manifest)
 
     if result.errors:
         print(f"repo-check: {len(result.errors)} violation(s)")
