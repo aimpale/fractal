@@ -15,6 +15,7 @@
 
 | Источник | Адрес и охват |
 |---|---|
+| Текущая UX/backend-редакция12.11 | Source203c55d982cd91a1de6705e5c6d38a813a583a28, treee8a26963af3163f4fa7a09be92281c2cfb619dcf, dev merge0fea831a09cc4c6a63a7a8870c395d5a8addbec1. ACCEPTANCE-ux-backend-20261112.md, ux-runtime-check-20261112 и PRODUCT-build в dev/sol. Desktop design-handoff содержит именно этот source + исходный approved UI0eb1a6f; текущий render не эталон |
 | Принятый рабочий MVP12.11 | Source `bc0ccdebcd40c233c8584253b346ad95f484f9d8`, tree `2564cf078b76e986ab491db29629134f65ce3e84`; dev merge `fbc9479f147eb640414cce9d6f31b212b0adb834`. Приёмка dev/sol/ACCEPTANCE-product-20261112.md, artifact/build SHA — PRODUCT-build-20261112.json. Источники и выполнение проверялись отдельно от заявлений сдачи |
 | Исправления памяти и событий Sol | Memory `439a1ea1681dfcf46839570bad93bfd46f05b6d6` поверх4db8119, schema3; events `a5619de2926906d851ac6b803b145e5784ba1ee1`. Отчёты RESULT-memory-lifecycle / RESULT-events-aesthetics в dev/sol. Native final4turns — native-proof-20261112/accepted-bc0ccde; source/restore/dictionary — acceptance-memory-probes-20261112 |
 | Текущая разведка автоматической памяти | `dev/design/fractal-memory-recon-20261111.zip`,23257байт,SHA256 `e568c814e16544c0872bb6e74e3969cface6bc6d733a0e962ce65e38de59834c`. Весь отчёт/приложенный опыт прочитаны Sol; исходный Linux-прогон не Windows-runtime. Состав — dev/sol/memory-recon-20261112.json; решение и поправки — dev/sol/DECISIONS-memory-recon-20261112.md |

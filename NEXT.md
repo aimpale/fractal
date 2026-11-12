@@ -4,21 +4,21 @@
 
 | Поле | Состояние |
 |---|---|
-| Цель хода | Принять и свести рабочий MVP, закрыть текущий остаток, передать состояние перед compaction |
+| Цель хода | По поручению Юрия проверить и исправить UX/backend; передать дизайн Grok Bot, затем продолжить исследования |
 | Активное поручение | нет |
-| Принято | Интеграционный кандидат bc0ccdebcd40c233c8584253b346ad95f484f9d8; сведение в dev fbc9479f147eb640414cce9d6f31b212b0adb834. Приёмка — dev/sol/ACCEPTANCE-product-20261112.md |
+| Принято | Исправления UX/backend203c55d982cd91a1de6705e5c6d38a813a583a28, dev merge0fea831a09cc4c6a63a7a8870c395d5a8addbec1; приёмка dev/sol/ACCEPTANCE-ux-backend-20261112.md. Ранний MVPbc0ccde и его приёмка сохраняют историю |
 | Запуск | Ярлык Fractal на рабочем столе; dev/window-prototype/Fractal/Fractal.exe; отдельные данные dev/window-prototype/Fractal-data. Manifest dev/sol/PRODUCT-build-20261112.json |
 | Рабочий контур | Окно Windows, реальные Codex/Grok/официальный dsh, живые модели/effort и native permissions; автоматическая проектная память v3 без ручного seed |
-| Проверка | 23 window tests,65 core tests; Root CLI source/forget/restore и dictionary10k; финальные4 native-хода,3 подтверждённые подачи памяти, другой проект без утечки; Windows GUI self-test exit0 |
-| Лента | Sol a5619de2926906d851ac6b803b145e5784ba1ee1 принят. Творческая правка только событий; композер/окружение сохранены и не объявлены окончательным дизайном. Исходный Moon Silver остаётся референсом |
+| Проверка | 33 window regressions;6 настоящих native-ходов через Ui: read tool/Stop каждого CLI, затем тот же native ID и draft всех3 после restart. Windows UI self-test exit0 ждёт actual catalog и проверяет callbacks. Mem не менялся; прежние65 core/source/restore/dictionary/default-auto проверки сохраняют отдельное основание |
+| Дизайн | Юрий считает текущую вёрстку несоответствующей. Sol её не переделывает; полный Desktop BRIEF-GrokBot-window-design-20261112.md + Fractal-design-handoff-20261112.zip передают исправленный source, approved Moon Silver0eb1a6f и снимки. Инициирует Юрий; выполнение бота не подтверждено |
 | Память | Dsh09fc принят как основа, не как готовая сдача; Sol439a1ea1681dfcf46839570bad93bfd46f05b6d6 закрывает происхождение/forget/restore/opaque IDs. Consumer подключён к правильному окну, старый inherited patch снят с маршрута |
 | Процессы | Native dsh мастера завершены/остановлены. Sol-функции завершены. Ничего автоматически не возобновлять; закрытые scopes и source SHA — в приёмке |
 | Бумага | PRODUCT/MEMORY агностичны; методика по функциям/критериям, зависимости и гигиена обязательны. Реализация и актуальные связи — [DEPENDENCIES](DEPENDENCIES.md), [window](window/README.md), [mem](mem/README.md) |
 | Уборка |6 объектов/44159353байта приняты по Корзине/первичке;8 synthetic scratch очищены безопасным recycle. Пограничный HOME-тест quarantined/проверен, в запуске не используется |
-| Рамки MVP | Схема3; заполненные несовместимые старые memory stores не мигрируются по догадке. Global требует trusted opt-in, lexical поиск ограничен. История разговора — отдельный объект |
+| Рамки MVP | Память schema3/legacy граница сохранены. Ручное сжатие из окна, вложения, музыка и следующие слои не подключены; shortcuts не изображают успех. Точные списки/выбор моделей, усилий, проектов и сессий доступны дизайнеру через typed bindings |
 | Отложено | Mini-obs пауза. Далее граф → шина/reflex → codebox/cache; реализации этих частей нет. Три Desktop-брифа выданы; design зарегистрировал готовый fractal-recon-20261112.zip в dev/DEBTS. Sol его ещё не изучал: Юрий передаст исследования после compaction |
 | Main/GitHub | Main cf70bf4adfde6e465b5330455da9cbb9477ba251 не двигался. Remote нет. Источники разработки сохранены; полное удаление удалённой сущности/выпуск/лицензия — отдельные условия |
-| Следующий ход | После compaction Юрий передаст результаты внешних исследований; читать dev/sol/STATE.md и существенную дельту. Готовую основу не открывать общим аудитом |
+| Следующий ход | Юрий передаёт Grok Bot Desktop-бриф и ZIP; Sol принимает готовую вёрстку на Windows, затем с Юрием продолжает исследования. Старые мастера не возобновлять; текущая передача dev/sol/STATE.md |
 
 Владелец текущего состояния — Sol. Новая задача, source/consumer/config/data change,
 приёмка или отмена обновляют этот адрес и относящиеся связи в том же законченном ходе.
