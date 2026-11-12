@@ -1,0 +1,2509 @@
+//! One small SQLite journal/outbox for the control owner.
+//!
+//! Invariants enforced here:
+//! - logical work/revision/grant are separate from native connection/thread IDs;
+//! - an exact bounded task is the delegation intent; same call ID + same payload
+//!   reuses the record, same call ID + different payload is Conflict;
+//! - the possibly-sent marker is committed before a native effect and is never
+//!   automatically retried;
+//! - result artifact and durable pending notification commit in one transaction;
+//! - revoke removes permission for new effects without claiming native
+//!   cancellation; late results remain inspectable but cannot reopen work.
+
+use crate::evidence::{EventDraft, bound_result, truncate_utf8};
+use crate::ids::{BoundTask, new_id, now_ms, sha256_hex};
+use crate::model::*;
+use crate::ids::canonical_hash;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::sync::Arc;
+use crate::process::OwnerLease;
+
+pub const DB_FILE: &str = "control.db";
+const OBSERVER_BUSY_MS: u64 = 5_000;
+
+#[derive(Debug)]
+pub enum ControlError {
+    Io(String),
+    Sql(String),
+    NotFound(String),
+    Conflict(String),
+    Authority(String),
+    Schema(String),
+    Process(String),
+    Protocol(String),
+    Timeout(String),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Io(_) => "control_io_failed", Self::Sql(_) => "control_storage_failed",
+            Self::NotFound(_) => "control_not_found", Self::Conflict(_) => "control_conflict",
+            Self::Authority(_) => "control_authority_denied", Self::Schema(_) => "unsupported_control_schema",
+            Self::Process(_) => "native_process_failed", Self::Protocol(_) => "native_protocol_failed",
+            Self::Timeout(_) => "control_deadline_elapsed",
+        })
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<rusqlite::Error> for ControlError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sql(value.to_string())
+    }
+}
+
+type Result<T> = std::result::Result<T, ControlError>;
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct RecoveryReport {
+    pub unknown_attempts: usize,
+    pub unknown_notifications: usize,
+    pub unknown_assignments: usize,
+    pub stale_connections: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RevokeReport {
+    pub work_id: String,
+    pub changed: bool,
+    pub revoked_at_ms: i64,
+    pub assignments_marked_revoked: usize,
+    pub notifications_blocked: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SendPermit {
+    pub notification: Notification,
+}
+
+pub struct Store {
+    conn: Connection,
+    home: PathBuf,
+    observer: bool,
+    _lease: Option<Arc<OwnerLease>>,
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_millis(OBSERVER_BUSY_MS))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY NOT NULL,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS owner_epoch (
+          epoch INTEGER PRIMARY KEY AUTOINCREMENT,
+          pid INTEGER NOT NULL,
+          started_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS work (
+          id TEXT PRIMARY KEY NOT NULL,
+          project TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          revoked_at_ms INTEGER,
+          revoke_reason TEXT
+        );
+        CREATE TABLE IF NOT EXISTS revision (
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          authority TEXT NOT NULL,
+          state TEXT NOT NULL,
+          PRIMARY KEY (work_id, rev)
+        );
+        CREATE TABLE IF NOT EXISTS grant (
+          id TEXT PRIMARY KEY NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          destination TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          allowed_task TEXT NOT NULL,
+          allowed_task_hash TEXT NOT NULL,
+          max_assignments INTEGER NOT NULL,
+          used_assignments INTEGER NOT NULL,
+          continuation INTEGER NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          revoked_at_ms INTEGER,
+          authority TEXT NOT NULL,
+          execution_policy TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS binding (
+          id TEXT PRIMARY KEY NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          adapter TEXT NOT NULL,
+          adapter_version TEXT NOT NULL,
+          connection_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          model_reported TEXT,
+          effort_reported TEXT,
+          cwd TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS assignment (
+          id TEXT PRIMARY KEY NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          grant_id TEXT NOT NULL,
+          binding_id TEXT NOT NULL,
+          origin_connection TEXT NOT NULL,
+          origin_thread TEXT NOT NULL,
+          origin_turn TEXT NOT NULL,
+          origin_call TEXT NOT NULL,
+          payload_hash TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          state TEXT NOT NULL,
+          ack_json TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS call_alias (
+          connection_id TEXT NOT NULL,
+          call_id TEXT NOT NULL,
+          assignment_id TEXT NOT NULL,
+          payload_hash TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (connection_id, call_id)
+        );
+        CREATE TABLE IF NOT EXISTS attempt (
+          id TEXT PRIMARY KEY NOT NULL,
+          assignment_id TEXT NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          binding_id TEXT NOT NULL,
+          destination TEXT NOT NULL,
+          adapter_version TEXT NOT NULL,
+          route_json TEXT NOT NULL,
+          state TEXT NOT NULL,
+          presend_at_ms INTEGER NOT NULL,
+          started_at_ms INTEGER,
+          ended_at_ms INTEGER,
+          pid INTEGER,
+          native_session TEXT,
+          exit_code INTEGER,
+          diagnostic TEXT,
+          native_cancel_requested_at_ms INTEGER,
+          native_terminal TEXT,
+          owner_epoch INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS result (
+          id TEXT PRIMARY KEY NOT NULL,
+          assignment_id TEXT NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          text TEXT NOT NULL,
+          bytes INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          produced_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS notification (
+          id TEXT PRIMARY KEY NOT NULL,
+          assignment_id TEXT NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          result_id TEXT NOT NULL,
+          target_connection TEXT NOT NULL,
+          target_thread TEXT NOT NULL,
+          payload_text TEXT NOT NULL,
+          delivery_id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          sending_at_ms INTEGER,
+          accepted_at_ms INTEGER,
+          observed_at_ms INTEGER,
+          continued_at_ms INTEGER,
+          last_error TEXT,
+          owner_epoch INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS continuation (
+          id TEXT PRIMARY KEY NOT NULL,
+          notification_id TEXT NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          native_thread TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          parent_turn TEXT,
+          root_turn TEXT,
+          started_at_ms INTEGER NOT NULL,
+          completed_at_ms INTEGER,
+          state TEXT NOT NULL,
+          final_text TEXT
+        );
+        CREATE TABLE IF NOT EXISTS native_connection (
+          id TEXT PRIMARY KEY NOT NULL,
+          adapter TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          cli_version TEXT,
+          home_reported TEXT,
+          thread_id TEXT,
+          status TEXT NOT NULL,
+          started_at_ms INTEGER NOT NULL,
+          ended_at_ms INTEGER,
+          owner_epoch INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS primary_intent (
+          work_id TEXT NOT NULL, rev INTEGER NOT NULL, owner_epoch INTEGER NOT NULL,
+          connection_id TEXT NOT NULL, phase TEXT NOT NULL, state TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL, PRIMARY KEY(work_id,rev)
+        );
+        CREATE TABLE IF NOT EXISTS event (
+          id TEXT PRIMARY KEY NOT NULL,
+          work_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          producer TEXT NOT NULL,
+          adapter_version TEXT NOT NULL,
+          epistemic TEXT NOT NULL,
+          observed INTEGER NOT NULL,
+          refs_json TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS assignment_work_rev ON assignment(work_id, rev);
+        CREATE INDEX IF NOT EXISTS assignment_hash ON assignment(work_id, rev, payload_hash);
+        CREATE INDEX IF NOT EXISTS attempt_assignment ON attempt(assignment_id);
+        CREATE INDEX IF NOT EXISTS result_assignment ON result(assignment_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS result_assignment_unique ON result(assignment_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS notification_result_unique ON notification(result_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS continuation_notification_unique ON continuation(notification_id);
+        CREATE INDEX IF NOT EXISTS notification_work_rev ON notification(work_id, rev);
+        CREATE INDEX IF NOT EXISTS event_work ON event(work_id, created_at_ms);
+        "#,
+    )?;
+    let current: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0))
+        .optional()?;
+    match current.as_deref() {
+        None => {
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES('schema',?1)",
+                params![SCHEMA.to_string()],
+            )?;
+        }
+        Some(v) if v.parse::<u32>().ok() == Some(SCHEMA) => {}
+        Some(v) => {
+            return Err(ControlError::Schema(format!(
+                "control schema {v} is not {SCHEMA}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub(crate) fn open_owner(home: &Path, lease: Arc<OwnerLease>) -> Result<Self> {
+        let path = home.join(DB_FILE);
+        let nonempty = match std::fs::metadata(&path) {
+            Ok(m) => m.len() != 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(ControlError::Io("control database metadata unavailable".into())),
+        };
+        if nonempty {
+            let checked = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| ControlError::Schema("control database identity unavailable".into()))?;
+            verify_schema(&checked)?;
+        }
+        let mut conn = Connection::open(&path)
+            .map_err(|_| ControlError::Io("control database cannot be opened".into()))?;
+        configure(&conn)?;
+        if nonempty { verify_schema(&conn)?; } else {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            init_schema(&tx)?;
+            tx.commit()?;
+        }
+        Ok(Self { conn, home: home.to_path_buf(), observer: false, _lease: Some(lease) })
+    }
+
+    /// Observer open: never creates control state and never starts work.  SQLite
+    /// may create WAL shared-memory files while reading an active WAL database;
+    /// that is not authority.
+    pub fn open_observer(home: &Path) -> Result<Self> {
+        let path = home.join(DB_FILE);
+        if !path.exists() {
+            return Err(ControlError::NotFound(format!(
+                "no control database at {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| ControlError::Io(format!("cannot open control database: {e}")))?;
+        conn.busy_timeout(Duration::from_millis(OBSERVER_BUSY_MS))?;
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+        let schema: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0))
+            .optional()?;
+        match schema.as_deref() {
+            Some(v) if v.parse::<u32>().ok() == Some(SCHEMA) => {}
+            Some(v) => {
+                return Err(ControlError::Schema(format!(
+                    "control schema {v} is not {SCHEMA}"
+                )));
+            }
+            None => {
+                return Err(ControlError::Schema(
+                    "control database has no schema marker".to_string(),
+                ));
+            }
+        }
+        Ok(Self {
+            conn,
+            home: home.to_path_buf(),
+            observer: true,
+            _lease: None,
+        })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn has_primary_intent(&self, work: &str, revision: u64) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM primary_intent WHERE work_id=?1 AND rev=?2)", params![work,revision as i64], |r| r.get(0))?)
+    }
+    pub fn begin_primary_intent(&mut self, work: &str, revision: u64, epoch: i64, connection: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute("INSERT INTO primary_intent(work_id,rev,owner_epoch,connection_id,phase,state,updated_at_ms) VALUES(?1,?2,?3,?4,'launch','presend',?5)",params![work,revision as i64,epoch,connection,now_ms()])?;
+        Ok(())
+    }
+    pub fn primary_phase(&mut self, work: &str, revision: u64, phase: &str, state: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute("UPDATE primary_intent SET phase=?1,state=?2,updated_at_ms=?3 WHERE work_id=?4 AND rev=?5",params![phase,state,now_ms(),work,revision as i64])?;
+        Ok(())
+    }
+
+    pub fn is_observer(&self) -> bool {
+        self.observer
+    }
+
+    fn require_writer(&self) -> Result<()> {
+        if self.observer || self._lease.is_none() {
+            return Err(ControlError::Authority(
+                "observer connection is read-only and cannot perform owner effects".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Test-only seam used to install a SQLite trigger for transaction-fault
+    /// tests.  It does not bypass the owner flag; callers can mutate only their
+    /// own temporary home.
+    #[doc(hidden)]
+    pub fn raw_conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn begin_owner_epoch(&mut self, pid: u32) -> Result<i64> {
+        self.require_writer()?;
+        self.conn.execute(
+            "INSERT INTO owner_epoch(pid,started_at_ms) VALUES(?1,?2)",
+            params![pid as i64, now_ms()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn current_owner_epoch(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT MAX(epoch) FROM owner_epoch", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    /// Mark states left by a previous owner as Unknown.  This never retries and
+    /// never treats native absence/idle as proof that an effect did not happen.
+    pub fn recover_after_crash(&mut self, epoch: i64) -> Result<RecoveryReport> {
+        self.require_writer()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        tx.execute("UPDATE primary_intent SET state='unknown_after_crash',updated_at_ms=?1 WHERE owner_epoch<>?2 AND state IN ('presend','in_flight','accepted')", params![now,epoch])?;
+        let unknown_attempts = tx.execute(
+            "UPDATE attempt SET state=?1, ended_at_ms=?2, \
+             diagnostic='previous owner ended while possibly-sent; no automatic retry' \
+             WHERE owner_epoch<>?3 AND state IN (?4,?5)",
+            params![
+                attempt_state::UNKNOWN_AFTER_CRASH,
+                now,
+                epoch,
+                attempt_state::PRESEND,
+                attempt_state::RUNNING
+            ],
+        )?;
+        let unknown_notifications = tx.execute(
+            "UPDATE notification SET state=?1, last_error=?2 \
+             WHERE owner_epoch<>?3 AND state=?4",
+            params![
+                notification_state::UNKNOWN,
+                "previous owner ended after the possibly-sent marker; no automatic retry",
+                epoch,
+                notification_state::SENDING
+            ],
+        )?;
+        tx.execute("UPDATE continuation SET state='unknown_after_crash' WHERE state='started' AND notification_id IN (SELECT id FROM notification WHERE owner_epoch<>?1)",params![epoch])?;
+        tx.execute("UPDATE notification SET state='unknown' WHERE owner_epoch<>?1 AND state IN ('accepted','observed')",params![epoch])?;
+        let unknown_assignments = tx.execute(
+            "UPDATE assignment SET state=?1 \
+             WHERE id IN (SELECT assignment_id FROM attempt WHERE state=?2)",
+            params![
+                assignment_state::UNKNOWN,
+                attempt_state::UNKNOWN_AFTER_CRASH
+            ],
+        )?;
+        let stale_connections = tx.execute(
+            "UPDATE native_connection SET status=?1, ended_at_ms=?2 \
+             WHERE owner_epoch<>?3 AND status=?4",
+            params!["unknown_after_crash", now, epoch, "running"],
+        )?;
+        let report = RecoveryReport {
+            unknown_attempts,
+            unknown_notifications,
+            unknown_assignments,
+            stale_connections,
+        };
+        let event = EventDraft::host(
+            "",
+            "owner.recovery",
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            json!({}),
+            json!(report),
+        );
+        insert_event(&tx, &event.into_event())?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub fn issue_work(
+        &mut self,
+        req: &StartRequest,
+        _epoch: i64,
+    ) -> Result<StartView> {
+        self.require_writer()?;
+        validate_start(req)?;
+        let work_id = new_id("work");
+        let revision = 1u64;
+        let grant_id = new_id("grant");
+        let now = now_ms();
+        let task_hash = BoundTask {
+            task: req.allowed_task.clone(),
+        }
+        .hash();
+        let work = Work {
+            id: work_id.clone(),
+            project: req.project.clone(),
+            scope: req.scope.clone(),
+            created_at_ms: now,
+            revoked_at_ms: None,
+            revoke_reason: None,
+        };
+        let rev = Revision {
+            work_id: work_id.clone(),
+            revision,
+            created_at_ms: now,
+            authority: req.authority.clone(),
+            state: revision_state::OPEN.to_string(),
+        };
+        let grant = Grant {
+            id: grant_id.clone(),
+            work_id: work_id.clone(),
+            revision,
+            destination: req.destination.clone(),
+            scope: req.scope.clone(),
+            allowed_task: req.allowed_task.clone(),
+            allowed_task_hash: task_hash.clone(),
+            max_assignments: req.max_assignments,
+            used_assignments: 0,
+            continuation: req.continuation,
+            created_at_ms: now,
+            revoked_at_ms: None,
+            authority: req.authority.clone(),
+            execution_policy: policy_for(req)?,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO work(id,project,scope,created_at_ms) VALUES(?1,?2,?3,?4)",
+            params![work.id, work.project, work.scope, work.created_at_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO revision(work_id,rev,created_at_ms,authority,state) \
+             VALUES(?1,?2,?3,?4,?5)",
+            params![rev.work_id, rev.revision as i64, rev.created_at_ms, rev.authority, rev.state],
+        )?;
+        tx.execute(
+            "INSERT INTO grant(id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,?11,?12)",
+            params![
+                grant.id,
+                grant.work_id,
+                grant.revision as i64,
+                grant.destination,
+                grant.scope,
+                grant.allowed_task,
+                grant.allowed_task_hash,
+                grant.max_assignments as i64,
+                if grant.continuation { 1 } else { 0 },
+                grant.created_at_ms,
+                grant.authority,
+                serde_json::to_string(&grant.execution_policy).map_err(|_| ControlError::Schema("invalid execution policy".into()))?
+            ],
+        )?;
+        let refs = json!({
+            "work_id": work.id,
+            "revision": revision,
+            "grant_id": grant.id,
+            "task_hash": task_hash,
+            "destination": grant.destination,
+            "max_assignments": grant.max_assignments,
+            "continuation": grant.continuation,
+        });
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &work.id,
+                "work.started",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                refs.clone(),
+                json!({"project": work.project, "scope": work.scope}),
+            )
+            .into_event(),
+        )?;
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &work.id,
+                "grant.issued",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                refs,
+                json!({"authority": grant.authority}),
+            )
+            .into_event(),
+        )?;
+        tx.commit()?;
+        Ok(StartView {
+            work,
+            revision: rev,
+            grant,
+        })
+    }
+
+    /// Explicit trusted revision.  Old grants are closed; a late result for an
+    /// old revision remains inspectable but cannot open the new revision.
+    pub fn add_revision(
+        &mut self,
+        work_id: &str,
+        req: &StartRequest,
+        epoch: i64,
+    ) -> Result<StartView> {
+        self.require_writer()?;
+        validate_start(req)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let work = load_work_tx(&tx, work_id)?
+            .ok_or_else(|| ControlError::NotFound(format!("unknown work {work_id}")))?;
+        if work.revoked_at_ms.is_some() {
+            return Err(ControlError::Authority(
+                "revoked work cannot receive a new revision by this path".to_string(),
+            ));
+        }
+        let current: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+            params![work_id],
+            |r| r.get(0),
+        )?;
+        let revision = (current as u64).saturating_add(1);
+        let now = now_ms();
+        let grant_id = new_id("grant");
+        let task_hash = BoundTask {
+            task: req.allowed_task.clone(),
+        }
+        .hash();
+        tx.execute(
+            "UPDATE revision SET state=?1 WHERE work_id=?2 AND state=?3",
+            params![revision_state::SUPERSEDED, work_id, revision_state::OPEN],
+        )?;
+        tx.execute(
+            "UPDATE grant SET revoked_at_ms=?1 WHERE work_id=?2 AND revoked_at_ms IS NULL",
+            params![now, work_id],
+        )?;
+        let rev = Revision {
+            work_id: work_id.to_string(),
+            revision,
+            created_at_ms: now,
+            authority: req.authority.clone(),
+            state: revision_state::OPEN.to_string(),
+        };
+        let grant = Grant {
+            id: grant_id,
+            work_id: work_id.to_string(),
+            revision,
+            destination: req.destination.clone(),
+            scope: req.scope.clone(),
+            allowed_task: req.allowed_task.clone(),
+            allowed_task_hash: task_hash.clone(),
+            max_assignments: req.max_assignments,
+            used_assignments: 0,
+            continuation: req.continuation,
+            created_at_ms: now,
+            revoked_at_ms: None,
+            authority: req.authority.clone(),
+            execution_policy: policy_for(req)?,
+        };
+        tx.execute(
+            "INSERT INTO revision(work_id,rev,created_at_ms,authority,state) \
+             VALUES(?1,?2,?3,?4,?5)",
+            params![rev.work_id, rev.revision as i64, rev.created_at_ms, rev.authority, rev.state],
+        )?;
+        tx.execute(
+            "INSERT INTO grant(id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,?11,?12)",
+            params![
+                grant.id,
+                grant.work_id,
+                grant.revision as i64,
+                grant.destination,
+                grant.scope,
+                grant.allowed_task,
+                grant.allowed_task_hash,
+                grant.max_assignments as i64,
+                if grant.continuation { 1 } else { 0 },
+                grant.created_at_ms,
+                grant.authority,
+                serde_json::to_string(&grant.execution_policy).map_err(|_| ControlError::Schema("invalid execution policy".into()))?
+            ],
+        )?;
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                work_id,
+                "revision.opened",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                json!({"work_id": work_id, "revision": revision, "grant_id": grant.id, "task_hash": task_hash}),
+                json!({"authority": req.authority, "epoch": epoch}),
+            )
+            .into_event(),
+        )?;
+        tx.commit()?;
+        Ok(StartView {
+            work,
+            revision: rev,
+            grant,
+        })
+    }
+
+    pub fn revoke(
+        &mut self,
+        work_id: &str,
+        reason: &str,
+        requester: &str,
+    ) -> Result<RevokeReport> {
+        self.require_writer()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let work = load_work_tx(&tx, work_id)?
+            .ok_or_else(|| ControlError::NotFound(format!("unknown work {work_id}")))?;
+        let now = now_ms();
+        if work.revoked_at_ms.is_some() {
+            let report = RevokeReport {
+                work_id: work_id.to_string(),
+                changed: false,
+                revoked_at_ms: work.revoked_at_ms.unwrap_or(now),
+                assignments_marked_revoked: 0,
+                notifications_blocked: 0,
+            };
+            tx.commit()?;
+            return Ok(report);
+        }
+        tx.execute(
+            "UPDATE work SET revoked_at_ms=?1, revoke_reason=?2 WHERE id=?3",
+            params![now, reason, work_id],
+        )?;
+        let revisions = tx.execute(
+            "UPDATE revision SET state=?1 WHERE work_id=?2 AND state IN (?3,?4)",
+            params![
+                revision_state::REVOKED,
+                work_id,
+                revision_state::OPEN,
+                revision_state::SUPERSEDED
+            ],
+        )?;
+        tx.execute(
+            "UPDATE grant SET revoked_at_ms=?1 WHERE work_id=?2 AND revoked_at_ms IS NULL",
+            params![now, work_id],
+        )?;
+        let assignments = tx.execute(
+            "UPDATE assignment SET state=?1 WHERE work_id=?2 AND state IN (?3,?4,?5)",
+            params![
+                assignment_state::REVOKED,
+                work_id,
+                assignment_state::ACCEPTED,
+                assignment_state::WORKER_RUNNING,
+                assignment_state::UNKNOWN
+            ],
+        )?;
+        let notifications = tx.execute(
+            "UPDATE notification SET state=?1, last_error=?2 \
+             WHERE work_id=?3 AND state=?4",
+            params![
+                notification_state::BLOCKED,
+                "work revoked before the return was sent",
+                work_id,
+                notification_state::PENDING
+            ],
+        )?;
+        // A `sending` row is already possibly sent.  Leave it for the runtime to
+        // classify Unknown; revocation cannot retract a native effect.
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                work_id,
+                "revoke.applied",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                json!({"work_id": work_id, "revision_state_changed": revisions}),
+                json!({
+                    "reason": reason,
+                    "requester": requester,
+                    "assignments_marked_revoked": assignments,
+                    "notifications_blocked": notifications,
+                    "native_cancellation_claimed": false
+                }),
+            )
+            .into_event(),
+        )?;
+        tx.commit()?;
+        Ok(RevokeReport {
+            work_id: work_id.to_string(),
+            changed: true,
+            revoked_at_ms: now,
+            assignments_marked_revoked: assignments,
+            notifications_blocked: notifications,
+        })
+    }
+
+    pub fn load_work(&self, work_id: &str) -> Result<Option<Work>> {
+        load_work_tx(&self.conn, work_id)
+    }
+
+    pub fn load_current_revision(&self, work_id: &str) -> Result<Option<Revision>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT work_id,rev,created_at_ms,authority,state FROM revision \
+             WHERE work_id=?1 ORDER BY rev DESC LIMIT 1",
+        )?;
+        let row = stmt
+            .query_row(params![work_id], map_revision)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn load_grant_for_revision(&self, work_id: &str, rev: u64) -> Result<Option<Grant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+             FROM grant WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![work_id, rev as i64], map_grant)
+            .optional()?)
+    }
+
+    pub fn load_grant(&self, grant_id: &str) -> Result<Option<Grant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+             FROM grant WHERE id=?1",
+        )?;
+        Ok(stmt.query_row(params![grant_id], map_grant).optional()?)
+    }
+
+    pub fn load_binding(&self, binding_id: &str) -> Result<Option<NativeBinding>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,work_id,rev,adapter,adapter_version,connection_id,thread_id,\
+             model_reported,effort_reported,cwd,created_at_ms FROM binding WHERE id=?1",
+        )?;
+        Ok(stmt.query_row(params![binding_id], map_binding).optional()?)
+    }
+
+    pub fn binding_for_revision(
+        &self,
+        work_id: &str,
+        rev: u64,
+    ) -> Result<Option<NativeBinding>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,work_id,rev,adapter,adapter_version,connection_id,thread_id,\
+             model_reported,effort_reported,cwd,created_at_ms FROM binding \
+             WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![work_id, rev as i64], map_binding)
+            .optional()?)
+    }
+
+    pub fn load_assignment(&self, assignment_id: &str) -> Result<Option<Assignment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,work_id,rev,grant_id,binding_id,origin_connection,origin_thread,\
+             origin_turn,origin_call,payload_hash,payload_json,state,ack_json,created_at_ms \
+             FROM assignment WHERE id=?1",
+        )?;
+        Ok(stmt
+            .query_row(params![assignment_id], map_assignment)
+            .optional()?)
+    }
+
+    pub fn load_assignment_for_call(
+        &self,
+        connection_id: &str,
+        call_id: &str,
+    ) -> Result<Option<Assignment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id,a.work_id,a.rev,a.grant_id,a.binding_id,a.origin_connection,\
+             a.origin_thread,a.origin_turn,a.origin_call,a.payload_hash,a.payload_json,\
+             a.state,a.ack_json,a.created_at_ms \
+             FROM assignment a JOIN call_alias c ON c.assignment_id=a.id \
+             WHERE c.connection_id=?1 AND c.call_id=?2",
+        )?;
+        Ok(stmt
+            .query_row(params![connection_id, call_id], map_assignment)
+            .optional()?)
+    }
+
+    pub fn load_attempt(&self, attempt_id: &str) -> Result<Option<Attempt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,assignment_id,work_id,rev,binding_id,destination,adapter_version,\
+             route_json,state,presend_at_ms,started_at_ms,ended_at_ms,pid,native_session,\
+             exit_code,diagnostic,native_cancel_requested_at_ms,native_terminal \
+             FROM attempt WHERE id=?1",
+        )?;
+        Ok(stmt.query_row(params![attempt_id], map_attempt).optional()?)
+    }
+
+    pub fn attempt_for_assignment(&self, assignment_id: &str) -> Result<Option<Attempt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,assignment_id,work_id,rev,binding_id,destination,adapter_version,\
+             route_json,state,presend_at_ms,started_at_ms,ended_at_ms,pid,native_session,\
+             exit_code,diagnostic,native_cancel_requested_at_ms,native_terminal \
+             FROM attempt WHERE assignment_id=?1 ORDER BY presend_at_ms DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![assignment_id], map_attempt)
+            .optional()?)
+    }
+
+    pub fn result_for_assignment(
+        &self,
+        assignment_id: &str,
+    ) -> Result<Option<ResultArtifact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
+             FROM result WHERE assignment_id=?1 ORDER BY produced_at_ms DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![assignment_id], map_result)
+            .optional()?)
+    }
+
+    pub fn load_notification(&self, id: &str) -> Result<Option<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,continued_at_ms,last_error \
+             FROM notification WHERE id=?1",
+        )?;
+        Ok(stmt
+            .query_row(params![id], map_notification)
+            .optional()?)
+    }
+
+    pub fn notifications_for_work(&self, work_id: &str) -> Result<Vec<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,continued_at_ms,last_error FROM notification \
+             WHERE work_id=?1 ORDER BY created_at_ms",
+        )?;
+        let rows = stmt.query_map(params![work_id], map_notification)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn notification_for_assignment(
+        &self,
+        assignment_id: &str,
+    ) -> Result<Option<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,continued_at_ms,last_error FROM notification \
+             WHERE assignment_id=?1 ORDER BY created_at_ms DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![assignment_id], map_notification)
+            .optional()?)
+    }
+
+    pub fn load_continuation(&self, id: &str) -> Result<Option<Continuation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,\
+             started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE id=?1",
+        )?;
+        Ok(stmt
+            .query_row(params![id], map_continuation)
+            .optional()?)
+    }
+
+    pub fn record_native_connection(
+        &mut self,
+        conn: &NativeConnection,
+        epoch: i64,
+    ) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "INSERT INTO native_connection(id,adapter,pid,cli_version,home_reported,thread_id,\
+             status,started_at_ms,ended_at_ms,owner_epoch) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                conn.id,
+                conn.adapter,
+                conn.pid as i64,
+                conn.cli_version,
+                conn.home_reported,
+                conn.thread_id,
+                conn.status,
+                conn.started_at_ms,
+                conn.ended_at_ms,
+                epoch
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_native_connection(
+        &mut self,
+        id: &str,
+        thread_id: Option<&str>,
+        cli_version: Option<&str>,
+        home_reported: Option<&str>,
+        status: &str,
+    ) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "UPDATE native_connection SET thread_id=COALESCE(?1,thread_id), \
+             cli_version=COALESCE(?2,cli_version), home_reported=COALESCE(?3,home_reported), \
+             status=?4, ended_at_ms=CASE WHEN ?4 IN ('exited','failed','unknown') THEN ?5 ELSE ended_at_ms END \
+             WHERE id=?6",
+            params![thread_id, cli_version, home_reported, status, now_ms(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_binding(&mut self, binding: &NativeBinding) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "INSERT INTO binding(id,work_id,rev,adapter,adapter_version,connection_id,thread_id,\
+             model_reported,effort_reported,cwd,created_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                binding.id,
+                binding.work_id,
+                binding.revision as i64,
+                binding.adapter,
+                binding.adapter_version,
+                binding.connection_id,
+                binding.thread_id,
+                binding.model_reported,
+                binding.effort_reported,
+                binding.cwd,
+                binding.created_at_ms
+            ],
+        )?;
+        let refs = json!({
+            "work_id": binding.work_id,
+            "revision": binding.revision,
+            "binding_id": binding.id,
+            "native_connection": binding.connection_id,
+            "native_thread": binding.thread_id,
+        });
+        self.insert_event(EventDraft::host(
+            &binding.work_id,
+            "native.binding",
+            "control/codex",
+            &binding.adapter_version,
+            refs,
+            json!({
+                "adapter": binding.adapter,
+                "model_reported": binding.model_reported,
+                "effort_reported": binding.effort_reported,
+                "immutable": true
+            }),
+        ))?;
+        Ok(())
+    }
+
+    /// Accept a dynamic-tool proposal under current authority.  All checks and
+    /// the assignment + presend attempt marker commit in one immediate
+    /// transaction.  The model cannot widen destination, task or grant.
+    pub fn accept_assignment(
+        &mut self,
+        call: &ToolCall,
+        binding: &NativeBinding,
+        epoch: i64,
+        route: &Value,
+        adapter_version: &str,
+    ) -> Result<AcceptOutcome> {
+        self.require_writer()?;
+        let stored = self.load_binding(&binding.id)?.ok_or_else(|| ControlError::Authority("unknown native binding".into()))?;
+        if stored.work_id != binding.work_id || stored.revision != binding.revision
+            || stored.connection_id != binding.connection_id || stored.thread_id != binding.thread_id
+            || stored.cwd != binding.cwd || stored.adapter != binding.adapter
+        { return Err(ControlError::Authority("immutable native binding mismatch".into())); }
+        if call.tool != "fractal_delegate" {
+            return Ok(AcceptOutcome::Rejected {
+                code: "unknown_tool".into(),
+                message: "only fractal_delegate is accepted".into(),
+                expected_task: None,
+            });
+        }
+        if call.payload.as_object().map(|o| o.len() != 1 || !o.contains_key("task")).unwrap_or(true)
+            || call.payload.get("task").and_then(Value::as_str) != Some(call.task.as_str())
+            || canonical_hash(&call.payload) != call.payload_hash {
+            return Err(ControlError::Authority("native proposal payload integrity failed".into()));
+        }
+        if call.thread_id != binding.thread_id || call.connection_id != binding.connection_id {
+            return Ok(AcceptOutcome::Rejected {
+                code: "foreign_native_binding".into(),
+                message: "tool call does not belong to the host-owned native thread".into(),
+                expected_task: None,
+            });
+        }
+        let recomputed = BoundTask {
+            task: call.task.clone(),
+        }
+        .hash();
+        if recomputed != call.payload_hash {
+            return Ok(AcceptOutcome::Rejected {
+                code: "payload_hash_mismatch".into(),
+                message: "tool payload hash does not match the canonical task".into(),
+                expected_task: None,
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let work = load_work_tx(&tx, &binding.work_id)?
+            .ok_or_else(|| ControlError::NotFound("binding work no longer exists".into()))?;
+        let current: Revision = tx
+            .query_row(
+                "SELECT work_id,rev,created_at_ms,authority,state FROM revision \
+                 WHERE work_id=?1 AND rev=?2",
+                params![binding.work_id, binding.revision as i64],
+                map_revision,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("binding revision no longer exists".into()))?;
+        let grant: Grant = tx
+            .query_row(
+                "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+                 FROM grant WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
+                params![binding.work_id, binding.revision as i64],
+                map_grant,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("grant no longer exists".into()))?;
+        let latest_rev: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+            params![binding.work_id],
+            |r| r.get(0),
+        )?;
+        if work.revoked_at_ms.is_some() {
+            return Ok(AcceptOutcome::Rejected {
+                code: "revoked".into(),
+                message: "work is revoked; no new assignment is permitted".into(),
+                expected_task: None,
+            });
+        }
+        if current.state != revision_state::OPEN || latest_rev != binding.revision as i64 {
+            return Ok(AcceptOutcome::Rejected {
+                code: "stale_revision".into(),
+                message: "revision is no longer current/open".into(),
+                expected_task: None,
+            });
+        }
+        if grant.revoked_at_ms.is_some() {
+            return Ok(AcceptOutcome::Rejected {
+                code: "grant_revoked".into(),
+                message: "grant is revoked".into(),
+                expected_task: None,
+            });
+        }
+        // Same native call ID is checked before task scope so a replay with a
+        // different payload is a Conflict, not a misleading scope rejection.
+        let prior_call = tx
+            .query_row(
+                "SELECT a.id,a.work_id,a.rev,a.grant_id,a.binding_id,a.origin_connection,\
+                 a.origin_thread,a.origin_turn,a.origin_call,a.payload_hash,a.payload_json,\
+                 a.state,a.ack_json,a.created_at_ms \
+                 FROM assignment a JOIN call_alias c ON c.assignment_id=a.id \
+                 WHERE c.connection_id=?1 AND c.call_id=?2",
+                params![call.connection_id, call.call_id],
+                map_assignment,
+            )
+            .optional()?;
+        if let Some(existing) = prior_call {
+            if existing.payload_hash != call.payload_hash {
+                insert_event(
+                    &tx,
+                    &EventDraft::host(
+                        &binding.work_id,
+                        "assignment.conflict",
+                        "control/owner",
+                        env!("CARGO_PKG_VERSION"),
+                        json!({"assignment_id": existing.id, "native_call": call.call_id}),
+                        json!({"stored_hash": existing.payload_hash, "received_hash": call.payload_hash}),
+                    )
+                    .into_event(),
+                )?;
+                tx.commit()?;
+                return Ok(AcceptOutcome::Conflict {
+                    message: "same native call ID was reused with a different canonical payload"
+                        .into(),
+                });
+            }
+            tx.commit()?;
+            return Ok(AcceptOutcome::Existing {
+                ack: existing.ack_json.clone(),
+                assignment: existing,
+                reused_call: true,
+            });
+        }
+        if call.task != grant.allowed_task {
+            insert_event(
+                &tx,
+                &EventDraft::host(
+                    &binding.work_id,
+                    "assignment.rejected_task_scope",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({
+                        "work_id": binding.work_id,
+                        "revision": binding.revision,
+                        "native_thread": call.thread_id,
+                        "native_turn": call.turn_id,
+                        "native_call": call.call_id,
+                    }),
+                    json!({
+                        "offered_task_hash": call.payload_hash,
+                        "allowed_task_hash": grant.allowed_task_hash,
+                        "reason": "model-supplied task differs from the bounded grant"
+                    }),
+                )
+                .into_event(),
+            )?;
+            tx.commit()?;
+            return Ok(AcceptOutcome::Rejected {
+                code: "task_out_of_scope".into(),
+                message: "the task text is outside the exact bounded grant; copy expected_task verbatim"
+                    .into(),
+                expected_task: Some(grant.allowed_task.clone()),
+            });
+        }
+        let same_intent = tx
+            .query_row(
+                "SELECT id,work_id,rev,grant_id,binding_id,origin_connection,origin_thread,\
+                 origin_turn,origin_call,payload_hash,payload_json,state,ack_json,created_at_ms \
+                 FROM assignment WHERE work_id=?1 AND rev=?2 AND payload_hash=?3 \
+                 ORDER BY created_at_ms LIMIT 1",
+                params![binding.work_id, binding.revision as i64, call.payload_hash],
+                map_assignment,
+            )
+            .optional()?;
+        if let Some(existing) = same_intent {
+            tx.execute(
+                "INSERT INTO call_alias(connection_id,call_id,assignment_id,payload_hash,created_at_ms) \
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    call.connection_id,
+                    call.call_id,
+                    existing.id,
+                    call.payload_hash,
+                    now_ms()
+                ],
+            )?;
+            insert_event(
+                &tx,
+                &EventDraft::host(
+                    &binding.work_id,
+                    "assignment.reused_intent",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({"assignment_id": existing.id, "native_call": call.call_id}),
+                    json!({"new_call_id": true, "new_effect": false}),
+                )
+                .into_event(),
+            )?;
+            tx.commit()?;
+            return Ok(AcceptOutcome::Existing {
+                ack: existing.ack_json.clone(),
+                assignment: existing,
+                reused_call: false,
+            });
+        }
+        if grant.used_assignments >= grant.max_assignments {
+            insert_event(
+                &tx,
+                &EventDraft::host(
+                    &binding.work_id,
+                    "assignment.grant_exhausted",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({"grant_id": grant.id, "native_call": call.call_id}),
+                    json!({"used": grant.used_assignments, "max": grant.max_assignments}),
+                )
+                .into_event(),
+            )?;
+            tx.commit()?;
+            return Ok(AcceptOutcome::Rejected {
+                code: "grant_exhausted".into(),
+                message: "this grant already spent its assignment authority".into(),
+                expected_task: Some(grant.allowed_task.clone()),
+            });
+        }
+        let now = now_ms();
+        let assignment_id = new_id("asg");
+        let attempt_id = new_id("att");
+        let ack = json!({
+            "status": "accepted",
+            "assignment_id": assignment_id,
+            "work_id": binding.work_id,
+            "revision": binding.revision,
+            "delivery": "pending",
+            "note": "delegation accepted; the result will arrive later as fractal_result in this same native thread"
+        })
+        .to_string();
+        let payload_json = BoundTask {
+            task: call.task.clone(),
+        }
+        .value()
+        .to_string();
+        tx.execute(
+            "UPDATE grant SET used_assignments=used_assignments+1 WHERE id=?1",
+            params![grant.id],
+        )?;
+        tx.execute(
+            "INSERT INTO assignment(id,work_id,rev,grant_id,binding_id,origin_connection,\
+             origin_thread,origin_turn,origin_call,payload_hash,payload_json,state,ack_json,created_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                assignment_id,
+                binding.work_id,
+                binding.revision as i64,
+                grant.id,
+                binding.id,
+                call.connection_id,
+                call.thread_id,
+                call.turn_id,
+                call.call_id,
+                call.payload_hash,
+                payload_json,
+                assignment_state::ACCEPTED,
+                ack,
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO call_alias(connection_id,call_id,assignment_id,payload_hash,created_at_ms) \
+             VALUES(?1,?2,?3,?4,?5)",
+            params![call.connection_id, call.call_id, assignment_id, call.payload_hash, now],
+        )?;
+        tx.execute(
+            "INSERT INTO attempt(id,assignment_id,work_id,rev,binding_id,destination,\
+             adapter_version,route_json,state,presend_at_ms,owner_epoch) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                attempt_id,
+                assignment_id,
+                binding.work_id,
+                binding.revision as i64,
+                binding.id,
+                grant.destination,
+                adapter_version,
+                crate::ids::canonical_json(route),
+                attempt_state::PRESEND,
+                now,
+                epoch
+            ],
+        )?;
+        let refs = json!({
+            "work_id": binding.work_id,
+            "revision": binding.revision,
+            "grant_id": grant.id,
+            "binding_id": binding.id,
+            "assignment_id": assignment_id,
+            "attempt_id": attempt_id,
+            "native_connection": call.connection_id,
+            "native_thread": call.thread_id,
+            "native_turn": call.turn_id,
+            "native_call": call.call_id,
+        });
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &binding.work_id,
+                "assignment.accepted",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                refs.clone(),
+                json!({
+                    "task_hash": call.payload_hash,
+                    "destination": grant.destination,
+                    "used_assignments": grant.used_assignments + 1,
+                    "max_assignments": grant.max_assignments,
+                }),
+            )
+            .into_event(),
+        )?;
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &binding.work_id,
+                "attempt.presend",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                refs,
+                json!({
+                    "destination": grant.destination,
+                    "possibly_sent": true,
+                    "automatic_retry": false
+                }),
+            )
+            .into_event(),
+        )?;
+        let assignment: Assignment = tx.query_row(
+            "SELECT id,work_id,rev,grant_id,binding_id,origin_connection,origin_thread,\
+             origin_turn,origin_call,payload_hash,payload_json,state,ack_json,created_at_ms \
+             FROM assignment WHERE id=?1",
+            params![assignment_id],
+            map_assignment,
+        )?;
+        let attempt: Attempt = tx.query_row(
+            "SELECT id,assignment_id,work_id,rev,binding_id,destination,adapter_version,\
+             route_json,state,presend_at_ms,started_at_ms,ended_at_ms,pid,native_session,\
+             exit_code,diagnostic,native_cancel_requested_at_ms,native_terminal \
+             FROM attempt WHERE id=?1",
+            params![attempt_id],
+            map_attempt,
+        )?;
+        tx.commit()?;
+        Ok(AcceptOutcome::Accepted {
+            ack,
+            assignment,
+            attempt,
+        })
+    }
+
+    pub fn record_attempt_started(
+        &mut self,
+        attempt_id: &str,
+        pid: u32,
+        native_session: Option<&str>,
+    ) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "UPDATE attempt SET state=?1, started_at_ms=?2, pid=?3, native_session=?4 \
+             WHERE id=?5 AND state=?6",
+            params![
+                attempt_state::RUNNING,
+                now_ms(),
+                pid as i64,
+                native_session,
+                attempt_id,
+                attempt_state::PRESEND
+            ],
+        )?;
+        let attempt = self.load_attempt(attempt_id)?.ok_or_else(|| {
+            ControlError::NotFound(format!("unknown attempt {attempt_id}"))
+        })?;
+        self.insert_event(EventDraft::host(
+            &attempt.work_id,
+            "attempt.started",
+            "control/owner",
+            &attempt.adapter_version,
+            json!({
+                "work_id": attempt.work_id,
+                "revision": attempt.revision,
+                "assignment_id": attempt.assignment_id,
+                "attempt_id": attempt.id,
+                "pid": pid,
+            }),
+            json!({"native_session": native_session}),
+        ))?;
+        Ok(())
+    }
+
+    pub fn finish_attempt(
+        &mut self,
+        attempt_id: &str,
+        state: &str,
+        exit_code: Option<i32>,
+        diagnostic: Option<&str>,
+    ) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "UPDATE attempt SET state=?1, ended_at_ms=?2, exit_code=?3, diagnostic=?4 WHERE id=?5",
+            params![state, now_ms(), exit_code, diagnostic, attempt_id],
+        )?;
+        if let Some(attempt) = self.load_attempt(attempt_id)? {
+            self.insert_event(EventDraft::host(
+                &attempt.work_id,
+                "attempt.terminal",
+                "control/owner",
+                &attempt.adapter_version,
+                json!({
+                    "work_id": attempt.work_id,
+                    "revision": attempt.revision,
+                    "assignment_id": attempt.assignment_id,
+                    "attempt_id": attempt.id,
+                    "pid": attempt.pid,
+                }),
+                json!({
+                    "state": state,
+                    "exit_code": exit_code,
+                    "diagnostic": diagnostic,
+                }),
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_attempt_cancel_requested(&mut self, attempt_id: &str, detail: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "UPDATE attempt SET native_cancel_requested_at_ms=?1, diagnostic=COALESCE(diagnostic,?2) WHERE id=?3",
+            params![now_ms(), detail, attempt_id],
+        )?;
+        if let Some(attempt) = self.load_attempt(attempt_id)? {
+            self.insert_event(EventDraft::host(
+                &attempt.work_id,
+                "attempt.native_cancel_requested",
+                "control/owner",
+                &attempt.adapter_version,
+                json!({"work_id": attempt.work_id, "assignment_id": attempt.assignment_id, "attempt_id": attempt.id}),
+                json!({"policy_revoked": true, "native_terminal_claimed": false, "detail": detail}),
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_attempt_native_terminal(&mut self, attempt_id: &str, terminal: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "UPDATE attempt SET native_terminal=?1 WHERE id=?2",
+            params![terminal, attempt_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_attempt_session(&mut self, attempt_id: &str, session_id: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute(
+            "UPDATE attempt SET native_session=?1 WHERE id=?2",
+            params![truncate_utf8(session_id, 256), attempt_id],
+        )?;
+        Ok(())
+    }
+
+    /// Atomic result + durable pending notification.  If the work was revoked or
+    /// the revision superseded in the meantime, the artifact is preserved as
+    /// stale and the notification is blocked; it cannot reopen old work.
+    pub fn record_result_and_notification(
+        &mut self,
+        mut result: ResultArtifact,
+        mut notification: Notification,
+        epoch: i64,
+    ) -> Result<(ResultArtifact, Notification)> {
+        self.require_writer()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let assignment: Assignment = tx
+            .query_row(
+                "SELECT id,work_id,rev,grant_id,binding_id,origin_connection,origin_thread,\
+                 origin_turn,origin_call,payload_hash,payload_json,state,ack_json,created_at_ms \
+                 FROM assignment WHERE id=?1",
+                params![result.assignment_id],
+                map_assignment,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("result assignment not found".into()))?;
+        if assignment.work_id != result.work_id || assignment.revision != result.revision {
+            return Err(ControlError::Conflict(
+                "result does not match assignment work/revision".into(),
+            ));
+        }
+        if notification.assignment_id != assignment.id || notification.work_id != assignment.work_id
+            || notification.revision != assignment.revision
+            || notification.target_connection != assignment.origin_connection
+            || notification.target_thread != assignment.origin_thread
+        {
+            return Err(ControlError::Conflict("result notification does not match immutable assignment target".into()));
+        }
+        let work = load_work_tx(&tx, &result.work_id)?
+            .ok_or_else(|| ControlError::NotFound("result work not found".into()))?;
+        let latest_rev: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+            params![result.work_id],
+            |r| r.get(0),
+        )?;
+        let grant: Grant = tx
+            .query_row(
+                "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+                 FROM grant WHERE id=?1",
+                params![assignment.grant_id],
+                map_grant,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("result grant not found".into()))?;
+        let existing_result: Option<String> = tx
+            .query_row(
+                "SELECT id FROM result WHERE assignment_id=?1",
+                params![result.assignment_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_id) = existing_result {
+            return Err(ControlError::Conflict(format!(
+                "assignment {} already has result {existing_id}; a duplicate return is not a new experience",
+                result.assignment_id
+            )));
+        }
+        let stale_revoked = work.revoked_at_ms.is_some();
+        let stale_revision = latest_rev != result.revision as i64;
+        if stale_revoked {
+            result.status = result_state::STALE_REVOKED.to_string();
+        } else if stale_revision {
+            result.status = result_state::STALE_REVISION.to_string();
+        }
+        if stale_revoked {
+            notification.state = notification_state::BLOCKED.to_string();
+            notification.last_error =
+                Some("work revoked before the result return; artifact is inspect-only".into());
+        } else if stale_revision {
+            notification.state = notification_state::SUPERSEDED.to_string();
+            notification.last_error =
+                Some("revision superseded before the result return; artifact is inspect-only".into());
+        } else if !grant.continuation {
+            notification.state = notification_state::BLOCKED.to_string();
+            notification.last_error = Some("grant has no continuation right".into());
+        }
+        let bounded = bound_result(&result.text);
+        if bounded.truncated && result.status == result_state::USEFUL {
+            result.status = result_state::PARTIAL.into();
+        }
+        result.text = bounded.text;
+        result.bytes = result.text.len();
+        result.sha256 = sha256_hex(result.text.as_bytes());
+        notification.result_id = result.id.clone();
+        notification.created_at_ms = if notification.created_at_ms == 0 {
+            now_ms()
+        } else {
+            notification.created_at_ms
+        };
+        let assignment_state = if result.status == result_state::USEFUL {
+            assignment_state::RESULT_READY
+        } else {
+            assignment_state::WORKER_FAILED
+        };
+        tx.execute(
+            "UPDATE assignment SET state=?1 WHERE id=?2",
+            params![assignment_state, assignment.id],
+        )?;
+        tx.execute(
+            "INSERT INTO result(id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                result.id,
+                result.assignment_id,
+                result.work_id,
+                result.revision as i64,
+                result.status,
+                result.text,
+                result.bytes as i64,
+                result.sha256,
+                result.reason,
+                result.produced_at_ms
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO notification(id,assignment_id,work_id,rev,result_id,target_connection,\
+             target_thread,payload_text,delivery_id,state,created_at_ms,sending_at_ms,\
+             accepted_at_ms,observed_at_ms,continued_at_ms,last_error,owner_epoch) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,NULL,NULL,NULL,?12,?13)",
+            params![
+                notification.id,
+                notification.assignment_id,
+                notification.work_id,
+                notification.revision as i64,
+                notification.result_id,
+                notification.target_connection,
+                notification.target_thread,
+                notification.payload_text,
+                notification.delivery_id,
+                notification.state,
+                notification.created_at_ms,
+                notification.last_error,
+                epoch
+            ],
+        )?;
+        let refs = json!({
+            "work_id": result.work_id,
+            "revision": result.revision,
+            "assignment_id": result.assignment_id,
+            "attempt_id": attempt_id_tx(&tx, &result.assignment_id)?,
+            "result_id": result.id,
+            "notification_id": notification.id,
+            "native_connection": notification.target_connection,
+            "native_thread": notification.target_thread,
+        });
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &result.work_id,
+                "result.recorded",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                refs.clone(),
+                json!({
+                    "status": result.status,
+                    "bytes": result.bytes,
+                    "sha256": result.sha256,
+                    "reason": result.reason,
+                    "bounded": bounded_bytes(&result.text) <= crate::evidence::MAX_RESULT_BYTES,
+                }),
+            )
+            .into_event(),
+        )?;
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &result.work_id,
+                "notification.committed",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                refs,
+                json!({
+                    "state": notification.state,
+                    "delivery_id": notification.delivery_id,
+                    "atomic_with_result": true,
+                }),
+            )
+            .into_event(),
+        )?;
+        let stored_result = tx.query_row(
+            "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
+             FROM result WHERE id=?1",
+            params![result.id],
+            map_result,
+        )?;
+        let stored_notification = tx.query_row(
+            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,continued_at_ms,last_error FROM notification WHERE id=?1",
+            params![notification.id],
+            map_notification,
+        )?;
+        tx.commit()?;
+        Ok((stored_result, stored_notification))
+    }
+
+    /// Commit the possibly-sent marker before writing the return to the native
+    /// pipe.  Returns the updated row; the caller must not retry if it later
+    /// sees `sending`/Unknown.
+    pub fn mark_notification_sending(
+        &mut self,
+        notification_id: &str,
+        payload_text: &str,
+    ) -> Result<Notification> {
+        self.require_writer()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Notification = tx
+            .query_row(
+                "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+                 payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+                 observed_at_ms,continued_at_ms,last_error FROM notification WHERE id=?1",
+                params![notification_id],
+                map_notification,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
+        if current.state != notification_state::PENDING {
+            tx.commit()?;
+            return Err(ControlError::Conflict(format!(
+                "notification {} is {}, not pending; no automatic resend",
+                current.id, current.state
+            )));
+        }
+        let work = load_work_tx(&tx, &current.work_id)?
+            .ok_or_else(|| ControlError::NotFound("notification work not found".into()))?;
+        let latest_rev: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+            params![current.work_id],
+            |r| r.get(0),
+        )?;
+        let grant: Grant = tx
+            .query_row(
+                "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+                 FROM grant WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
+                params![current.work_id, current.revision as i64],
+                map_grant,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("notification grant not found".into()))?;
+        if work.revoked_at_ms.is_some() {
+            tx.execute(
+                "UPDATE notification SET state=?1,last_error=?2 WHERE id=?3",
+                params![
+                    notification_state::BLOCKED,
+                    "work revoked; return not sent",
+                    current.id
+                ],
+            )?;
+            tx.commit()?;
+            return Err(ControlError::Authority("work is revoked".into()));
+        }
+        if latest_rev != current.revision as i64 {
+            tx.execute(
+                "UPDATE notification SET state=?1,last_error=?2 WHERE id=?3",
+                params![
+                    notification_state::SUPERSEDED,
+                    "revision is no longer current; return not sent",
+                    current.id
+                ],
+            )?;
+            tx.commit()?;
+            return Err(ControlError::Authority(
+                "revision is no longer current".into(),
+            ));
+        }
+        if !grant.continuation || grant.revoked_at_ms.is_some() {
+            tx.execute(
+                "UPDATE notification SET state=?1,last_error=?2 WHERE id=?3",
+                params![
+                    notification_state::BLOCKED,
+                    "no current continuation right",
+                    current.id
+                ],
+            )?;
+            tx.commit()?;
+            return Err(ControlError::Authority(
+                "no current continuation right".into(),
+            ));
+        }
+        let sending_at = now_ms();
+        tx.execute(
+            "UPDATE notification SET state=?1,sending_at_ms=?2,payload_text=?3,last_error=NULL \
+             WHERE id=?4",
+            params![
+                notification_state::SENDING,
+                sending_at,
+                payload_text,
+                current.id
+            ],
+        )?;
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &current.work_id,
+                "notification.sending",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                json!({
+                    "work_id": current.work_id,
+                    "revision": current.revision,
+                    "assignment_id": current.assignment_id,
+                    "result_id": current.result_id,
+                    "notification_id": current.id,
+                    "native_thread": current.target_thread,
+                }),
+                json!({
+                    "possibly_sent": true,
+                    "delivery_id": current.delivery_id,
+                    "payload_sha256": sha256_hex(payload_text.as_bytes()),
+                    "automatic_retry": false
+                }),
+            )
+            .into_event(),
+        )?;
+        let updated: Notification = tx.query_row(
+            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,continued_at_ms,last_error FROM notification WHERE id=?1",
+            params![current.id],
+            map_notification,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn mark_notification_accepted(&mut self, id: &str) -> Result<bool> {
+        self.require_writer()?;
+        let changed = self.conn.execute(
+            "UPDATE notification SET state=?1,accepted_at_ms=?2 WHERE id=?3 AND state=?4",
+            params![
+                notification_state::ACCEPTED,
+                now_ms(),
+                id,
+                notification_state::SENDING
+            ],
+        )?;
+        if let Some(n) = self.load_notification(id)? {
+            if changed == 0 {
+                self.insert_event(EventDraft::native(
+                    &n.work_id,
+                    "notification.late_observation",
+                    "control/codex",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({"notification_id": n.id, "delivery_id": n.delivery_id}),
+                    json!({
+                        "attempted_transition": "accepted",
+                        "claimed": false,
+                        "current_state": n.state,
+                        "reason": "the notification was no longer sending; late native receipt is inspect-only"
+                    }),
+                ))?;
+                return Ok(false);
+            }
+            self.insert_event(EventDraft::native(
+                &n.work_id,
+                "notification.native_accepted",
+                "control/codex",
+                env!("CARGO_PKG_VERSION"),
+                json!({
+                    "work_id": n.work_id,
+                    "revision": n.revision,
+                    "assignment_id": n.assignment_id,
+                    "result_id": n.result_id,
+                    "notification_id": n.id,
+                    "native_thread": n.target_thread,
+                }),
+                json!({"state": notification_state::ACCEPTED, "delivery_id": n.delivery_id}),
+            ))?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn mark_notification_observed(&mut self, id: &str) -> Result<bool> {
+        self.require_writer()?;
+        let changed = self.conn.execute(
+            "UPDATE notification SET state=?1,observed_at_ms=?2 WHERE id=?3 AND state IN (?4,?5)",
+            params![
+                notification_state::OBSERVED,
+                now_ms(),
+                id,
+                notification_state::SENDING,
+                notification_state::ACCEPTED
+            ],
+        )?;
+        if let Some(n) = self.load_notification(id)? {
+            if changed == 0 {
+                self.insert_event(EventDraft::native(
+                    &n.work_id,
+                    "notification.late_observation",
+                    "control/codex",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({"notification_id": n.id, "delivery_id": n.delivery_id}),
+                    json!({
+                        "attempted_transition": "observed",
+                        "claimed": false,
+                        "current_state": n.state,
+                        "reason": "the notification was no longer sending/accepted; late output is inspect-only"
+                    }),
+                ))?;
+                return Ok(false);
+            }
+            self.insert_event(EventDraft::native(
+                &n.work_id,
+                "notification.observed",
+                "control/codex",
+                env!("CARGO_PKG_VERSION"),
+                json!({
+                    "work_id": n.work_id,
+                    "revision": n.revision,
+                    "assignment_id": n.assignment_id,
+                    "result_id": n.result_id,
+                    "notification_id": n.id,
+                    "native_thread": n.target_thread,
+                }),
+                json!({"state": notification_state::OBSERVED, "delivery_id": n.delivery_id}),
+            ))?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn mark_notification_unknown(&mut self, id: &str, error: &str) -> Result<bool> {
+        self.require_writer()?;
+        let changed = self.conn.execute(
+            "UPDATE notification SET state=?1,last_error=?2 WHERE id=?3 AND state=?4",
+            params![
+                notification_state::UNKNOWN,
+                error,
+                id,
+                notification_state::SENDING
+            ],
+        )?;
+        if let Some(n) = self.load_notification(id)? {
+            if changed > 0 {
+                self.insert_event(EventDraft::host(
+                    &n.work_id,
+                    "notification.unknown",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({
+                        "work_id": n.work_id,
+                        "revision": n.revision,
+                        "assignment_id": n.assignment_id,
+                        "result_id": n.result_id,
+                        "notification_id": n.id,
+                    }),
+                    json!({"state": notification_state::UNKNOWN, "reason": error, "automatic_retry": false}),
+                ))?;
+            }
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn create_continuation(
+        &mut self,
+        notification_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        parent_turn: Option<&str>,
+        root_turn: Option<&str>,
+    ) -> Result<Continuation> {
+        self.require_writer()?;
+        let notification = self
+            .load_notification(notification_id)?
+            .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
+        if notification.target_thread != thread_id || !matches!(notification.state.as_str(), notification_state::ACCEPTED|notification_state::OBSERVED|notification_state::CONTINUED) {
+            return Err(ControlError::Authority("continuation has no matching native receipt and target".into()));
+        }
+        if let Some(existing) = self.conn.query_row(
+            "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,\
+             started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE notification_id=?1",
+            params![notification_id],
+            map_continuation,
+        ).optional()? {
+            return Ok(existing);
+        }
+        let continuation = Continuation {
+            id: new_id("cont"),
+            notification_id: notification.id.clone(),
+            work_id: notification.work_id.clone(),
+            revision: notification.revision,
+            native_thread: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            parent_turn: parent_turn.map(str::to_string),
+            root_turn: root_turn.map(str::to_string),
+            started_at_ms: now_ms(),
+            completed_at_ms: None,
+            state: "started".to_string(),
+            final_text: None,
+        };
+        self.conn.execute(
+            "INSERT INTO continuation(id,notification_id,work_id,rev,native_thread,turn_id,\
+             parent_turn,root_turn,started_at_ms,completed_at_ms,state,final_text) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,NULL)",
+            params![
+                continuation.id,
+                continuation.notification_id,
+                continuation.work_id,
+                continuation.revision as i64,
+                continuation.native_thread,
+                continuation.turn_id,
+                continuation.parent_turn,
+                continuation.root_turn,
+                continuation.started_at_ms,
+                continuation.state
+            ],
+        )?;
+        self.insert_event(EventDraft::host(
+            &continuation.work_id,
+            "continuation.started",
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            json!({
+                "work_id": continuation.work_id,
+                "revision": continuation.revision,
+                "notification_id": continuation.notification_id,
+                "continuation_id": continuation.id,
+                "native_thread": continuation.native_thread,
+                "native_turn": continuation.turn_id,
+            }),
+            json!({"parent_turn": continuation.parent_turn, "root_turn": continuation.root_turn}),
+        ))?;
+        Ok(continuation)
+    }
+
+    pub fn finish_continuation(
+        &mut self,
+        id: &str,
+        state: &str,
+        final_text: Option<&str>,
+    ) -> Result<()> {
+        self.require_writer()?;
+        let bounded = final_text.map(|t| truncate_utf8(t, 16 * 1024));
+        self.conn.execute(
+            "UPDATE continuation SET state=?1,completed_at_ms=?2,final_text=?3 WHERE id=?4",
+            params![state, now_ms(), bounded, id],
+        )?;
+        if let Some(c) = self.load_continuation(id)? {
+            self.conn.execute(
+                "UPDATE notification SET state=?1,continued_at_ms=?2 WHERE id=?3 AND state IN (?4,?5)",
+                params![
+                    notification_state::CONTINUED,
+                    now_ms(),
+                    c.notification_id,
+                    notification_state::ACCEPTED,
+                    notification_state::OBSERVED
+                ],
+            )?;
+            self.insert_event(EventDraft::model(
+                &c.work_id,
+                "continuation.terminal",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                json!({
+                    "work_id": c.work_id,
+                    "revision": c.revision,
+                    "notification_id": c.notification_id,
+                    "continuation_id": c.id,
+                    "native_thread": c.native_thread,
+                    "native_turn": c.turn_id,
+                }),
+                json!({
+                    "state": state,
+                    "final_text_bytes": final_text.map(str::len).unwrap_or(0),
+                    "final_text_present": final_text.is_some(),
+                }),
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn record_continuation_text(&mut self, id: &str, text: &str) -> Result<()> {
+        self.require_writer()?;
+        let bounded = truncate_utf8(text, 16 * 1024);
+        self.conn.execute(
+            "UPDATE continuation SET final_text=?1 WHERE id=?2",
+            params![bounded, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_event(&mut self, draft: EventDraft) -> Result<()> {
+        self.require_writer()?;
+        insert_event(&self.conn, &draft.into_event())
+    }
+
+    pub fn insert_event_in_tx(&self, tx: &rusqlite::Transaction<'_>, draft: EventDraft) -> Result<()> {
+        insert_event(tx, &draft.into_event())
+    }
+
+    pub fn events_for_work(&self, work_id: &str, limit: usize) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,work_id,kind,producer,adapter_version,epistemic,observed,refs_json,\
+             payload_json,created_at_ms FROM event WHERE work_id=?1 \
+             ORDER BY created_at_ms,rowid LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![work_id, limit as i64], |r| {
+            Ok(Event {
+                id: r.get(0)?,
+                work_id: r.get(1)?,
+                kind: r.get(2)?,
+                producer: r.get(3)?,
+                adapter_version: r.get(4)?,
+                epistemic: r.get(5)?,
+                observed: r.get::<_, i64>(6)? != 0,
+                refs_json: r.get(7)?,
+                payload_json: r.get(8)?,
+                created_at_ms: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_works(&self, limit: usize) -> Result<Vec<Work>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,project,scope,created_at_ms,revoked_at_ms,revoke_reason FROM work \
+             ORDER BY created_at_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_work)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn inspect(&self, work_id: &str) -> Result<InspectView> {
+        let work = self
+            .load_work(work_id)?
+            .ok_or_else(|| ControlError::NotFound(format!("unknown work {work_id}")))?;
+        let revisions = {
+            let mut stmt = self.conn.prepare(
+                "SELECT work_id,rev,created_at_ms,authority,state FROM revision WHERE work_id=?1 ORDER BY rev",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_revision)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let grants = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+                 FROM grant WHERE work_id=?1 ORDER BY rev",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_grant)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let bindings = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,work_id,rev,adapter,adapter_version,connection_id,thread_id,\
+                 model_reported,effort_reported,cwd,created_at_ms FROM binding WHERE work_id=?1 ORDER BY created_at_ms",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_binding)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let assignments = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,work_id,rev,grant_id,binding_id,origin_connection,origin_thread,\
+                 origin_turn,origin_call,payload_hash,payload_json,state,ack_json,created_at_ms \
+                 FROM assignment WHERE work_id=?1 ORDER BY created_at_ms",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_assignment)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let attempts = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,assignment_id,work_id,rev,binding_id,destination,adapter_version,\
+                 route_json,state,presend_at_ms,started_at_ms,ended_at_ms,pid,native_session,\
+                 exit_code,diagnostic,native_cancel_requested_at_ms,native_terminal \
+                 FROM attempt WHERE work_id=?1 ORDER BY presend_at_ms",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_attempt)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let results = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
+                 FROM result WHERE work_id=?1 ORDER BY produced_at_ms",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_result)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let notifications = self.notifications_for_work(work_id)?;
+        let continuations = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,\
+                 started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE work_id=?1 \
+                 ORDER BY started_at_ms",
+            )?;
+            let rows = stmt.query_map(params![work_id], map_continuation)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let events = self.events_for_work(work_id, 500)?;
+        Ok(InspectView {
+            work,
+            revisions,
+            grants,
+            bindings,
+            assignments,
+            attempts,
+            results,
+            notifications,
+            continuations,
+            events,
+        })
+    }
+}
+
+fn validate_start(req: &StartRequest) -> Result<()> {
+    if req.project.trim().is_empty() {
+        return Err(ControlError::Authority("project is required".into()));
+    }
+    if req.scope.trim().is_empty() {
+        return Err(ControlError::Authority("scope is required".into()));
+    }
+    if req.allowed_task.trim().is_empty() {
+        return Err(ControlError::Authority("allowed task is required".into()));
+    }
+    if req.allowed_task.len() > 16 * 1024 {
+        return Err(ControlError::Authority(
+            "allowed task exceeds 16 KiB".into(),
+        ));
+    }
+    if req.max_assignments == 0 {
+        return Err(ControlError::Authority(
+            "max assignments must be at least one".into(),
+        ));
+    }
+    if req.destination != "dsh" {
+        return Err(ControlError::Authority(format!(
+            "unsupported destination {:?}; this candidate implements only native dsh",
+            req.destination
+        )));
+    }
+    if req.primary != "codex" {
+        return Err(ControlError::Authority(format!(
+            "unsupported primary {:?}; this candidate implements only Codex app-server",
+            req.primary
+        )));
+    }
+    Ok(())
+}
+
+fn bounded_bytes(s: &str) -> usize {
+    s.len()
+}
+
+fn attempt_id_tx(tx: &rusqlite::Transaction<'_>, assignment_id: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT id FROM attempt WHERE assignment_id=?1 ORDER BY presend_at_ms DESC LIMIT 1",
+            params![assignment_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn insert_event(conn: &Connection, event: &Event) -> Result<()> {
+    conn.execute(
+        "INSERT INTO event(id,work_id,kind,producer,adapter_version,epistemic,observed,\
+         refs_json,payload_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            event.id,
+            event.work_id,
+            event.kind,
+            event.producer,
+            event.adapter_version,
+            event.epistemic,
+            if event.observed { 1 } else { 0 },
+            event.refs_json,
+            event.payload_json,
+            event.created_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_work_tx(conn: &Connection, work_id: &str) -> Result<Option<Work>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,project,scope,created_at_ms,revoked_at_ms,revoke_reason FROM work WHERE id=?1",
+    )?;
+    Ok(stmt.query_row(params![work_id], map_work).optional()?)
+}
+
+fn map_work(r: &rusqlite::Row<'_>) -> rusqlite::Result<Work> {
+    Ok(Work {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        scope: r.get(2)?,
+        created_at_ms: r.get(3)?,
+        revoked_at_ms: r.get(4)?,
+        revoke_reason: r.get(5)?,
+    })
+}
+
+fn map_revision(r: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
+    Ok(Revision {
+        work_id: r.get(0)?,
+        revision: r.get::<_, i64>(1)? as u64,
+        created_at_ms: r.get(2)?,
+        authority: r.get(3)?,
+        state: r.get(4)?,
+    })
+}
+
+fn map_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<Grant> {
+    Ok(Grant {
+        id: r.get(0)?,
+        work_id: r.get(1)?,
+        revision: r.get::<_, i64>(2)? as u64,
+        destination: r.get(3)?,
+        scope: r.get(4)?,
+        allowed_task: r.get(5)?,
+        allowed_task_hash: r.get(6)?,
+        max_assignments: r.get::<_, i64>(7)? as u32,
+        used_assignments: r.get::<_, i64>(8)? as u32,
+        continuation: r.get::<_, i64>(9)? != 0,
+        created_at_ms: r.get(10)?,
+        revoked_at_ms: r.get(11)?,
+        authority: r.get(12)?,
+        execution_policy: serde_json::from_str(&r.get::<_, String>(13)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
+    })
+}
+
+fn map_binding(r: &rusqlite::Row<'_>) -> rusqlite::Result<NativeBinding> {
+    Ok(NativeBinding {
+        id: r.get(0)?,
+        work_id: r.get(1)?,
+        revision: r.get::<_, i64>(2)? as u64,
+        adapter: r.get(3)?,
+        adapter_version: r.get(4)?,
+        connection_id: r.get(5)?,
+        thread_id: r.get(6)?,
+        model_reported: r.get(7)?,
+        effort_reported: r.get(8)?,
+        cwd: r.get(9)?,
+        created_at_ms: r.get(10)?,
+    })
+}
+
+fn map_assignment(r: &rusqlite::Row<'_>) -> rusqlite::Result<Assignment> {
+    Ok(Assignment {
+        id: r.get(0)?,
+        work_id: r.get(1)?,
+        revision: r.get::<_, i64>(2)? as u64,
+        grant_id: r.get(3)?,
+        binding_id: r.get(4)?,
+        origin_connection: r.get(5)?,
+        origin_thread: r.get(6)?,
+        origin_turn: r.get(7)?,
+        origin_call: r.get(8)?,
+        payload_hash: r.get(9)?,
+        payload_json: r.get(10)?,
+        state: r.get(11)?,
+        ack_json: r.get(12)?,
+        created_at_ms: r.get(13)?,
+    })
+}
+
+fn map_attempt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attempt> {
+    Ok(Attempt {
+        id: r.get(0)?,
+        assignment_id: r.get(1)?,
+        work_id: r.get(2)?,
+        revision: r.get::<_, i64>(3)? as u64,
+        binding_id: r.get(4)?,
+        destination: r.get(5)?,
+        adapter_version: r.get(6)?,
+        route_json: r.get(7)?,
+        state: r.get(8)?,
+        presend_at_ms: r.get(9)?,
+        started_at_ms: r.get(10)?,
+        ended_at_ms: r.get(11)?,
+        pid: r.get::<_, Option<i64>>(12)?.map(|p| p as u32),
+        native_session: r.get(13)?,
+        exit_code: r.get(14)?,
+        diagnostic: r.get(15)?,
+        native_cancel_requested_at_ms: r.get(16)?,
+        native_terminal: r.get(17)?,
+    })
+}
+
+fn map_result(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResultArtifact> {
+    Ok(ResultArtifact {
+        id: r.get(0)?,
+        assignment_id: r.get(1)?,
+        work_id: r.get(2)?,
+        revision: r.get::<_, i64>(3)? as u64,
+        status: r.get(4)?,
+        text: r.get(5)?,
+        bytes: r.get::<_, i64>(6)? as usize,
+        sha256: r.get(7)?,
+        reason: r.get(8)?,
+        produced_at_ms: r.get(9)?,
+    })
+}
+
+fn map_notification(r: &rusqlite::Row<'_>) -> rusqlite::Result<Notification> {
+    Ok(Notification {
+        id: r.get(0)?,
+        assignment_id: r.get(1)?,
+        work_id: r.get(2)?,
+        revision: r.get::<_, i64>(3)? as u64,
+        result_id: r.get(4)?,
+        target_connection: r.get(5)?,
+        target_thread: r.get(6)?,
+        payload_text: r.get(7)?,
+        delivery_id: r.get(8)?,
+        state: r.get(9)?,
+        created_at_ms: r.get(10)?,
+        sending_at_ms: r.get(11)?,
+        accepted_at_ms: r.get(12)?,
+        observed_at_ms: r.get(13)?,
+        continued_at_ms: r.get(14)?,
+        last_error: r.get(15)?,
+    })
+}
+
+fn map_continuation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Continuation> {
+    Ok(Continuation {
+        id: r.get(0)?,
+        notification_id: r.get(1)?,
+        work_id: r.get(2)?,
+        revision: r.get::<_, i64>(3)? as u64,
+        native_thread: r.get(4)?,
+        turn_id: r.get(5)?,
+        parent_turn: r.get(6)?,
+        root_turn: r.get(7)?,
+        started_at_ms: r.get(8)?,
+        completed_at_ms: r.get(9)?,
+        state: r.get(10)?,
+        final_text: r.get(11)?,
+    })
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct InspectView {
+    pub work: Work,
+    pub revisions: Vec<Revision>,
+    pub grants: Vec<Grant>,
+    pub bindings: Vec<NativeBinding>,
+    pub assignments: Vec<Assignment>,
+    pub attempts: Vec<Attempt>,
+    pub results: Vec<ResultArtifact>,
+    pub notifications: Vec<Notification>,
+    pub continuations: Vec<Continuation>,
+    pub events: Vec<Event>,
+}
+
+fn policy_for(req: &StartRequest) -> Result<ExecutionPolicy> {
+    let root = std::fs::canonicalize(&req.cwd)
+        .map_err(|_| ControlError::Authority("project cwd is unavailable".into()))?;
+    Ok(ExecutionPolicy { project_root: root.to_string_lossy().into_owned(), filesystem: req.worker_filesystem.clone() })
+}
+
+fn verify_schema(conn: &Connection) -> Result<()> {
+    let marker = conn.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get::<_, String>(0))
+        .map_err(|_| ControlError::Schema("foreign or unmarked control database".into()))?;
+    if marker.parse::<u32>().ok() != Some(SCHEMA) {
+        return Err(ControlError::Schema("unsupported control schema; database left unchanged".into()));
+    }
+    Ok(())
+}
