@@ -65,6 +65,17 @@ pub fn build(
     data_dir: &Path,
     abort_before_publish: bool,
 ) -> Result<BuildReport, BuildError> {
+    policy.check_root(root).map_err(BuildError::Scan)?;
+    if crate::policy::protected_namespace(data_dir) {
+        return Err(BuildError::Scan("data path is in a protected namespace".into()));
+    }
+    let actual = scan::canonicalize_nearest(data_dir)
+        .map_err(|error| BuildError::Scan(format!("data location cannot be verified: {error}")))?;
+    let key = scan::path_key(&actual);
+    let root_key = scan::path_key(root);
+    if crate::policy::protected_namespace(&actual) || key == root_key || key.starts_with(&(root_key + "/")) {
+        return Err(BuildError::Scan("projection data must be outside source and protected namespaces".into()));
+    }
     let build_gen = index::allocate_build_gen(data_dir)?;
     let scope_text = scan::declared_scope(root, policy);
     let first = scan::scan(

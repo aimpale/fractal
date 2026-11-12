@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::model::{
@@ -15,6 +16,9 @@ use crate::model::{
     EXTRACTOR_ID, INDEX_SCHEMA, SNAPSHOT_SCHEMA,
 };
 use crate::policy::{denied_component, glob_match, Policy};
+
+#[cfg(windows)]
+mod windows;
 
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -195,6 +199,7 @@ pub fn absolute_lexical(path: &Path) -> PathBuf {
 }
 
 pub fn scan(root: &Path, policy: &Policy, options: &ScanOptions) -> io::Result<ScanOutcome> {
+    policy.check_root(root).map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
     let meta = fs::metadata(root)?;
     if !meta.is_dir() {
         return Err(io::Error::new(
@@ -237,14 +242,26 @@ fn visit(
             .push("directory depth limit reached; deeper entries excluded".to_string());
         return Ok(());
     }
+    #[cfg(windows)]
+    let _directory_guard = windows::open_checked(root, dir, policy, true)?;
     // Read this directory's .gitignore before its entries. The file itself is a
     // scope input, so its bytes participate in freshness.
     let mut rules = parent_rules.to_vec();
     let gitignore = dir.join(".gitignore");
-    if let Ok(meta) = fs::symlink_metadata(&gitignore) {
+    let ignore_meta = match fs::symlink_metadata(&gitignore) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(meta) = ignore_meta {
+        let rel = rel_join(rel_dir, ".gitignore");
+        if is_reparse(&meta) || !meta.is_file() || policy.is_denied_path(&rel, false) {
+            state.out.unreadable += 1;
+            state.out.notes.push("scope-defining ignore file is not safely readable; subtree not scanned".into());
+            return Ok(());
+        }
         if !is_reparse(&meta) && meta.is_file() {
-            let rel = rel_join(rel_dir, ".gitignore");
-            match read_bounded(&gitignore, MAX_FILE_BYTES) {
+            match read_bounded(root, &gitignore, policy, MAX_FILE_BYTES) {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(&bytes);
                     rules.extend(parse_gitignore(&text, rel_dir));
@@ -259,13 +276,26 @@ fn visit(
                         content: None,
                     });
                 }
-                Err(_) => state.out.unreadable += 1,
+                Err(_) => {
+                    state.out.unreadable += 1;
+                    state.out.notes.push("scope-defining ignore file could not be read; subtree not scanned".into());
+                    return Ok(());
+                }
             }
         }
     }
 
     let mut entries: Vec<PathBuf> = match fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+        Ok(rd) => {
+            let mut paths = Vec::new();
+            for entry in rd {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(_) => state.out.unreadable += 1,
+                }
+            }
+            paths
+        },
         Err(_) => {
             state.out.unreadable += 1;
             return Ok(());
@@ -352,7 +382,7 @@ fn visit(
             state.out.oversize += 1;
             continue;
         }
-        let bytes = match read_bounded(&path, MAX_FILE_BYTES) {
+        let bytes = match read_bounded(root, &path, policy, MAX_FILE_BYTES) {
             Ok(b) => b,
             Err(_) => {
                 state.out.unreadable += 1;
@@ -380,21 +410,54 @@ fn visit(
     Ok(())
 }
 
-fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    let meta = fs::metadata(path)?;
+fn read_bounded(root: &Path, path: &Path, policy: &Policy, max: u64) -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    let file = windows::open_checked(root, path, policy, false)?;
+    #[cfg(not(windows))]
+    let file = {
+        let _ = (root, policy);
+        if is_reparse(&fs::symlink_metadata(path)?) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "reparse source refused"));
+        }
+        fs::File::open(path)?
+    };
+    let meta = file.metadata()?;
     if meta.len() > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file exceeds scan limit",
         ));
     }
-    let bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file grew beyond the scan limit while being read",
         ));
     }
+    Ok(bytes)
+}
+
+/// Explicit caller-selected policy is a control input, not indexed source.
+/// Bound its bytes and refuse closed namespaces/aliases before reading it.
+pub(crate) fn read_control_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    if crate::policy::protected_namespace(path) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected policy path"));
+    }
+    #[cfg(windows)]
+    let file = windows::open_control(path)?;
+    #[cfg(not(windows))]
+    let file = {
+        let actual = canonical_plain(path)?;
+        if crate::policy::protected_namespace(&actual) || is_reparse(&fs::symlink_metadata(path)?) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected policy path"));
+        }
+        fs::File::open(path)?
+    };
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max { return Err(io::Error::new(io::ErrorKind::InvalidData, "policy file exceeds limit")); }
     Ok(bytes)
 }
 

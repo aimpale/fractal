@@ -47,6 +47,72 @@ fn fixture() -> Fixture {
     }
 }
 
+#[test]
+fn revoked_policy_never_serves_old_edges_or_old_snapshot() {
+    let f = fixture();
+    build_fixture(&f);
+    let policy_path = f.data.join("current-policy.json");
+    fs::write(&policy_path, serde_json::to_vec(&serde_json::json!({
+        "schema":"fgraph.policy.v1","allowed_roots":[f.root],"deny_globs":["report/**"]
+    })).unwrap()).unwrap();
+    for command in ["impact", "status"] {
+        let mut options = options(&f, command, Some("billing/src/lib.rs"));
+        options.policy = Some(policy_path.clone());
+        let (env, _) = service::execute(&options);
+        assert_eq!(env.error.as_ref().unwrap().code, "POLICY_MISMATCH");
+        assert!(env.snapshot.is_none());
+        assert!(env.consumers.is_empty() && env.transitive.is_empty() && env.contracts.is_empty());
+        if let Some(fallback) = env.fallback {
+            assert!(fallback.hits.iter().all(|hit| !hit.path.starts_with("report/")));
+        }
+    }
+}
+
+#[test]
+fn ignore_scope_change_does_not_return_the_previous_projection() {
+    let f = fixture();
+    build_fixture(&f);
+    fs::write(f.root.join(".gitignore"), "target/\nreport/\n").unwrap();
+    let (env, _) = service::execute(&options(&f, "impact", Some("billing/src/lib.rs")));
+    assert_eq!(env.error.as_ref().unwrap().code, "SCOPE_CHANGED");
+    assert!(env.snapshot.is_none() && env.consumers.is_empty());
+}
+
+#[test]
+fn require_fresh_rejects_no_index_instead_of_successful_text_fallback() {
+    let f = fixture();
+    let mut options = options(&f, "impact", Some("billing/src/lib.rs"));
+    options.require_fresh = true;
+    let (env, code) = service::execute(&options);
+    assert_eq!(code, 2);
+    assert!(!env.ok && env.snapshot.is_none());
+}
+
+#[test]
+fn protected_source_data_and_direct_library_scope_are_not_grants() {
+    let f = fixture();
+    let other = tempfile::tempdir().unwrap();
+    let policy = Policy::for_root(&f.root);
+    assert!(scan::scan(other.path(), &policy, &ScanOptions::default()).is_err());
+    let inside = f.root.join("not-a-storage-location");
+    assert!(build::build(&f.root, &policy, &inside, false).is_err());
+    assert!(!inside.exists());
+    let synthetic = f.root.join(".codex");
+    fs::create_dir(&synthetic).unwrap();
+    fs::write(synthetic.join("synthetic.rs"), "SYNTHETIC_PROTECTED").unwrap();
+    let mut options = options(&f, "index", None);
+    options.root = synthetic;
+    let (env, code) = service::execute(&options);
+    assert_eq!(code, 2);
+    assert_eq!(env.error.unwrap().code, "DENIED");
+    options.root = f.root.clone();
+    options.data = f.root.join(".git");
+    let (env, code) = service::execute(&options);
+    assert_eq!(code, 2);
+    assert_eq!(env.error.unwrap().code, "DENIED");
+    assert!(!options.data.exists());
+}
+
 fn build_fixture(f: &Fixture) {
     let policy = Policy::for_root(&f.root);
     build::build(&f.root, &policy, &f.data, false).unwrap();

@@ -51,6 +51,8 @@ pub const DENY_FILE_NAMES: &[&str] = &[
     ".npmrc",
     "credentials",
     "credentials.json",
+    "credentials.toml",
+    "auth.json",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
@@ -107,8 +109,9 @@ impl Policy {
     }
 
     pub fn from_file(path: &Path, root: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("cannot read policy {}: {e}", path.display()))?;
+        if protected_namespace(path) { return Err("policy path is in a protected namespace".into()); }
+        let bytes = crate::scan::read_control_file(path, 1_048_576)
+            .map_err(|e| format!("cannot read policy: {e}"))?;
         if bytes.len() > 1_048_576 {
             return Err("policy file exceeds 1 MiB".to_string());
         }
@@ -178,6 +181,7 @@ impl Policy {
     }
 
     pub fn check_root_quiet(&self, root: &Path) -> Result<(), String> {
+        if protected_namespace(root) { return Err("selected root is in a protected namespace".into()); }
         let key = crate::scan::path_key(root);
         let allowed = self.allowed_roots.iter().any(|a| {
             let ak = crate::scan::path_key(a);
@@ -212,6 +216,12 @@ impl Policy {
             .iter()
             .any(|g| glob_match(g, rel, is_dir))
     }
+}
+
+pub(crate) fn protected_namespace(path: &Path) -> bool {
+    path.components().any(|part| matches!(part.as_os_str().to_string_lossy().to_ascii_lowercase().as_str(),
+        ".git" | ".hg" | ".svn" | ".codex" | ".codex-arch" | ".grok" | ".config"
+        | ".ssh" | ".aws" | ".gnupg" | "private" | "auth" | "secrets" | "fractal-data"))
 }
 
 pub fn is_denied_dir_name(name: &str) -> bool {

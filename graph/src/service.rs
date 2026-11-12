@@ -64,7 +64,7 @@ pub fn execute(options: &CliOptions) -> (Envelope, i32) {
         Ok(c) => c,
         Err(env) => return (env, 2),
     };
-    let env = match options.command.as_str() {
+    let mut env = match options.command.as_str() {
         "index" => run_index(&ctx),
         "status" => run_status(&ctx),
         "impact" => run_impact(&ctx, options),
@@ -75,12 +75,19 @@ pub fn execute(options: &CliOptions) -> (Envelope, i32) {
             env
         }
     };
+    if options.require_fresh && env.snapshot.as_ref().map(|s| s.status.as_str()) != Some("FRESH") {
+        env.ok = false;
+        return (env, 2);
+    }
     let code = env.exit_code();
     (env, code)
 }
 
 fn context(options: &CliOptions) -> Result<Context, Envelope> {
     let mut env = Envelope::new(&options.command);
+    if crate::policy::protected_namespace(&options.root) || crate::policy::protected_namespace(&options.data) {
+        return Err(Envelope::fail(&options.command, "DENIED", "source/data path is in a protected namespace"));
+    }
     env.data = Some(options.data.to_string_lossy().to_string());
     let root = match scan::canonical_plain(&options.root) {
         Ok(r) => r,
@@ -108,6 +115,9 @@ fn context(options: &CliOptions) -> Result<Context, Envelope> {
     env.root = Some(root_display.clone());
     let data_abs = scan::absolute_lexical(&options.data);
     let data_actual = scan::canonicalize_nearest(&data_abs).unwrap_or(data_abs);
+    if crate::policy::protected_namespace(&data_actual) {
+        return Err(Envelope::fail(&options.command, "DENIED", "data path resolves into a protected namespace"));
+    }
     if scan::is_inside(&data_actual, &root) {
         let mut fail = Envelope::fail(
             &options.command,
@@ -252,7 +262,15 @@ fn run_status(ctx: &Context) -> Envelope {
             if !projection_matches_root(&latest, &ctx.root) {
                 return foreign_projection(ctx, "status", None);
             }
+            if !projection_matches_authority(&latest, ctx) {
+                return unavailable_projection(ctx, "status", None, "POLICY_MISMATCH",
+                    "stored projection belongs to different policy or extraction rules and was not used");
+            }
             let fresh = freshness(ctx, &latest);
+            if !scope_inputs_match(&latest, &fresh) {
+                return unavailable_projection(ctx, "status", None, "SCOPE_CHANGED",
+                    "current scope could not confirm the stored projection; it was not used");
+            }
             env.snapshot = Some(index::snapshot_view(
                 &latest,
                 fresh.status,
@@ -324,7 +342,15 @@ fn run_impact(ctx: &Context, options: &CliOptions) -> Envelope {
     if !projection_matches_root(&latest, &ctx.root) {
         return foreign_projection(ctx, "impact", Some((options, &requested)));
     }
+    if !projection_matches_authority(&latest, ctx) {
+        return unavailable_projection(ctx, "impact", Some((options, &requested)), "POLICY_MISMATCH",
+            "stored projection belongs to different policy or extraction rules and was not used");
+    }
     let fresh = freshness(ctx, &latest);
+    if !scope_inputs_match(&latest, &fresh) {
+        return unavailable_projection(ctx, "impact", Some((options, &requested)), "SCOPE_CHANGED",
+            "current scope could not confirm the stored projection; it was not used");
+    }
     let mut env = Envelope::new("impact");
     env.root = Some(ctx.root_display.clone());
     env.data = Some(ctx.data.to_string_lossy().to_string());
@@ -558,6 +584,22 @@ fn projection_matches_root(latest: &index::Latest, root: &std::path::Path) -> bo
     scan::path_key(std::path::Path::new(&latest.manifest.root)) == scan::path_key(root)
 }
 
+fn projection_matches_authority(latest: &index::Latest, ctx: &Context) -> bool {
+    latest.manifest.policy_hash == ctx.policy.hash
+        && latest.manifest.extractor == crate::model::EXTRACTOR_ID
+        && latest.manifest.index_schema == crate::model::INDEX_SCHEMA
+}
+
+fn scope_inputs_match(latest: &index::Latest, fresh: &Freshness) -> bool {
+    let Some(current) = &fresh.current else { return false; };
+    if current.unreadable > 0 { return false; }
+    let old: BTreeMap<_, _> = latest.manifest.extra_inputs.iter()
+        .map(|f| (scan::rel_key(&f.rel), f.sha256.clone())).collect();
+    let now: BTreeMap<_, _> = current.extra_inputs.iter()
+        .map(|f| (scan::rel_key(&f.rel), f.sha256.clone())).collect();
+    old == now
+}
+
 /// The data directory has an accepted snapshot, but it was built for another
 /// root. Do not return that snapshot's paths, symbols, contracts or coverage.
 fn foreign_projection(
@@ -565,15 +607,25 @@ fn foreign_projection(
     command: &str,
     impact: Option<(&CliOptions, &str)>,
 ) -> Envelope {
+    unavailable_projection(ctx, command, impact, "ROOT_MISMATCH",
+        "the index data directory holds a snapshot for a different root; that snapshot was not used")
+}
+
+fn unavailable_projection(
+    ctx: &Context,
+    command: &str,
+    impact: Option<(&CliOptions, &str)>,
+    code: &'static str,
+    message: &str,
+) -> Envelope {
     let mut env = Envelope::new(command);
     env.root = Some(ctx.root_display.clone());
     env.data = Some(ctx.data.to_string_lossy().to_string());
     env.status = "no_index".to_string();
     env.ok = true;
     env.error = Some(ErrorView {
-        code: "ROOT_MISMATCH".to_string(),
-        message: "the index data directory holds a snapshot for a different root; that snapshot was not used"
-            .to_string(),
+        code: code.to_string(),
+        message: message.to_string(),
         retryable: false,
     });
     let declared = scan::declared_scope(&ctx.root, &ctx.policy);
@@ -593,8 +645,8 @@ fn foreign_projection(
             &pattern,
             options.limit.min(100),
             Some((
-                "ROOT_MISMATCH",
-                "snapshot belongs to a different root and was not used",
+                code,
+                message,
             )),
         ) {
             Ok(f) => {
@@ -602,7 +654,7 @@ fn foreign_projection(
                 env.fallback = Some(f.view);
                 env.unknowns = f.unknowns;
                 env.notes.push(
-                    "fallback is textual and limited to the selected root; the other root's projection was not read"
+                    "fallback is textual and limited to the current allowed scope; the stored projection was not used"
                         .to_string(),
                 );
                 env
@@ -620,7 +672,7 @@ fn foreign_projection(
             Ok(current) => {
                 env.coverage = scan::coverage_from_scan(&current, &declared);
                 env.coverage.notes.push(
-                    "coverage is the selected root only; the other root's projection was not read"
+                    "coverage is the current allowed scope only; the stored projection was not used"
                         .to_string(),
                 );
             }

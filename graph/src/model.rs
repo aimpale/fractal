@@ -12,7 +12,7 @@ pub const POLICY_SCHEMA: &str = "fgraph.policy.v1";
 pub const INDEX_SCHEMA: u32 = 1;
 pub const ENVELOPE_VERSION: u32 = 1;
 /// Changes whenever a rule, grammar or the supported file set changes.
-pub const EXTRACTOR_ID: &str = "fgraph-rust-ts-0.27.2+md+slint+toml-v2";
+pub const EXTRACTOR_ID: &str = "fgraph-rust-ts-0.27.2+md+slint+toml-v3";
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
