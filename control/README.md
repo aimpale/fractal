@@ -137,12 +137,17 @@ Duplicate handling:
 ## Possibly-sent and Unknown
 
 Before each native model/worker launch and before the result return, the owner
-commits a presend/sending marker. A crash after that marker means Unknown; the
-owner never automatically retries. Full native history, an idle thread or a
-timeout is not proof that a request was not delivered. A worker spawn that
-returns a synchronous OS error is `spawn_failed` (no process started). A
-previous owner's `presend`/`running` attempt is recovered as
-`unknown_after_crash`, and a `sending` notification as `unknown`.
+commits a presend/sending marker. The primary connection has a
+`primary.launch.presend` event before spawn, the primary model turn has a
+`primary.turn.presend` event before `turn/start`, the worker has a durable
+`attempt` row in `presend`, and the return has a durable `notification.sending`
+row. A crash after a marker means Unknown; the owner never automatically
+retries. Full native history, an idle thread or a timeout is not proof that a
+request was not delivered. A worker spawn that returns a synchronous OS error is
+`spawn_failed` (no process started); a prompt-write failure after the process
+exists is Unknown and its failure artifact is stored **blocked**, not delivered
+as a normal result. A previous owner's `presend`/`running` attempt is recovered
+as `unknown_after_crash`, and a `sending` notification as `unknown`.
 
 ## Revocation
 
@@ -155,6 +160,8 @@ separate observation:
 - `native_terminal` is only set from an observed native final/terminal;
 - a killed worker or timed-out interrupt is not reported as confirmed native
   cancellation;
+- revoke, owner shutdown and the run deadline map to distinct attempt states
+  (`cancelled`, `interrupted`, `timed_out`), not one generic timeout;
 - revocation never claims to undo a native effect that already happened.
 
 A late worker result remains inspectable as `stale_revoked`; a late result for a
@@ -168,14 +175,20 @@ status:
 
 - pending notification;
 - current open revision and current continuation right;
-- primary turn terminal and thread idle;
-- no active `waitingOnApproval`/`waitingOnUserInput` flag.
+- primary turn terminal, and a **confirmed idle** status observed after that
+  terminal (a `thread/status/changed idle` notification or a native
+  `thread/read` status query; `turn/completed` alone is not enough);
+- no active `waitingOnApproval`/`waitingOnUserInput` flag;
+- no latched pending permission/user-input denial.
 
 A busy or permission-blocked primary keeps the notification pending. The owner
 does not steer, does not inject a second turn, and does not auto-approve.
 Command/file approval requests are explicitly declined; permission requests get
-an empty grant; user-input requests are refused as "no human input". Auto-review
-denials are recorded and never bypassed through another tool or policy.
+an empty grant; user-input requests are refused as "no human input". A denial
+latches `pending_permission` until a later idle status with empty flags. Auto-
+review denials are recorded and never bypassed through another tool or policy.
+If no idle status notification arrives, the owner asks the native app-server
+`thread/read` for the live status; this is a status read, not a model turn.
 
 ## Process ownership (Windows)
 
@@ -184,7 +197,10 @@ denials are recorded and never bypassed through another tool or policy.
   refused. The OS releases it on owner death.
 - Each native child is spawned suspended, assigned to its own job object with
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resumed. Descendants created after
-  resume inherit the job. A failure at any step kills only that child.
+  resume inherit the job. A failure at any step kills only that child. The
+  `.cmd` worker is launched through one explicit `cmd /S /C` command line so a
+  later quoted patch path cannot be re-quoted by `cmd`; a spaced-path test
+  covers that builder.
 - `Turn`/`Kill` operations use only the job of the process this owner created;
   shared daemons/user processes are never killed.
 - stderr is drained with a bounded tail; only a short redacted summary and byte
@@ -233,7 +249,13 @@ records a **candidate** useful-continuation check, not product acceptance.
 - evidence causal refs/epistemics;
 - dsh final/json parser, thinking drop, exit0-without-text failure, honest
   permission-preset check;
-- Windows suspended child + job assignment + tree kill.
+- Windows suspended child + job assignment + owned-child kill (the test verifies
+  direct-child assignment/kill; descendants inherit the job but the test does
+  not spawn a grandchild);
+- late native receipt/output is recorded as inspect-only and cannot transition
+  an Unknown notification into accepted/observed;
+- dsh `.cmd` launch with a spaced executable and patch path;
+- Codex effort is a per-turn field, not a `thread/start` field.
 
 The real native proof is described in the handoff `RESULT-dsh.md`; it is not a
 test that runs on every `cargo test` because it consumes native auth/model work.
@@ -246,11 +268,21 @@ test that runs on every `cargo test` because it consumes native auth/model work.
 - One live owner process per home; no reconnect/resume of a dead app-server or
   native thread in this candidate. Pending notifications after restart are
   inspect-only and require explicit trusted handling; they are not resent.
+  A crash during app-server setup is represented by the durable
+  `primary.launch.presend` event plus the connection's
+  `unknown_after_crash` status; there is no separate primary-attempt recovery
+  row and no automatic primary launch.
+- The `start` owner lifetime is the bounded run. If the deadline expires while
+  the return is intentionally deferred (busy/permission) or Unknown, the owner
+  exits and the durable row remains inspect-only; there is no resident/daemon
+  owner in this candidate.
 - No durable native idempotency claim. Delivery IDs are owner correlation keys;
   native history does not prove absence.
-- dsh does not report the actual model/effort in its JSON events. The run records
-  the requested native profile source and `actual=unknown`; it does not silently
-  substitute.
+- dsh does not report the actual model/effort in its JSON events, and installed
+  headless help exposes no model/effort flags. Those are native-profile
+  selections; the run records the requested profile source and `actual=unknown`.
+  The primary `--model`/`--effort` are per-run and applied to its own turns; the
+  worker is never silently given a different adapter.
 - The installed dsh profile does not expose `read-only`; the worker uses
   `workspace-write` in a fresh synthetic cwd with a text-only, no-tools task.
   This is not an OS sandbox claim.
@@ -265,6 +297,14 @@ test that runs on every `cargo test` because it consumes native auth/model work.
   path.
 - No hostile local-process authentication, no sandbox from filenames, no
   universal MCP/ACP.
+- Child stdout is line-read into memory before the configured line-size check;
+  stderr is capped while draining. A hostile/buggy native process that emits an
+  enormous single line can allocate up to that line before it is rejected. The
+  owner drains a bounded number of events per loop, but the channel itself is
+  not yet byte-bounded.
+- The Windows job test proves the direct child is assigned and killed; it does
+  not spawn a grandchild, so descendant kill is an implementation property
+  (job inheritance) rather than a separately exercised test.
 
 ## Integration seam for Root
 

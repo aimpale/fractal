@@ -120,23 +120,8 @@ pub struct DshWorker {
 impl DshWorker {
     pub fn spawn(config: &DshConfig) -> Result<Self, String> {
         config.validate()?;
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/c")
-            .arg(&config.cmd)
-            .args(["--profile", "headless"])
-            .arg("--patch")
-            .arg(&config.native_patch)
-            .arg("--patch")
-            .arg(&config.local_patch)
-            .args([
-                "--json",
-                "--permission-mode",
-                &config.permission_mode,
-                "--approval-policy",
-                &config.approval_policy,
-                "-",
-            ])
-            .env("DSH_HOME", &config.home)
+        let mut cmd = build_worker_command(config);
+        cmd.env("DSH_HOME", &config.home)
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -233,6 +218,66 @@ impl DshWorker {
 
     pub fn finish_stderr(self) -> StderrInfo {
         self.stderr.join()
+    }
+}
+
+/// Build the `.cmd` launch through one explicit command line.  Passing a batch
+/// path as separate `cmd.exe /c` arguments is not the same quoting contract as
+/// `CreateProcess`; a later quoted patch path can make `cmd` strip the wrong
+/// quotes.  The whole line is passed as one `/S /C` argument instead.
+fn build_worker_command(config: &DshConfig) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd.exe");
+        cmd.arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{}\"", worker_command_line(config)));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(&config.cmd);
+        cmd.args(worker_args(config));
+        cmd
+    }
+}
+
+fn worker_args(config: &DshConfig) -> Vec<String> {
+    vec![
+        "--profile".into(),
+        "headless".into(),
+        "--patch".into(),
+        config.native_patch.display().to_string(),
+        "--patch".into(),
+        config.local_patch.display().to_string(),
+        "--json".into(),
+        "--permission-mode".into(),
+        config.permission_mode.clone(),
+        "--approval-policy".into(),
+        config.approval_policy.clone(),
+        "-".into(),
+    ]
+}
+
+fn worker_command_line(config: &DshConfig) -> String {
+    let mut parts = Vec::new();
+    parts.push(cmd_quote(&config.cmd.display().to_string()));
+    for arg in worker_args(config) {
+        parts.push(cmd_quote(&arg));
+    }
+    parts.join(" ")
+}
+
+fn cmd_quote(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>'))
+    {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }
 
@@ -448,6 +493,41 @@ mod tests {
         c.observe(parse_line(r#"{"type":"final","reason":{"kind":"error"},"text":"partial value"}"#));
         let (state, _) = c.classify(Some(7));
         assert_eq!(state, crate::model::result_state::PARTIAL);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spaced_batch_path_is_launched_as_one_cmd_line() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("with space");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd_path = dir.join("dsh fake.cmd");
+        let native = dir.join("native patch.yml");
+        let local = dir.join("local patch.yml");
+        std::fs::write(&cmd_path, "@echo off\r\necho ARGS:%*\r\n").unwrap();
+        std::fs::write(&native, "x").unwrap();
+        std::fs::write(&local, "x").unwrap();
+        let config = DshConfig {
+            cmd: cmd_path,
+            home: dir.clone(),
+            cwd: dir,
+            native_patch: native,
+            local_patch: local,
+            permission_mode: "workspace-write".into(),
+            approval_policy: "never".into(),
+        };
+        let output = build_worker_command(&config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("cmd launch");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("ARGS:--profile headless --patch"),
+            "status={:?} stdout={stdout:?} stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

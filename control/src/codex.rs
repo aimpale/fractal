@@ -302,17 +302,21 @@ impl CodexSession {
         if let Some(model) = &config.model {
             params["model"] = json!(model);
         }
-        if let Some(effort) = &config.effort {
-            params["effort"] = json!(effort);
-        }
+        // `effort` is a TurnStartParams field in Codex 0.167.1, not a
+        // ThreadStartParams field.  The requested value is applied to the
+        // initial and continuation turns in runtime.rs.
         params
     }
 
-    pub fn turn_text(thread_id: &str, text: &str) -> Value {
-        json!({
+    pub fn turn_text(thread_id: &str, text: &str, effort: Option<&str>) -> Value {
+        let mut params = json!({
             "threadId": thread_id,
             "input": [{"type": "text", "text": text}]
-        })
+        });
+        if let Some(effort) = effort {
+            params["effort"] = json!(effort);
+        }
+        params
     }
 
     pub fn parse_item_text(item: &Value) -> Option<String> {
@@ -657,4 +661,37 @@ pub fn pid_is_alive(pid: u32) -> bool {
 
 pub fn path_display(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_is_a_turn_field_not_a_thread_field() {
+        let config = CodexConfig {
+            exe: PathBuf::from("codex.exe"),
+            home: PathBuf::from("home"),
+            cwd: PathBuf::from("cwd"),
+            model: Some("m".into()),
+            effort: Some("max".into()),
+            sandbox: "read-only".into(),
+            approval_policy: "on-request".into(),
+        };
+        let thread = CodexSession::thread_start_params(&config);
+        assert!(thread.get("effort").is_none(), "thread/start has no effort field");
+        let turn = CodexSession::turn_text("thread", "prompt", Some("max"));
+        assert_eq!(turn["effort"], "max");
+        let no_effort = CodexSession::turn_text("thread", "prompt", None);
+        assert!(no_effort.get("effort").is_none());
+    }
+
+    #[test]
+    fn dynamic_tool_shape_matches_installed_schema_faces() {
+        let tools = CodexSession::dynamic_tools_spec();
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "fractal_delegate");
+        assert_eq!(tools[0]["inputSchema"]["properties"]["task"]["type"], "string");
+        assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
+    }
 }

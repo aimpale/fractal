@@ -397,6 +397,29 @@ fn cross_process_revoke_marker_is_applied_by_live_owner() {
 }
 
 #[test]
+fn late_native_observation_is_not_claimed_as_an_accepted_return() {
+    let (_dir, mut store, view, b) = setup("SAME TASK");
+    let assignment_id = match accept(&mut store, &b, "SAME TASK", "call-1") {
+        AcceptOutcome::Accepted { assignment, .. } => assignment.id,
+        other => panic!("{other:?}"),
+    };
+    let r = result(&view.work.id, 1, &assignment_id, "304.30");
+    let n = notification(&view.work.id, 1, &assignment_id, &r.id);
+    let (_, n) = store.record_result_and_notification(r, n, 1).unwrap();
+    store.mark_notification_sending(&n.id, "payload").unwrap();
+    store.mark_notification_unknown(&n.id, "simulated late loss").unwrap();
+    let accepted = store.mark_notification_accepted(&n.id).unwrap();
+    assert!(!accepted, "a late receipt must not transition an Unknown row");
+    let observed = store.mark_notification_observed(&n.id).unwrap();
+    assert!(!observed, "a late output must not transition an Unknown row");
+    let row = store.load_notification(&n.id).unwrap().unwrap();
+    assert_eq!(row.state, notification_state::UNKNOWN);
+    let events = store.inspect(&view.work.id).unwrap().events;
+    assert!(events.iter().any(|e| e.kind == "notification.late_observation"));
+    assert!(!events.iter().any(|e| e.kind == "notification.native_accepted"));
+}
+
+#[test]
 fn duplicate_return_and_continuation_are_not_a_new_experience() {
     let (_dir, mut store, view, b) = setup("SAME TASK");
     let assignment_id = match accept(&mut store, &b, "SAME TASK", "call-1") {

@@ -29,6 +29,18 @@ pub struct RuntimeConfig {
     pub proof_dir: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerEnd {
+    /// The worker's stdout closed and its process exit was observed.
+    Natural,
+    /// The bounded run deadline fired.
+    Timeout,
+    /// The owner is shutting down and terminates its own worker.
+    OwnerStop,
+    /// A recorded revoke stopped the worker; native cancellation remains separate.
+    Revoked,
+}
+
 #[derive(Debug)]
 pub enum RuntimeError {
     Preflight(String),
@@ -55,6 +67,10 @@ struct RunState {
     thread_idle: bool,
     thread_status: String,
     active_flags: Vec<String>,
+    idle_after_terminal: bool,
+    idle_query_confirmed: bool,
+    idle_probe_id: Option<i64>,
+    idle_probe_at: Option<Instant>,
     pending_permission: bool,
     turn_texts: BTreeMap<String, String>,
     assignment_id: Option<String>,
@@ -156,6 +172,10 @@ impl<'a> Runtime<'a> {
                 thread_idle: false,
                 thread_status: "unknown".into(),
                 active_flags: Vec::new(),
+                idle_after_terminal: false,
+                idle_query_confirmed: false,
+                idle_probe_id: None,
+                idle_probe_at: None,
                 pending_permission: false,
                 turn_texts: BTreeMap::new(),
                 assignment_id: None,
@@ -195,10 +215,26 @@ impl<'a> Runtime<'a> {
 
     pub fn run(mut self) -> RunOutcome {
         if let Err(e) = self.spawn_and_bind() {
+            let _ = self.owner.store_mut().insert_event(EventDraft::host(
+                &self.work.id,
+                "primary.launch.failed",
+                "control/owner",
+                codex::ADAPTER_VERSION,
+                json!({"work_id": self.work.id, "revision": self.revision.revision}),
+                json!({"reason": e, "automatic_retry": false}),
+            ));
             self.state.fatal = Some(e);
         }
         if self.state.fatal.is_none() {
             if let Err(e) = self.start_initial_turn() {
+                let _ = self.owner.store_mut().insert_event(EventDraft::host(
+                    &self.work.id,
+                    "primary.turn.unknown",
+                    "control/owner",
+                    codex::ADAPTER_VERSION,
+                    json!({"work_id": self.work.id, "revision": self.revision.revision}),
+                    json!({"reason": e, "possibly_sent": true, "automatic_retry": false}),
+                ));
                 self.state.fatal = Some(e);
             }
         }
@@ -220,6 +256,27 @@ impl<'a> Runtime<'a> {
             .apply_revoke_markers()
             .map_err(|e| format!("revoke marker check failed: {e}"))?;
         let connection_id = new_id("conn");
+        let launch_id = new_id("launch");
+        self.owner
+            .store_mut()
+            .insert_event(EventDraft::host(
+                &self.work.id,
+                "primary.launch.presend",
+                "control/owner",
+                codex::ADAPTER_VERSION,
+                json!({
+                    "work_id": self.work.id,
+                    "revision": self.revision.revision,
+                    "launch_id": launch_id,
+                    "native_connection": connection_id,
+                }),
+                json!({
+                    "possibly_sent": true,
+                    "automatic_retry": false,
+                    "note": "connection/initialize/thread setup; the model turn has its own presend marker"
+                }),
+            ))
+            .map_err(|e| format!("cannot commit primary launch marker: {e}"))?;
         let session = CodexSession::spawn(&self.config.codex, &connection_id)
             .map_err(|e| format!("Codex spawn failed: {e}"))?;
         let connection = NativeConnection {
@@ -244,7 +301,24 @@ impl<'a> Runtime<'a> {
             return Err(format!("cannot record native connection: {e}"));
         }
         self.state.connection_id = Some(connection_id.clone());
+        let spawned_pid = session.pid();
         self.codex = Some(session);
+        self.owner
+            .store_mut()
+            .insert_event(EventDraft::host(
+                &self.work.id,
+                "primary.launch.started",
+                "control/owner",
+                codex::ADAPTER_VERSION,
+                json!({
+                    "work_id": self.work.id,
+                    "revision": self.revision.revision,
+                    "launch_id": launch_id,
+                    "native_connection": connection_id,
+                }),
+                json!({"pid": spawned_pid}),
+            ))
+            .map_err(|e| e.to_string())?;
         self.owner
             .store_mut()
             .insert_event(EventDraft::host(
@@ -343,6 +417,15 @@ impl<'a> Runtime<'a> {
                 "running",
             )
             .map_err(|e| format!("cannot update native connection: {e}"))?;
+        if let (Some(requested), Some(reported)) =
+            (self.config.codex.effort.as_deref(), effort_reported.as_deref())
+        {
+            if requested != reported {
+                self.diag(format!(
+                    "requested effort {requested:?} differs from thread/start reported {reported:?}; effort is applied per turn, not silently substituted"
+                ));
+            }
+        }
         self.state.binding = Some(binding);
         self.state.thread_idle = thread
             .get("status")
@@ -401,7 +484,11 @@ impl<'a> Runtime<'a> {
             .ok_or("no Codex session")?
             .send_request(
                 "turn/start",
-                CodexSession::turn_text(&binding.thread_id, &spec),
+                CodexSession::turn_text(
+                    &binding.thread_id,
+                    &spec,
+                    self.config.codex.effort.as_deref(),
+                ),
             )
             .map_err(|e| format!("primary turn/start write failed (Unknown; no retry): {e}"))?;
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -551,7 +638,7 @@ impl<'a> Runtime<'a> {
                             .set_attempt_session(&attempt_id, &session_id);
                     }
                     if eof {
-                        self.finalize_worker(false);
+                        self.finalize_worker(WorkerEnd::Natural);
                         break;
                     }
                 }
@@ -570,7 +657,7 @@ impl<'a> Runtime<'a> {
                 {
                     // The reader has had a bounded grace period to drain the
                     // pipe; do not lose a final event after process exit.
-                    self.finalize_worker(false);
+                    self.finalize_worker(WorkerEnd::Natural);
                 }
             }
 
@@ -581,6 +668,7 @@ impl<'a> Runtime<'a> {
                 self.spawn_worker_if_needed();
             }
 
+            self.maybe_probe_idle();
             if let Err(e) = self.maybe_deliver() {
                 self.state.fatal = Some(e);
                 break;
@@ -617,7 +705,12 @@ impl<'a> Runtime<'a> {
                     self.cancel_after_revoke();
                 }
             }
-            Err(e) => self.diag(format!("revoke marker check failed: {e}")),
+            Err(e) => {
+                // Fail closed: an unreadable revoke door cannot authorize a
+                // new native effect.
+                self.state.fatal =
+                    Some(format!("revoke marker read failed; no new native effect: {e}"));
+            }
         }
         if let Ok(Some(work)) = self.owner.store().load_work(&self.work.id) {
             if work.revoked_at_ms.is_some() && !self.state.revoked {
@@ -705,7 +798,12 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 CodexEvent::ApprovalRequest {
-                    request_id, method, ..
+                    request_id,
+                    method,
+                    thread_id,
+                    turn_id,
+                    item_id,
+                    reason,
                 } => {
                     if let Some(session) = self.codex.as_mut() {
                         let result = if method == "item/permissions/requestApproval" {
@@ -715,11 +813,29 @@ impl<'a> Runtime<'a> {
                         };
                         let _ = session.respond_result(&request_id, result);
                     }
+                    self.note_denial(
+                        &method,
+                        thread_id.as_deref(),
+                        turn_id.as_deref(),
+                        item_id.as_deref(),
+                        reason.as_deref(),
+                    );
                 }
-                CodexEvent::UserInputRequest { request_id, .. } => {
+                CodexEvent::UserInputRequest {
+                    request_id,
+                    thread_id,
+                    turn_id,
+                } => {
                     if let Some(session) = self.codex.as_mut() {
                         let _ = session.respond_error(&request_id, -32000, "no human input");
                     }
+                    self.note_denial(
+                        "item/tool/requestUserInput",
+                        thread_id.as_deref(),
+                        turn_id.as_deref(),
+                        None,
+                        Some("no human input; not auto-answered"),
+                    );
                 }
                 other => {
                     if let Err(e) = self.handle_codex_background(other) {
@@ -734,6 +850,41 @@ impl<'a> Runtime<'a> {
     fn handle_codex_event(&mut self, event: CodexEvent) -> Result<(), String> {
         match event {
             CodexEvent::Response { id, result, error } => {
+                if Some(id.as_i64().unwrap_or(i64::MIN)) == self.state.idle_probe_id {
+                    self.state.idle_probe_id = None;
+                    self.state.idle_probe_at = Some(Instant::now());
+                    if let Some(error) = error {
+                        self.diag(format!(
+                            "thread/read idle probe rejected: {}",
+                            error_message(&error)
+                        ));
+                        return Ok(());
+                    }
+                    let result = result.unwrap_or(Value::Null);
+                    let thread = result.get("thread").cloned().unwrap_or(Value::Null);
+                    let status = thread.get("status").cloned().unwrap_or(Value::Null);
+                    let status_type = status
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let flags = status
+                        .get("activeFlags")
+                        .and_then(Value::as_array)
+                        .map(|flags| {
+                            flags
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.apply_thread_status(status_type, flags);
+                    if status_type == "idle" {
+                        self.state.idle_query_confirmed = true;
+                        self.state.idle_after_terminal = true;
+                    }
+                    return Ok(());
+                }
                 if self.state.return_request_id == Some(id.as_i64().unwrap_or(i64::MIN)) {
                     if let Some(error) = error {
                         self.mark_return_unknown(&format!(
@@ -750,12 +901,15 @@ impl<'a> Runtime<'a> {
                         .map(str::to_string);
                     match turn {
                         Some(turn) => {
-                            if Some(turn.clone()) == self.state.active_turn {
+                            if Some(turn.clone()) == self.state.active_turn
+                                || Some(turn.as_str()) == self.state.initial_turn.as_deref()
+                            {
                                 self.mark_return_unknown(
-                                    "turn/start response reused the active turn (steer); no resend",
+                                    "turn/start response reused the active/initial turn (steer); no resend",
                                 );
                                 return Err(
-                                    "result return was steered into an active turn; Unknown".into()
+                                    "result return was steered into an active/initial turn; Unknown"
+                                        .into(),
                                 );
                             }
                             self.state.return_response_turn = Some(turn);
@@ -796,13 +950,7 @@ impl<'a> Runtime<'a> {
                         return Ok(());
                     }
                 }
-                self.state.thread_status = status_type.clone();
-                self.state.active_flags = active_flags.clone();
-                if status_type == "idle" {
-                    self.state.thread_idle = true;
-                } else if status_type == "active" {
-                    self.state.thread_idle = false;
-                }
+                self.apply_thread_status(&status_type, active_flags);
             }
             CodexEvent::ItemCompleted {
                 thread_id,
@@ -840,13 +988,19 @@ impl<'a> Runtime<'a> {
                             .map(|id| output_text.as_deref().unwrap_or("").contains(id))
                             .unwrap_or(false);
                     if matched {
-                        self.state.notification_observed = true;
-                        if let Some(notification_id) = self.state.notification_id.clone() {
-                            let _ = self.owner.store_mut().mark_notification_observed(&notification_id);
-                        }
-                        self.owner
-                            .store_mut()
-                            .insert_event(EventDraft::native(
+                        let observed = if let Some(notification_id) = self.state.notification_id.clone() {
+                            self.owner
+                                .store_mut()
+                                .mark_notification_observed(&notification_id)
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        self.state.notification_observed = observed;
+                        if observed {
+                            self.owner
+                                .store_mut()
+                                .insert_event(EventDraft::native(
                                 &self.work.id,
                                 "return.function_call_output",
                                 "control/codex",
@@ -868,6 +1022,7 @@ impl<'a> Runtime<'a> {
                                 json!({"output_text_present": output_text.is_some(), "delivery_matched": true}),
                             ))
                             .map_err(|e| e.to_string())?;
+                        }
                     }
                 }
             }
@@ -1043,6 +1198,7 @@ impl<'a> Runtime<'a> {
                         return Err(format!("cannot send explicit denial: {e}"));
                     }
                 }
+                self.state.pending_permission = true;
                 self.state.permission_denied_events += 1;
                 self.state.denials.push(format!(
                     "{method} thread={:?} turn={:?} item={:?} reason={:?}",
@@ -1089,6 +1245,7 @@ impl<'a> Runtime<'a> {
                         "no human input is available; the control owner does not auto-answer",
                     );
                 }
+                self.state.pending_permission = true;
                 self.state.permission_denied_events += 1;
                 self.state.denials.push(format!(
                     "user_input thread={thread_id:?} turn={turn_id:?} not auto-answered"
@@ -1119,6 +1276,7 @@ impl<'a> Runtime<'a> {
                     })
                     .unwrap_or(false);
                 if denied {
+                    self.state.pending_permission = true;
                     self.state.permission_denied_events += 1;
                     self.state
                         .denials
@@ -1201,13 +1359,7 @@ impl<'a> Runtime<'a> {
                 active_flags,
                 ..
             } => {
-                self.state.thread_status = status_type.clone();
-                self.state.active_flags = active_flags;
-                if status_type == "idle" {
-                    self.state.thread_idle = true;
-                } else if status_type == "active" {
-                    self.state.thread_idle = false;
-                }
+                self.apply_thread_status(&status_type, active_flags);
                 Ok(())
             }
             CodexEvent::ItemCompleted {
@@ -1251,7 +1403,14 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(())
             }
-            CodexEvent::ApprovalRequest { request_id, method, .. } => {
+            CodexEvent::ApprovalRequest {
+                request_id,
+                method,
+                thread_id,
+                turn_id,
+                item_id,
+                reason,
+            } => {
                 if let Some(session) = self.codex.as_mut() {
                     let result = if method == "item/permissions/requestApproval" {
                         json!({"permissions": {}, "scope": "turn"})
@@ -1260,15 +1419,65 @@ impl<'a> Runtime<'a> {
                     };
                     let _ = session.respond_result(&request_id, result);
                 }
+                self.note_denial(
+                    &method,
+                    thread_id.as_deref(),
+                    turn_id.as_deref(),
+                    item_id.as_deref(),
+                    reason.as_deref(),
+                );
                 Ok(())
             }
-            CodexEvent::UserInputRequest { request_id, .. } => {
+            CodexEvent::UserInputRequest {
+                request_id,
+                thread_id,
+                turn_id,
+            } => {
                 if let Some(session) = self.codex.as_mut() {
                     let _ = session.respond_error(&request_id, -32000, "no human input");
                 }
+                self.note_denial(
+                    "item/tool/requestUserInput",
+                    thread_id.as_deref(),
+                    turn_id.as_deref(),
+                    None,
+                    Some("no human input; not auto-answered"),
+                );
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    fn apply_thread_status(&mut self, status_type: &str, active_flags: Vec<String>) {
+        self.state.thread_status = status_type.to_string();
+        self.state.active_flags = active_flags.clone();
+        match status_type {
+            "idle" if active_flags.is_empty() => {
+                self.state.thread_idle = true;
+                self.state.active_flags.clear();
+                self.state.pending_permission = false;
+                self.state.idle_query_confirmed = true;
+                if self.state.initial_done {
+                    // This idle status was observed after the primary turn's
+                    // terminal notification; it is safe to rely on it.
+                    self.state.idle_after_terminal = true;
+                }
+            }
+            "active" => {
+                self.state.thread_idle = false;
+                self.state.idle_after_terminal = false;
+                self.state.idle_query_confirmed = false;
+                if !active_flags.is_empty() {
+                    self.state.pending_permission = true;
+                }
+            }
+            _ => {
+                // systemError/notLoaded/unknown: stay busy and honest.
+                self.state.thread_idle = false;
+                self.state.idle_after_terminal = false;
+                self.state.idle_query_confirmed = false;
+            }
         }
     }
 
@@ -1277,6 +1486,8 @@ impl<'a> Runtime<'a> {
             self.state.active_turn = Some(turn_id.to_string());
         }
         self.state.thread_idle = false;
+        self.state.idle_after_terminal = false;
+        self.state.idle_query_confirmed = false;
     }
 
     fn on_turn_completed(
@@ -1294,9 +1505,12 @@ impl<'a> Runtime<'a> {
         if self.state.active_turn.as_deref() == Some(turn_id) {
             self.state.active_turn = None;
         }
-        // A terminal turn clears transient approval/user-input flags.
-        self.state.active_flags.clear();
-        self.state.thread_idle = true;
+        // A terminal turn is not by itself a confirmed idle thread.  Keep the
+        // last reported status/fags and require a subsequent idle status with
+        // no permission flags before the return gate can open.
+        self.state.thread_idle = false;
+        self.state.idle_after_terminal = false;
+        self.state.idle_query_confirmed = false;
         if Some(turn_id) == self.state.initial_turn.as_deref() {
             self.state.initial_done = true;
         }
@@ -1364,11 +1578,24 @@ impl<'a> Runtime<'a> {
                 return Err("return turn id mismatch; Unknown, no resend".into());
             }
         }
+        if Some(turn_id) == self.state.initial_turn.as_deref() {
+            self.mark_return_unknown(
+                "turn/started reused the initial turn id; the return was not a new turn",
+            );
+            return Err("return reused the initial turn; Unknown, no resend".into());
+        }
         self.state.return_turn = Some(turn_id.to_string());
-        self.owner
+        let accepted = self
+            .owner
             .store_mut()
             .mark_notification_accepted(&notification_id)
             .map_err(|e| e.to_string())?;
+        if !accepted {
+            return Err(
+                "late native receipt was not a sending notification; recorded inspect-only, no continuation"
+                    .into(),
+            );
+        }
         self.state.notification_accepted = true;
         let continuation = self
             .owner
@@ -1387,6 +1614,48 @@ impl<'a> Runtime<'a> {
             binding.thread_id, turn_id, notification_id
         ));
         Ok(())
+    }
+
+    fn note_denial(
+        &mut self,
+        method: &str,
+        thread_id: Option<&str>,
+        turn_id: Option<&str>,
+        item_id: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        self.state.pending_permission = true;
+        self.state.permission_denied_events += 1;
+        self.state.denials.push(format!(
+            "{method} thread={thread_id:?} turn={turn_id:?} item={item_id:?} reason={reason:?}"
+        ));
+        let version = self
+            .state
+            .binding
+            .as_ref()
+            .map(|b| b.adapter_version.clone())
+            .unwrap_or_default();
+        let _ = self.owner.store_mut().insert_event(EventDraft::host(
+            &self.work.id,
+            "native.permission.denied",
+            "control/owner",
+            &version,
+            json!({
+                "work_id": self.work.id,
+                "revision": self.revision.revision,
+                "native_thread": thread_id,
+                "native_turn": turn_id,
+                "item_id": item_id,
+            }),
+            json!({
+                "method": method,
+                "decision": "decline/no additional permissions",
+                "auto_approved": false,
+                "bypassed_by_other_tool": false,
+                "reason": reason,
+                "pending_permission_latched": true,
+            }),
+        ));
     }
 
     fn reply_tool(&mut self, request_id: &Value, success: bool, text: &str) {
@@ -1431,7 +1700,18 @@ impl<'a> Runtime<'a> {
         // Re-check authority at effect time.  A revoke marker written since the
         // ACK blocks the spawn; the attempt was presend but no process started.
         if let Err(e) = self.owner.apply_revoke_markers() {
-            self.diag(format!("revoke check before worker spawn failed: {e}"));
+            self.state.worker_finalized = true;
+            let _ = self.owner.store_mut().finish_attempt(
+                &attempt_id,
+                attempt_state::CANCELLED,
+                None,
+                Some("revoke marker read failed; no worker process was started"),
+            );
+            self.state.fatal = Some(format!(
+                "revoke marker read failed before worker spawn; no new native effect: {e}"
+            ));
+            self.diag("worker not spawned: revoke door unreadable (fail closed)");
+            return;
         }
         let work = self.owner.store().load_work(&self.work.id).ok().flatten();
         let rev = self
@@ -1512,6 +1792,7 @@ impl<'a> Runtime<'a> {
                         &attempt_id,
                         &assignment_id,
                         "worker prompt write failed after spawn; possibly-sent unknown",
+                        Some("attempt is Unknown after a possibly-sent prompt write; no automatic continuation"),
                     );
                     return;
                 }
@@ -1527,12 +1808,18 @@ impl<'a> Runtime<'a> {
                     None,
                     Some(&e),
                 );
-                self.record_worker_failure(&attempt_id, &assignment_id, &e);
+                self.record_worker_failure(&attempt_id, &assignment_id, &e, None);
             }
         }
     }
 
-    fn record_worker_failure(&mut self, attempt_id: &str, assignment_id: &str, error: &str) {
+    fn record_worker_failure(
+        &mut self,
+        attempt_id: &str,
+        assignment_id: &str,
+        error: &str,
+        blocked: Option<&str>,
+    ) {
         let text = format!("WORKER_FAILED\n{error}");
         let result = ResultArtifact {
             id: new_id("res"),
@@ -1546,7 +1833,11 @@ impl<'a> Runtime<'a> {
             reason: "worker failure diagnostic".to_string(),
             produced_at_ms: now_ms(),
         };
-        let notification = self.new_notification(assignment_id, &result);
+        let mut notification = self.new_notification(assignment_id, &result);
+        if let Some(reason) = blocked {
+            notification.state = notification_state::BLOCKED.to_string();
+            notification.last_error = Some(reason.to_string());
+        }
         let epoch = self.owner.epoch();
         match self
             .owner
@@ -1563,7 +1854,7 @@ impl<'a> Runtime<'a> {
         let _ = attempt_id;
     }
 
-    fn finalize_worker(&mut self, timeout: bool) {
+    fn finalize_worker(&mut self, end: WorkerEnd) {
         if self.state.worker_finalized {
             return;
         }
@@ -1573,7 +1864,7 @@ impl<'a> Runtime<'a> {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut status = worker.try_wait();
-        while status.is_none() && Instant::now() < deadline && !timeout {
+        while status.is_none() && Instant::now() < deadline && end == WorkerEnd::Natural {
             std::thread::sleep(Duration::from_millis(40));
             status = worker.try_wait();
         }
@@ -1598,13 +1889,15 @@ impl<'a> Runtime<'a> {
                 &format!("dsh:final:{final_reason}"),
             );
         }
+        let terminal_state = match end {
+            WorkerEnd::Natural => attempt_state::EXITED,
+            WorkerEnd::Timeout => attempt_state::TIMED_OUT,
+            WorkerEnd::OwnerStop => attempt_state::INTERRUPTED,
+            WorkerEnd::Revoked => attempt_state::CANCELLED,
+        };
         let _ = self.owner.store_mut().finish_attempt(
             &attempt_id,
-            if timeout {
-                attempt_state::TIMED_OUT
-            } else {
-                attempt_state::EXITED
-            },
+            terminal_state,
             exit_code,
             Some(&reason),
         );
@@ -1760,14 +2053,20 @@ impl<'a> Runtime<'a> {
                 // Revocation must gate the new native send itself, not just the
                 // periodic tick.  A marker written since the tick is applied
                 // here; a marker racing this check is still a documented race.
-                if let Ok(applied) = self.owner.apply_revoke_markers() {
-                    if !applied.is_empty() {
+                match self.owner.apply_revoke_markers() {
+                    Ok(applied) if !applied.is_empty() => {
                         self.state.revoked = true;
                         self.diag(format!(
                             "revoke applied immediately before return send: {}",
                             applied.join(", ")
                         ));
                         return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "revoke marker read failed immediately before return; no send (fail closed): {e}"
+                        ));
                     }
                 }
                 if work_revoked {
@@ -1785,7 +2084,7 @@ impl<'a> Runtime<'a> {
                     .binding
                     .clone()
                     .ok_or("no binding for return")?;
-                let params = json!({
+                let mut params = json!({
                     "threadId": binding.thread_id,
                     "input": [],
                     "toolOutput": {
@@ -1798,6 +2097,9 @@ impl<'a> Runtime<'a> {
                     "rootTurnId": self.state.initial_turn,
                     "turnTrigger": "fractal_control_result"
                 });
+                if let Some(effort) = &self.config.codex.effort {
+                    params["effort"] = json!(effort);
+                }
                 let id = match self
                     .codex
                     .as_mut()
@@ -1837,6 +2139,8 @@ impl<'a> Runtime<'a> {
                             "possibly_sent": true,
                             "primary_idle": true,
                             "initial_turn_terminal": self.state.initial_done,
+                            "idle_after_terminal": self.state.idle_after_terminal,
+                            "idle_query_confirmed": self.state.idle_query_confirmed,
                             "thread_status": self.state.thread_status,
                             "active_turn": self.state.active_turn,
                             "active_flags": self.state.active_flags,
@@ -1878,12 +2182,72 @@ impl<'a> Runtime<'a> {
         None
     }
 
+    /// Ask the native app-server for the live thread status when no idle status
+    /// notification has arrived after the initial turn terminal.  This is a
+    /// native status read, not a model turn or a poll of model output.
+    fn maybe_probe_idle(&mut self) {
+        if !self.state.initial_done
+            || self.state.active_turn.is_some()
+            || self.state.pending_permission
+            || self.state.idle_after_terminal
+            || self.state.idle_query_confirmed
+        {
+            return;
+        }
+        if self.state.idle_probe_id.is_some() {
+            if self
+                .state
+                .idle_probe_at
+                .map(|at| at.elapsed() > Duration::from_secs(3))
+                .unwrap_or(false)
+            {
+                self.state.idle_probe_id = None;
+                self.state.idle_probe_at = Some(Instant::now());
+                self.diag("thread/read idle probe timed out; will retry");
+            }
+            return;
+        }
+        if self
+            .state
+            .idle_probe_at
+            .map(|at| at.elapsed() < Duration::from_millis(400))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(binding) = self.state.binding.clone() else {
+            return;
+        };
+        match self.codex.as_mut() {
+            Some(session) => {
+                match session.send_request(
+                    "thread/read",
+                    json!({"threadId": binding.thread_id, "includeTurns": false}),
+                ) {
+                    Ok(id) => {
+                        self.state.idle_probe_id = Some(id);
+                        self.state.idle_probe_at = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        self.state.fatal =
+                            Some(format!("thread/read idle probe write failed: {e}"));
+                    }
+                }
+            }
+            None => {
+                self.state.fatal = Some("no Codex session for idle probe".into());
+            }
+        }
+    }
+
     fn primary_idle(&self) -> bool {
         self.state.active_turn.is_none()
+            && self.state.thread_status == "idle"
             && self.state.thread_idle
             && self.state.active_flags.is_empty()
             && !self.state.pending_permission
-            && (self.state.initial_done || self.state.initial_turn.is_none())
+            && self.state.initial_done
+            && (self.state.idle_after_terminal || self.state.idle_query_confirmed)
     }
 
     fn busy_reason(&self) -> Option<String> {
@@ -1896,8 +2260,14 @@ impl<'a> Runtime<'a> {
         if self.state.pending_permission {
             return Some("pending permission/user input".into());
         }
-        if !self.state.thread_idle {
+        if self.state.thread_status != "idle" || !self.state.thread_idle {
             return Some(format!("thread status {}", self.state.thread_status));
+        }
+        if self.state.initial_done
+            && !self.state.idle_after_terminal
+            && !self.state.idle_query_confirmed
+        {
+            return Some("no confirmed idle status after the primary turn terminal".into());
         }
         None
     }
@@ -1929,7 +2299,7 @@ impl<'a> Runtime<'a> {
         }
         if let Some(worker) = self.state.worker.as_mut() {
             worker.kill();
-            self.finalize_worker(true);
+            self.finalize_worker(WorkerEnd::Timeout);
         }
         if let Some(session) = self.codex.as_mut() {
             if let (Some(binding), Some(turn)) = (&self.state.binding, &self.state.active_turn) {
@@ -1942,12 +2312,18 @@ impl<'a> Runtime<'a> {
     }
 
     fn finish(mut self) -> RunOutcome {
-        // Stop worker if still running; preserve a partial result once.
+        // Stop worker if still running; preserve a partial result once.  A
+        // revoked/owner-stop terminal is distinct from the run deadline.
         if self.state.worker.is_some() {
+            let end = if self.state.revoked {
+                WorkerEnd::Revoked
+            } else {
+                WorkerEnd::OwnerStop
+            };
             if let Some(worker) = self.state.worker.as_mut() {
                 worker.kill();
             }
-            self.finalize_worker(true);
+            self.finalize_worker(end);
         }
         let mut stderr_info = None;
         let mut codex_exit = None;

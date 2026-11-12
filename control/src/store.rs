@@ -1194,44 +1194,6 @@ impl Store {
                 expected_task: Some(grant.allowed_task.clone()),
             });
         }
-        let existing = tx
-            .query_row(
-                "SELECT a.id,a.work_id,a.rev,a.grant_id,a.binding_id,a.origin_connection,\
-                 a.origin_thread,a.origin_turn,a.origin_call,a.payload_hash,a.payload_json,\
-                 a.state,a.ack_json,a.created_at_ms \
-                 FROM assignment a JOIN call_alias c ON c.assignment_id=a.id \
-                 WHERE c.connection_id=?1 AND c.call_id=?2",
-                params![call.connection_id, call.call_id],
-                map_assignment,
-            )
-            .optional()?;
-        if let Some(existing) = existing {
-            if existing.payload_hash != call.payload_hash {
-                insert_event(
-                    &tx,
-                    &EventDraft::host(
-                        &binding.work_id,
-                        "assignment.conflict",
-                        "control/owner",
-                        env!("CARGO_PKG_VERSION"),
-                        json!({"assignment_id": existing.id, "native_call": call.call_id}),
-                        json!({"stored_hash": existing.payload_hash, "received_hash": call.payload_hash}),
-                    )
-                    .into_event(),
-                )?;
-                tx.commit()?;
-                return Ok(AcceptOutcome::Conflict {
-                    message: "same native call ID was reused with a different canonical payload"
-                        .into(),
-                });
-            }
-            tx.commit()?;
-            return Ok(AcceptOutcome::Existing {
-                ack: existing.ack_json.clone(),
-                assignment: existing,
-                reused_call: true,
-            });
-        }
         let same_intent = tx
             .query_row(
                 "SELECT id,work_id,rev,grant_id,binding_id,origin_connection,origin_thread,\
@@ -1863,9 +1825,9 @@ impl Store {
         Ok(updated)
     }
 
-    pub fn mark_notification_accepted(&mut self, id: &str) -> Result<()> {
+    pub fn mark_notification_accepted(&mut self, id: &str) -> Result<bool> {
         self.require_writer()?;
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE notification SET state=?1,accepted_at_ms=?2 WHERE id=?3 AND state=?4",
             params![
                 notification_state::ACCEPTED,
@@ -1875,6 +1837,22 @@ impl Store {
             ],
         )?;
         if let Some(n) = self.load_notification(id)? {
+            if changed == 0 {
+                self.insert_event(EventDraft::native(
+                    &n.work_id,
+                    "notification.late_observation",
+                    "control/codex",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({"notification_id": n.id, "delivery_id": n.delivery_id}),
+                    json!({
+                        "attempted_transition": "accepted",
+                        "claimed": false,
+                        "current_state": n.state,
+                        "reason": "the notification was no longer sending; late native receipt is inspect-only"
+                    }),
+                ))?;
+                return Ok(false);
+            }
             self.insert_event(EventDraft::native(
                 &n.work_id,
                 "notification.native_accepted",
@@ -1891,12 +1869,12 @@ impl Store {
                 json!({"state": notification_state::ACCEPTED, "delivery_id": n.delivery_id}),
             ))?;
         }
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn mark_notification_observed(&mut self, id: &str) -> Result<()> {
+    pub fn mark_notification_observed(&mut self, id: &str) -> Result<bool> {
         self.require_writer()?;
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE notification SET state=?1,observed_at_ms=?2 WHERE id=?3 AND state IN (?4,?5)",
             params![
                 notification_state::OBSERVED,
@@ -1907,6 +1885,22 @@ impl Store {
             ],
         )?;
         if let Some(n) = self.load_notification(id)? {
+            if changed == 0 {
+                self.insert_event(EventDraft::native(
+                    &n.work_id,
+                    "notification.late_observation",
+                    "control/codex",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({"notification_id": n.id, "delivery_id": n.delivery_id}),
+                    json!({
+                        "attempted_transition": "observed",
+                        "claimed": false,
+                        "current_state": n.state,
+                        "reason": "the notification was no longer sending/accepted; late output is inspect-only"
+                    }),
+                ))?;
+                return Ok(false);
+            }
             self.insert_event(EventDraft::native(
                 &n.work_id,
                 "notification.observed",
@@ -1923,12 +1917,12 @@ impl Store {
                 json!({"state": notification_state::OBSERVED, "delivery_id": n.delivery_id}),
             ))?;
         }
-        Ok(())
+        Ok(changed > 0)
     }
 
-    pub fn mark_notification_unknown(&mut self, id: &str, error: &str) -> Result<()> {
+    pub fn mark_notification_unknown(&mut self, id: &str, error: &str) -> Result<bool> {
         self.require_writer()?;
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE notification SET state=?1,last_error=?2 WHERE id=?3 AND state=?4",
             params![
                 notification_state::UNKNOWN,
@@ -1938,22 +1932,24 @@ impl Store {
             ],
         )?;
         if let Some(n) = self.load_notification(id)? {
-            self.insert_event(EventDraft::host(
-                &n.work_id,
-                "notification.unknown",
-                "control/owner",
-                env!("CARGO_PKG_VERSION"),
-                json!({
-                    "work_id": n.work_id,
-                    "revision": n.revision,
-                    "assignment_id": n.assignment_id,
-                    "result_id": n.result_id,
-                    "notification_id": n.id,
-                }),
-                json!({"state": notification_state::UNKNOWN, "reason": error, "automatic_retry": false}),
-            ))?;
+            if changed > 0 {
+                self.insert_event(EventDraft::host(
+                    &n.work_id,
+                    "notification.unknown",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({
+                        "work_id": n.work_id,
+                        "revision": n.revision,
+                        "assignment_id": n.assignment_id,
+                        "result_id": n.result_id,
+                        "notification_id": n.id,
+                    }),
+                    json!({"state": notification_state::UNKNOWN, "reason": error, "automatic_retry": false}),
+                ))?;
+            }
         }
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn create_continuation(
@@ -2093,8 +2089,8 @@ impl Store {
     pub fn events_for_work(&self, work_id: &str, limit: usize) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare(
             "SELECT id,work_id,kind,producer,adapter_version,epistemic,observed,refs_json,\
-             payload_json,created_at_ms FROM event WHERE work_id=?1 OR work_id='' \
-             ORDER BY created_at_ms,id LIMIT ?2",
+             payload_json,created_at_ms FROM event WHERE work_id=?1 \
+             ORDER BY created_at_ms,rowid LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![work_id, limit as i64], |r| {
             Ok(Event {
