@@ -4,21 +4,21 @@
 
 | Поле | Состояние |
 |---|---|
-| Цель хода | Юрий передал3 исследования и разрешил начальный объём dsh → проверка Sol → при необходимости Grok Bot → остаток Sol. Первым read-only граф влияния правок, параллельно с дизайном |
+| Цель хода | Юрий передал3 исследования и разрешил начальный объём dsh → Grok CLI проверка и нужная доработка → Sol окончательная проверка/остаток. Первым read-only граф влияния правок, параллельно с дизайном |
 | Активное поручение | [Master графа влияния](tasks/DSH-graph-impact-20261112.md) |
 | Принято | Исправления UX/backend203c55d982cd91a1de6705e5c6d38a813a583a28, dev merge0fea831a09cc4c6a63a7a8870c395d5a8addbec1; приёмка dev/sol/ACCEPTANCE-ux-backend-20261112.md. Ранний MVPbc0ccde и его приёмка сохраняют историю |
 | Запуск | Ярлык Fractal на рабочем столе; dev/window-prototype/Fractal/Fractal.exe; отдельные данные dev/window-prototype/Fractal-data. Manifest dev/sol/PRODUCT-build-20261112.json |
 | Рабочий контур | Окно Windows, реальные Codex/Grok/официальный dsh, живые модели/effort и native permissions; автоматическая проектная память v3 без ручного seed |
 | Проверка | 33 window regressions;6 настоящих native-ходов через Ui: read tool/Stop каждого CLI, затем тот же native ID и draft всех3 после restart. Windows UI self-test exit0 ждёт actual catalog и проверяет callbacks. Mem не менялся; прежние65 core/source/restore/dictionary/default-auto проверки сохраняют отдельное основание |
-| Дизайн | Юрий считает текущую вёрстку несоответствующей. Sol её не переделывает; полный Desktop BRIEF-GrokBot-window-design-20261112.md + Fractal-design-handoff-20261112.zip передают исправленный source, approved Moon Silver0eb1a6f и снимки. Инициирует Юрий; выполнение бота не подтверждено |
+| Дизайн | Юрий считает текущую вёрстку несоответствующей. Sol её не переделывает; полный Desktop BRIEF-GrokBot-window-design-20261112.md + Fractal-design-handoff-20261112.zip передают исправленный source, approved Moon Silver0eb1a6f и снимки. По сообщению Юрия Grok Bot уже занят дизайном; сдача ещё не получена |
 | Память | Dsh09fc принят как основа, не как готовая сдача; Sol439a1ea1681dfcf46839570bad93bfd46f05b6d6 закрывает происхождение/forget/restore/opaque IDs. Consumer подключён к правильному окну, старый inherited patch снят с маршрута |
 | Процессы | Новый native graph-master session-10c23c55-01a6-4d9a-8571-5ebc52b85028 запущен; base f0aa72d, worktree graph-impact-20261112, carrier4360/worker3680. Факт/state — dev/sol/dsh-graph-impact-launch-20261112.json, не наличие брифа. Прежние masters не возобновлять |
 | Бумага | PRODUCT/MEMORY агностичны; методика по функциям/критериям, зависимости и гигиена обязательны. Реализация и актуальные связи — [DEPENDENCIES](DEPENDENCIES.md), [window](window/README.md), [mem](mem/README.md) |
-| Уборка |6 объектов/44159353байта приняты по Корзине/первичке;8 synthetic scratch очищены безопасным recycle. Пограничный HOME-тест quarantined/проверен, в запуске не используется |
+| Уборка | Источник PRODUCT/общая методика/Sol уточнён по замечанию Юрия.10 отработавших target удалены:28,278ГБ файлов,24,350ГБ прироста свободного места;5 закрытых worktrees убраны. Нужное evidence/неотслеживаемое сохранено. Текущие consumers/события очистки — dev/sol/BUILD-retention-20261112.md. Ранее принятые recycle/quarantine остаются историей |
 | Рамки MVP | Память schema3/legacy граница сохранены. Ручное сжатие из окна, вложения, музыка и следующие слои не подключены; shortcuts не изображают успех. Точные списки/выбор моделей, усилий, проектов и сессий доступны дизайнеру через typed bindings |
 | Исследования | fractal-recon-20261112.zip изучен:3REPORT и относящиеся пробы/outputs. Решение dev/sol/DECISIONS-recon-20261112.md;67файлов, SHA в inventory. Sol воспроизвёл fencing ABA в cache probe. Начинается только graph; control архитектурно подготовлен, codebox/общий cache/Node не оправданы новым consumer. Mini-obs пауза |
 | Main/GitHub | Main cf70bf4adfde6e465b5330455da9cbb9477ba251 не двигался. Remote нет. Источники разработки сохранены; полное удаление удалённой сущности/выпуск/лицензия — отдельные условия |
-| Следующий ход | Запустить/принять первую graph-сдачу dsh по точному source и реальному consumer. Содержательный rework — одна Desktop-выдача Grok Bot через Юрия, затем оставшееся Sol. Дизайн Grok Bot принимает Sol отдельно на Windows. Текущее состояние dev/sol/STATE.md |
+| Следующий ход | Запустить/принять первую graph-сдачу dsh по точному source и реальному consumer. После фиксации кандидата Sol сам запускает Grok CLI на цельную проверку и нужную доработку; затем Sol принимает и закрывает остаток. Дизайн Grok Bot принимает Sol отдельно на Windows. Текущее состояние dev/sol/STATE.md |
 
 Владелец текущего состояния — Sol. Новая задача, source/consumer/config/data change,
 приёмка или отмена обновляют этот адрес и относящиеся связи в том же законченном ходе.
