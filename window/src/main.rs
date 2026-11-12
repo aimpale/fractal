@@ -35,6 +35,27 @@ slint::include_modules!();
 
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static NEXT_SNAPSHOT_WORKER: std::cell::RefCell<Option<diagnostics::SnapshotWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn install_snapshot_worker_for_test(worker: diagnostics::SnapshotWorker) {
+    NEXT_SNAPSHOT_WORKER.with(|slot| *slot.borrow_mut() = Some(worker));
+}
+
+fn open_snapshot_worker(home: &std::path::Path) -> diagnostics::SnapshotWorker {
+    #[cfg(test)]
+    {
+        if let Some(worker) = NEXT_SNAPSHOT_WORKER.with(|slot| slot.borrow_mut().take()) {
+            return worker;
+        }
+    }
+    diagnostics::SnapshotWorker::fs(home.to_path_buf())
+}
+
 const MAX_PROMPT_CHARS: usize = 120_000;
 
 fn empty_tools() -> ModelRc<ToolExample> {
@@ -241,6 +262,8 @@ struct Ui {
     diagnostics_dropped: u64,
     diagnostics_lost: u64,
     active_diagnostic: Option<ActiveDiagnostic>,
+    snapshots: diagnostics::SnapshotWorker,
+    snapshot_fault: bool,
     pending_attempt: Option<String>,
     current_attempt: Option<String>,
     pending_text: Option<String>,
@@ -339,6 +362,7 @@ impl Ui {
             }
         }
 
+        let snapshots = open_snapshot_worker(&home);
         let mut ui = Self {
             handoff: Box::new(memory::AutomaticMemory::new(&home)),
             home,
@@ -359,6 +383,8 @@ impl Ui {
             diagnostics_dropped: 0,
             diagnostics_lost: 0,
             active_diagnostic: None,
+            snapshots,
+            snapshot_fault: false,
             pending_attempt: None,
             current_attempt: None,
             pending_text: None,
@@ -1262,7 +1288,30 @@ impl Ui {
             // never as a red error and never above a current thought.
             self.status = event.summary();
         }
-        self.flush_diagnostics_snapshot();
+        self.request_snapshot();
+    }
+
+    fn request_snapshot(&mut self) {
+        self.refresh_snapshot_note();
+        match diagnostics::render_snapshot(
+            &self.diagnostics,
+            &self.stage_diagnostics,
+            self.diagnostics_dropped,
+            self.diagnostics_lost,
+            now_ms(),
+        ) {
+            Ok(bytes) => self.snapshots.submit(bytes),
+            Err(_) => self.snapshot_fault = true,
+        }
+    }
+
+    fn refresh_snapshot_note(&mut self) {
+        // A failure note is not itself written again. Native causes stay put.
+        match self.snapshots.poll_note() {
+            Some(diagnostics::SnapNote::Failed) => self.snapshot_fault = true,
+            Some(diagnostics::SnapNote::Saved) => self.snapshot_fault = false,
+            None => {}
+        }
     }
 
     fn clear_diagnostic(&mut self) {
@@ -1272,23 +1321,16 @@ impl Ui {
     }
 
     fn status_line(&self) -> String {
-        self.active_diagnostic
+        let base = self
+            .active_diagnostic
             .as_ref()
             .map(|active| active.display.clone())
-            .unwrap_or_else(|| self.status.clone())
-    }
-
-    fn flush_diagnostics_snapshot(&self) {
-        // Best effort. A failure is not announced as a successful save and
-        // does not block native/UI work.
-        let _ = diagnostics::save_snapshot(
-            &self.home,
-            &self.diagnostics,
-            &self.stage_diagnostics,
-            self.diagnostics_dropped,
-            self.diagnostics_lost,
-            now_ms(),
-        );
+            .unwrap_or_else(|| self.status.clone());
+        if self.snapshot_fault {
+            format!("{base} · {}", diagnostics::SNAPSHOT_FAULT_LABEL)
+        } else {
+            base
+        }
     }
 
     /// The existing process/status surface. A current system cause has priority
@@ -1296,7 +1338,7 @@ impl Ui {
     /// the safe diagnostic summary, not native stderr/stdout.
     fn process_surface(&self, session: &model::Session) -> (String, String) {
         if let Some(active) = &self.active_diagnostic {
-            return ("Система".into(), active.display.clone());
+            return ("Система".into(), self.with_snapshot_fault(&active.display));
         }
         let thought = session.messages.iter().rev().take_while(|m| m.role != "you").find(|m| {
             m.role == "tool"
@@ -1313,7 +1355,15 @@ impl Ui {
         } else {
             String::new()
         };
-        (label, progress.to_string())
+        (label, self.with_snapshot_fault(progress))
+    }
+
+    fn with_snapshot_fault(&self, text: &str) -> String {
+        if self.snapshot_fault {
+            format!("{text} · {}", diagnostics::SNAPSHOT_FAULT_LABEL)
+        } else {
+            text.to_string()
+        }
     }
 
     fn apply_event(&mut self, ev: Event) {
@@ -2491,10 +2541,22 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         if let Some(ui) = weak_events.upgrade() {
             let mut st = state_events.borrow_mut();
-            let had = !batch.is_empty();
+            let diag = st.backend.poll_diagnostics();
+            let had = !batch.is_empty() || !diag.events.is_empty() || diag.lost > 0;
             for ev in batch {
                 st.apply_event(ev);
             }
+            if diag.lost > 0 {
+                st.diagnostics_lost = st.diagnostics_lost.saturating_add(diag.lost);
+                let mut loss = Diagnostic::new(&st.provider(), st.connection_epoch);
+                loss.set_kind(DiagKind::QueueLoss);
+                loss.lost = Some(diag.lost);
+                st.record_diagnostic(loss);
+            }
+            for event in diag.events {
+                st.record_diagnostic(event);
+            }
+            st.refresh_snapshot_note();
             if had {
                 st.sync(&ui);
             }

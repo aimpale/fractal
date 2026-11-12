@@ -294,6 +294,9 @@ fn busy_thought_provider_cause_through_real_fixture_does_not_leak_or_enter_memor
     assert!(commands.try_iter().all(|command| !matches!(command, Command::Prompt { .. })));
 
     ui.save();
+    assert!(ui.snapshots.wait_idle(std::time::Duration::from_secs(2)));
+    ui.refresh_snapshot_note();
+    assert!(!ui.snapshot_fault);
     let snapshot = ui.home.join("diagnostics").join(diagnostics::SNAPSHOT_FILE);
     assert!(snapshot.is_file());
     let bytes = std::fs::read(&snapshot).unwrap();
@@ -326,6 +329,104 @@ fn busy_thought_provider_cause_through_real_fixture_does_not_leak_or_enter_memor
         }
     }
     cleanup(ui);
+}
+
+struct CountingSink {
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl diagnostics::SnapshotCommit for CountingSink {
+    fn commit(&self, _bytes: &[u8]) -> std::io::Result<()> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other("synthetic snapshot failure"))
+    }
+}
+
+#[test]
+fn unavailable_snapshot_stays_visible_and_does_not_hide_the_cause_or_retry() {
+    let calls = std::sync::Arc::new(CountingSink {
+        calls: std::sync::atomic::AtomicU64::new(0),
+    });
+    install_snapshot_worker_for_test(diagnostics::SnapshotWorker::with_commit(calls.clone()));
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(1, "attempt-1")));
+    for n in 0..12u64 {
+        let mut event = Diagnostic::new("codex", 1);
+        event.seq = n;
+        event.source = DiagSource::Stderr;
+        event.set_kind(DiagKind::ServiceOutput);
+        event.lines = Some(1);
+        ui.apply_event(Event::Diagnostic(event));
+    }
+    assert!(ui.snapshots.wait_idle(std::time::Duration::from_secs(2)));
+    ui.refresh_snapshot_note();
+    let seen = calls.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(seen >= 1 && seen <= 13, "{seen}");
+    let session = ui.active().unwrap().clone();
+    let text = ui.process_surface(&session).1;
+    assert!(text.contains("auth error"), "{text}");
+    assert!(text.contains(diagnostics::SNAPSHOT_FAULT_LABEL), "{text}");
+    assert!(ui.status_line().contains("auth error"));
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(calls.calls.load(std::sync::atomic::Ordering::SeqCst), seen);
+    cleanup(ui);
+}
+
+struct HoldingSink {
+    hold: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl diagnostics::SnapshotCommit for HoldingSink {
+    fn commit(&self, _bytes: &[u8]) -> std::io::Result<()> {
+        let mut hold = self.hold.lock().unwrap();
+        while *hold {
+            hold = self.cv.wait(hold).unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn slow_snapshot_sink_keeps_the_controller_responsive() {
+    let gate = std::sync::Arc::new(HoldingSink {
+        hold: std::sync::Mutex::new(true),
+        cv: std::sync::Condvar::new(),
+    });
+    install_snapshot_worker_for_test(diagnostics::SnapshotWorker::with_commit(gate.clone()));
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    let started = std::time::Instant::now();
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(1, "attempt-1")));
+    for n in 0..20u64 {
+        let mut event = Diagnostic::new("codex", 1);
+        event.seq = n;
+        event.set_kind(DiagKind::ServiceOutput);
+        event.lines = Some(1);
+        ui.apply_event(Event::Diagnostic(event));
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "snapshot submit stalled the controller: {:?}",
+        started.elapsed()
+    );
+    let session = ui.active().unwrap().clone();
+    assert!(ui.process_surface(&session).1.contains("auth error"));
+    let home = ui.home.clone();
+    let started = std::time::Instant::now();
+    drop(ui);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "stopping waited on the snapshot sink: {:?}",
+        started.elapsed()
+    );
+    *gate.hold.lock().unwrap() = false;
+    gate.cv.notify_all();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(home);
 }
 
 fn drive_native(ui: &mut Ui, events: &Receiver<Event>, done: impl Fn(&Ui) -> bool, stop_on_tool: bool) {
