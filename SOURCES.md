@@ -92,3 +92,23 @@ RESULT-Sol.md, новых моделей для Root приёмки не зап�
 Нынешний backend не подключён к существующему оконному чату.
 Закрытая Root выдача: Git13f761e2:tasks/SOL-control-study-20261112.md; физический
 файл выведен из текущего входа. Состояние для смены лимитов — dev/sol/STATE.md.
+
+## Аудит бумаги и dev-доставка12.11
+
+Выдача: Git32eecf0119881a6591148e0becf5a84436037d75:
+tasks/SOL-paper-delivery-hygiene-20261112.md. Бумага Root0e09941 и связанные
+уточнения; paper-audit-20261112/AUDIT и FINAL-REVIEW в dev/sol разделяют
+действующий состав main/dev и исторический корпус. 1769карточек проверены
+структурно; новый содержательный проход всех первичных тел не заявлен.
+
+Техническая цепь: dsh6dca350 → Grok3f2db8f → Sol1d82e2a → dev mergece64537.
+Root61tests на Python315/Git2.54,15адресных probes, свой verified snapshot и
+RO lifecycle consumer; итог — ACCEPTANCE-paper-delivery-hygiene-20261112.md.
+Это dev tooling, не новый product CLI/native route. Native requested model/effort
+не объявлены wire-подтверждёнными, если metadata не было.
+
+Причинность/Python — dev/sol/hygiene-causality-20261112; свежий incident —
+delivery-architecture-20261112/sol/CLEANUP-INCIDENT.json. Deciding rule неизвестен.
+Полный exception до усечения не сохранён: отсутствие provider rationale не
+доказано. Denied cleanup targets не удалены; запись incident data не cleanup.
+Desktop UI/source/research готовы, получение Grok Bot ещё не подтверждено.
