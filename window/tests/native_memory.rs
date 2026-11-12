@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 #[path = "../src/model.rs"] mod model;
+#[path = "../src/diagnostics.rs"] mod diagnostics;
 #[path = "../src/backend.rs"] mod backend;
 #[path = "../src/handoff.rs"] mod handoff;
 #[path = "../src/memory.rs"] mod memory;

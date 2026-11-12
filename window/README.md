@@ -89,10 +89,55 @@ ACP не предоставил, не выдумываются. При отка�
 лог включается явно через `FRACTAL_WINDOW_DEBUG_LOG=1`; он находится в `home/logs`
 и предназначен для конкретного разбора с последующей уборкой владельцем.
 
+## Диагностика native CLI
+
+Сквозной путь: факт процесса/протокола → typed diagnostic event → ограниченная
+история → существующая process/status поверхность. Схема события —
+`fractal.window.diagnostics.v1`: provider, connection epoch, stage
+(spawn/handshake/catalog/session/turn/unknown), source (spawn/stdin/stdout/
+stderr/RPC/native event/EOF/exit), kind, severity, известный числовой code,
+`retrying` из протокола, monotonic `seq`/`at_ms`, измеренная `duration_ms` и
+honest counters. Attempt прикрепляется только там, где контекст это доказывает
+(например, ответ/уведомление с совпавшим turn id); session/turn IDs остаются
+непрозрачными. Позднее событие старого epoch игнорируется и не меняет нового
+владельца.
+
+Сохраняемые поля — allowlist. Сырые stdout/stderr-строки, malformed JSON,
+RPC `message`/`data`/`additionalDetails`, args, env, headers, credentials и
+prompt/tool text в диагностику не попадают. Известный структурированный
+HTTP401 означает auth error, но не доказывает неправильный профиль; обычная
+строка stderr — служебный вывод («детали исключены»), не красная ошибка.
+Сырой opt-in `FRACTAL_WINDOW_DEBUG_LOG` этим путём не включается и не
+умножается.
+
+Границы: одна stdout-запись 1 MiB, stderr — 16 KiB (лишнее дренируется и
+считается), reader→owner очередь 64 записи с loss count, коалесценция
+stderr/invalid stdout не чаще 250 мс. История — 32 события и
+8 stage-замеров; при переполнении теряется самое старое с честным счётчиком.
+В `home/diagnostics/recent.json` лежит один безопасный snapshot не больше
+24 KiB (атомарная замена, при переполнении отбрасываются старые записи).
+Он доступен без debug flag; ошибка записи не объявляется успешной и не
+блокирует работу.
+
+Во время busy/retry текущая существенная причина показывается в
+process-label/text как «Система» и не стирается последующей thought. Успешные
+session/thread handshake, новый принятый attempt и подтверждённое terminal
+завершение снимают устаревшую причину; EOF/rc0 сам по себе не делает ход
+completed. Stage durations — интервалы между реально полученными границами
+адаптера, не доказательство network/model latency; неизвестные границы не
+показываются. Diagnostic events/summary/history не входят в prompt,
+conversation text, normalized handoff или автоматическую память и не меняют
+policy retry/permission/Stop/lifecycle.
+
+Синтетические тесты используют временный home и harmless stdio peer:
+структурированный 401/retry, benign/unknown stderr, malformed/oversized/
+non-UTF8 stdout, EOF/read/write failure, flood/loss, stage-замеры, busy thought
+и secret sentinels. Реальные native CLIs эти проверки не запускают.
+
 ## Проверка
 
 ```powershell
-cargo test --locked --manifest-path window/Cargo.toml --bin fractal-window-prototype
+cargo test --locked --manifest-path window/Cargo.toml
 ```
 
 Реальная проверка трёх CLI находится в `tests/native_memory.rs` и штатно ignored.

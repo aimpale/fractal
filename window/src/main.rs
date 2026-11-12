@@ -1,6 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod diagnostics;
 mod handoff;
 mod mascot;
 mod model;
@@ -12,6 +13,7 @@ mod session_tabs;
 mod ux_tests;
 
 use backend::{Backend, Command, Event, PermissionRequest};
+use diagnostics::{Diagnostic, Kind as DiagKind, Stage as DiagStage};
 use handoff::{
     MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome,
 };
@@ -200,6 +202,11 @@ struct Catalog {
     efforts: Vec<Choice>,
 }
 
+struct ActiveDiagnostic {
+    event: Diagnostic,
+    display: String,
+}
+
 struct Smoke {
     provider: String,
     prompt: String,
@@ -229,6 +236,11 @@ struct Ui {
     stopping: bool,
     selection_valid: bool,
     status: String,
+    diagnostics: VecDeque<Diagnostic>,
+    stage_diagnostics: VecDeque<Diagnostic>,
+    diagnostics_dropped: u64,
+    diagnostics_lost: u64,
+    active_diagnostic: Option<ActiveDiagnostic>,
     pending_attempt: Option<String>,
     current_attempt: Option<String>,
     pending_text: Option<String>,
@@ -342,6 +354,11 @@ impl Ui {
             stopping: false,
             selection_valid: false,
             status: note.unwrap_or_else(|| "Запуск…".into()),
+            diagnostics: VecDeque::new(),
+            stage_diagnostics: VecDeque::new(),
+            diagnostics_dropped: 0,
+            diagnostics_lost: 0,
+            active_diagnostic: None,
             pending_attempt: None,
             current_attempt: None,
             pending_text: None,
@@ -1203,14 +1220,124 @@ impl Ui {
         self.dirty = true;
     }
 
+    fn record_diagnostic(&mut self, event: Diagnostic) {
+        if event.epoch != self.connection_epoch {
+            return;
+        }
+        if event.kind == DiagKind::Stage {
+            while self.stage_diagnostics.len() >= diagnostics::STAGE_CAP {
+                self.stage_diagnostics.pop_front();
+                self.diagnostics_dropped = self.diagnostics_dropped.saturating_add(1);
+            }
+            self.stage_diagnostics.push_back(event.clone());
+        }
+        while self.diagnostics.len() >= diagnostics::HISTORY_CAP {
+            self.diagnostics.pop_front();
+            self.diagnostics_dropped = self.diagnostics_dropped.saturating_add(1);
+        }
+        self.diagnostics.push_back(event.clone());
+        if event.kind == DiagKind::QueueLoss {
+            self.diagnostics_lost = self.diagnostics_lost.saturating_add(event.lost.unwrap_or(0));
+        }
+        if event.kind.is_cause() {
+            let attempt_matches = event
+                .attempt
+                .as_deref()
+                .map(|attempt| {
+                    self.current_attempt.as_deref() == Some(attempt)
+                        || self.pending_attempt.as_deref() == Some(attempt)
+                })
+                .unwrap_or(true);
+            if attempt_matches {
+                let display = event.summary();
+                self.status = display.clone();
+                self.active_diagnostic = Some(ActiveDiagnostic { event, display });
+                self.dirty = true;
+            }
+        } else if event.kind == DiagKind::ServiceOutput
+            && !self.busy
+            && self.active_diagnostic.is_none()
+        {
+            // A service/stderr fact is shown as a status fact while idle, but
+            // never as a red error and never above a current thought.
+            self.status = event.summary();
+        }
+        self.flush_diagnostics_snapshot();
+    }
+
+    fn clear_diagnostic(&mut self) {
+        if self.active_diagnostic.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn status_line(&self) -> String {
+        self.active_diagnostic
+            .as_ref()
+            .map(|active| active.display.clone())
+            .unwrap_or_else(|| self.status.clone())
+    }
+
+    fn flush_diagnostics_snapshot(&self) {
+        // Best effort. A failure is not announced as a successful save and
+        // does not block native/UI work.
+        let _ = diagnostics::save_snapshot(
+            &self.home,
+            &self.diagnostics,
+            &self.stage_diagnostics,
+            self.diagnostics_dropped,
+            self.diagnostics_lost,
+            now_ms(),
+        );
+    }
+
+    /// The existing process/status surface. A current system cause has priority
+    /// over the latest thought; a thought/update can never hide it. The text is
+    /// the safe diagnostic summary, not native stderr/stdout.
+    fn process_surface(&self, session: &model::Session) -> (String, String) {
+        if let Some(active) = &self.active_diagnostic {
+            return ("Система".into(), active.display.clone());
+        }
+        let thought = session.messages.iter().rev().take_while(|m| m.role != "you").find(|m| {
+            m.role == "tool"
+                && (m.author.eq_ignore_ascii_case("thought")
+                    || m.author.eq_ignore_ascii_case("reasoning"))
+        });
+        let progress = if self.busy {
+            thought.map(|m| m.body.as_str()).unwrap_or(&self.status)
+        } else {
+            &self.status
+        };
+        let label = if self.busy && thought.is_some() {
+            session.display_title()
+        } else {
+            String::new()
+        };
+        (label, progress.to_string())
+    }
+
     fn apply_event(&mut self, ev: Event) {
         if let Event::ConnectionEpoch(epoch) = ev {
-            self.accepting_events = epoch == self.connection_epoch;
+            if epoch < self.connection_epoch {
+                // A late marker from an already retired attempt/epoch must not
+                // gate or mutate the new connection.
+                return;
+            }
+            let current = epoch == self.connection_epoch;
+            self.accepting_events = current;
+            if current {
+                // Only the matching new epoch retires the current cause; a
+                // late old-epoch marker must not change the new connection.
+                self.active_diagnostic = None;
+            }
             return;
         }
         if !self.accepting_events { return; }
         match ev {
             Event::ConnectionEpoch(_) => unreachable!(),
+            Event::Diagnostic(event) => {
+                self.record_diagnostic(event);
+            }
             Event::Status(text) => self.status = text,
             Event::Capabilities {
                 provider,
@@ -1248,6 +1375,16 @@ impl Ui {
                 }
                 self.connected = true;
                 self.status = "Соединение готово".into();
+                // A successful session/thread handshake resolves a
+                // connection-stage cause. A turn-stage cause is scoped to the
+                // turn and is cleared by its outcome/new attempt instead.
+                if self
+                    .active_diagnostic
+                    .as_ref()
+                    .is_some_and(|active| active.event.stage != DiagStage::Turn)
+                {
+                    self.clear_diagnostic();
+                }
                 let provider = self.provider();
                 if let Some(caps) = self.capabilities.get(&provider).cloned() {
                     self.handoff
@@ -1394,6 +1531,16 @@ impl Ui {
                 if !matches {
                     return;
                 }
+                // A new accepted attempt retires an older cause. A cause that
+                // is explicitly scoped to this exact attempt stays visible.
+                let same_attempt = self
+                    .active_diagnostic
+                    .as_ref()
+                    .and_then(|active| active.event.attempt.as_deref())
+                    .is_some_and(|active_attempt| active_attempt == attempt_id);
+                if !same_attempt {
+                    self.clear_diagnostic();
+                }
                 self.current_attempt = Some(attempt_id);
                 self.current_turn_id = turn_id;
                 self.turn_id_source = if self.provider() == "codex" {
@@ -1430,7 +1577,13 @@ impl Ui {
                     // current one.
                     return;
                 }
+                let resolved = matches!(status.as_str(), "completed" | "cancelled" | "interrupted");
                 self.finish_turn(status, detail);
+                if resolved {
+                    // A confirmed terminal outcome resolves the current
+                    // turn-stage cause; a failed turn keeps it for diagnosis.
+                    self.clear_diagnostic();
+                }
             }
             Event::StopPending { attempt_id } => {
                 if self.current_attempt.as_deref() == Some(attempt_id.as_str()) {
@@ -1798,20 +1951,18 @@ impl Ui {
         ui.set_connected(self.connected);
         ui.set_busy(self.busy);
         ui.set_stopping(self.stopping);
-        ui.set_status(self.status.clone().into());
-        ui.set_note(self.status.clone().into());
-        let thought = session.messages.iter().rev().take_while(|m| m.role != "you").find(|m| {
-            m.role == "tool" && (m.author.eq_ignore_ascii_case("thought") || m.author.eq_ignore_ascii_case("reasoning"))
-        });
-        let progress = if self.busy { thought.map(|m| m.body.as_str()).unwrap_or(&self.status) } else { &self.status };
-        ui.set_process_label(if self.busy && thought.is_some() { session.display_title() } else { String::new() }.into());
-        ui.set_process_text(short_chars(&progress.split_whitespace().collect::<Vec<_>>().join(" "), 360).into());
+        let status_line = self.status_line();
+        ui.set_status(status_line.clone().into());
+        ui.set_note(status_line.clone().into());
+        let (process_label, process_text) = self.process_surface(&session);
+        ui.set_process_label(process_label.into());
+        ui.set_process_text(short_chars(&process_text.split_whitespace().collect::<Vec<_>>().join(" "), 360).into());
         ui.set_permission_pending(self.current_permission().is_some());
         ui.set_can_allow_once(self.current_permission().is_some_and(|p| pick_permission_option(p, "allow-once").is_some()));
         ui.set_can_deny(self.current_permission().is_some_and(|p| pick_permission_option(p, "deny").is_some()));
         ui.set_session_title(session.display_title().into());
         ui.set_session_title_short(short_chars(&session.display_title(), 26).into());
-        ui.set_status_short(short_chars(&self.status, 28).into());
+        ui.set_status_short(short_chars(&status_line, 28).into());
         ui.set_selected_model(session.model.clone().into());
         ui.set_selected_effort(session.effort.clone().into());
         ui.set_native_note(self.native_note().into());
