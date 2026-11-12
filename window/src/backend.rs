@@ -31,9 +31,9 @@ use std::time::{Duration, Instant};
 const STDOUT_RECORD_LIMIT: usize = 1024 * 1024;
 /// stderr is untrusted service text; only counts leave the reader.
 const STDERR_RECORD_LIMIT: usize = 16 * 1024;
-/// Native JSON, protocol rejections and stdout-driven Close. Full means the
-/// stdout reader waits (backpressure). These records are not dropped.
-const PROTO_QUEUE_CAPACITY: usize = 64;
+/// Native JSON retains the existing unbounded protocol channel. A bounded
+/// blocking send here can deadlock with the owner writing a large stdin prompt.
+/// Only the new diagnostic paths have bounded queues.
 /// Reader faults only. Full coalesces/drops with an honest counter and does
 /// not stall native RPC delivery.
 const DIAG_WIRE_CAPACITY: usize = 16;
@@ -549,7 +549,7 @@ fn run(
     rx: Receiver<Command>,
     diag_bus: diagnostics::DiagSender,
 ) {
-    let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(PROTO_QUEUE_CAPACITY);
+    let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
     let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
     owner_loop(
         home,
@@ -573,7 +573,7 @@ fn owner_loop(
     home: PathBuf,
     event_tx: Sender<Event>,
     rx: Receiver<Command>,
-    proto_tx: SyncSender<Wire>,
+    proto_tx: Sender<Wire>,
     proto_rx: Receiver<Wire>,
     diag_tx: SyncSender<Wire>,
     diag_rx: Receiver<Wire>,
@@ -763,6 +763,10 @@ fn handle_wire(
                 return;
             }
             resolve_rejected(l, bytes, event_tx, diag);
+            // Refuse this connection rather than letting an unobserved native
+            // operation continue after its attempt and Stop target were lost.
+            // Later frames from this epoch cannot report a complete result.
+            *live = None;
         }
         Wire::ReaderFault {
             epoch,
@@ -855,7 +859,7 @@ fn start_live(
     resume: Option<String>,
     epoch: u64,
     home: &Path,
-    proto_tx: &SyncSender<Wire>,
+    proto_tx: &Sender<Wire>,
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
     event_tx: &Sender<Event>,
@@ -1016,7 +1020,7 @@ fn spawn_proc(
     cwd: &str,
     epoch: u64,
     home: &Path,
-    proto_tx: &SyncSender<Wire>,
+    proto_tx: &Sender<Wire>,
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
 ) -> Result<Proc, String> {
@@ -1089,7 +1093,7 @@ fn spawn_command(
     cwd: &str,
     epoch: u64,
     home: &Path,
-    proto_tx: &SyncSender<Wire>,
+    proto_tx: &Sender<Wire>,
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
 ) -> Result<Proc, String> {
@@ -1163,17 +1167,17 @@ fn spawn_command(
     })
 }
 
-fn finish_stdout(epoch: u64, tx: SyncSender<Wire>) {
+fn finish_stdout(epoch: u64, tx: Sender<Wire>) {
     thread::spawn(move || {
         thread::sleep(READER_CLOSE_GRACE);
-        // Blocking send: Closed is lifecycle, not a droppable diagnostic.
+        // Closed is lifecycle, not a droppable diagnostic.
         // If the owner is gone the send fails and this thread exits.
         let _ = tx.send(Wire::Closed(epoch));
     });
 }
 
-/// Native protocol records wait on a full queue. They are never discarded.
-fn send_proto(tx: &SyncSender<Wire>, wire: Wire) -> bool {
+/// Preserve the native protocol path without introducing a pipe/queue wait cycle.
+fn send_proto(tx: &Sender<Wire>, wire: Wire) -> bool {
     tx.send(wire).is_ok()
 }
 
@@ -1327,7 +1331,7 @@ fn report_faults(
 fn pump_stdout<R: Read>(
     mut reader: R,
     epoch: u64,
-    proto: &SyncSender<Wire>,
+    proto: &Sender<Wire>,
     diag: &SyncSender<Wire>,
     dropped: &AtomicU64,
 ) {
@@ -1849,61 +1853,26 @@ fn acp_send_next(a: &mut Acp, tx: &Sender<Event>, diag: &mut DiagEmitter) {
 /// An oversized stdout record was drained. It is not a successful response and
 /// it must not leave a turn or pending RPC waiting forever.
 fn resolve_rejected(live: &mut Live, bytes: u64, tx: &Sender<Event>, diag: &mut DiagEmitter) {
-    let provider = live.provider().to_string();
-    let epoch = live.epoch();
-    let turn_active = live.turn_active();
-    let attempt = match live {
-        Live::Codex(c) => c.current_attempt.clone(),
-        Live::Acp(a) => a.current_attempt.clone(),
-    };
-    let mut event = Diagnostic::new(&provider, epoch);
-    event.stage = if turn_active { DiagStage::Turn } else { DiagStage::Unknown };
+    let mut event = Diagnostic::new(live.provider(), live.epoch());
+    // This is a connection-wide local refusal, not proof of malformed JSON or
+    // a provider error. The frame may have been a valid, large native payload.
     event.source = DiagSource::Stdout;
-    event.attempt = if turn_active { attempt } else { None };
-    event.set_kind(DiagKind::ProtocolInvalid);
+    event.set_kind(DiagKind::RecordLimit);
     event.lines = Some(1);
     event.bytes = Some(bytes);
     diag.emit(tx, event);
-
-    let pending: Vec<Pending> = match live {
-        Live::Codex(c) => c.pending.drain().map(|(_, pending)| pending).collect(),
-        Live::Acp(a) => a.pending.drain().map(|(_, pending)| pending).collect(),
-    };
-    let mut turn_closed = false;
-    let mut kill_connection = false;
-    for pending in pending {
-        match pending {
-            Pending::CodexInit | Pending::AcpInit => {
-                kill_connection = true;
-                let _ = tx.send(Event::Error(
-                    "инициализация: запись протокола превысила предел; исход неизвестен".into(),
-                ));
-            }
-            Pending::CodexTurn | Pending::AcpPrompt | Pending::AcpSetConfig if !turn_closed => {
-                turn_closed = true;
-                close_turn_unknown(live, tx, diag);
-            }
-            Pending::CodexTurn | Pending::AcpPrompt | Pending::AcpSetConfig => {}
-            _ => {
-                let _ = tx.send(Event::Error(
-                    "запись протокола превысила предел; исход ожидания неизвестен".into(),
-                ));
-            }
-        }
-    }
-    if turn_active && !turn_closed {
+    if live.turn_active() {
         close_turn_unknown(live, tx, diag);
     }
-    if kill_connection {
-        let _ = tx.send(Event::Disconnected(
-            "подключение остановлено: запись протокола превысила предел".into(),
-        ));
-        live.kill();
-    }
+    let _ = tx.send(Event::Disconnected(
+        "подключение прервано; исход хода неизвестен".into(),
+    ));
 }
 
 fn close_turn_unknown(live: &mut Live, tx: &Sender<Event>, diag: &mut DiagEmitter) {
-    let detail = "запись протокола превысила предел; исход хода неизвестен";
+    // The normal outcome contract receives only the transport outcome. The
+    // recorder-specific cause and counters stay on the diagnostic lane.
+    let detail = "подключение прервано; исход хода неизвестен";
     match live {
         Live::Codex(c) => {
             let attempt = c.current_attempt.take().unwrap_or_default();
@@ -2752,6 +2721,7 @@ fn codex_http_code(p: &Value) -> Option<i32> {
 /// The native error message and `additionalDetails` are arbitrary payloads and
 /// are deliberately not read. Only the known HTTP status, if present, changes
 /// the safe label.
+#[cfg(test)]
 fn codex_error_text(p: &Value) -> String {
     match codex_http_code(p) {
         Some(401) => "Codex: требуется авторизация в выбранном подключении (HTTP 401); детали исключены".into(),
@@ -2817,7 +2787,7 @@ fn handle_codex_notification(
             };
             // The native error text is arbitrary and is not retained. The
             // status still distinguishes a failed turn from completion.
-            let has_error = turn.get("error").is_some();
+            let has_error = turn.get("error").is_some_and(|error| !error.is_null());
             c.busy = false;
             c.cancel_deadline = None;
             c.cancel_pending = false;
@@ -2991,6 +2961,12 @@ fn handle_codex_notification(
             }
         }
         "error" => {
+            // An explicit old native turn is not an unscoped connection error.
+            if p.get("turnId").and_then(Value::as_str).filter(|id| !id.is_empty())
+                .is_some_and(|id| c.turn_id.as_deref() != Some(id))
+            {
+                return;
+            }
             let retry = p.get("willRetry").and_then(|v| v.as_bool()).unwrap_or(false);
             let code = codex_http_code(p);
             let attempt = codex_notification_attempt(c, p);
@@ -3003,6 +2979,14 @@ fn handle_codex_notification(
             let mut event = Diagnostic::new("codex", c.proc.epoch);
             event.stage = if c.busy || c.current_attempt.is_some() {
                 DiagStage::Turn
+            } else if c.thread_id.is_none() {
+                if c.timing.init_at.is_none() {
+                    DiagStage::Handshake
+                } else if c.timing.catalog_at.is_none() {
+                    DiagStage::Catalog
+                } else {
+                    DiagStage::Session
+                }
             } else {
                 DiagStage::Unknown
             };
@@ -3012,11 +2996,9 @@ fn handle_codex_notification(
             event.retrying = retry;
             event.set_kind(kind);
             diag.emit(tx, event);
-            let message = codex_error_text(p);
-            let _ = tx.send(Event::Error(format!(
-                "{message}{}",
-                if retry { " (повтор)" } else { "" }
-            )));
+            // This observation belongs only to the bounded diagnostic lane.
+            // Event::Error persists conversation/handoff data and would also
+            // recreate an unbounded retry-diagnostic backlog.
         }
         "thread/status/changed" => {
             let typ = p
@@ -3499,7 +3481,7 @@ pub(crate) mod test_support {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(PROTO_QUEUE_CAPACITY);
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let proc = spawn_command(
@@ -3901,7 +3883,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (proto_tx, _proto_rx) = mpsc::sync_channel::<Wire>(8);
+        let (proto_tx, _proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(8);
         let dropped = Arc::new(AtomicU64::new(0));
         let proc = spawn_command(cmd, "codex", ".", 5, &home, &proto_tx, &diag_tx, &dropped).unwrap();
@@ -3939,7 +3921,7 @@ mod tests {
 
     #[test]
     fn reader_bounds_oversized_without_newline_and_counts_invalid_bytes() {
-        let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(8);
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(8);
         let dropped = AtomicU64::new(0);
         let mut data = Vec::new();
@@ -3977,8 +3959,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_burst_blocks_instead_of_dropping_json() {
-        let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(4);
+    fn protocol_burst_preserves_rpc_permission_and_completion() {
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(4);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_reader = dropped.clone();
@@ -4007,7 +3989,6 @@ mod tests {
             }
         }
         thread::sleep(Duration::from_millis(20));
-        assert!(!producer.is_finished(), "a full protocol queue must apply backpressure");
         assert!(primed.len() <= 4);
         let mut got = primed;
         let mut saw_result = false;
@@ -4080,7 +4061,7 @@ mod tests {
 
     #[test]
     fn read_failure_is_a_typed_reader_fact() {
-        let (proto_tx, _proto_rx) = mpsc::sync_channel::<Wire>(8);
+        let (proto_tx, _proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(8);
         let dropped = AtomicU64::new(0);
         pump_stdout(FailingReader { remaining: 8 }, 10, &proto_tx, &diag_tx, &dropped);
@@ -4189,8 +4170,179 @@ mod tests {
         cmd
     }
 
+    #[test]
+    fn sol_large_stdin_prompt_does_not_deadlock_behind_stdout_burst() {
+        let home = test_home("diag-duplex");
+        let mut peer = python_peer(&home, concat!(
+            "import json, sys\n",
+            "for n in range(512):\n",
+            " print(json.dumps({'jsonrpc':'2.0','method':'fixture/progress','params':{'n':n,'padding':'x'*256}}), flush=True)\n",
+            "print(json.dumps({'jsonrpc':'2.0','id':777,'method':'item/commandExecution/requestApproval','params':{}}), flush=True)\n",
+            "record = sys.stdin.readline()\n",
+            "print(json.dumps({'jsonrpc':'2.0','id':99,'result':{'received':len(record)}}), flush=True)\n",
+            "print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':{'turn':{'id':'t','status':'completed'}}}), flush=True)\n",
+        ));
+        #[cfg(windows)]
+        peer.creation_flags(CREATE_NO_WINDOW);
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut proc = spawn_command(peer, "codex", &home.to_string_lossy(), 1, &home,
+            &proto_tx, &diag_tx, &dropped).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let result = proc.write(&json!({"jsonrpc":"2.0","id":1,"method":"session/prompt",
+                "params":{"text":"q".repeat(512 * 1024)}}));
+            let _ = done_tx.send((result, proc));
+        });
+        // The owner is inside Proc::write: it cannot drain stdout at this point.
+        let (result, proc) = match done_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release a blocked reader before failing so this negative
+                // fixture never leaves a blocked child behind.
+                drop(proto_rx);
+                if let Ok((_, proc)) = done_rx.recv_timeout(Duration::from_secs(3)) {
+                    drop(proc);
+                    writer.join().unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&home);
+                panic!("stdin write deadlocked behind the unread stdout protocol queue");
+            }
+        };
+        assert!(result.is_ok(), "large synthetic prompt was not delivered: {result:?}");
+        let mut progress = 0;
+        let mut permission = false;
+        let mut acknowledged = false;
+        let mut completed = false;
+        loop {
+            match proto_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                Wire::Json(_, value) => {
+                    progress += usize::from(value["method"] == "fixture/progress");
+                    permission |= value["id"] == 777;
+                    acknowledged |= value["id"] == 99
+                        && value["result"]["received"].as_u64().unwrap_or(0) > 512 * 1024;
+                    completed |= value["method"] == "turn/completed";
+                }
+                Wire::Closed(_) => break,
+                _ => {}
+            }
+        }
+        writer.join().unwrap();
+        drop(proc);
+        assert_eq!(progress, 512);
+        assert!(permission && acknowledged && completed);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn sol_stale_native_turn_error_cannot_become_an_unscoped_current_cause() {
+        let mut codex = test_support::test_codex(unreachable_proc());
+        codex.turn_id = Some("new-turn".into());
+        codex.current_attempt = Some("new-attempt".into());
+        codex.busy = true;
+        let (tx, rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        handle_codex_notification(&mut codex, "error", &json!({"turnId":"old-turn",
+            "willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}}}}),
+            &tx, &mut diag);
+        assert!(diag.drain().is_empty(), "old native turn became a current connection cause");
+        assert!(rx.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn sol_native_retry_uses_only_the_diagnostic_lane() {
+        let mut codex = test_support::test_codex(unreachable_proc());
+        codex.turn_id = Some("turn-1".into());
+        codex.current_attempt = Some("attempt-1".into());
+        codex.busy = true;
+        let (tx, rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        handle_codex_notification(&mut codex, "error", &json!({"turnId":"turn-1",
+            "willRetry":true,"error":{"message":"SECRET_NATIVE_RETRY",
+            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}}}}),
+            &tx, &mut diag);
+        assert!(diag.drain().iter().any(|event| event.kind == DiagKind::AuthError && event.code == Some(401)));
+        assert!(rx.try_iter().all(|event| !matches!(event, Event::Error(_))),
+            "retry diagnostic duplicated into conversation/handoff Event::Error");
+    }
+
+    #[test]
+    fn sol_native_retry_flood_has_a_finite_diagnostic_backlog_and_no_event_copy() {
+        let mut codex = test_support::test_codex(unreachable_proc());
+        codex.turn_id = Some("turn-1".into());
+        codex.current_attempt = Some("attempt-1".into());
+        codex.busy = true;
+        let (tx, rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        let input = json!({"turnId":"turn-1","willRetry":true,"error":{
+            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}}}});
+        for _ in 0..3_000 {
+            handle_codex_notification(&mut codex, "error", &input, &tx, &mut diag);
+        }
+        let batch = diag.inbox.as_ref().unwrap().poll();
+        assert!(batch.events.len() <= diagnostics::UI_DIAG_CAPACITY + 2);
+        assert_eq!(batch.events.len() as u64 + batch.lost, 3_000);
+        assert_eq!(batch.events.last().unwrap().seq, 2_999);
+        assert!(rx.try_iter().next().is_none(), "native retry copied into the unbounded event lane");
+    }
+
+    #[test]
+    fn sol_valid_large_native_frame_refuses_before_a_later_completion() {
+        let home = test_home("diag-large-valid");
+        let (events, _) = collect_until_closed(&home, python_peer(&home, concat!(
+            "import json\n",
+            "print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'turnId':'turn-1','item':{'id':'tool-1','type':'commandExecution','command':'synthetic','status':'completed','exitCode':0,'aggregatedOutput':'x'*(1024*1024+64)}}}), flush=True)\n",
+            "print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':{'turnId':'turn-1','turn':{'id':'turn-1','status':'completed','error':None}}}), flush=True)\n",
+        )), 4, |c| {
+            c.thread_id = Some("thread-1".into());
+            c.turn_id = Some("turn-1".into());
+            c.current_attempt = Some("attempt-1".into());
+            c.busy = true;
+        });
+        assert!(events.iter().any(|event| matches!(event,
+            Event::TurnDone { status, .. } if status == "unknown")));
+        assert!(events.iter().any(|event| matches!(event, Event::Disconnected(_))));
+        assert!(!events.iter().any(|event| matches!(event,
+            Event::TurnDone { status, .. } if status == "completed")));
+        assert!(!events.iter().any(|event| matches!(event, Event::Tool { evidence: Some(_), .. })));
+        assert!(events.iter().any(|event| matches!(event,
+            Event::Diagnostic(diagnostic) if diagnostic.kind == DiagKind::RecordLimit
+                && diagnostic.bytes.unwrap_or(0) > STDOUT_RECORD_LIMIT as u64)));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn sol_null_error_on_completed_turn_has_no_false_failure_detail() {
+        for (status, error) in [("completed", Value::Null),
+            ("failed", json!({"message":"SECRET_NATIVE_FAILURE"}))] {
+            let mut codex = test_support::test_codex(unreachable_proc());
+            codex.turn_id = Some("turn-1".into());
+            codex.current_attempt = Some("attempt-1".into());
+            codex.busy = true;
+            let (tx, rx) = mpsc::channel();
+            let mut diag = DiagEmitter::new();
+            handle_codex_notification(&mut codex, "turn/completed", &json!({"turn":{
+                "id":"turn-1","status":status,"error":error}}), &tx, &mut diag);
+            let detail = rx.try_iter().find_map(|event| match event {
+                Event::TurnDone { status: actual, detail, .. } => {
+                    assert_eq!(actual, status);
+                    Some(detail)
+                },
+                _ => None,
+            }).expect("native terminal outcome");
+            if status == "completed" {
+                assert!(detail.is_empty(), "null error fabricated a failed outcome: {detail}");
+            } else {
+                assert!(detail.contains("детали исключены"));
+                assert!(!detail.contains("SECRET_NATIVE_FAILURE"));
+            }
+        }
+    }
+
     fn collect_until_closed(home: &Path, cmd: ProcessCommand, epoch: u64, configure: impl FnOnce(&mut Codex)) -> (Vec<Event>, Duration) {
-        let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(PROTO_QUEUE_CAPACITY);
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let started = Instant::now();
@@ -4303,7 +4455,7 @@ mod tests {
         codex.busy = true;
         codex.pending.insert(1, Pending::CodexTurn);
         let mut live = Some(Live::Codex(codex));
-        let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(4);
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(4);
         let dropped = AtomicU64::new(0);
         let mut data = Vec::new();
@@ -4322,20 +4474,16 @@ mod tests {
             Event::TurnDone { status, .. } if status == "unknown")));
         assert!(!events.iter().any(|event| matches!(event,
             Event::TurnDone { status, .. } if status == "completed" || status == "failed")));
-        let Some(Live::Codex(codex)) = live else { panic!("connection dropped") };
-        assert!(codex.pending.is_empty());
-        assert!(!codex.busy);
-        assert!(codex.current_attempt.is_none());
-        assert!(diagnostics.iter().any(|event| event.kind == DiagKind::ProtocolInvalid
+        assert!(live.is_none(), "a refused connection retained unobserved native work");
+        assert!(diagnostics.iter().any(|event| event.kind == DiagKind::RecordLimit
             && event.bytes.unwrap_or(0) > STDOUT_RECORD_LIMIT as u64));
-        drop(codex);
     }
 
     #[test]
     fn stop_is_served_during_a_protocol_backlog_and_native_records_arrive() {
         let home = test_home("diag-stop-backlog");
         let owner_home = home.clone();
-        let (proto_tx, proto_rx) = mpsc::sync_channel::<Wire>(8);
+        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let producer_tx = proto_tx.clone();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(8);
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -4399,11 +4547,11 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut saw_delta = false;
-        let mut stop_while_producer_ran = false;
+        let mut stop_before_completion = false;
         let mut saw_start = false;
         let mut saw_permission = false;
         let mut saw_done = false;
-        while Instant::now() < deadline && !(saw_start && saw_permission && saw_done && stop_while_producer_ran) {
+        while Instant::now() < deadline && !(saw_start && saw_permission && saw_done && stop_before_completion) {
             let event = match event_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -4415,10 +4563,10 @@ mod tests {
                     cmd_tx.send(Command::Cancel { attempt_id: "attempt-1".into() }).unwrap();
                 }
                 Event::StopPending { .. } => {
-                    stop_while_producer_ran = !producer.is_finished();
+                    stop_before_completion = !saw_start && !saw_done;
                 }
                 Event::Error(text) if text.contains("turn/interrupt") => {
-                    stop_while_producer_ran = !producer.is_finished();
+                    stop_before_completion = !saw_start && !saw_done;
                 }
                 Event::TurnStarted { .. } => saw_start = true,
                 Event::Permission(_) => saw_permission = true,
@@ -4437,7 +4585,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(stop_while_producer_ran, "Stop was not served while the protocol producer was still blocked");
+        assert!(stop_before_completion, "Stop was not served before the queued native response/completion");
         assert!(saw_start, "RPC response was not delivered");
         assert!(saw_permission, "permission request was not delivered");
         assert!(saw_done, "completion was not delivered");

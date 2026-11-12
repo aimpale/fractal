@@ -14,14 +14,15 @@
 //! block native work.
 
 use serde::Serialize;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,7 @@ pub enum Kind {
     WriteFailed,
     ReadFailed,
     ProtocolInvalid,
+    RecordLimit,
     ServiceOutput,
     AuthError,
     AccessDenied,
@@ -116,6 +118,7 @@ impl Kind {
             | Kind::WriteFailed
             | Kind::ReadFailed
             | Kind::ProtocolInvalid
+            | Kind::RecordLimit
             | Kind::AuthError
             | Kind::AccessDenied
             | Kind::RpcError => Severity::Error,
@@ -244,6 +247,13 @@ impl Diagnostic {
                     let _ = write!(out, " · отброшено байт: {}", self.bytes.unwrap_or(0));
                 }
             }
+            Kind::RecordLimit => {
+                let _ = write!(out,
+                    "запись stdout превысила локальный предел адаптера; подключение прервано, исход неизвестен");
+                if let Some(bytes) = self.bytes {
+                    let _ = write!(out, " · байт: {bytes}");
+                }
+            }
             Kind::ServiceOutput => {
                 let _ = write!(
                     out,
@@ -292,9 +302,12 @@ impl Diagnostic {
             Kind::Eof => {
                 let _ = write!(
                     out,
-                    "поток native CLI завершился (EOF) · этап {} · исход хода неизвестен",
+                    "поток native CLI завершился (EOF) · этап {}",
                     self.stage.label()
                 );
+                if self.stage == Stage::Turn {
+                    out.push_str(" · исход хода неизвестен");
+                }
             }
             Kind::Exit => {
                 if let Some(code) = self.code {
@@ -482,17 +495,25 @@ impl SnapshotCommit for FsCommit {
     }
 }
 
-/// Coalesced snapshot writer. `submit` never waits on the filesystem. At most
-/// one request is queued and one newer request is retained; older requests are
-/// replaced. A commit failure is a single note, not another snapshot request.
+#[derive(Default)]
+struct SnapshotState {
+    pending: Option<Vec<u8>>,
+    working: bool,
+    note: Option<SnapNote>,
+    stopping: bool,
+}
+
+#[derive(Default)]
+struct SnapshotShared {
+    state: Mutex<SnapshotState>,
+    changed: Condvar,
+}
+
+/// One active commit and one newest pending snapshot. The filesystem never
+/// runs while the mailbox mutex is held, and an old pending request cannot
+/// overtake a newer queued request because there is only one pending slot.
 pub struct SnapshotWorker {
-    tx: Mutex<Option<SyncSender<Vec<u8>>>>,
-    pending: Arc<Mutex<Option<Vec<u8>>>>,
-    notes: Mutex<Receiver<SnapNote>>,
-    note_slot: Arc<Mutex<Option<SnapNote>>>,
-    submitted: Arc<AtomicU64>,
-    finished: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<SnapshotShared>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -507,140 +528,70 @@ impl SnapshotWorker {
     }
 
     fn start(commit: Arc<dyn SnapshotCommit>) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        let (note_tx, note_rx) = mpsc::sync_channel::<SnapNote>(1);
-        let pending = Arc::new(Mutex::new(None));
-        let note_slot = Arc::new(Mutex::new(None));
-        let submitted = Arc::new(AtomicU64::new(0));
-        let finished = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pending_w = pending.clone();
-        let note_slot_w = note_slot.clone();
-        let finished_w = finished.clone();
-        let stop_w = stop.clone();
+        let shared = Arc::new(SnapshotShared::default());
+        let worker = shared.clone();
         let join = thread::Builder::new()
             .name("fractal-diag-snapshot".into())
-            .spawn(move || {
-                snapshot_loop(
-                    rx,
-                    pending_w,
-                    commit,
-                    note_tx,
-                    note_slot_w,
-                    finished_w,
-                    stop_w,
-                );
-            })
+            .spawn(move || snapshot_loop(worker, commit))
             .expect("snapshot worker thread");
-        Self {
-            tx: Mutex::new(Some(tx)),
-            pending,
-            notes: Mutex::new(note_rx),
-            note_slot,
-            submitted,
-            finished,
-            stop,
-            join: Mutex::new(Some(join)),
-        }
+        Self { shared, join: Mutex::new(Some(join)) }
     }
 
-    /// Queue the newest snapshot. A full queue keeps this request and drops
-    /// the previous pending one. The caller is not blocked on I/O.
     pub fn submit(&self, bytes: Vec<u8>) {
-        self.submitted.fetch_add(1, Ordering::SeqCst);
-        let guard = self.tx.lock().unwrap_or_else(|err| err.into_inner());
-        let Some(tx) = guard.as_ref() else {
-            drop(guard);
-            self.push_note(SnapNote::Failed);
-            self.finished.fetch_add(1, Ordering::SeqCst);
+        let mut state = self.shared.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.stopping || bytes.len() > SNAPSHOT_MAX_BYTES {
+            state.note = Some(SnapNote::Failed);
             return;
-        };
-        match tx.try_send(bytes) {
-            Ok(()) => {}
-            Err(TrySendError::Full(bytes)) => {
-                let mut slot = self.pending.lock().unwrap_or_else(|err| err.into_inner());
-                if slot.replace(bytes).is_some() {
-                    // The replaced request will never be written. Count it so
-                    // waiters do not wait for a commit that was coalesced away.
-                    self.finished.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                drop(guard);
-                self.push_note(SnapNote::Failed);
-                self.finished.fetch_add(1, Ordering::SeqCst);
-            }
         }
+        state.pending = Some(bytes);
+        self.shared.changed.notify_all();
     }
 
     pub fn poll_note(&self) -> Option<SnapNote> {
-        let rx = self.notes.lock().unwrap_or_else(|err| err.into_inner());
-        let mut latest = None;
-        while let Ok(note) = rx.try_recv() {
-            latest = Some(note);
-        }
-        if let Some(note) = self
-            .note_slot
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            latest = Some(note);
-        }
-        latest
+        self.shared.state.lock().unwrap_or_else(|err| err.into_inner()).note.take()
     }
 
     #[cfg(test)]
     pub fn wait_idle(&self, timeout: Duration) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .is_some();
-            if !pending
-                && self.finished.load(Ordering::SeqCst) >= self.submitted.load(Ordering::SeqCst)
-            {
-                return true;
+        let started = Instant::now();
+        let mut state = self.shared.state.lock().unwrap_or_else(|err| err.into_inner());
+        while state.working || state.pending.is_some() {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return false;
             }
-            thread::sleep(Duration::from_millis(5));
+            let (next, result) = self.shared.changed.wait_timeout(state, remaining)
+                .unwrap_or_else(|err| err.into_inner());
+            state = next;
+            if result.timed_out() && (state.working || state.pending.is_some()) {
+                return false;
+            }
         }
-        false
+        true
     }
 
-    /// Ask the worker to stop. A commit already inside the filesystem is not
-    /// interrupted, and this wait is capped so a stuck disk cannot hold the UI.
+    /// A kernel write cannot be cancelled here. Stop new work and join only
+    /// when finished, with at most 200ms of grace for a normal active commit.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        self.tx.lock().unwrap_or_else(|err| err.into_inner()).take();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(200) {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .is_some();
-            if !pending
-                && self.finished.load(Ordering::SeqCst) >= self.submitted.load(Ordering::SeqCst)
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.stopping = true;
+            self.shared.changed.notify_all();
         }
-        if let Some(handle) = self.join.lock().unwrap_or_else(|err| err.into_inner()).take() {
+        let handle = self.join.lock().unwrap_or_else(|err| err.into_inner()).take();
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
             if handle.is_finished() {
                 let _ = handle.join();
+            } else {
+                // Finish only the already active kernel write after the grace;
+                // do not start another pending write when it finally returns.
+                self.shared.state.lock().unwrap_or_else(|err| err.into_inner()).pending = None;
             }
         }
-    }
-
-    fn push_note(&self, note: SnapNote) {
-        // The worker is already gone. Keep one latest note for the next poll.
-        *self
-            .note_slot
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(note);
     }
 }
 
@@ -650,77 +601,25 @@ impl Drop for SnapshotWorker {
     }
 }
 
-fn push_snap_note(tx: &SyncSender<SnapNote>, slot: &Mutex<Option<SnapNote>>, note: SnapNote) {
-    match tx.try_send(note) {
-        Ok(()) => {}
-        Err(TrySendError::Full(note)) | Err(TrySendError::Disconnected(note)) => {
-            *slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(note);
-        }
-    }
-}
-
-fn snapshot_loop(
-    rx: Receiver<Vec<u8>>,
-    pending: Arc<Mutex<Option<Vec<u8>>>>,
-    commit: Arc<dyn SnapshotCommit>,
-    note_tx: SyncSender<SnapNote>,
-    note_slot: Arc<Mutex<Option<SnapNote>>>,
-    finished: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-) {
+fn snapshot_loop(shared: Arc<SnapshotShared>, commit: Arc<dyn SnapshotCommit>) {
     loop {
-        match rx.recv_timeout(Duration::from_millis(30)) {
-            Ok(queued) => {
-                let bytes = if let Some(newer) = pending
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .take()
-                {
-                    // `queued` was overtaken before it reached disk.
-                    finished.fetch_add(1, Ordering::SeqCst);
-                    newer
-                } else {
-                    queued
-                };
-                let note = if commit.commit(&bytes).is_ok() {
-                    SnapNote::Saved
-                } else {
-                    SnapNote::Failed
-                };
-                // A failure is only a note. It must not submit another snapshot.
-                push_snap_note(&note_tx, &note_slot, note);
-                finished.fetch_add(1, Ordering::SeqCst);
+        let bytes = {
+            let mut state = shared.state.lock().unwrap_or_else(|err| err.into_inner());
+            while state.pending.is_none() && !state.stopping {
+                state = shared.changed.wait(state).unwrap_or_else(|err| err.into_inner());
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(bytes) = pending.lock().unwrap_or_else(|err| err.into_inner()).take()
-                {
-                    let note = if commit.commit(&bytes).is_ok() {
-                        SnapNote::Saved
-                    } else {
-                        SnapNote::Failed
-                    };
-                    push_snap_note(&note_tx, &note_slot, note);
-                    finished.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
+            if state.stopping && state.pending.is_none() {
+                return;
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                if let Some(bytes) = pending.lock().unwrap_or_else(|err| err.into_inner()).take()
-                {
-                    let note = if commit.commit(&bytes).is_ok() {
-                        SnapNote::Saved
-                    } else {
-                        SnapNote::Failed
-                    };
-                    push_snap_note(&note_tx, &note_slot, note);
-                    finished.fetch_add(1, Ordering::SeqCst);
-                }
-                break;
-            }
-        }
+            state.working = true;
+            state.pending.take().expect("pending snapshot")
+        };
+        // The mutex guard above has ended before arbitrary filesystem work.
+        let note = if commit.commit(&bytes).is_ok() { SnapNote::Saved } else { SnapNote::Failed };
+        let mut state = shared.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.working = false;
+        state.note = Some(note);
+        shared.changed.notify_all();
     }
 }
 
@@ -728,10 +627,11 @@ fn snapshot_loop(
 struct DiagOverflow {
     lost: u64,
     latest: Option<Diagnostic>,
+    cause: Option<Diagnostic>,
 }
 
 /// Non-blocking diagnostic sender. A full mailbox keeps the newest event in
-/// one overflow slot and counts the events that slot replaced.
+/// one service slot and one current-cause slot, with replacement counts.
 pub struct DiagSender {
     tx: SyncSender<Diagnostic>,
     overflow: Arc<Mutex<DiagOverflow>>,
@@ -740,6 +640,8 @@ pub struct DiagSender {
 
 pub struct DiagInbox {
     rx: Receiver<Diagnostic>,
+    capacity: usize,
+    last_cause: Cell<Option<u64>>,
     overflow: Arc<Mutex<DiagOverflow>>,
     side_lost: Arc<AtomicU64>,
 }
@@ -750,7 +652,8 @@ pub struct DiagBatch {
 }
 
 pub fn diag_bus(capacity: usize) -> (DiagSender, DiagInbox) {
-    let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+    let capacity = capacity.max(1);
+    let (tx, rx) = mpsc::sync_channel(capacity);
     let overflow = Arc::new(Mutex::new(DiagOverflow::default()));
     let side_lost = Arc::new(AtomicU64::new(0));
     (
@@ -761,6 +664,8 @@ pub fn diag_bus(capacity: usize) -> (DiagSender, DiagInbox) {
         },
         DiagInbox {
             rx,
+            capacity,
+            last_cause: Cell::new(None),
             overflow,
             side_lost,
         },
@@ -773,10 +678,14 @@ impl DiagSender {
             Ok(()) => {}
             Err(TrySendError::Full(event)) => match self.overflow.try_lock() {
                 Ok(mut slot) => {
-                    if slot.latest.is_some() {
+                    let previous = if event.kind.is_cause() {
+                        slot.cause.replace(event)
+                    } else {
+                        slot.latest.replace(event)
+                    };
+                    if previous.is_some() {
                         slot.lost = slot.lost.saturating_add(1);
                     }
-                    slot.latest = Some(event);
                 }
                 Err(_) => {
                     self.side_lost.fetch_add(1, Ordering::Relaxed);
@@ -789,28 +698,130 @@ impl DiagSender {
 
 impl DiagInbox {
     pub fn poll(&self) -> DiagBatch {
-        let mut events = Vec::new();
-        while let Ok(event) = self.rx.try_recv() {
-            events.push(event);
+        let mut events = Vec::with_capacity(self.capacity + 2);
+        // A continuing producer must not turn a poll into an unbounded UI loop.
+        for _ in 0..self.capacity {
+            match self.rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
         }
-        let (latest, lost_overflow) = match self.overflow.try_lock() {
-            Ok(mut slot) => (slot.latest.take(), std::mem::take(&mut slot.lost)),
-            Err(_) => (None, 0),
+        let (latest, cause, mut lost) = match self.overflow.try_lock() {
+            Ok(mut slot) => (slot.latest.take(), slot.cause.take(), std::mem::take(&mut slot.lost)),
+            Err(_) => (None, None, 0),
         };
-        if let Some(latest) = latest {
-            events.push(latest);
-        }
-        let side = self.side_lost.swap(0, Ordering::Relaxed);
-        DiagBatch {
-            events,
-            lost: lost_overflow.saturating_add(side),
-        }
+        events.extend(latest);
+        events.extend(cause);
+        events.sort_by_key(|event| event.seq);
+        // A delayed overflow cause cannot replace a newer cause already seen.
+        // Informational records do not advance this watermark: they must not
+        // make an as-yet unread current auth/error cause disappear.
+        events.retain(|event| {
+            if !event.kind.is_cause() {
+                return true;
+            }
+            if self.last_cause.get().is_some_and(|seq| event.seq <= seq) {
+                lost = lost.saturating_add(1);
+                return false;
+            }
+            self.last_cause.set(Some(event.seq));
+            true
+        });
+        DiagBatch { events, lost: lost.saturating_add(self.side_lost.swap(0, Ordering::Relaxed)) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sol_service_flood_keeps_the_latest_unread_system_cause() {
+        let (tx, rx) = diag_bus(4);
+        for seq in 0..1_000u64 {
+            let mut event = Diagnostic::new("codex", 1);
+            event.seq = seq;
+            event.set_kind(if seq == 4 { Kind::AuthError } else { Kind::ServiceOutput });
+            tx.push(event);
+        }
+        let batch = rx.poll();
+        assert!(batch.events.len() <= 6);
+        assert_eq!(batch.events.len() as u64 + batch.lost, 1_000);
+        assert!(batch.events.iter().any(|event| event.kind == Kind::AuthError),
+            "benign service output displaced the unread current system cause");
+    }
+
+    #[test]
+    fn sol_concurrent_mailbox_polls_have_a_fixed_budget_and_honest_total() {
+        let (tx, rx) = diag_bus(UI_DIAG_CAPACITY);
+        let producer = thread::spawn(move || {
+            for seq in 0..50_000u64 {
+                let mut event = Diagnostic::new("codex", 1);
+                event.seq = seq;
+                event.set_kind(Kind::ServiceOutput);
+                tx.push(event);
+            }
+        });
+        let mut total = 0u64;
+        loop {
+            let batch = rx.poll();
+            assert!(batch.events.len() <= UI_DIAG_CAPACITY + 2);
+            total += batch.events.len() as u64 + batch.lost;
+            if producer.is_finished() && batch.events.is_empty() && batch.lost == 0 {
+                break;
+            }
+            thread::yield_now();
+        }
+        producer.join().unwrap();
+        assert_eq!(total, 50_000);
+    }
+
+    struct MonotonicCommit {
+        latest: AtomicU64,
+        rewound: std::sync::atomic::AtomicBool,
+    }
+
+    impl SnapshotCommit for MonotonicCommit {
+        fn commit(&self, bytes: &[u8]) -> io::Result<()> {
+            let seq = u64::from_le_bytes(bytes.try_into().unwrap());
+            if seq < self.latest.swap(seq, Ordering::SeqCst) {
+                self.rewound.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sol_coalesced_snapshot_never_rewinds_and_keeps_the_newest_request() {
+        let commit = Arc::new(MonotonicCommit {
+            latest: AtomicU64::new(0),
+            rewound: std::sync::atomic::AtomicBool::new(false),
+        });
+        let worker = SnapshotWorker::with_commit(commit.clone());
+        for seq in 0..20_000u64 {
+            worker.submit(seq.to_le_bytes().to_vec());
+            if seq % 32 == 0 { thread::yield_now(); }
+        }
+        assert!(worker.wait_idle(Duration::from_secs(3)));
+        assert!(!commit.rewound.load(Ordering::SeqCst), "an older snapshot overtook a newer one");
+        assert_eq!(commit.latest.load(Ordering::SeqCst), 19_999);
+        assert_eq!(worker.poll_note(), Some(SnapNote::Saved));
+    }
+
+    #[test]
+    fn sol_normal_shutdown_flushes_the_latest_pending_snapshot() {
+        let commit = Arc::new(MonotonicCommit {
+            latest: AtomicU64::new(0),
+            rewound: std::sync::atomic::AtomicBool::new(false),
+        });
+        let worker = SnapshotWorker::with_commit(commit.clone());
+        for seq in 1..=1_000u64 {
+            worker.submit(seq.to_le_bytes().to_vec());
+        }
+        worker.shutdown();
+        assert_eq!(commit.latest.load(Ordering::SeqCst), 1_000);
+        assert!(!commit.rewound.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn summary_uses_only_allowlisted_vocabulary_and_counts() {
@@ -899,7 +910,7 @@ mod tests {
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let batch = rx.poll();
-        assert!(batch.events.len() <= UI_DIAG_CAPACITY + 1, "{}", batch.events.len());
+        assert!(batch.events.len() <= UI_DIAG_CAPACITY + 2, "{}", batch.events.len());
         assert_eq!(
             batch.events.len() as u64 + batch.lost,
             10_000,
@@ -980,6 +991,12 @@ mod tests {
             inside = gate.entered.wait(inside).unwrap();
         }
         drop(inside);
+        let submit_started = Instant::now();
+        for seq in 0..1_000u64 {
+            worker.submit(seq.to_le_bytes().to_vec());
+        }
+        assert!(submit_started.elapsed() < Duration::from_millis(500),
+            "snapshot submit waited for a blocked filesystem commit");
         let started = std::time::Instant::now();
         worker.shutdown();
         assert!(started.elapsed() < std::time::Duration::from_millis(500));

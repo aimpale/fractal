@@ -314,6 +314,10 @@ fn busy_thought_provider_cause_through_real_fixture_does_not_leak_or_enter_memor
                 continue;
             }
             let content = std::fs::read(&path).unwrap();
+            if !path.starts_with(ui.home.join(diagnostics::SNAPSHOT_DIR)) {
+                assert!(!content.windows(b"HTTP 401".len()).any(|bytes| bytes == b"HTTP 401"),
+                    "transient native auth diagnostic entered conversation/handoff data: {}", path.display());
+            }
             for sentinel in [
                 b"SECRET_RPC_SENTINEL".as_slice(),
                 b"SECRET_ADDITIONAL_SENTINEL".as_slice(),
@@ -328,6 +332,93 @@ fn busy_thought_provider_cause_through_real_fixture_does_not_leak_or_enter_memor
             }
         }
     }
+    cleanup(ui);
+}
+
+#[test]
+fn sol_delayed_phase_diagnostics_do_not_resurrect_after_recovery() {
+    let (mut ui, _commands) = controller();
+    ui.apply_event(Event::SessionReady { native_id: "native-1".into() });
+    let mut old = auth_diagnostic(1, "unused");
+    old.stage = DiagStage::Handshake;
+    old.attempt = None;
+    ui.record_diagnostic(old);
+    assert!(ui.active_diagnostic.is_none());
+    assert_eq!(ui.diagnostics.len(), 1, "safe history still records the old fact");
+
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.apply_event(Event::TurnDone { attempt_id: "attempt-1".into(),
+        status: "completed".into(), detail: String::new() });
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-1"));
+    let mut unscoped = auth_diagnostic(1, "unused");
+    unscoped.attempt = None;
+    ui.record_diagnostic(unscoped);
+    assert!(ui.active_diagnostic.is_none(), "late old turn alarm reappeared after success");
+
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-2".into());
+    ui.apply_event(Event::TurnDone { attempt_id: "attempt-2".into(),
+        status: "failed".into(), detail: "synthetic failure".into() });
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-2"));
+    assert!(ui.status_line().contains("auth error"), "late failure cause was lost");
+    cleanup(ui);
+}
+
+#[test]
+fn sol_generic_eof_and_exit_do_not_hide_a_known_system_error() {
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-1"));
+    for kind in [DiagKind::Retry, DiagKind::Eof, DiagKind::Exit] {
+        let mut event = Diagnostic::new("codex", 1);
+        event.stage = DiagStage::Turn;
+        event.attempt = Some("attempt-1".into());
+        event.set_kind(kind);
+        ui.record_diagnostic(event);
+    }
+    assert!(ui.status_line().contains("auth error"));
+    ui.apply_event(Event::TurnDone { attempt_id: "attempt-1".into(),
+        status: "completed".into(), detail: String::new() });
+    assert!(ui.active_diagnostic.is_none());
+    cleanup(ui);
+}
+
+#[test]
+fn sol_diagnostic_updates_do_not_dirty_state_and_mailbox_loss_is_counted_once() {
+    let (mut ui, commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.dirty = false;
+    ui.apply_diagnostic_batch(diagnostics::DiagBatch {
+        events: vec![auth_diagnostic(1, "attempt-1")], lost: 7,
+    });
+    assert_eq!(ui.diagnostics_lost, 7);
+    assert!(ui.diagnostics.iter().all(|event| event.kind != DiagKind::QueueLoss),
+        "cross-provider mailbox loss was attributed to the current native provider");
+    assert!(!ui.dirty, "diagnostic-only update would trigger synchronous state I/O");
+    assert!(ui.active().unwrap().messages.is_empty());
+    ui.clear_diagnostic();
+    assert!(!ui.dirty);
+    assert!(commands.try_iter().all(|command| !matches!(command, Command::Prompt { .. })));
+    cleanup(ui);
+}
+
+#[test]
+fn sol_real_snapshot_io_failure_is_visible_without_new_native_input() {
+    let (mut ui, _commands) = controller();
+    std::fs::write(ui.home.join(diagnostics::SNAPSHOT_DIR), b"unavailable directory").unwrap();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.dirty = false;
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-1"));
+    assert!(ui.snapshots.wait_idle(Duration::from_secs(2)));
+    assert!(ui.refresh_snapshot_note(), "async failure did not request a UI refresh");
+    let text = ui.process_surface(ui.active().unwrap()).1;
+    assert!(text.contains("auth error") && text.contains(diagnostics::SNAPSHOT_FAULT_LABEL));
+    assert!(!text.contains(&ui.home.to_string_lossy().to_string()), "OS/path details reached the UI");
+    assert!(!ui.dirty);
     cleanup(ui);
 }
 
