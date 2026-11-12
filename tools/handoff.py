@@ -12,7 +12,9 @@ The module has three commands:
 * ``verify`` re-checks the packet, the expected consumer, the root binding, the
   embedded bytes and the live sources immediately before consumption.  On
   success it prints the exact verified snapshot text (or the same bytes inside
-  a versioned JSON envelope).  It never rebuilds a packet silently.
+  a versioned JSON envelope).  That text carries each source's role, declared
+  status, basis, span and whether a git pin is the current live version.
+  It never rebuilds a packet silently.
 * ``retention inspect`` explains the lifecycle facts the author declared for an
   explicit target list.  It is strictly read-only: no delete, move, rebuild,
   prune, checkpoint, kill or recursive directory measurement.
@@ -86,6 +88,8 @@ SNAPSHOT_HEADER = (
     "# consumer: {consumer}\n"
     "# origin: reference\n"
     "# user_authority: false\n"
+    "# applicability: declared status is not acceptance; "
+    "a git pin is not the current live version\n"
 )
 
 SPEC_KEYS = {
@@ -582,19 +586,61 @@ def _extract_span(data: bytes, span: dict[str, int], label: str) -> bytes:
     return b"".join(lines[start - 1:end])
 
 
+def _snapshot_field(value: str) -> str:
+    """Collapse line breaks so a declared field cannot forge a tool line."""
+
+    return "".join(" " if character in "\r\n" else character for character in value)
+
+
+def _source_text(source: dict[str, Any]) -> str:
+    if "content_text" in source:
+        return source["content_text"]
+    return source["content"]["text"]
+
+
+def _source_span_label(source: dict[str, Any]) -> str:
+    if "content_text" in source:
+        span = source.get("span")
+    else:
+        span = (source.get("content") or {}).get("span")
+    if not span:
+        return "full-source"
+    return f"{int(span['start_line'])}-{int(span['end_line'])}"
+
+
 def _snapshot_text(consumer: str, sources: list[dict[str, Any]]) -> str:
-    parts = [SNAPSHOT_HEADER.format(consumer=consumer)]
+    """Project the bytes a default text consumer actually reads.
+
+    Role, declared status, basis, span and applicability are in this text.
+    A git pin stays labeled as pinned evidence even when its declared status
+    says ``current``; opening the JSON envelope is not required to see that.
+    """
+
+    parts = [SNAPSHOT_HEADER.format(consumer=_snapshot_field(consumer))]
     for source in sources:
+        parts.append(f"\n===== {_snapshot_field(source['path'])} =====\n")
+        parts.append(f"# role: {_snapshot_field(source['role'])}\n")
+        parts.append(f"# mode: {source['mode']}\n")
         if source["mode"] == "git":
-            marker = "git:" + source["commit"]
+            parts.append(f"# commit: {source['commit']}\n")
+            parts.append(
+                "# applicability: pinned evidence for this commit; "
+                "not the current live version\n"
+            )
         else:
-            marker = "live"
-        parts.append(f"\n===== {source['path']} [{marker}] =====\n")
-        text = (
-            source["content_text"]
-            if "content_text" in source
-            else source["content"]["text"]
-        )
+            parts.append(
+                "# applicability: live bytes rechecked at verify; "
+                "not a current norm by declared status alone\n"
+            )
+        status = source["status"]
+        parts.append(f"# declared_status: {_snapshot_field(status['value'])}\n")
+        parts.append(f"# declared_by: {_snapshot_field(status['declared_by'])}\n")
+        basis = status.get("basis")
+        if basis:
+            parts.append(f"# declared_basis: {_snapshot_field(basis)}\n")
+        parts.append(f"# span: {_source_span_label(source)}\n")
+        parts.append("# bytes:\n")
+        text = _source_text(source)
         parts.append(text)
         if not text.endswith("\n"):
             parts.append("\n")
@@ -604,24 +650,60 @@ def _snapshot_text(consumer: str, sources: list[dict[str, Any]]) -> str:
 # -------------------------------------------------------------------- Git bytes
 
 
+# Parent variables that retarget a repository or inject config. They are not
+# copied into the Git child. GIT_DIR / GIT_WORK_TREE / GIT_OBJECT_DIRECTORY /
+# GIT_ALTERNATE_OBJECT_DIRECTORIES select another object store; GIT_CONFIG_COUNT
+# and GIT_CONFIG_PARAMETERS override config; GIT_ALLOW_PROTOCOL can re-enable
+# transports. This is an explicit child environment, not an OS sandbox.
+_GIT_ENV_PASSTHROUGH = (
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP",
+)
+
+
+def _git_child_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in _GIT_ENV_PASSTHROUGH:
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    env.update({
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        # promisor-remote.c returns before any lazy fetch when this is set.
+        # Installed Git 2.55 also accepts the equivalent --no-lazy-fetch flag.
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "0",
+        "GIT_PROTOCOL_FROM_USER": "0",
+        "LC_ALL": "C",
+    })
+    return env
+
+
 def _git_bounded(
     root_abs: str,
     args: list[str],
     limit: int,
     error_cls: type[HandoffError],
 ) -> bytes:
-    """Run one fixed local Git argv and read its stdout with a hard limit."""
+    """Run one fixed local Git argv and read its stdout with a hard limit.
 
-    argv = ["git", "--no-replace-objects", "-C", root_abs, *args]
-    env = os.environ.copy()
-    env.update({
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_OPTIONAL_LOCKS": "0",
-        "GIT_NO_REPLACE_OBJECTS": "1",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "LC_ALL": "C",
-    })
+    ``--no-lazy-fetch`` and ``protocol.allow=never`` apply even when the
+    declared repository itself is a promisor/partial clone. ``-c`` overrides
+    config-file and ``GIT_CONFIG_*`` values for this command.
+    """
+
+    argv = [
+        "git",
+        "--no-replace-objects",
+        "--no-lazy-fetch",
+        "-c", "protocol.allow=never",
+        "-C", root_abs,
+        *args,
+    ]
+    env = _git_child_env()
     try:
         proc = subprocess.Popen(
             argv,
@@ -1446,7 +1528,11 @@ def _inspect_target(root_abs: str, target: dict[str, Any]) -> dict[str, Any]:
                 report["reasons"].append("hardlinked_target")
             else:
                 try:
-                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_BINARY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
                     descriptor = os.open(current, flags)
                 except PermissionError:
                     report["presence"] = {
