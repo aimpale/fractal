@@ -1273,7 +1273,7 @@ impl Ui {
         if event.kind == DiagKind::QueueLoss {
             self.diagnostics_lost = self.diagnostics_lost.saturating_add(event.lost.unwrap_or(0));
         }
-        if event.kind.is_cause() {
+        if event.kind.is_cause() && !event.history_only {
             let terminal_recovered = !self.busy && self.current_attempt.is_none()
                 && self.pending_attempt.is_none()
                 && matches!(self.last_turn_status.as_str(),

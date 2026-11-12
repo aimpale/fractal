@@ -386,6 +386,24 @@ fn sol_generic_eof_and_exit_do_not_hide_a_known_system_error() {
 }
 
 #[test]
+fn sol_unproven_rpc_origin_cannot_replace_the_new_attempt_cause() {
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("new-attempt".into());
+    ui.record_diagnostic(auth_diagnostic(1, "new-attempt"));
+    let mut old = Diagnostic::new("codex", 1);
+    old.stage = DiagStage::Turn;
+    old.source = DiagSource::Rpc;
+    old.history_only = true;
+    old.set_kind(DiagKind::RpcError);
+    ui.record_diagnostic(old);
+    assert!(ui.status_line().contains("auth error"));
+    assert_eq!(ui.diagnostics.len(), 2);
+    assert!(ui.diagnostics.back().unwrap().history_only);
+    cleanup(ui);
+}
+
+#[test]
 fn sol_diagnostic_updates_do_not_dirty_state_and_mailbox_loss_is_counted_once() {
     let (mut ui, commands) = controller();
     ui.busy = true;

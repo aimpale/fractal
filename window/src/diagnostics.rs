@@ -158,6 +158,9 @@ pub struct Diagnostic {
     pub epoch: u64,
     /// Only set when the request/notification context proves the attempt.
     pub attempt: Option<String>,
+    /// A request had no proven current turn origin, or its origin was retired.
+    /// Keep the fact in history instead of making it a current global alarm.
+    pub history_only: bool,
     pub stage: Stage,
     pub source: Source,
     pub kind: Kind,
@@ -189,6 +192,7 @@ impl Diagnostic {
             provider,
             epoch,
             attempt: None,
+            history_only: false,
             stage: Stage::Unknown,
             source: Source::Unknown,
             kind: Kind::Unknown,
@@ -678,7 +682,7 @@ impl DiagSender {
             Ok(()) => {}
             Err(TrySendError::Full(event)) => match self.overflow.try_lock() {
                 Ok(mut slot) => {
-                    let previous = if event.kind.is_cause() {
+                    let previous = if event.kind.is_cause() && !event.history_only {
                         slot.cause.replace(event)
                     } else {
                         slot.latest.replace(event)
@@ -717,7 +721,7 @@ impl DiagInbox {
         // Informational records do not advance this watermark: they must not
         // make an as-yet unread current auth/error cause disappear.
         events.retain(|event| {
-            if !event.kind.is_cause() {
+            if !event.kind.is_cause() || event.history_only {
                 return true;
             }
             if self.last_cause.get().is_some_and(|seq| event.seq <= seq) {
@@ -741,7 +745,10 @@ mod tests {
         for seq in 0..1_000u64 {
             let mut event = Diagnostic::new("codex", 1);
             event.seq = seq;
-            event.set_kind(if seq == 4 { Kind::AuthError } else { Kind::ServiceOutput });
+            event.set_kind(if seq == 4 { Kind::AuthError } else if seq % 2 == 0 {
+                Kind::RpcError
+            } else { Kind::ServiceOutput });
+            event.history_only = seq != 4 && seq % 2 == 0;
             tx.push(event);
         }
         let batch = rx.poll();

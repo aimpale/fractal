@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 /// One stdout record is bounded before parsing. A larger record is drained and
 /// reported as an explicit protocol rejection; it is not a delivered RPC.
-const STDOUT_RECORD_LIMIT: usize = 1024 * 1024;
+const STDOUT_RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// stderr is untrusted service text; only counts leave the reader.
 const STDERR_RECORD_LIMIT: usize = 16 * 1024;
 /// Native JSON retains the existing unbounded protocol channel. A bounded
@@ -459,6 +459,26 @@ enum Pending {
     AcpSetConfig,
 }
 
+/// Diagnostic identity is captured in the existing pending RPC entry before
+/// writing stdin. Looking at current_attempt when a delayed reply arrives can
+/// assign an old interrupt/configuration response to a newer attempt.
+struct PendingRequest {
+    kind: Pending,
+    epoch: u64,
+    attempt: Option<String>,
+}
+
+impl PendingRequest {
+    fn capture(kind: Pending, epoch: u64, current_attempt: Option<String>) -> Self {
+        let attempt = if pending_stage(&kind) == DiagStage::Turn {
+            current_attempt.filter(|attempt| !attempt.is_empty())
+        } else {
+            None
+        };
+        Self { kind, epoch, attempt }
+    }
+}
+
 enum PermissionKind {
     CodexCommand,
     CodexPermission { params: Value },
@@ -475,7 +495,7 @@ struct Codex {
     proc: Proc,
     cwd: String,
     next_id: i64,
-    pending: HashMap<i64, Pending>,
+    pending: HashMap<i64, PendingRequest>,
     thread_id: Option<String>,
     turn_id: Option<String>,
     current_attempt: Option<String>,
@@ -498,7 +518,7 @@ struct Acp {
     provider: String,
     cwd: String,
     next_id: i64,
-    pending: HashMap<i64, Pending>,
+    pending: HashMap<i64, PendingRequest>,
     session_id: Option<String>,
     current_attempt: Option<String>,
     busy: bool,
@@ -1488,7 +1508,7 @@ fn send_codex_request(
 ) -> Result<(), String> {
     let id = c.next_id;
     c.next_id += 1;
-    c.pending.insert(id, pending);
+    c.pending.insert(id, PendingRequest::capture(pending, c.proc.epoch, c.current_attempt.clone()));
     c.proc
         .write(&codex_message(json!({"id": id, "method": method, "params": params})))
 }
@@ -1509,7 +1529,7 @@ fn send_acp_request(
 ) -> Result<(), String> {
     let id = a.next_id;
     a.next_id += 1;
-    a.pending.insert(id, pending);
+    a.pending.insert(id, PendingRequest::capture(pending, a.proc.epoch, a.current_attempt.clone()));
     a.proc
         .write(&acp_message(json!({"id": id, "method": method, "params": params})))
 }
@@ -1952,16 +1972,6 @@ fn pending_stage(p: &Pending) -> DiagStage {
     }
 }
 
-fn pending_attempt(l: &Live, p: &Pending) -> Option<String> {
-    match (l, p) {
-        (Live::Codex(c), Pending::CodexTurn | Pending::CodexInterrupt) => {
-            c.current_attempt.clone()
-        }
-        (Live::Acp(a), Pending::AcpPrompt | Pending::AcpSetConfig) => a.current_attempt.clone(),
-        _ => None,
-    }
-}
-
 /// Only a bounded integer is taken from a protocol error. The arbitrary
 /// `message`/`data`/`additionalDetails` strings are deliberately not read.
 fn safe_rpc_code(err: &Value) -> Option<i32> {
@@ -1989,10 +1999,13 @@ fn emit_rpc_error(
     pending: &Pending,
     code: Option<i32>,
     attempt: Option<String>,
+    history_only: bool,
 ) {
     let mut event = Diagnostic::new(provider, epoch);
     event.stage = pending_stage(pending);
     event.source = DiagSource::Rpc;
+    // Missing turn identity is not permission to call it a current turn error.
+    event.history_only = history_only || (event.stage == DiagStage::Turn && attempt.is_none());
     event.attempt = attempt;
     event.set_kind(DiagKind::RpcError);
     event.code = code;
@@ -2025,7 +2038,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
         Live::Codex(c) => c.pending.remove(&id),
         Live::Acp(a) => a.pending.remove(&id),
     };
-    let Some(pending) = pending else {
+    let Some(PendingRequest { kind: pending, epoch, attempt }) = pending else {
         return;
     };
     let error = v.get("error");
@@ -2035,9 +2048,14 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
             && matches!(l, Live::Codex(c) if c.resume_attempted && !c.resume_fallback_done);
         if !fallback {
             let provider = l.provider().to_string();
-            let epoch = l.epoch();
-            let attempt = pending_attempt(l, &pending);
-            emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt);
+            let active_attempt = match &*l {
+                Live::Codex(c) => c.current_attempt.as_deref(),
+                Live::Acp(a) => a.current_attempt.as_deref(),
+            };
+            let history_only = epoch != l.epoch()
+                || (pending_stage(&pending) == DiagStage::Turn
+                    && (attempt.is_none() || attempt.as_deref() != active_attempt));
+            emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt, history_only);
         }
         let safe_text = safe_rpc_error_text(&pending, code);
         match pending {
@@ -4078,7 +4096,7 @@ mod tests {
         let mut diag = DiagEmitter::new();
         let mut codex = test_support::test_codex(unreachable_proc());
         codex.proc.spawned_at = Instant::now() - Duration::from_millis(40);
-        codex.pending.insert(1, Pending::CodexInit);
+        codex.pending.insert(1, PendingRequest::capture(Pending::CodexInit, codex.proc.epoch, None));
         codex.next_id = 2;
         let mut live = Live::Codex(codex);
         handle_response(&mut live, 1, json!({"id":1,"result":{}}), &tx, &mut diag);
@@ -4168,6 +4186,87 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
+    }
+
+    fn readable_stdin_peer(home: &Path, epoch: u64) -> Proc {
+        let mut peer = python_peer(home, "import sys\nfor line in sys.stdin:\n pass\n");
+        #[cfg(windows)]
+        peer.creation_flags(CREATE_NO_WINDOW);
+        let (proto_tx, _proto_rx) = mpsc::channel();
+        let (diag_tx, _diag_rx) = mpsc::sync_channel(DIAG_WIRE_CAPACITY);
+        spawn_command(peer, "codex", &home.to_string_lossy(), epoch, home,
+            &proto_tx, &diag_tx, &Arc::new(AtomicU64::new(0))).unwrap()
+    }
+
+    #[test]
+    fn sol_late_rpc_interrupt_after_cancel_keeps_its_send_attempt() {
+        let home = test_home("diag-rpc-interrupt-origin");
+        let mut codex = test_support::test_codex(readable_stdin_peer(&home, 8));
+        codex.thread_id = Some("thread-1".into());
+        codex.turn_id = Some("old-turn".into());
+        codex.current_attempt = Some("old-attempt".into());
+        codex.busy = true;
+        let mut live = Live::Codex(codex);
+        let (tx, _rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::Cancel { attempt_id: "old-attempt".into() }, &tx, &mut diag);
+        if let Live::Codex(c) = &mut live {
+            assert!(c.pending.contains_key(&1), "interrupt was not sent");
+            handle_codex_notification(c, "turn/completed", &json!({"turn":{
+                "id":"old-turn","status":"cancelled","error":null}}), &tx, &mut diag);
+        }
+        handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
+            text:"synthetic new request".into(), model:"test-model".into(), effort:"low".into() }, &tx, &mut diag);
+        let _ = diag.drain();
+        handle_response(&mut live, 1, json!({"id":1,"error":{
+            "code":-32603,"message":"SECRET_OLD_INTERRUPT"}}), &tx, &mut diag);
+        let event = diag.drain().into_iter().find(|event| event.source == DiagSource::Rpc).unwrap();
+        assert_eq!(event.epoch, 8);
+        assert_eq!(event.attempt.as_deref(), Some("old-attempt"),
+            "old interrupt RPC was attributed to the newer attempt");
+        assert!(event.history_only);
+        drop(live);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn sol_late_rpc_config_after_cancel_keeps_its_send_attempt() {
+        let home = test_home("diag-rpc-config-origin");
+        let mut acp = test_acp();
+        acp.proc = readable_stdin_peer(&home, 9);
+        let mut live = Live::Acp(acp);
+        let (tx, _rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
+            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into() }, &tx, &mut diag);
+        handle_command(&mut live, Command::Cancel { attempt_id:"old-attempt".into() }, &tx, &mut diag);
+        handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
+            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into() }, &tx, &mut diag);
+        if let Live::Acp(a) = &live {
+            assert!(a.pending.contains_key(&1) && a.pending.contains_key(&2));
+            assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"));
+        }
+        let _ = diag.drain();
+        handle_response(&mut live, 1, json!({"id":1,"error":{
+            "code":-32603,"message":"SECRET_OLD_CONFIG"}}), &tx, &mut diag);
+        let event = diag.drain().into_iter().find(|event| event.source == DiagSource::Rpc).unwrap();
+        assert_eq!(event.epoch, 9);
+        assert_eq!(event.attempt.as_deref(), Some("old-attempt"),
+            "old configuration RPC was attributed to the newer attempt");
+        assert!(event.history_only);
+        drop(live);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn sol_rpc_without_a_proven_turn_origin_is_history_only() {
+        let (tx, _rx) = mpsc::channel();
+        let mut diag = DiagEmitter::new();
+        emit_rpc_error(&tx, &mut diag, "grok", 8, &Pending::AcpSetConfig, Some(-32603), None, true);
+        let event = diag.drain().pop().unwrap();
+        assert_eq!(event.epoch, 8);
+        assert!(event.attempt.is_none());
+        assert!(event.history_only, "unproven RPC origin became a current connection cause");
     }
 
     #[test]
@@ -4291,11 +4390,11 @@ mod tests {
     #[test]
     fn sol_valid_large_native_frame_refuses_before_a_later_completion() {
         let home = test_home("diag-large-valid");
-        let (events, _) = collect_until_closed(&home, python_peer(&home, concat!(
+        let (events, _) = collect_until_closed(&home, python_peer(&home, &(format!("RECORD_LIMIT = {STDOUT_RECORD_LIMIT}\n") + concat!(
             "import json\n",
-            "print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'turnId':'turn-1','item':{'id':'tool-1','type':'commandExecution','command':'synthetic','status':'completed','exitCode':0,'aggregatedOutput':'x'*(1024*1024+64)}}}), flush=True)\n",
+            "print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'turnId':'turn-1','item':{'id':'tool-1','type':'commandExecution','command':'synthetic','status':'completed','exitCode':0,'aggregatedOutput':'x'*(RECORD_LIMIT+64)}}}), flush=True)\n",
             "print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':{'turnId':'turn-1','turn':{'id':'turn-1','status':'completed','error':None}}}), flush=True)\n",
-        )), 4, |c| {
+        ))), 4, |c| {
             c.thread_id = Some("thread-1".into());
             c.turn_id = Some("turn-1".into());
             c.current_attempt = Some("attempt-1".into());
@@ -4310,6 +4409,31 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event,
             Event::Diagnostic(diagnostic) if diagnostic.kind == DiagKind::RecordLimit
                 && diagnostic.bytes.unwrap_or(0) > STDOUT_RECORD_LIMIT as u64)));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn sol_valid_frame_above_the_former_cap_is_delivered_with_completion() {
+        let home = test_home("diag-large-headroom");
+        let payload = 2 * 1024 * 1024;
+        assert!(payload < STDOUT_RECORD_LIMIT);
+        let script = format!("PAYLOAD = {payload}\n") + concat!(
+            "import json\n",
+            "print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'turnId':'turn-1','item':{'id':'tool-1','type':'commandExecution','command':'synthetic','status':'completed','exitCode':0,'aggregatedOutput':'x'*PAYLOAD}}}), flush=True)\n",
+            "print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':{'turnId':'turn-1','turn':{'id':'turn-1','status':'completed','error':None}}}), flush=True)\n",
+        );
+        let (events, _) = collect_until_closed(&home, python_peer(&home, &script), 4, |c| {
+            c.thread_id = Some("thread-1".into());
+            c.turn_id = Some("turn-1".into());
+            c.current_attempt = Some("attempt-1".into());
+            c.busy = true;
+        });
+        assert!(events.iter().any(|event| matches!(event, Event::Tool { evidence: Some(evidence), .. }
+            if evidence.success && evidence.exit_code == Some(0))));
+        assert!(events.iter().any(|event| matches!(event,
+            Event::TurnDone { status, detail, .. } if status == "completed" && detail.is_empty())));
+        assert!(!events.iter().any(|event| matches!(event,
+            Event::Diagnostic(diagnostic) if diagnostic.kind == DiagKind::RecordLimit)));
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -4402,7 +4526,7 @@ mod tests {
                 c.turn_id = Some("turn-1".into());
                 c.current_attempt = Some("attempt-1".into());
                 c.busy = true;
-                c.pending.insert(1, Pending::CodexTurn);
+                c.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, c.proc.epoch, c.current_attempt.clone()));
             },
         );
         let started = events.iter().position(|event| matches!(event, Event::TurnStarted { .. }));
@@ -4453,7 +4577,7 @@ mod tests {
         codex.turn_id = Some("turn-1".into());
         codex.current_attempt = Some("attempt-1".into());
         codex.busy = true;
-        codex.pending.insert(1, Pending::CodexTurn);
+        codex.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, codex.proc.epoch, codex.current_attempt.clone()));
         let mut live = Some(Live::Codex(codex));
         let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(4);
@@ -4498,7 +4622,7 @@ mod tests {
         // Stop allocates the next request id. Keep the seeded turn response
         // on id 1 so the interrupt cannot replace it.
         codex.next_id = 2;
-        codex.pending.insert(1, Pending::CodexTurn);
+        codex.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, codex.proc.epoch, codex.current_attempt.clone()));
         let owner = thread::spawn(move || {
             let _inbox = inbox;
             owner_loop(
