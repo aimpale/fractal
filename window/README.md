@@ -6,7 +6,7 @@
 
 ## Запуск
 
-Готовое приложение: `C:\Users\admin\fractal\dev\window-prototype\Fractal-codex-20261112\Fractal.exe`.
+Готовое приложение: `C:\Users\admin\fractal\dev\window-prototype\Fractal-diagnostics-20261112\Fractal.exe`.
 На рабочем столе — ярлык **Fractal**. Его каталог данных —
 `C:\Users\admin\fractal\dev\window-prototype\Fractal-data`.
 Пути можно задать через `--home <каталог данных>` и `--cwd <проект>`;
@@ -38,6 +38,11 @@ source8477a3a, приёмка `dev/sol/ACCEPTANCE-events-20261112.md`, точн�
 `dev/sol/ACCEPTANCE-codex-launch-20261112.md`:40тестов и три реальных запуска
 GUI/controller завершились успешно; последний — без наследования терминальной
 среды Windows. Вид/память не менялись.
+
+Диагностика и узкая защита старых RPC — source1fa8a642dfb40ee3a5f3bf237a91f20e4b9431b4,
+dev mergef51b10e. Root139tests passed,4native ignored, release fingerprint
+в PRODUCT-build-20261112.json; ACCEPTANCE-diagnostics-20261112.md. Новых реальных
+CLI/GUI-прогонов в этой стадии не выполняли, прежние native основания сохранены.
 
 ## Работа
 

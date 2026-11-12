@@ -75,3 +75,20 @@
 Остаток: разные ZIP-упаковки и собственные unmatched документы/исходники сохранены. Payload49/49 `fractalsystem патент.zip` есть в корпусе;83/83 `fractal-audit-20261108.zip` — в `dsh-fractal-local-cases-prep-20261108.zip`, но это не тождество ZIP-байтов и не автоматическое право потерять точную первичную версию. У Rust-evidence/local-cases/audit есть отличающийся `fm-wire/src/hook.rs`; у Moon-Silver и context-check — свои документы/проверочные материалы. Непустой diff и потребители требуют адресного сведения в общем ходе разработки, а не предположения «корпус уже содержит всё». Наличие отличающихся байтов само по себе не опровергает или подтверждает инженерный claim. Windows/архивы dsh здесь не изменялись.
 
 Методика/порядок удаления — единожды в [физических копиях и сохранении различий](method/README.md#приёмка-и-продолжение). Локальная материализация для сверки воспроизводима и удаляется после своего потребителя.
+
+## Закрытие backend-объёма12.11
+
+Диагностика: ACCEPTANCE-diagnostics-20261112.md, Source1fa8a642dfb40ee3a5f3bf237a91f20e4b9431b4,
+Root139tests/release, PRODUCT-build-20261112.json и рабочий Desktop Fractal.
+Control: [модуль](control/README.md), d7b1d1b5591ba98897a14a42e43b9acbf6e87fc5,
+merge13f761e2, Root60tests + независимый native artifact/Decimal/same-thread check;
+ACCEPTANCE-control-backend-20261112.md и CONTROL-build-20261112.json.
+Оба exe вне disposable cache. Native proof/raw source версии сохранены по
+RESULT-Sol.md, новых моделей для Root приёмки не запускали.
+
+Последующее прямое решение Юрия: общий user/technical CLI-вход с роутингом —
+принятое направление, прежняя формулировка гипотезы относится к истории выбора.
+Внутренние native входы остаются конкретными адаптерами, общий ACP/MCP не выбран.
+Нынешний backend не подключён к существующему оконному чату.
+Закрытая Root выдача: Git13f761e2:tasks/SOL-control-study-20261112.md; физический
+файл выведен из текущего входа. Состояние для смены лимитов — dev/sol/STATE.md.
