@@ -35,6 +35,7 @@ pub struct Project {
     pub name: String,
     pub path: String,
     pub sessions: Vec<Session>,
+    pub active_session: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -49,6 +50,7 @@ pub struct Session {
     pub messages: Vec<ChatMessage>,
     pub draft: String,
     pub updated_at: u64,
+    pub in_flight: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -125,7 +127,11 @@ impl AppState {
             .find(|p| p.path.eq_ignore_ascii_case(&text))
         {
             let belongs = self.active_session.as_ref().map(|id| p.sessions.iter().any(|s| &s.id == id)).unwrap_or(false);
-            if !belongs { self.active_session = p.sessions.first().map(|s| s.id.clone()); }
+            if !belongs {
+                self.active_session = p.active_session.as_ref()
+                    .filter(|id| p.sessions.iter().any(|s| &s.id == *id)).cloned()
+                    .or_else(|| p.sessions.iter().max_by_key(|s| s.updated_at).map(|s| s.id.clone()));
+            }
             self.active_project = Some(p.id.clone());
             return p.id.clone();
         }
@@ -142,6 +148,7 @@ impl AppState {
         let session = Session::new(provider, "Новая сессия");
         let id = session.id.clone();
         project.sessions.insert(0, session);
+        project.active_session = Some(id.clone());
         self.active_session = Some(id.clone());
         self.last_provider = provider.to_string();
         Some(id)
@@ -154,8 +161,14 @@ impl AppState {
             .find(|p| p.sessions.iter().any(|s| s.id == id))
             .map(|p| p.id.clone());
         if let Some(project) = owner {
-            self.active_project = Some(project);
+            self.active_project = Some(project.clone());
             self.active_session = Some(id.to_string());
+            if let Some(project) = self.projects.iter_mut().find(|p| p.id == project) {
+                project.active_session = Some(id.to_string());
+            }
+            if let Some(session) = self.active_session_mut() {
+                session.updated_at = now_ms();
+            }
             true
         } else {
             false
@@ -175,6 +188,7 @@ impl Project {
             name,
             path: path.to_string_lossy().to_string(),
             sessions: Vec::new(),
+            active_session: None,
         }
     }
 }
@@ -192,6 +206,7 @@ impl Session {
             messages: Vec::new(),
             draft: String::new(),
             updated_at: now_ms(),
+            in_flight: None,
         }
     }
 

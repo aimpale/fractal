@@ -1,0 +1,261 @@
+//! Regression checks for the actual UI controller; no native processes or UI fixtures.
+use super::*;
+use backend::PermissionOption;
+
+fn controller() -> (Ui, Receiver<Command>) {
+    let home = std::env::temp_dir().join(new_id("fractal-ux"));
+    std::fs::create_dir_all(&home).unwrap();
+    let (backend, commands) = Backend::test_channel();
+    let mut ui = Ui::load(home.clone(), None, Some(home.to_string_lossy().into()), Rc::new(backend));
+    ui.apply_event(Event::ConnectionEpoch(1));
+    (ui, commands)
+}
+
+fn cleanup(ui: Ui) {
+    let home = ui.home.clone();
+    drop(ui);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn navigation_commands_preserve_the_destination_draft() {
+    let (mut ui, _commands) = controller();
+    let codex = ui.state.active_session.clone().unwrap();
+    let grok = ui.state.new_session("grok").unwrap();
+    ui.draft_changed("Grok unfinished question".into());
+    ui.state.select_session(&codex);
+    ui.draft_changed("/provider grok".into());
+    ui.command("/provider grok");
+    assert_eq!(ui.state.active_session.as_deref(), Some(grok.as_str()));
+    assert_eq!(ui.active().unwrap().draft, "Grok unfinished question");
+    assert!(ui.state.active_project().unwrap().sessions.iter().find(|s| s.id == codex).unwrap().draft.is_empty());
+    ui.draft_changed(format!("/session {codex}"));
+    ui.state.active_project_mut().unwrap().sessions.iter_mut().find(|s| s.id == codex).unwrap().draft = "Codex unfinished question".into();
+    ui.command(&format!("/session {codex}"));
+    assert_eq!(ui.active().unwrap().draft, "Codex unfinished question");
+    cleanup(ui);
+}
+
+#[test]
+fn blocked_navigation_does_not_erase_input_or_create_sessions() {
+    let (mut ui, _commands) = controller();
+    let session = ui.state.active_session.clone();
+    let count = ui.state.active_project().unwrap().sessions.len();
+    ui.busy = true;
+    for command in ["/new", "/session new", "/provider grok"] {
+        ui.draft_changed(command.into());
+        ui.command(command);
+        assert_eq!(ui.active().unwrap().draft, command);
+        assert_eq!(ui.state.active_session, session);
+        assert_eq!(ui.state.active_project().unwrap().sessions.len(), count);
+    }
+    cleanup(ui);
+}
+
+#[test]
+fn reopening_a_project_restores_its_selected_session_and_draft() {
+    let (mut ui, _commands) = controller();
+    let original = ui.state.active_project().unwrap().path.clone();
+    let selected = ui.state.active_session.clone().unwrap();
+    ui.state.new_session("grok");
+    ui.state.select_session(&selected);
+    ui.draft_changed("keep project draft".into());
+    let other = ui.home.join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    assert!(ui.open_project(other.to_string_lossy().into()));
+    assert!(ui.open_project(original));
+    assert_eq!(ui.state.active_session.as_deref(), Some(selected.as_str()));
+    assert_eq!(ui.active().unwrap().draft, "keep project draft");
+    assert_eq!(ui.state.active_project().unwrap().sessions.len(), 2);
+    cleanup(ui);
+}
+
+#[test]
+fn queued_events_from_the_old_connection_cannot_change_the_new_session() {
+    let (mut ui, _commands) = controller();
+    assert!(ui.switch_provider("grok".into()));
+    ui.apply_event(Event::SessionReady { native_id: "old-codex-thread".into() });
+    ui.apply_event(Event::Disconnected("old process closed".into()));
+    assert!(ui.active().unwrap().native_session_id.is_none());
+    assert!(ui.active().unwrap().messages.is_empty());
+    ui.apply_event(Event::ConnectionEpoch(2));
+    ui.apply_event(Event::SessionReady { native_id: "correct-grok-session".into() });
+    assert!(ui.connected);
+    assert_eq!(ui.active().unwrap().native_session_id.as_deref(), Some("correct-grok-session"));
+    cleanup(ui);
+}
+
+#[test]
+fn permission_semantics_use_kind_not_option_position_or_caption() {
+    let mut request = PermissionRequest { id: "opaque".into(), title: "tool".into(), detail: String::new(), options: vec![
+        PermissionOption { id: "1".into(), label: "Remember choice".into(), kind: "allow_always".into() },
+        PermissionOption { id: "2".into(), label: "No".into(), kind: "reject_once".into() },
+        PermissionOption { id: "3".into(), label: "Yes".into(), kind: "allow_once".into() },
+    ]};
+    assert_eq!(pick_permission_option(&request, "allow-once").as_deref(), Some("3"));
+    assert_eq!(pick_permission_option(&request, "deny").as_deref(), Some("2"));
+    request.options.retain(|option| option.kind == "allow_always");
+    assert!(pick_permission_option(&request, "allow-once").is_none());
+    assert!(pick_permission_option(&request, "deny").is_none());
+    request.options[0].kind.clear();
+    request.options[0].id = "approve_for_all_future_requests".into();
+    assert!(pick_permission_option(&request, "allow-once").is_none());
+    assert!(pick_permission_option(&request, "deny").is_none());
+}
+
+#[test]
+fn interrupted_restart_preserves_input_and_marks_partial_output_unknown() {
+    let (mut ui, commands) = controller();
+    let mut user = ChatMessage::new("you", "you", "unfinished request");
+    user.id = "user-interrupted-attempt".into();
+    let mut partial = ChatMessage::new("assistant", "Codex", "partial answer");
+    partial.status = "streaming".into();
+    ui.active_mut().unwrap().messages.extend([user, partial]);
+    ui.active_mut().unwrap().in_flight = Some("interrupted-attempt".into());
+    ui.save();
+    let home = ui.home.clone();
+    drop(ui);
+    drop(commands);
+    let (backend, commands) = Backend::test_channel();
+    let restored = Ui::load(home, None, None, Rc::new(backend));
+    let session = restored.active().unwrap();
+    assert_eq!(session.draft, "unfinished request");
+    assert!(session.in_flight.is_none());
+    assert_eq!(session.messages[0].status, "unknown");
+    assert_eq!(session.messages[1].body, "partial answer");
+    assert_eq!(session.messages[1].status, "unknown");
+    assert!(session.messages.iter().any(|message| message.role == "notice"));
+    assert!(commands.try_iter().all(|command| !matches!(command, Command::Prompt { .. })));
+    cleanup(restored);
+}
+
+#[test]
+fn save_failure_remains_visible_and_retryable() {
+    let (mut ui, _commands) = controller();
+    std::fs::write(ui.home.join("state"), b"not a directory").unwrap();
+    ui.draft_changed("unsaved".into());
+    ui.save();
+    assert!(ui.dirty);
+    assert!(ui.status.contains("сохранить"));
+    assert_eq!(ui.active().unwrap().draft, "unsaved");
+    cleanup(ui);
+}
+
+#[test]
+fn late_ack_keeps_the_new_draft_and_normal_completion_closes_progress() {
+    let (mut ui, _commands) = controller();
+    ui.apply_catalog("codex".into(), vec![ModelChoice { id: "test-model".into(), label: "Test".into(),
+        detail: String::new(), efforts: vec![], default_effort: String::new() }], vec![], "test-model".into(), String::new());
+    ui.connected = true;
+    ui.draft_changed("first request".into());
+    ui.submit("first request".into());
+    let attempt_id = ui.current_attempt.clone().unwrap();
+    assert!(ui.active().unwrap().draft.is_empty());
+    ui.draft_changed("next request".into());
+    ui.apply_event(Event::TurnStarted { turn_id: "native-turn".into(), attempt_id: attempt_id.clone() });
+    assert_eq!(ui.active().unwrap().draft, "next request");
+    ui.apply_event(Event::Tool { id: "thought".into(), title: "thought".into(), detail: "progress".into(),
+        status: "running".into(), evidence: None });
+    ui.apply_event(Event::AssistantDelta { id: "reply".into(), delta: "answer".into() });
+    ui.apply_event(Event::TurnDone { attempt_id, status: "completed".into(), detail: String::new() });
+    assert!(!ui.busy && ui.active().unwrap().in_flight.is_none());
+    assert_eq!(ui.active().unwrap().draft, "next request");
+    assert!(ui.active().unwrap().messages.iter().all(|message| !matches!(message.status.as_str(), "pending" | "streaming" | "running")));
+    assert_eq!(ui.active().unwrap().messages.iter().filter(|message| message.role == "you").count(), 1);
+    assert!(ui.turn_tools[0].evidence.is_none());
+    cleanup(ui);
+}
+
+fn drive_native(ui: &mut Ui, events: &Receiver<Event>, done: impl Fn(&Ui) -> bool, stop_on_tool: bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut stop_sent = false;
+    while !done(ui) {
+        assert!(Instant::now() < deadline, "native timeout: {}", ui.status);
+        match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => ui.apply_event(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => {},
+            Err(error) => panic!("native channel closed: {error}"),
+        }
+        if stop_on_tool && !stop_sent && (!ui.permissions.is_empty() || ui.turn_tools.iter().any(|tool|
+            !tool.name.eq_ignore_ascii_case("thought") && !tool.name.eq_ignore_ascii_case("reasoning") &&
+            matches!(tool.status.as_str(), "running" | "in_progress" | "pending"))) {
+            ui.stop();
+            stop_sent = true;
+        } else if !stop_on_tool {
+            if let Some(permission) = ui.current_permission() {
+                assert!(permission.detail.contains("probe.txt"), "unexpected permission outside fixture: {}", permission.detail);
+                assert!(pick_permission_option(permission, "allow-once").is_some(), "no once-only permission");
+                ui.answer_permission("allow-once".into());
+            }
+        }
+    }
+    if stop_on_tool { assert!(stop_sent, "no active tool/permission to interrupt"); }
+}
+
+#[test]
+#[ignore = "explicit isolated native UX verification: real tool, stop and resume on installed CLIs"]
+fn native_controller_tools_stop_and_resume() {
+    let home = PathBuf::from(std::env::var("FRACTAL_UX_PROBE_HOME").expect("explicit scoped home required"));
+    let allowed = PathBuf::from(r"C:\Users\admin\fractal\dev\sol\ux-runtime-check-20261112");
+    assert!(home.is_absolute() && home.starts_with(&allowed) && home != allowed && !home.exists());
+    std::fs::create_dir_all(&home).unwrap();
+    let project = home.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let marker = new_id("UX_CANARY");
+    std::fs::write(project.join("probe.txt"), &marker).unwrap();
+    let (mut ui, events) = Ui::new(home.clone(), None, Some(project.to_string_lossy().into()));
+    let mut results = Vec::new();
+    let mut native_ids = HashMap::new();
+    for provider in PROVIDERS {
+        assert!(ui.switch_provider(provider.into()));
+        drive_native(&mut ui, &events, |ui| ui.connected && ui.selection_valid, false);
+        if let Some(model) = ui.models.iter().find(|model| match provider {
+            "codex" => model.id == "gpt-6.1-sol",
+            "grok" => model.id == "grok-4.7",
+            _ => model.id.contains("deepseek-v4-flash"),
+        }).map(|model| model.id.clone()) { ui.model_picked(model); }
+        if ui.efforts.iter().any(|effort| effort.id == "low") { ui.effort_picked("low".into()); }
+        let prompt = "Read the existing file probe.txt in this project with a real file/command tool. Reply with its exact contents only. Do not read any other path or write files. This scoped read is authorized; request permission if needed.";
+        ui.draft_changed(prompt.into());
+        ui.submit(prompt.into());
+        drive_native(&mut ui, &events, |ui| ui.turn_finished, false);
+        let read = serde_json::json!({"provider":provider,"phase":"tool-read","status":ui.last_turn_status,
+            "reply":ui.turn_assistant,"tools":ui.turn_tools,"model":ui.active().unwrap().model,"effort":ui.active().unwrap().effort});
+        results.push(read.clone());
+        std::fs::write(home.join("progress.json"), serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+        assert_eq!(ui.last_turn_status, "completed", "{read}");
+        assert!(ui.turn_assistant.contains(&marker), "{read}");
+        assert!(ui.turn_tools.iter().any(|tool| !tool.name.eq_ignore_ascii_case("thought") && !tool.name.eq_ignore_ascii_case("reasoning")), "{read}");
+        native_ids.insert(provider.to_string(), ui.active().unwrap().native_session_id.clone().unwrap());
+        let prompt = "Run exactly one shell command in this Windows project: powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 20; Write-Output UX_STOP_SENTINEL\". Do not inspect other paths or edit files. This scoped test is authorized. Request approval if needed.";
+        ui.submit(prompt.into());
+        drive_native(&mut ui, &events, |ui| ui.turn_finished, true);
+        let stop = serde_json::json!({"provider":provider,"phase":"stop","status":ui.last_turn_status,
+            "detail":ui.last_turn_detail,"busy":ui.busy,"stopping":ui.stopping,"pendingPermissions":ui.permissions.len()});
+        results.push(stop.clone());
+        std::fs::write(home.join("progress.json"), serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+        assert!(matches!(ui.last_turn_status.as_str(), "cancelled" | "interrupted"), "{stop}");
+        assert!(!ui.busy && !ui.stopping && ui.permissions.is_empty(), "{stop}");
+        ui.draft_changed(format!("draft-{provider}"));
+        ui.save();
+    }
+    ui.backend.shutdown();
+    drop(ui);
+    let (mut ui, events) = Ui::new(home.clone(), None, None);
+    for provider in PROVIDERS {
+        assert!(ui.switch_provider(provider.into()));
+        drive_native(&mut ui, &events, |ui| ui.connected && ui.selection_valid, false);
+        let native = ui.active().unwrap().native_session_id.clone().unwrap();
+        let resume = serde_json::json!({"provider":provider,"phase":"resume","sameNativeSession":native_ids[provider]==native,
+            "draft":ui.active().unwrap().draft,"models":ui.models.len()});
+        results.push(resume.clone());
+        std::fs::write(home.join("progress.json"), serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+        assert_eq!(native_ids[provider], native, "{resume}");
+        assert_eq!(ui.active().unwrap().draft, format!("draft-{provider}"));
+        assert!(!ui.active().unwrap().messages.iter().any(|message| message.body.contains("Предыдущий запуск завершился во время хода")),
+            "a cleanly completed/cancelled turn must not become an interrupted restart");
+    }
+    ui.backend.shutdown();
+    ui.save();
+    std::fs::write(home.join("result.json"), serde_json::to_vec_pretty(&serde_json::json!({"scope":"real UI controller and native CLIs; isolated fixture only","checks":results})).unwrap()).unwrap();
+}

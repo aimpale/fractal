@@ -1,15 +1,14 @@
 //! Neutral memory hand-off seam for the window prototype.
 //!
-//! This module does not retrieve or invent memory. It appends normalized,
-//! window-owned turn/tool/outcome records under `<runtime>/handoff/` and offers
-//! the two integration points the memory master needs:
+//! This module defines window-owned turn/tool/outcome records and integration
+//! points implemented by the default embedded AutomaticMemory consumer:
 //!
 //! * `before_send`: called after the user accepts a prompt, before the prompt is
 //!   written to the native CLI. An implementation may return a context prefix.
 //! * `after_turn`: called once the native turn reaches a terminal outcome.
 //!
-//! The default `Spool` implementation records data and returns no prefix. The
-//! window runs normally when the memory binary is absent.
+//! `Spool` is a test fixture only; ordinary launches do not persist a raw spool.
+//! Memory failures surface as notices while ordinary CLI work remains available.
 
 use serde::Serialize;
 use serde_json::Value;

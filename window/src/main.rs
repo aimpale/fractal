@@ -6,6 +6,8 @@ mod mascot;
 mod model;
 mod memory;
 mod store;
+#[cfg(test)]
+mod ux_tests;
 
 use backend::{Backend, Command, Event, PermissionRequest};
 use handoff::{
@@ -157,18 +159,11 @@ fn provider_display(provider: &str) -> &'static str {
 }
 
 fn looks_like_allow(option: &str) -> bool {
-    let id = option.to_ascii_lowercase();
-    (id.contains("allow") || id.contains("accept") || id.contains("approve") || id.contains("grant"))
-        && !id.contains("always")
+    matches!(option, "allow-once" | "allow_once" | "accept" | "grant")
 }
 
 fn looks_like_deny(option: &str) -> bool {
-    let id = option.to_ascii_lowercase();
-    id.contains("reject")
-        || id.contains("deny")
-        || id.contains("decline")
-        || id.contains("cancel")
-        || id.contains("abort")
+    matches!(option, "reject-once" | "reject_once" | "deny" | "decline" | "cancel" | "cancelled")
 }
 
 fn pick_permission_option(p: &PermissionRequest, action: &str) -> Option<String> {
@@ -180,17 +175,14 @@ fn pick_permission_option(p: &PermissionRequest, action: &str) -> Option<String>
         return p
             .options
             .iter()
-            .find(|o| o.id == "decline" || o.id == "reject-once")
-            .or_else(|| p.options.iter().find(|o| looks_like_deny(&o.id)))
-            .or_else(|| p.options.iter().rev().find(|o| !looks_like_allow(&o.id)))
-            .map(|o| o.id.clone())
-            .or_else(|| p.options.last().map(|o| o.id.clone()));
+            .find(|o| o.kind == "reject_once")
+            .or_else(|| p.options.iter().find(|o| o.kind.is_empty() && looks_like_deny(&o.id)))
+            .map(|o| o.id.clone());
     }
     p.options
         .iter()
-        .find(|o| o.id == "allow-once" || o.id == "accept")
-        .or_else(|| p.options.iter().find(|o| looks_like_allow(&o.id)))
-        .or_else(|| p.options.first())
+        .find(|o| o.kind == "allow_once")
+        .or_else(|| p.options.iter().find(|o| o.kind.is_empty() && looks_like_allow(&o.id)))
         .map(|o| o.id.clone())
 }
 
@@ -223,6 +215,8 @@ struct Ui {
     models: Vec<ModelChoice>,
     efforts: Vec<Choice>,
     connected: bool,
+    connection_epoch: u64,
+    accepting_events: bool,
     busy: bool,
     stopping: bool,
     selection_valid: bool,
@@ -253,9 +247,15 @@ struct Ui {
 
 impl Ui {
     fn new(home: PathBuf, smoke: Option<Smoke>, cwd_override: Option<String>) -> (Self, Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        let backend = Rc::new(Backend::spawn(home.clone(), tx));
+        (Self::load(home, smoke, cwd_override, backend), rx)
+    }
+
+    fn load(home: PathBuf, smoke: Option<Smoke>, cwd_override: Option<String>, backend: Rc<Backend>) -> Self {
         let _ = std::fs::create_dir_all(home.join("projects"));
-        let default_cwd = home.join("projects").join("default");
-        let _ = std::fs::create_dir_all(&default_cwd);
+        let default_cwd = cwd_override.as_ref().map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| home.join("projects").join("default"));
         let (mut state, note) = store::load_or_default(&home, &default_cwd);
         if state.active_project().is_none() {
             state = AppState::default_for(&default_cwd);
@@ -297,9 +297,28 @@ impl Ui {
                 }
             }
         }
+        for project in &mut state.projects {
+            for session in &mut project.sessions {
+                let interrupted_attempt = session.in_flight.take();
+                let mut unfinished = interrupted_attempt.is_some();
+                for message in &mut session.messages {
+                    let interrupted_user = interrupted_attempt.as_ref().map(|attempt|
+                        message.id == format!("user-{attempt}")).unwrap_or(false);
+                    if interrupted_user || matches!(message.status.as_str(), "pending" | "streaming" | "running" | "in_progress") {
+                        message.status = "unknown".into();
+                        unfinished = true;
+                        if message.role == "you" && session.draft.is_empty() {
+                            session.draft = message.body.clone();
+                        }
+                    }
+                }
+                if unfinished {
+                    session.messages.push(ChatMessage::new("notice", "Система",
+                        "Предыдущий запуск завершился во время хода; исход неизвестен. Частичный результат сохранён, автоматического повтора нет."));
+                }
+            }
+        }
 
-        let (tx, rx) = mpsc::channel();
-        let backend = Rc::new(Backend::spawn(home.clone(), tx));
         let mut ui = Self {
             handoff: Box::new(memory::AutomaticMemory::new(&home)),
             home,
@@ -309,6 +328,8 @@ impl Ui {
             models: Vec::new(),
             efforts: Vec::new(),
             connected: false,
+            connection_epoch: 0,
+            accepting_events: false,
             busy: false,
             stopping: false,
             selection_valid: false,
@@ -337,14 +358,18 @@ impl Ui {
             smoke,
         };
         ui.connect();
-        (ui, rx)
+        ui
     }
 
     fn save(&mut self) {
-        if let Err(e) = store::save(&self.home, &self.state) {
-            eprintln!("state save failed: {e}");
+        match store::save(&self.home, &self.state) {
+            Ok(()) => self.dirty = false,
+            Err(e) => {
+                self.status = format!("Не удалось сохранить состояние: {e}");
+                self.dirty = true;
+                eprintln!("{}", self.status);
+            }
         }
-        self.dirty = false;
     }
 
     fn active(&self) -> Option<&model::Session> {
@@ -421,6 +446,8 @@ impl Ui {
         self.turn_confirmed = false;
         self.status = format!("Подключение {}…", session.provider);
         self.recompute_selection();
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.accepting_events = false;
         self.backend.send(Command::Connect {
             provider: session.provider,
             cwd: project.path,
@@ -468,16 +495,17 @@ impl Ui {
         true
     }
 
-    fn new_session(&mut self) {
+    fn new_session(&mut self) -> bool {
         if self.busy {
             self.status = "Сначала завершите или остановите текущий ход".into();
-            return;
+            return false;
         }
         let provider = self.provider();
         self.state.new_session(&provider);
         self.reset_for_session();
         self.connect();
         self.save();
+        true
     }
 
     fn select_session(&mut self, id: &str) -> bool {
@@ -513,7 +541,9 @@ impl Ui {
         }
         let provider = self.provider();
         self.state.ensure_project(&p);
-        self.state.new_session(&provider);
+        if self.state.active_session().is_none() {
+            self.state.new_session(&provider);
+        }
         self.reset_for_session();
         self.connect();
         self.save();
@@ -834,6 +864,9 @@ impl Ui {
         };
         ctx.sent_text = sent_text.clone();
         self.pending_text = Some(text);
+        if let Some(session) = self.active_mut() {
+            session.in_flight = Some(attempt_id.clone());
+        }
         self.pending_attempt = Some(attempt_id.clone());
         self.current_attempt = Some(attempt_id.clone());
         self.pending_ctx = Some(ctx);
@@ -878,6 +911,9 @@ impl Ui {
     }
 
     fn command(&mut self, text: &str) {
+        let source_session = self.state.active_session.clone();
+        let source_draft = self.active().map(|session| session.draft.clone()).unwrap_or_default();
+        let mut navigation_succeeded = false;
         let mut parts = text.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or("").to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim().to_string();
@@ -889,8 +925,7 @@ impl Ui {
             }
             "/new" => {
                 if rest == "session" || rest.is_empty() {
-                    self.new_session();
-                    self.clear_draft();
+                    navigation_succeeded = self.new_session();
                 }
             }
             "/project" => {
@@ -898,8 +933,8 @@ impl Ui {
                     self.status = "Использование: /project <абсолютный путь>".into();
                     self.suggested_page = Some(3);
                 } else if self.open_project(rest) {
-                    self.clear_draft();
-                    self.status = "Проект открыт; создана новая сессия".into();
+                    navigation_succeeded = true;
+                    self.status = "Проект открыт; сессия восстановлена".into();
                 }
             }
             "/provider" => {
@@ -907,13 +942,14 @@ impl Ui {
                     self.status = "Использование: /provider codex|grok|dsh".into();
                     self.suggested_page = Some(3);
                 } else if self.switch_provider(rest.to_ascii_lowercase()) {
-                    self.clear_draft();
+                    navigation_succeeded = true;
                 }
             }
             "/session" => {
                 if rest.is_empty() || rest == "new" {
-                    self.new_session();
-                    self.clear_draft();
+                    if self.new_session() {
+                        self.consume_source_command(&source_session, &source_draft, text);
+                    }
                     return;
                 }
                 let Some(project) = self.state.active_project() else {
@@ -933,7 +969,7 @@ impl Ui {
                     });
                 if let Some(id) = chosen {
                     if self.select_session(&id) {
-                        self.clear_draft();
+                        navigation_succeeded = true;
                         self.status = "Сессия выбрана".into();
                     }
                 } else {
@@ -973,6 +1009,19 @@ impl Ui {
             }
             _ => {
                 self.status = format!("Неизвестная команда {command}; ввод сохранён");
+            }
+        }
+        if navigation_succeeded {
+            self.consume_source_command(&source_session, &source_draft, text);
+        }
+    }
+
+    fn consume_source_command(&mut self, source: &Option<String>, original: &str, command: &str) {
+        if original.trim() == command.trim() {
+            if let Some(session) = self.state.projects.iter_mut().flat_map(|project| project.sessions.iter_mut())
+                .find(|session| Some(&session.id) == source.as_ref()) {
+                session.draft.clear();
+                self.dirty = true;
             }
         }
     }
@@ -1019,7 +1068,10 @@ impl Ui {
     }
 
     fn finish_turn(&mut self, status: String, detail: String) {
-        if matches!(status.as_str(), "failed" | "error" | "refused" | "unknown") {
+        if let Some(session) = self.active_mut() {
+            session.in_flight = None;
+        }
+        if !self.turn_confirmed || matches!(status.as_str(), "failed" | "error" | "refused" | "unknown") {
             let original = self.pending_ctx.as_ref().map(|ctx| ctx.user_text.clone());
             if let (Some(original), Some(session)) = (original, self.active_mut()) {
                 if session.draft.is_empty() { session.draft = original; }
@@ -1066,15 +1118,27 @@ impl Ui {
         }
         self.commit_pending_user();
 
-        if let Some(s) = self.active_mut() {
-            for m in &mut s.messages {
-                if m.status == "streaming" {
-                    m.status = "done".into();
+        let ok = status == "completed" || status == "end_turn" || status == "done";
+        let cancelled = status == "cancelled" || status == "interrupted";
+        let user_id = self.current_attempt.as_ref().map(|attempt| format!("user-{attempt}"));
+        if let Some(session) = self.active_mut() {
+            let start = session.messages.iter().rposition(|message| Some(&message.id) == user_id.as_ref())
+                .map(|index| index + 1).unwrap_or(session.messages.len());
+            for message in session.messages.iter_mut().skip(start) {
+                if message.status == "streaming" {
+                    message.status = if ok { "done" } else { "partial" }.into();
+                } else if matches!(message.status.as_str(), "running" | "in_progress" | "pending") {
+                    let thought = message.author.eq_ignore_ascii_case("thought") || message.author.eq_ignore_ascii_case("reasoning");
+                    message.status = if thought && ok { "done" } else if cancelled { "cancelled" } else { "unknown" }.into();
                 }
             }
         }
-        let ok = status == "completed" || status == "end_turn" || status == "done";
-        let cancelled = status == "cancelled" || status == "interrupted";
+        for tool in &mut self.turn_tools {
+            if matches!(tool.status.as_str(), "running" | "in_progress" | "pending") {
+                let thought = tool.name.eq_ignore_ascii_case("thought") || tool.name.eq_ignore_ascii_case("reasoning");
+                tool.status = if thought && ok { "completed" } else if cancelled { "cancelled" } else { "unknown" }.into();
+            }
+        }
         if ok {
             self.status = "Готово".into();
         } else if cancelled {
@@ -1132,7 +1196,13 @@ impl Ui {
     }
 
     fn apply_event(&mut self, ev: Event) {
+        if let Event::ConnectionEpoch(epoch) = ev {
+            self.accepting_events = epoch == self.connection_epoch;
+            return;
+        }
+        if !self.accepting_events { return; }
         match ev {
+            Event::ConnectionEpoch(_) => unreachable!(),
             Event::Status(text) => self.status = text,
             Event::Capabilities {
                 provider,
@@ -1689,6 +1759,20 @@ impl Ui {
     }
 
     fn sync(&mut self, ui: &AppWindow) {
+        ui.set_available_models(ModelRc::new(VecModel::from(self.models.iter().map(|model| ChoiceEntry {
+            id: model.id.clone().into(), title: model.label.clone().into(), detail: model.detail.clone().into(),
+        }).collect::<Vec<_>>())));
+        ui.set_available_efforts(ModelRc::new(VecModel::from(self.efforts.iter().map(|effort| ChoiceEntry {
+            id: effort.id.clone().into(), title: effort.label.clone().into(), detail: effort.detail.clone().into(),
+        }).collect::<Vec<_>>())));
+        ui.set_available_projects(ModelRc::new(VecModel::from(self.state.projects.iter().map(|project| ChoiceEntry {
+            id: project.path.clone().into(), title: project.name.clone().into(), detail: project.path.clone().into(),
+        }).collect::<Vec<_>>())));
+        let sessions = self.state.active_project().map(|project| project.sessions.iter().map(|session| ChoiceEntry {
+            id: session.id.clone().into(), title: session.display_title().into(), detail: session.provider.clone().into(),
+        }).collect::<Vec<_>>()).unwrap_or_default();
+        ui.set_available_sessions(ModelRc::new(VecModel::from(sessions)));
+        ui.set_selected_session(self.state.active_session.clone().unwrap_or_default().into());
         let Some(session) = self.active().cloned() else {
             return;
         };
@@ -1980,6 +2064,31 @@ fn main() -> Result<(), slint::PlatformError> {
     let events = Rc::new(RefCell::new(events));
 
     {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_model_picked(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().model_picked(id.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_effort_picked(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().effort_picked(id.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_project_open(move |path| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_project(path.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_session_picked(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().select_session(id.as_str()); state.borrow_mut().sync(&ui);
+        }});
+    }
+
+    {
         let weak = ui.as_weak();
         let state = state.clone();
         ui.on_submit(move |text| {
@@ -2041,6 +2150,26 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_effort_cycle(move || {
             if let Some(ui) = weak.upgrade() {
                 state.borrow_mut().cycle_effort();
+                state.borrow_mut().sync(&ui);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_compact(move || {
+            if let Some(ui) = weak.upgrade() {
+                state.borrow_mut().status = "Ручное сжатие в этом прототипе не подключено; контекст не изменён".into();
+                state.borrow_mut().sync(&ui);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_clear_chat(move || {
+            if let Some(ui) = weak.upgrade() {
+                state.borrow_mut().status = "История сохранена; для чистого разговора используйте /new".into();
                 state.borrow_mut().sync(&ui);
             }
         });
@@ -2227,11 +2356,21 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    let ui_self_test_timer = slint::Timer::default();
     if args.iter().any(|a| a == "--ui-self-test") {
         let weak = ui.as_weak();
         let state_test = state.clone();
-        slint::Timer::single_shot(Duration::from_millis(1500), move || {
+        let started = Instant::now();
+        ui_self_test_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
             if let Some(ui) = weak.upgrade() {
+                let ready = {
+                    let state = state_test.borrow();
+                    state.connected && !state.models.is_empty() && state.selection_valid
+                };
+                if !ready {
+                    assert!(started.elapsed() < Duration::from_secs(30), "UI native catalog was not ready");
+                    return;
+                }
                 let size = ui.window().size();
                 assert!(size.width >= 1100 && size.height >= 740);
                 let draft = "первая строка\nвторая строка";
@@ -2242,6 +2381,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     .draft_changed(draft.to_string());
                 state_test.borrow_mut().save();
                 assert!(ui.get_live_page1().row_count() > 0);
+                assert!(ui.get_available_models().row_count() > 0);
+                assert!(ui.get_available_sessions().row_count() > 0);
                 assert!(ui.get_mascot_frame() >= 0);
                 let model_before = state_test
                     .borrow()
@@ -2261,6 +2402,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 if has_efforts {
                     ui.invoke_effort_cycle();
                 }
+                ui.invoke_model_picked(ui.get_selected_model());
+                if has_efforts { ui.invoke_effort_picked(ui.get_selected_effort()); }
+                assert!(state_test.borrow().selection_valid);
                 println!(
                     "UI_SELF_TEST OK {}x{} feed={}x{} draft_lines=2 provider={} model={}->{} effort={}->{}",
                     size.width,
@@ -2399,6 +2543,7 @@ mod tests {
                 .map(|(id, label)| PermissionOption {
                     id: (*id).into(),
                     label: (*label).into(),
+                    kind: String::new(),
                 })
                 .collect(),
         }

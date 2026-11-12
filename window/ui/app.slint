@@ -22,6 +22,7 @@ component Grain inherits Rectangle {
 }
 
 export struct Message { author: string, body: string }
+export struct ChoiceEntry { id: string, title: string, detail: string }
 export component AppWindow inherits Window {
     title: "Fractal code · Moon Silver / локальный прототип";
     icon: @image-url("../assets/icon.png");
@@ -72,6 +73,11 @@ export component AppWindow inherits Window {
     in-out property <string> status: "Запуск…";
     in-out property <string> models-text: "";
     in-out property <string> efforts-text: "";
+    in property <[ChoiceEntry]> available-models;
+    in property <[ChoiceEntry]> available-efforts;
+    in property <[ChoiceEntry]> available-projects;
+    in property <[ChoiceEntry]> available-sessions;
+    in property <string> selected-session;
     in-out property <[EventExample]> live-page1;
     in-out property <[EventExample]> live-page2;
     in-out property <[EventExample]> live-page3;
@@ -82,6 +88,10 @@ export component AppWindow inherits Window {
     callback new-session();
     callback model-cycle();
     callback effort-cycle();
+    callback model-picked(string);
+    callback effort-picked(string);
+    callback project-open(string);
+    callback session-picked(string);
     callback compact();
     callback clear-chat();
     callback window-action(int);
@@ -284,7 +294,7 @@ export component AppWindow inherits Window {
                     edited => { root.draft-changed(root.draft); }
                     key-pressed(e) => {
                         if (e.text == Key.Return && !e.modifiers.shift) {
-                            if (root.busy) { return reject; }
+                            if (root.busy) { return accept; }
                             root.submit(root.draft);
                             return accept;
                         }
