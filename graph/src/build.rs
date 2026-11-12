@@ -122,17 +122,23 @@ pub fn build(
                 if !changed.is_empty() {
                     return Err(BuildError::Changed(changed));
                 }
+                // A confirmed reuse is also a successful newer build. Advance
+                // its fence so an older pending builder cannot publish over it.
+                let published = index::publish(data_dir, build_gen, &latest.data)?;
+                let mut latest = latest;
+                latest.generation = published.generation;
+                latest.build_generation = published.current_build_gen;
                 let view = index::snapshot_view(
                     &latest,
-                    "FRESH",
+                    if published.accepted { "FRESH" } else { "STALE" },
                     ChangeSet::default(),
                     Vec::new(),
                     &scope_text,
                 );
                 return Ok(BuildReport {
-                    accepted: true,
-                    superseded: false,
-                    same_content: true,
+                    accepted: published.accepted,
+                    superseded: published.superseded,
+                    same_content: published.same_content,
                     generation: latest.generation,
                     build_generation: latest.build_generation,
                     snapshot: view,

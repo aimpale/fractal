@@ -2421,7 +2421,12 @@ fn normalize_join(base_file: &str, rel: &str) -> String {
     } else {
         format!("{base_dir}/{rel}")
     };
-    normalize_rel(&joined)
+    let normalized = normalize_rel(&joined);
+    if normalized == ".." || normalized.starts_with("../") {
+        String::new()
+    } else {
+        normalized
+    }
 }
 
 fn normalize_rel(path: &str) -> String {
@@ -2431,7 +2436,13 @@ fn normalize_rel(path: &str) -> String {
         match part {
             "" | "." => {}
             ".." => {
-                out.pop();
+                if out.last().is_some_and(|part| *part != "..") {
+                    out.pop();
+                } else {
+                    // Preserve an escape instead of clamping it to an unrelated
+                    // file inside this snapshot. No filesystem path is opened.
+                    out.push("..");
+                }
             }
             other => out.push(other),
         }
@@ -2494,7 +2505,7 @@ fn resolve_doc_path(doc_rel: &str, raw: &str) -> Option<String> {
         }
     };
     let rel = normalize_rel(&joined);
-    if rel.is_empty() || rel.starts_with("../") {
+    if rel.is_empty() || rel == ".." || rel.starts_with("../") {
         None
     } else {
         Some(rel)

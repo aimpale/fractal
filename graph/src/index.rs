@@ -7,6 +7,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::time::{Duration, Instant, SystemTime};
+use sha2::{Digest, Sha256};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
@@ -113,9 +116,218 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Inspect an existing database without asking SQLite to open the source.
+/// Even SQLITE_OPEN_READ_ONLY may create/update a WAL shared-memory sidecar.
+/// SQLite therefore inspects an owned, short-lived copy of the database and
+/// WAL, never an immutable URI assertion about a potentially live source.
+const PREFLIGHT_MAX_PAIR_BYTES: u64 = 256 * 1024 * 1024;
+const PREFLIGHT_MAX_TIME: Duration = Duration::from_secs(10);
+
+fn preflight(path: &Path) -> Result<SourcePair, StoreError> {
+    let started = Instant::now();
+    let mut source = SourcePair::open(path, started)?;
+    if source.empty() { return Ok(source); }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("fgraph-preflight-");
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder.tempdir()
+        .map_err(|error| StoreError::Io(format!("cannot create owned preflight copy: {error}")))?;
+    let result = (|| {
+        source.copy_to(scratch.path())?;
+        source.verify()?;
+        let conn = Connection::open_with_flags(
+            scratch.path().join(DB_FILE), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ).map_err(|error| StoreError::Corrupt(format!("index preflight cannot read SQLite: {error}")))?;
+        validate_schema(&conn)
+    })();
+    // A cleanup failure is visible even if schema inspection also failed.
+    let scratch_path = scratch.path().to_path_buf();
+    scratch.close().map_err(|error| StoreError::Io(format!(
+        "preflight copy cleanup pending at {}: {error}; inspection: {}", scratch_path.display(),
+        result.as_ref().err().map(StoreError::message).unwrap_or("compatible")
+    )))?;
+    result?;
+    Ok(source)
+}
+
+fn validate_schema(conn: &Connection) -> Result<(), StoreError> {
+    let schema: Option<String> = conn.query_row(
+        "SELECT value FROM meta WHERE key='schema'", [], |row| row.get(0),
+    ).optional().map_err(|error| StoreError::Corrupt(format!("index metadata is unreadable: {error}")))?;
+    match schema.as_deref() {
+        Some(value) if value.parse::<u32>().ok() == Some(INDEX_SCHEMA) => {}
+        Some(value) => return Err(StoreError::SchemaMismatch(format!("index schema {value} is not {INDEX_SCHEMA}"))),
+        None => return Err(StoreError::Corrupt("index has no schema marker".into())),
+    }
+    let next: String = conn.query_row("SELECT value FROM meta WHERE key='next_build_gen'", [], |row|row.get(0))
+        .map_err(|error|StoreError::Corrupt(format!("index generation metadata is unreadable: {error}")))?;
+    if next.parse::<u64>().ok().filter(|value|*value>0 && *value<i64::MAX as u64).is_none() {
+        return Err(StoreError::Corrupt("invalid/exhausted next_build_gen; no original SQLite open".into()));
+    }
+    let objects: Vec<(String, String)> = conn.prepare(
+        "SELECT name,type FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND type!='index' ORDER BY name",
+    ).and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()).map_err(|error| StoreError::Corrupt(format!("index schema is unreadable: {error}")))?;
+    if objects != [("meta".to_string(), "table".to_string()), ("snapshots".to_string(), "table".to_string())] {
+        return Err(StoreError::SchemaMismatch("index has foreign tables, views or triggers".into()));
+    }
+    for (table, expected) in [
+        ("meta", &["key", "value"][..]),
+        ("snapshots", &["gen", "build_gen", "snapshot_key", "root_key", "created_at_ms", "manifest_json", "data_json"][..]),
+    ] {
+        let columns: Vec<String> = conn.prepare(&format!("PRAGMA table_info({table})"))
+            .and_then(|mut statement| statement.query_map([], |row| row.get(1))?.collect())
+            .map_err(|error| StoreError::Corrupt(format!("index columns are unreadable: {error}")))?;
+        if columns.iter().map(String::as_str).collect::<Vec<_>>() != expected {
+            return Err(StoreError::SchemaMismatch(format!("index {table} columns are incompatible")));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp { identity: (u64, u64), bytes: u64, modified: SystemTime }
+
+fn file_stamp(file: &fs::File) -> std::io::Result<FileStamp> {
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Err(std::io::Error::other("index source is not a regular file")); }
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 { return Err(std::io::Error::other("hardlinked index source is unsupported")); }
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let identity = windows_identity(file)?;
+    #[cfg(not(any(unix, windows)))]
+    let identity = return Err(std::io::Error::other("index file identity is unsupported on this platform"));
+    Ok(FileStamp { identity, bytes: meta.len(), modified: meta.modified()? })
+}
+
+#[cfg(windows)]
+fn windows_identity(file: &fs::File) -> std::io::Result<(u64,u64)> {
+    use std::os::windows::io::AsRawHandle;
+    // Same documented BY_HANDLE_FILE_INFORMATION ABI as scan/windows.rs.
+    #[repr(C)] #[derive(Default)]
+    struct Info { attributes:u32, times:[u32;6], volume:u32, size_high:u32, size_low:u32, links:u32, index_high:u32, index_low:u32 }
+    #[link(name="kernel32")]
+    unsafe extern "system" { fn GetFileInformationByHandle(handle:*mut std::ffi::c_void, info:*mut Info)->i32; }
+    let mut info=Info::default();
+    // SAFETY: file owns a live handle; Info has the documented 52-byte layout.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 { return Err(std::io::Error::last_os_error()); }
+    if info.attributes & 0x410 != 0 || info.links != 1 { return Err(std::io::Error::other("reparse, directory or hardlinked index source is unsupported")); }
+    Ok((info.volume as u64, ((info.index_high as u64)<<32) | info.index_low as u64))
+}
+
+struct SourceFile { path: PathBuf, file: fs::File, stamp: FileStamp, digest: Option<Vec<u8>> }
+
+impl SourceFile {
+    fn open(path: PathBuf) -> Result<Option<Self>, StoreError> {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(StoreError::Io("symlink index source is unsupported".into())),
+            Ok(_) => {},
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(format!("cannot inspect index source path: {error}"))),
+        }
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(format!("cannot open index source read-only: {error}"))),
+        };
+        let stamp=file_stamp(&file).map_err(|error|StoreError::Io(format!("cannot attest index source identity: {error}")))?;
+        Ok(Some(Self { path, file, stamp, digest:None }))
+    }
+
+    fn read(&mut self, out: Option<&Path>, started: Instant) -> Result<Vec<u8>, StoreError> {
+        let mut output=out.map(|path| fs::OpenOptions::new().write(true).create_new(true).open(path)).transpose()
+            .map_err(|error|StoreError::Io(format!("cannot create preflight copy file: {error}")))?;
+        self.file.seek(SeekFrom::Start(0)).map_err(|error|StoreError::Io(error.to_string()))?;
+        let mut digest=Sha256::new(); let mut bytes=0u64; let mut chunk=[0u8;128*1024];
+        loop {
+            if started.elapsed()>PREFLIGHT_MAX_TIME { return Err(StoreError::Io("index preflight time budget exceeded".into())); }
+            let read=self.file.read(&mut chunk).map_err(|error|StoreError::Io(error.to_string()))?;
+            if read==0 { break; }
+            bytes=bytes.saturating_add(read as u64);
+            if bytes>self.stamp.bytes || bytes>PREFLIGHT_MAX_PAIR_BYTES { return Err(StoreError::Io("index grew during bounded preflight".into())); }
+            digest.update(&chunk[..read]);
+            if let Some(output)=output.as_mut() { output.write_all(&chunk[..read]).map_err(|error|StoreError::Io(error.to_string()))?; }
+        }
+        if bytes!=self.stamp.bytes { return Err(StoreError::Io("index size changed during preflight".into())); }
+        Ok(digest.finalize().to_vec())
+    }
+
+    fn verify(&mut self, started: Instant) -> Result<(),StoreError> {
+        let path_file=fs::File::open(&self.path).map_err(|error|StoreError::Io(format!("index source disappeared: {error}")))?;
+        let same=file_stamp(&self.file).and_then(|held| Ok(held==self.stamp && file_stamp(&path_file)?==self.stamp))
+            .map_err(|error|StoreError::Io(format!("index identity cannot be revalidated: {error}")))?;
+        if !same { return Err(StoreError::Io("index identity/size changed during preflight".into())); }
+        let actual=self.read(None,started)?;
+        if self.digest.as_ref().is_some_and(|expected| expected!=&actual) { return Err(StoreError::Io("index bytes changed during preflight".into())); }
+        let path_file=fs::File::open(&self.path).map_err(|error|StoreError::Io(format!("index source disappeared after validation: {error}")))?;
+        if file_stamp(&self.file).and_then(|held|Ok(held!=self.stamp || file_stamp(&path_file)?!=self.stamp))
+            .map_err(|error|StoreError::Io(format!("index identity cannot be verified after hashing: {error}")))? {
+            return Err(StoreError::Io("index changed while its bytes were verified".into()));
+        }
+        Ok(())
+    }
+}
+
+struct SourcePair { db: Option<SourceFile>, wal: Option<SourceFile>, db_path:PathBuf, wal_path: PathBuf, started:Instant }
+
+impl SourcePair {
+    fn open(path:&Path, started:Instant)->Result<Self,StoreError> {
+        let db=SourceFile::open(path.to_path_buf())?;
+        let wal_path=PathBuf::from(format!("{}-wal",path.display()));
+        let wal=SourceFile::open(wal_path.clone())?;
+        let bytes=db.as_ref().map_or(0,|f|f.stamp.bytes).saturating_add(wal.as_ref().map_or(0,|f|f.stamp.bytes));
+        if bytes>PREFLIGHT_MAX_PAIR_BYTES { return Err(StoreError::Io("index preflight db+WAL exceeds 256 MiB budget".into())); }
+        if db.as_ref().is_none_or(|f|f.stamp.bytes==0) && wal.is_some() { return Err(StoreError::Corrupt("index has WAL without a nonempty database".into())); }
+        let journal=PathBuf::from(format!("{}-journal",path.display()));
+        match fs::symlink_metadata(&journal) {
+            Ok(_) => return Err(StoreError::Io("rollback journal requires separate recovery; no original SQLite open".into())),
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(StoreError::Io(format!("cannot inspect index journal: {error}"))),
+        }
+        Ok(Self {db,wal,db_path:path.to_path_buf(),wal_path,started})
+    }
+    fn empty(&self)->bool { self.db.as_ref().is_none_or(|f|f.stamp.bytes==0) }
+    fn copy_to(&mut self,dir:&Path)->Result<(),StoreError> {
+        for (file,name) in [(&mut self.db,DB_FILE),(&mut self.wal,"index.db-wal")] {
+            if let Some(file)=file { file.digest=Some(file.read(Some(&dir.join(name)),self.started)?); }
+        }
+        Ok(())
+    }
+    fn verify(&mut self)->Result<(),StoreError> {
+        for file in [&mut self.db,&mut self.wal].into_iter().flatten() { file.verify(self.started)?; }
+        for (absent,path) in [(self.db.is_none(),&self.db_path),(self.wal.is_none(),&self.wal_path)] {
+            if absent { match fs::symlink_metadata(path) {
+                Ok(_) => return Err(StoreError::Io("index db/WAL appeared during preflight".into())),
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(StoreError::Io(format!("cannot verify absent index source: {error}"))),
+            }}
+        }
+        // Observe both metadata stamps again after hashing the whole pair;
+        // main may change while WAL is being read (for example a checkpoint).
+        for file in [&self.db,&self.wal].into_iter().flatten() {
+            let current=fs::File::open(&file.path).and_then(|handle|file_stamp(&handle))
+                .map_err(|error|StoreError::Io(format!("cannot attest final index pair: {error}")))?;
+            if current!=file.stamp { return Err(StoreError::Io("index pair changed during validation".into())); }
+        }
+        Ok(())
+    }
+}
+
 pub fn open_rw(data_dir: &Path) -> Result<Connection, StoreError> {
-    ensure_data_dir(data_dir)?;
     let path = db_path(data_dir);
+    let mut checked = preflight(&path)?;
+    ensure_data_dir(data_dir)?;
+    // Recheck immediately before the original SQLite open. Graph writers retain
+    // their existing SQLite transactions. Concurrent hostile replacement/schema
+    // rewrites are outside this cooperating local-store contract.
+    checked.verify()?;
     let conn = Connection::open(&path)
         .map_err(|e| StoreError::Io(format!("cannot open {}: {e}", path.display())))?;
     configure(&conn)?;
@@ -131,6 +343,8 @@ pub fn open_ro(data_dir: &Path) -> Result<Connection, StoreError> {
             path.display()
         )));
     }
+    let mut checked = preflight(&path)?;
+    checked.verify()?;
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -172,8 +386,10 @@ pub fn allocate_build_gen(data_dir: &Path) -> Result<u64, StoreError> {
             r.get(0)
         })
         .map_err(|e| StoreError::Sql(e.to_string()))?;
-    let snapshot_gen = current.parse::<u64>().unwrap_or(1);
-    let next = snapshot_gen.saturating_add(1);
+    let snapshot_gen = current.parse::<u64>().ok()
+        .filter(|value| *value > 0 && *value < i64::MAX as u64)
+        .ok_or_else(||StoreError::Corrupt("invalid/exhausted next_build_gen; generation was not reset".into()))?;
+    let next = snapshot_gen + 1;
     tx.execute(
         "INSERT INTO meta(key,value) VALUES('next_build_gen',?1) \
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -198,6 +414,9 @@ pub fn publish(
     build_gen: u64,
     data: &SnapshotData,
 ) -> Result<PublishOutcome, StoreError> {
+    if build_gen == 0 || build_gen >= i64::MAX as u64 {
+        return Err(StoreError::Sql("build generation is outside the supported integer range".into()));
+    }
     let mut conn = open_rw(data_dir)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -212,12 +431,19 @@ pub fn publish(
         .map_err(|e| StoreError::Sql(e.to_string()))?;
     let (cur_gen, cur_build, cur_key) = current.unwrap_or((0, 0, String::new()));
     if cur_gen > 0 && cur_key == data.manifest.scope_digest {
+        let accepted_build = (cur_build as u64).max(build_gen);
+        tx.execute("UPDATE snapshots SET build_gen=?1 WHERE gen=?2", params![accepted_build as i64, cur_gen])
+            .map_err(|error| StoreError::Sql(error.to_string()))?;
+        tx.execute(
+            "UPDATE meta SET value=MAX(CAST(value AS INTEGER),?1) WHERE key='next_build_gen'",
+            params![accepted_build.saturating_add(1) as i64],
+        ).map_err(|error|StoreError::Sql(error.to_string()))?;
         tx.commit().map_err(|e| StoreError::Sql(e.to_string()))?;
         return Ok(PublishOutcome {
             accepted: true,
             superseded: false,
             generation: cur_gen as u64,
-            current_build_gen: cur_build as u64,
+            current_build_gen: accepted_build,
             same_content: true,
         });
     }
@@ -259,7 +485,7 @@ pub fn publish(
     .map_err(|e| StoreError::Sql(e.to_string()))?;
     tx.execute(
         "INSERT INTO meta(key,value) VALUES('next_build_gen',?1) \
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+         ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(meta.value AS INTEGER),CAST(excluded.value AS INTEGER))",
         params![(build_gen.saturating_add(1)).to_string()],
     )
     .map_err(|e| StoreError::Sql(e.to_string()))?;
@@ -411,6 +637,127 @@ mod tests {
         let out = publish(dir.path(), b, &sample("same")).unwrap();
         assert!(out.accepted && out.same_content);
         assert_eq!(open_latest(dir.path()).unwrap().generation, 1);
+        assert_eq!(open_latest(dir.path()).unwrap().build_generation, b);
+    }
+
+    #[test]
+    fn same_content_acceptance_fences_an_older_different_builder() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), initial, &sample("same")).unwrap();
+        let older = allocate_build_gen(dir.path()).unwrap();
+        let newest = allocate_build_gen(dir.path()).unwrap();
+        let warm = publish(dir.path(), newest, &sample("same")).unwrap();
+        assert_eq!(warm.generation, 1);
+        assert_eq!(warm.current_build_gen, newest);
+        let late = publish(dir.path(), older, &sample("older-different")).unwrap();
+        assert!(!late.accepted && late.superseded);
+        assert_eq!(open_latest(dir.path()).unwrap().manifest.scope_digest, "same");
+    }
+
+    #[test]
+    fn lagging_publication_does_not_reissue_an_already_allocated_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = allocate_build_gen(dir.path()).unwrap();
+        let pending = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), first, &sample("first")).unwrap();
+        assert!(allocate_build_gen(dir.path()).unwrap() > pending);
+    }
+
+    #[test]
+    fn corrupt_generation_is_not_silently_reset_to_one() {
+        let dir = tempfile::tempdir().unwrap();
+        allocate_build_gen(dir.path()).unwrap();
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        conn.execute("UPDATE meta SET value='broken' WHERE key='next_build_gen'", []).unwrap();
+        drop(conn);
+        assert!(matches!(allocate_build_gen(dir.path()),Err(StoreError::Corrupt(_))));
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        assert_eq!(conn.query_row("SELECT value FROM meta WHERE key='next_build_gen'",[],|row|row.get::<_,String>(0)).unwrap(),"broken");
+    }
+
+    fn directory_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name().to_string_lossy().into_owned(), fs::read(entry.path()).unwrap())
+        }).collect();
+        files.sort_by(|a,b|a.0.cmp(&b.0));
+        files
+    }
+
+    fn assert_rejected_unchanged(dir: &Path) {
+        let before = directory_bytes(dir);
+        assert!(allocate_build_gen(dir).is_err());
+        assert_eq!(directory_bytes(dir), before, "writer preflight changed source bytes/sidecars");
+        assert!(open_latest(dir).is_err());
+        assert_eq!(directory_bytes(dir), before, "reader preflight changed source bytes/sidecars");
+    }
+
+    #[test]
+    fn foreign_future_and_corrupt_sources_are_rejected_before_original_sqlite_open() {
+        let foreign = tempfile::tempdir().unwrap();
+        let conn = Connection::open(db_path(foreign.path())).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated(payload TEXT); INSERT INTO unrelated VALUES('retain');").unwrap();
+        drop(conn);
+        assert_rejected_unchanged(foreign.path());
+
+        let future = tempfile::tempdir().unwrap();
+        let conn = Connection::open(db_path(future.path())).unwrap();
+        conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT); INSERT INTO meta VALUES('schema','999');").unwrap();
+        drop(conn);
+        assert_rejected_unchanged(future.path());
+
+        let corrupt = tempfile::tempdir().unwrap();
+        fs::write(db_path(corrupt.path()), b"not a SQLite database; retain exactly").unwrap();
+        assert_rejected_unchanged(corrupt.path());
+    }
+
+    #[test]
+    fn future_marker_in_live_wal_does_not_touch_original_wal_or_shm() {
+        let dir = tempfile::tempdir().unwrap();
+        allocate_build_gen(dir.path()).unwrap();
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        conn.execute("UPDATE meta SET value='999' WHERE key='schema'", []).unwrap();
+        assert!(dir.path().join("index.db-wal").exists());
+        assert!(dir.path().join("index.db-shm").exists());
+        // The current marker is in WAL, so copying only main would incorrectly
+        // allow mutation. Hold the source connection across both rejections.
+        assert_rejected_unchanged(dir.path());
+        drop(conn);
+    }
+
+    #[test]
+    fn current_marker_with_foreign_shape_is_not_repaired_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        allocate_build_gen(dir.path()).unwrap();
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        conn.execute_batch("DROP TABLE snapshots; CREATE TABLE snapshots(foreign_payload TEXT);").unwrap();
+        drop(conn);
+        assert_rejected_unchanged(dir.path());
+    }
+
+    #[test]
+    fn changed_or_newly_appeared_source_is_rejected_by_final_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        let mut missing = SourcePair::open(&path, Instant::now()).unwrap();
+        fs::write(&path, b"foreign appeared after initial check").unwrap();
+        assert!(missing.verify().is_err());
+        let mut existing = SourcePair::open(&path, Instant::now()).unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        existing.copy_to(copy.path()).unwrap();
+        fs::write(&path, b"foreign changed after preflight copy").unwrap();
+        assert!(existing.verify().is_err());
+    }
+
+    #[test]
+    fn oversized_preflight_is_bounded_without_copying_or_mutating_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        fs::File::create(&path).unwrap().set_len(PREFLIGHT_MAX_PAIR_BYTES + 1).unwrap();
+        assert!(allocate_build_gen(dir.path()).is_err());
+        assert_eq!(fs::metadata(path).unwrap().len(), PREFLIGHT_MAX_PAIR_BYTES + 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

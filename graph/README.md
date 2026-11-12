@@ -145,6 +145,9 @@ stale отказывает с `STALE`.
 транзакции; незавершённая/прерванная сборка не становится accepted. Поздний
 writer отсекается монотонным `build_gen`, выделяемым **до** чтения; снимок с
 меньшим `build_gen` получает `SUPERSEDED` и не затирает принятый.
+Подтверждённый same-content/warm reuse также продвигает build watermark,
+сохраняя content generation. Публикация не уменьшает счётчик уже выделенных
+build generations; повреждённый/исчерпанный счётчик не сбрасывается в1.
 
 ## Что извлекается
 
@@ -197,8 +200,21 @@ snapshots(gen INTEGER PRIMARY KEY, build_gen INTEGER UNIQUE,
 ```
 
 Only the accepted generation is retained; `VACUUM` is best effort after publish.
-`data_json` contains facts/paths/names/statuses, never source text. The database
-is disposable; deleting it returns `NO_INDEX` + textual fallback.
+`data_json` contains facts/paths/names/statuses and bounded raw excerpts,
+document commands and registry cells, not whole source files. This is not a
+content-secret detector. The database is disposable; deleting it returns
+`NO_INDEX` + textual fallback.
+
+Existing foreign/future/corrupt schema is rejected before SQLite opens the
+original for either query or writing. Preflight inspects an owned temporary
+DB+WAL copy: READ_ONLY alone can create original WAL/SHM, and a live source is
+not declared immutable. Identity, size, modification time and SHA-256 of the
+whole pair are checked before/after copying and again before original admission.
+The pair is limited to256MiB with a10s budget checked at IO boundaries; unsafe,
+changed, oversized or rollback-journal sources fail closed. This is not a live
+SQLite snapshot or hostile-process attestation. Graph writers keep their SQLite
+transaction boundaries. Temporary copies close in the call; cleanup failure
+reports the owned residual path rather than claiming successful cleanup.
 
 ## Отказы и их коды
 
@@ -228,14 +244,16 @@ is disposable; deleting it returns `NO_INDEX` + textual fallback.
 - Никаких `git add`/`write-tree`/`hash-object -w`, изменения index/refs/object
   store, hooks/filters, запуска исходников проекта или Cargo build scripts.
 - `--data` вне корня; индекс не пишет в проект, память, guard или live homes.
-  В индексе нет исходного текста: только пути, строки, имена, короткие основания
-  и статусы. Удаление `data/index.db` возвращает `NO_INDEX` + fallback.
+  В индексе нет полных исходных файлов: остаются пути, строки, имена, ограниченные
+  excerpts/команды/ячейки реестра, основания и статусы. Удаление `data/index.db`
+  возвращает `NO_INDEX` + fallback.
 
 ## Зависимости
 
 Пины (Cargo.lock в `graph/`): `tree-sitter =0.27.2`, `tree-sitter-rust =0.24.2`,
 `rusqlite 0.40.2` (`bundled`, принятая основа), `serde 1.0.229`,
-`serde_json 1.0.154`, `sha2 0.10.9`; dev `tempfile 3.27.0`. Лицензии:
+`serde_json 1.0.154`, `sha2 0.10.9`; `tempfile =3.27.0` для ограниченного
+preflight staging и tests (существующий lock pin). Лицензии:
 tree-sitter/tree-sitter-rust MIT; rusqlite MIT; serde/serde_json/sha2/tempfile
 MIT/Apache-2.0. Context7: `/websites/rs_tree-sitter` (unversioned index,
 `Parser::set_language`/`parse`/`Node::has_error`), `/websites/rs_tree-sitter-rust`
