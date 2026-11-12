@@ -13,11 +13,14 @@
 use crate::evidence::{EventDraft, bound_result, truncate_utf8};
 use crate::ids::{BoundTask, new_id, now_ms, sha256_hex};
 use crate::model::*;
+use crate::ids::canonical_hash;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::sync::Arc;
+use crate::process::OwnerLease;
 
 pub const DB_FILE: &str = "control.db";
 const OBSERVER_BUSY_MS: u64 = 5_000;
@@ -37,17 +40,13 @@ pub enum ControlError {
 
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(m)
-            | Self::Sql(m)
-            | Self::NotFound(m)
-            | Self::Conflict(m)
-            | Self::Authority(m)
-            | Self::Schema(m)
-            | Self::Process(m)
-            | Self::Protocol(m)
-            | Self::Timeout(m) => f.write_str(m),
-        }
+        f.write_str(match self {
+            Self::Io(_) => "control_io_failed", Self::Sql(_) => "control_storage_failed",
+            Self::NotFound(_) => "control_not_found", Self::Conflict(_) => "control_conflict",
+            Self::Authority(_) => "control_authority_denied", Self::Schema(_) => "unsupported_control_schema",
+            Self::Process(_) => "native_process_failed", Self::Protocol(_) => "native_protocol_failed",
+            Self::Timeout(_) => "control_deadline_elapsed",
+        })
     }
 }
 
@@ -87,6 +86,7 @@ pub struct Store {
     conn: Connection,
     home: PathBuf,
     observer: bool,
+    _lease: Option<Arc<OwnerLease>>,
 }
 
 fn configure(conn: &Connection) -> Result<()> {
@@ -138,7 +138,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
           continuation INTEGER NOT NULL,
           created_at_ms INTEGER NOT NULL,
           revoked_at_ms INTEGER,
-          authority TEXT NOT NULL
+          authority TEXT NOT NULL,
+          execution_policy TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS binding (
           id TEXT PRIMARY KEY NOT NULL,
@@ -255,6 +256,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
           ended_at_ms INTEGER,
           owner_epoch INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS primary_intent (
+          work_id TEXT NOT NULL, rev INTEGER NOT NULL, owner_epoch INTEGER NOT NULL,
+          connection_id TEXT NOT NULL, phase TEXT NOT NULL, state TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL, PRIMARY KEY(work_id,rev)
+        );
         CREATE TABLE IF NOT EXISTS event (
           id TEXT PRIMARY KEY NOT NULL,
           work_id TEXT NOT NULL,
@@ -299,19 +305,27 @@ fn init_schema(conn: &Connection) -> Result<()> {
 }
 
 impl Store {
-    pub fn open_owner(home: &Path) -> Result<Self> {
-        std::fs::create_dir_all(home)
-            .map_err(|e| ControlError::Io(format!("cannot create control home: {e}")))?;
+    pub(crate) fn open_owner(home: &Path, lease: Arc<OwnerLease>) -> Result<Self> {
         let path = home.join(DB_FILE);
-        let conn = Connection::open(&path)
-            .map_err(|e| ControlError::Io(format!("cannot open {}: {e}", path.display())))?;
+        let nonempty = match std::fs::metadata(&path) {
+            Ok(m) => m.len() != 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(ControlError::Io("control database metadata unavailable".into())),
+        };
+        if nonempty {
+            let checked = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| ControlError::Schema("control database identity unavailable".into()))?;
+            verify_schema(&checked)?;
+        }
+        let mut conn = Connection::open(&path)
+            .map_err(|_| ControlError::Io("control database cannot be opened".into()))?;
         configure(&conn)?;
-        init_schema(&conn)?;
-        Ok(Self {
-            conn,
-            home: home.to_path_buf(),
-            observer: false,
-        })
+        if nonempty { verify_schema(&conn)?; } else {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            init_schema(&tx)?;
+            tx.commit()?;
+        }
+        Ok(Self { conn, home: home.to_path_buf(), observer: false, _lease: Some(lease) })
     }
 
     /// Observer open: never creates control state and never starts work.  SQLite
@@ -329,12 +343,6 @@ impl Store {
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .or_else(|_| {
-            Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-        })
         .map_err(|e| ControlError::Io(format!("cannot open control database: {e}")))?;
         conn.busy_timeout(Duration::from_millis(OBSERVER_BUSY_MS))?;
         conn.execute_batch("PRAGMA query_only=ON;")?;
@@ -358,6 +366,7 @@ impl Store {
             conn,
             home: home.to_path_buf(),
             observer: true,
+            _lease: None,
         })
     }
 
@@ -365,12 +374,26 @@ impl Store {
         &self.home
     }
 
+    pub fn has_primary_intent(&self, work: &str, revision: u64) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM primary_intent WHERE work_id=?1 AND rev=?2)", params![work,revision as i64], |r| r.get(0))?)
+    }
+    pub fn begin_primary_intent(&mut self, work: &str, revision: u64, epoch: i64, connection: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute("INSERT INTO primary_intent(work_id,rev,owner_epoch,connection_id,phase,state,updated_at_ms) VALUES(?1,?2,?3,?4,'launch','presend',?5)",params![work,revision as i64,epoch,connection,now_ms()])?;
+        Ok(())
+    }
+    pub fn primary_phase(&mut self, work: &str, revision: u64, phase: &str, state: &str) -> Result<()> {
+        self.require_writer()?;
+        self.conn.execute("UPDATE primary_intent SET phase=?1,state=?2,updated_at_ms=?3 WHERE work_id=?4 AND rev=?5",params![phase,state,now_ms(),work,revision as i64])?;
+        Ok(())
+    }
+
     pub fn is_observer(&self) -> bool {
         self.observer
     }
 
     fn require_writer(&self) -> Result<()> {
-        if self.observer {
+        if self.observer || self._lease.is_none() {
             return Err(ControlError::Authority(
                 "observer connection is read-only and cannot perform owner effects".to_string(),
             ));
@@ -413,6 +436,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
+        tx.execute("UPDATE primary_intent SET state='unknown_after_crash',updated_at_ms=?1 WHERE owner_epoch<>?2 AND state IN ('presend','in_flight','accepted')", params![now,epoch])?;
         let unknown_attempts = tx.execute(
             "UPDATE attempt SET state=?1, ended_at_ms=?2, \
              diagnostic='previous owner ended while possibly-sent; no automatic retry' \
@@ -435,6 +459,8 @@ impl Store {
                 notification_state::SENDING
             ],
         )?;
+        tx.execute("UPDATE continuation SET state='unknown_after_crash' WHERE state='started' AND notification_id IN (SELECT id FROM notification WHERE owner_epoch<>?1)",params![epoch])?;
+        tx.execute("UPDATE notification SET state='unknown' WHERE owner_epoch<>?1 AND state IN ('accepted','observed')",params![epoch])?;
         let unknown_assignments = tx.execute(
             "UPDATE assignment SET state=?1 \
              WHERE id IN (SELECT assignment_id FROM attempt WHERE state=?2)",
@@ -511,6 +537,7 @@ impl Store {
             created_at_ms: now,
             revoked_at_ms: None,
             authority: req.authority.clone(),
+            execution_policy: policy_for(req)?,
         };
         let tx = self
             .conn
@@ -526,8 +553,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO grant(id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,?11)",
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,?11,?12)",
             params![
                 grant.id,
                 grant.work_id,
@@ -539,7 +566,8 @@ impl Store {
                 grant.max_assignments as i64,
                 if grant.continuation { 1 } else { 0 },
                 grant.created_at_ms,
-                grant.authority
+                grant.authority,
+                serde_json::to_string(&grant.execution_policy).map_err(|_| ControlError::Schema("invalid execution policy".into()))?
             ],
         )?;
         let refs = json!({
@@ -644,6 +672,7 @@ impl Store {
             created_at_ms: now,
             revoked_at_ms: None,
             authority: req.authority.clone(),
+            execution_policy: policy_for(req)?,
         };
         tx.execute(
             "INSERT INTO revision(work_id,rev,created_at_ms,authority,state) \
@@ -652,8 +681,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO grant(id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,?11)",
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,?11,?12)",
             params![
                 grant.id,
                 grant.work_id,
@@ -665,7 +694,8 @@ impl Store {
                 grant.max_assignments as i64,
                 if grant.continuation { 1 } else { 0 },
                 grant.created_at_ms,
-                grant.authority
+                grant.authority,
+                serde_json::to_string(&grant.execution_policy).map_err(|_| ControlError::Schema("invalid execution policy".into()))?
             ],
         )?;
         insert_event(
@@ -797,7 +827,7 @@ impl Store {
     pub fn load_grant_for_revision(&self, work_id: &str, rev: u64) -> Result<Option<Grant>> {
         let mut stmt = self.conn.prepare(
             "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority \
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
              FROM grant WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
         )?;
         Ok(stmt
@@ -808,7 +838,7 @@ impl Store {
     pub fn load_grant(&self, grant_id: &str) -> Result<Option<Grant>> {
         let mut stmt = self.conn.prepare(
             "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority \
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
              FROM grant WHERE id=?1",
         )?;
         Ok(stmt.query_row(params![grant_id], map_grant).optional()?)
@@ -1048,12 +1078,22 @@ impl Store {
         adapter_version: &str,
     ) -> Result<AcceptOutcome> {
         self.require_writer()?;
+        let stored = self.load_binding(&binding.id)?.ok_or_else(|| ControlError::Authority("unknown native binding".into()))?;
+        if stored.work_id != binding.work_id || stored.revision != binding.revision
+            || stored.connection_id != binding.connection_id || stored.thread_id != binding.thread_id
+            || stored.cwd != binding.cwd || stored.adapter != binding.adapter
+        { return Err(ControlError::Authority("immutable native binding mismatch".into())); }
         if call.tool != "fractal_delegate" {
             return Ok(AcceptOutcome::Rejected {
                 code: "unknown_tool".into(),
                 message: "only fractal_delegate is accepted".into(),
                 expected_task: None,
             });
+        }
+        if call.payload.as_object().map(|o| o.len() != 1 || !o.contains_key("task")).unwrap_or(true)
+            || call.payload.get("task").and_then(Value::as_str) != Some(call.task.as_str())
+            || canonical_hash(&call.payload) != call.payload_hash {
+            return Err(ControlError::Authority("native proposal payload integrity failed".into()));
         }
         if call.thread_id != binding.thread_id || call.connection_id != binding.connection_id {
             return Ok(AcceptOutcome::Rejected {
@@ -1090,7 +1130,7 @@ impl Store {
         let grant: Grant = tx
             .query_row(
                 "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority \
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
                  FROM grant WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
                 params![binding.work_id, binding.revision as i64],
                 map_grant,
@@ -1527,6 +1567,13 @@ impl Store {
                 "result does not match assignment work/revision".into(),
             ));
         }
+        if notification.assignment_id != assignment.id || notification.work_id != assignment.work_id
+            || notification.revision != assignment.revision
+            || notification.target_connection != assignment.origin_connection
+            || notification.target_thread != assignment.origin_thread
+        {
+            return Err(ControlError::Conflict("result notification does not match immutable assignment target".into()));
+        }
         let work = load_work_tx(&tx, &result.work_id)?
             .ok_or_else(|| ControlError::NotFound("result work not found".into()))?;
         let latest_rev: i64 = tx.query_row(
@@ -1537,7 +1584,7 @@ impl Store {
         let grant: Grant = tx
             .query_row(
                 "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority \
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
                  FROM grant WHERE id=?1",
                 params![assignment.grant_id],
                 map_grant,
@@ -1577,9 +1624,12 @@ impl Store {
             notification.last_error = Some("grant has no continuation right".into());
         }
         let bounded = bound_result(&result.text);
+        if bounded.truncated && result.status == result_state::USEFUL {
+            result.status = result_state::PARTIAL.into();
+        }
         result.text = bounded.text;
-        result.bytes = bounded.original_bytes;
-        result.sha256 = bounded.sha256;
+        result.bytes = result.text.len();
+        result.sha256 = sha256_hex(result.text.as_bytes());
         notification.result_id = result.id.clone();
         notification.created_at_ms = if notification.created_at_ms == 0 {
             now_ms()
@@ -1732,7 +1782,7 @@ impl Store {
         let grant: Grant = tx
             .query_row(
                 "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority \
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
                  FROM grant WHERE work_id=?1 AND rev=?2 ORDER BY created_at_ms DESC LIMIT 1",
                 params![current.work_id, current.revision as i64],
                 map_grant,
@@ -1964,6 +2014,9 @@ impl Store {
         let notification = self
             .load_notification(notification_id)?
             .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
+        if notification.target_thread != thread_id || !matches!(notification.state.as_str(), notification_state::ACCEPTED|notification_state::OBSERVED|notification_state::CONTINUED) {
+            return Err(ControlError::Authority("continuation has no matching native receipt and target".into()));
+        }
         if let Some(existing) = self.conn.query_row(
             "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,\
              started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE notification_id=?1",
@@ -2132,7 +2185,7 @@ impl Store {
         let grants = {
             let mut stmt = self.conn.prepare(
                 "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
-                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority \
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
                  FROM grant WHERE work_id=?1 ORDER BY rev",
             )?;
             let rows = stmt.query_map(params![work_id], map_grant)?;
@@ -2311,6 +2364,7 @@ fn map_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<Grant> {
         created_at_ms: r.get(10)?,
         revoked_at_ms: r.get(11)?,
         authority: r.get(12)?,
+        execution_policy: serde_json::from_str(&r.get::<_, String>(13)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
 
@@ -2437,4 +2491,19 @@ pub struct InspectView {
     pub notifications: Vec<Notification>,
     pub continuations: Vec<Continuation>,
     pub events: Vec<Event>,
+}
+
+fn policy_for(req: &StartRequest) -> Result<ExecutionPolicy> {
+    let root = std::fs::canonicalize(&req.cwd)
+        .map_err(|_| ControlError::Authority("project cwd is unavailable".into()))?;
+    Ok(ExecutionPolicy { project_root: root.to_string_lossy().into_owned(), filesystem: req.worker_filesystem.clone() })
+}
+
+fn verify_schema(conn: &Connection) -> Result<()> {
+    let marker = conn.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get::<_, String>(0))
+        .map_err(|_| ControlError::Schema("foreign or unmarked control database".into()))?;
+    if marker.parse::<u32>().ok() != Some(SCHEMA) {
+        return Err(ControlError::Schema("unsupported control schema; database left unchanged".into()));
+    }
+    Ok(())
 }

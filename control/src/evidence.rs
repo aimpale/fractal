@@ -10,6 +10,54 @@ pub const MAX_RESULT_BYTES: usize = 16 * 1024;
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
 pub const MAX_STDERR_SUMMARY_BYTES: usize = 512;
 
+/// Launch metadata only. Native service text and environment values are never
+/// part of a persisted failure or a result returned to another CLI.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct NativeStartFailure {
+    pub code: &'static str,
+    pub process_created: bool,
+    pub pid: Option<u32>,
+    pub os_code: Option<u32>,
+    pub cleanup_confirmed: Option<bool>,
+}
+impl NativeStartFailure {
+    pub fn preflight() -> Self {
+        Self { code: "native_preflight_failed", process_created: false,
+            pid: None, os_code: None, cleanup_confirmed: None }
+    }
+    pub fn stdio(pid: u32) -> Self {
+        Self { code: "native_stdio_unavailable", process_created: true,
+            pid: Some(pid), os_code: None, cleanup_confirmed: None }
+    }
+    pub fn from_process(error: crate::process::ProcessError) -> Self {
+        match error {
+            crate::process::ProcessError::AfterCreate { code, pid, cleanup_confirmed, .. } =>
+                Self { code: "native_spawn_after_create", process_created: true,
+                    pid: Some(pid), os_code: Some(code), cleanup_confirmed: Some(cleanup_confirmed) },
+            _ => Self { code: "native_spawn_failed", process_created: false,
+                pid: None, os_code: None, cleanup_confirmed: None },
+        }
+    }
+}
+impl std::fmt::Display for NativeStartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&serde_json::to_string(self).unwrap_or_else(|_| "native_spawn_failed".into()))
+    }
+}
+impl std::error::Error for NativeStartFailure {}
+
+/// Only protocol-defined numeric codes cross the diagnostic boundary. Message,
+/// data, stack and arbitrary native service strings are intentionally excluded.
+pub fn safe_native_error(error: &Value) -> String {
+    let rpc = error.get("code").and_then(Value::as_i64)
+        .filter(|code| (-32768..=-32000).contains(code));
+    let http = error.get("httpStatusCode").and_then(Value::as_u64)
+        .or_else(|| error.get("statusCode").and_then(Value::as_u64))
+        .filter(|code| (400..=599).contains(code));
+    json!({"cause": match http { Some(401) => "authentication_required", Some(403) => "access_denied", _ => "native_rpc_rejected" },
+        "rpc_code": rpc, "http_status": http, "details_excluded": true}).to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct EventDraft {
     pub work_id: String,
@@ -152,35 +200,7 @@ pub fn bound_result(text: &str) -> BoundedText {
 /// Extract only a short, path-free diagnostic hint from native stderr.  Raw
 /// stderr may contain profile/auth material, so it is never retained.
 pub fn safe_stderr_summary(stderr: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stderr);
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("authorization")
-        || lower.contains("api key")
-        || lower.contains("apikey")
-        || lower.contains("token")
-        || lower.contains("cookie")
-        || lower.contains("secret")
-    {
-        return Some("<redacted native stderr diagnostic>".to_string());
-    }
-    let cleaned = line.replace('\\', "/");
-    let cleaned = cleaned
-        .split_whitespace()
-        .map(|part| {
-            if part.contains(":/") && part.len() > 12 {
-                "<path>"
-            } else {
-                part
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    Some(truncate_utf8(&cleaned, MAX_STDERR_SUMMARY_BYTES))
+    if stderr.is_empty() { None } else { Some("native service output; details excluded".into()) }
 }
 
 #[cfg(test)]
@@ -207,12 +227,12 @@ mod tests {
     #[test]
     fn secret_stderr_is_redacted() {
         let s = safe_stderr_summary(b"Error: Authorization: Bearer abc\n");
-        assert!(s.unwrap().contains("redacted"));
+        assert!(!s.unwrap().contains("Bearer abc"));
     }
 
     #[test]
     fn plain_stderr_is_short() {
         let s = safe_stderr_summary(b"dsh: permission: unknown preset\n").unwrap();
-        assert!(s.contains("unknown preset"));
+        assert_eq!(s, "native service output; details excluded");
     }
 }

@@ -15,7 +15,9 @@ pub mod model;
 pub mod process;
 pub mod runtime;
 pub mod scheduler;
+pub mod scope;
 pub mod store;
+pub mod transport;
 
 pub use authority::{AuthorityError, Owner};
 pub use model::*;

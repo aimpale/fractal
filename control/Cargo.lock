@@ -118,6 +118,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

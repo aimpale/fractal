@@ -4,7 +4,7 @@
 use fractal_control::authority::{read_status, Owner};
 use fractal_control::codex::CodexConfig;
 use fractal_control::dsh::DshConfig;
-use fractal_control::model::StartRequest;
+use fractal_control::model::{StartRequest, FilesystemRights};
 use fractal_control::runtime::{Runtime, RuntimeConfig};
 use fractal_control::store::Store;
 use std::path::PathBuf;
@@ -87,8 +87,7 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
     if task.is_empty() {
         return Err("task text is empty".into());
     }
-    std::fs::create_dir_all(&cwd)
-        .map_err(|e| format!("cannot create synthetic project cwd: {e}"))?;
+    if !cwd.is_dir() { return Err("project cwd is unavailable; no fallback or implicit creation".into()); }
     std::fs::create_dir_all(&home)
         .map_err(|e| format!("cannot create control home: {e}"))?;
     let scope = value(args, "--scope").unwrap_or_else(|| "synthetic control proof".into());
@@ -126,7 +125,7 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
             value(args, "--local-patch").unwrap_or_else(|| DEFAULT_LOCAL_PATCH.into()),
         ),
         permission_mode: value(args, "--dsh-permission-mode")
-            .unwrap_or_else(|| "workspace-write".into()),
+            .unwrap_or_else(|| "read-only".into()),
         approval_policy: "never".into(),
     };
     let timeout = value(args, "--timeout-secs")
@@ -154,6 +153,11 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         authority,
         requested_model: codex.model.clone(),
         requested_effort: codex.effort.clone(),
+        worker_filesystem: match dsh.permission_mode.as_str() {
+            "workspace-write" => FilesystemRights::WorkspaceWrite,
+            "read-only" => FilesystemRights::ReadOnly,
+            _ => return Err("unsupported worker rights; unconfined writes cannot protect control authority".into()),
+        },
     };
     let runtime_config = RuntimeConfig {
         codex,

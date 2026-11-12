@@ -11,6 +11,7 @@ use crate::process::{OwnerLease, ProcessError};
 use crate::store::{ControlError, InspectView, RevokeReport, Store};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub enum AuthorityError {
@@ -51,7 +52,7 @@ type Result<T> = std::result::Result<T, AuthorityError>;
 pub struct Owner {
     home: PathBuf,
     store: Store,
-    lease: OwnerLease,
+    lease: Arc<OwnerLease>,
     epoch: i64,
     revoke_reports: Vec<String>,
 }
@@ -60,8 +61,8 @@ impl Owner {
     pub fn open(home: &Path) -> Result<Self> {
         std::fs::create_dir_all(home)
             .map_err(|e| AuthorityError::Io(format!("cannot create control home: {e}")))?;
-        let lease = OwnerLease::acquire(home)?;
-        let mut store = Store::open_owner(home)?;
+        let lease = Arc::new(OwnerLease::acquire(home)?);
+        let mut store = Store::open_owner(home, lease.clone())?;
         let epoch = store.begin_owner_epoch(std::process::id())?;
         let recovery = store.recover_after_crash(epoch)?;
         let mut owner = Self {
@@ -120,6 +121,7 @@ impl Owner {
     }
 
     pub fn issue_work(&mut self, req: &StartRequest) -> Result<StartView> {
+        crate::scope::separate_home(&self.home, &req.cwd).map_err(AuthorityError::Io)?;
         let view = self.store.issue_work(req, self.epoch)?;
         self.store.insert_event(crate::evidence::EventDraft::host(
             &view.work.id,
@@ -147,6 +149,7 @@ impl Owner {
     }
 
     pub fn add_revision(&mut self, work_id: &str, req: &StartRequest) -> Result<StartView> {
+        crate::scope::separate_home(&self.home, &req.cwd).map_err(AuthorityError::Io)?;
         Ok(self.store.add_revision(work_id, req, self.epoch)?)
     }
 
@@ -163,6 +166,7 @@ impl Owner {
     /// (which holds the single writer lease) adopts it.  A marker racing an
     /// already-started native effect cannot undo that effect.
     pub fn apply_revoke_markers(&mut self) -> Result<Vec<String>> {
+        use std::io::Read;
         let dir = self.home.join("revoke");
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -177,22 +181,20 @@ impl Owner {
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => continue,
+                Err(_) => return Err(AuthorityError::Io("revoke_entry_unavailable".into())),
             };
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = match std::fs::read_to_string(&path) {
-                Ok(raw) => raw,
-                Err(_) => continue,
-            };
+            let mut raw = String::new();
+            std::fs::File::open(&path).map_err(|_| AuthorityError::Io("revoke_marker_unavailable".into()))?
+                .take(8193).read_to_string(&mut raw).map_err(|_| AuthorityError::Io("revoke_marker_unreadable".into()))?;
+            if raw.len() > 8192 { return Err(AuthorityError::Io("revoke_marker_too_large".into())); }
             let value: serde_json::Value = match serde_json::from_str(&raw) {
                 Ok(value) => value,
                 Err(_) => {
-                    self.revoke_reports
-                        .push(format!("revoke marker unreadable: {}", path.display()));
-                    continue;
+                    return Err(AuthorityError::Io("revoke_marker_invalid".into()));
                 }
             };
             let work_id = value.get("work_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -205,9 +207,7 @@ impl Owner {
                 .and_then(|v| v.as_str())
                 .unwrap_or("control-cli");
             if work_id.is_empty() {
-                self.revoke_reports
-                    .push(format!("revoke marker without work_id: {}", path.display()));
-                continue;
+                return Err(AuthorityError::Io("revoke_marker_without_target".into()));
             }
             match self.store.revoke(work_id, reason, requester) {
                 Ok(report) => {
@@ -218,9 +218,7 @@ impl Owner {
                     let _ = std::fs::remove_file(&path);
                 }
                 Err(e) => {
-                    self.revoke_reports.push(format!(
-                        "revoke marker for {work_id} not applied: {e}"
-                    ));
+                    return Err(e.into());
                 }
             }
         }
@@ -235,10 +233,14 @@ impl Owner {
         reason: &str,
         requester: &str,
     ) -> Result<PathBuf> {
+        use std::io::Write;
+        if work_id.len() > 128 || reason.len() > 1024 || requester.len() > 256 {
+            return Err(AuthorityError::Io("revoke_request_too_large".into()));
+        }
         let dir = home.join("revoke");
         std::fs::create_dir_all(&dir)
             .map_err(|e| AuthorityError::Io(format!("cannot create revoke dir: {e}")))?;
-        let name = format!("{}-{}.json", work_id, new_id("rq"));
+        let name = format!("{}.json", new_id("rq"));
         let tmp = dir.join(format!(".{name}.tmp"));
         let final_path = dir.join(&name);
         let payload = json!({
@@ -247,8 +249,11 @@ impl Owner {
             "requester": requester,
             "requested_at_ms": now_ms(),
         });
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&payload).unwrap_or_default())
-            .map_err(|e| AuthorityError::Io(format!("cannot write revoke marker: {e}")))?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .map_err(|_| AuthorityError::Io("revoke_request_create_failed".into()))?;
+        file.write_all(&serde_json::to_vec(&payload).map_err(|_| AuthorityError::Io("revoke_request_encode_failed".into()))?)
+            .and_then(|_| file.sync_all()).map_err(|_| AuthorityError::Io("revoke_request_write_failed".into()))?;
+        drop(file);
         std::fs::rename(&tmp, &final_path)
             .map_err(|e| AuthorityError::Io(format!("cannot publish revoke marker: {e}")))?;
         Ok(final_path)
@@ -266,7 +271,10 @@ impl Owner {
         let marker = Self::write_revoke_marker(home, work_id, reason, requester)?;
         match OwnerLease::acquire(home) {
             Ok(lease) => {
-                let mut store = Store::open_owner(home)?;
+                let lease = Arc::new(lease);
+                let mut store = Store::open_owner(home, lease.clone())?;
+                let epoch = store.begin_owner_epoch(std::process::id())?;
+                store.recover_after_crash(epoch)?;
                 let report = store.revoke(work_id, reason, requester)?;
                 let _ = std::fs::remove_file(&marker);
                 drop(lease);

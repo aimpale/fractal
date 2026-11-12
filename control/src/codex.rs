@@ -7,17 +7,19 @@
 
 use crate::ids::canonical_hash;
 use crate::model::ToolCall;
-use crate::process::{OwnedProcess, ProcessError, StderrDrain, StderrInfo};
+use crate::process::{NativeProcessSpec, OwnedProcess, StderrDrain, StderrInfo};
+use crate::evidence::NativeStartFailure;
+use crate::transport::{BoundedReader, BoundedWriter, FaultKind, WRITE_TIMEOUT};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 pub const ADAPTER: &str = "codex-app-server";
 pub const ADAPTER_VERSION: &str = "0.167.1";
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 const STDERR_CAP: usize = 4096;
 
 #[derive(Clone, Debug)]
@@ -53,7 +55,6 @@ impl CodexConfig {
 enum Wire {
     Json(Value),
     Eof,
-    Oversized(usize),
 }
 
 pub enum CodexEvent {
@@ -120,13 +121,14 @@ pub enum CodexEvent {
     },
     Eof,
     Oversized(usize),
+    TransportFault(crate::transport::TransportFault),
     Ignored,
 }
 
 pub struct CodexSession {
     process: OwnedProcess,
-    stdin: Option<std::process::ChildStdin>,
-    rx: Receiver<Wire>,
+    stdin: Option<BoundedWriter>,
+    rx: BoundedReader<Wire>,
     stderr: StderrDrain,
     next_id: i64,
     pub connection_id: String,
@@ -135,66 +137,31 @@ pub struct CodexSession {
 }
 
 impl CodexSession {
-    pub fn spawn(config: &CodexConfig, connection_id: &str) -> Result<Self, String> {
-        config.validate()?;
-        let mut cmd = Command::new(&config.exe);
+    pub fn spawn(config: &CodexConfig, connection_id: &str) -> Result<Self, NativeStartFailure> {
+        config.validate().map_err(|_| NativeStartFailure::preflight())?;
+        let mut cmd = NativeProcessSpec::new(&config.exe, &config.cwd);
         cmd.args(["app-server", "--listen", "stdio://"])
-            .env("CODEX_HOME", &config.home)
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut process = OwnedProcess::spawn(&mut cmd, "codex-app-server")
-            .map_err(|e: ProcessError| format!("cannot start Codex app-server: {e}"))?;
+            .env("CODEX_HOME", &config.home);
+        let mut process = OwnedProcess::spawn(&cmd, "codex-app-server")
+            .map_err(NativeStartFailure::from_process)?;
+        let pid = process.pid;
         let stdin = process
             .take_stdin()
-            .ok_or_else(|| "Codex app-server has no stdin".to_string())?;
+            .ok_or_else(|| NativeStartFailure::stdio(pid))?;
         let stdout = process
             .take_stdout()
-            .ok_or_else(|| "Codex app-server has no stdout".to_string())?;
+            .ok_or_else(|| NativeStartFailure::stdio(pid))?;
         let stderr = process
             .take_stderr()
-            .ok_or_else(|| "Codex app-server has no stderr".to_string())?;
-        let (tx, rx): (Sender<Wire>, Receiver<Wire>) = channel();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) => {
-                        let _ = tx.send(Wire::Eof);
-                        break;
-                    }
-                    Ok(_) => {
-                        if line.len() > MAX_LINE_BYTES {
-                            let _ = tx.send(Wire::Oversized(line.len()));
-                            continue;
-                        }
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_str::<Value>(trimmed) {
-                            Ok(value) => {
-                                if tx.send(Wire::Json(value)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                // Raw non-JSON output is neither stored nor shown.
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        let _ = tx.send(Wire::Eof);
-                        break;
-                    }
-                }
-            }
-        });
+            .ok_or_else(|| NativeStartFailure::stdio(pid))?;
+        let rx = BoundedReader::spawn(stdout, |bytes| {
+            if bytes.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
+            serde_json::from_slice::<Value>(bytes).map(|v| Some(Wire::Json(v)))
+                .map_err(|_| FaultKind::InvalidJson)
+        }, || Wire::Eof);
         Ok(Self {
             process,
-            stdin: Some(stdin),
+            stdin: Some(BoundedWriter::spawn(stdin)),
             rx,
             stderr: crate::process::drain_stderr(stderr, STDERR_CAP),
             next_id: 1,
@@ -232,22 +199,20 @@ impl CodexSession {
     }
 
     fn write(&mut self, value: &Value) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("Codex stdin is closed".into());
-        };
-        let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        if let Some(fault) = self.rx.fault.get() { return Err(fault.to_string()); }
+        let stdin = self.stdin.as_ref().ok_or("native_stdin_closed")?;
+        let mut bytes = serde_json::to_vec(value).map_err(|_| "native_encode_failed")?;
         bytes.push(b'\n');
-        stdin
-            .write_all(&bytes)
-            .and_then(|_| stdin.flush())
-            .map_err(|e| format!("Codex stdio write failed: {e}"))
+        stdin.write(bytes, WRITE_TIMEOUT).map_err(|e| e.to_string())
     }
 
     pub fn next_event(&mut self, timeout: Duration) -> Option<CodexEvent> {
-        match self.rx.recv_timeout(timeout) {
+        if let Some(fault) = self.rx.fault.get() {
+            return Some(CodexEvent::TransportFault(fault));
+        }
+        match self.rx.recv(timeout) {
             Ok(Wire::Json(value)) => Some(parse_message(value)),
             Ok(Wire::Eof) => Some(CodexEvent::Eof),
-            Ok(Wire::Oversized(size)) => Some(CodexEvent::Oversized(size)),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(CodexEvent::Eof),
         }
@@ -266,6 +231,8 @@ impl CodexSession {
     }
 
     pub fn finish_stderr(self) -> StderrInfo {
+        drop(self.stdin);
+        drop(self.process);
         self.stderr.join()
     }
 
@@ -379,7 +346,7 @@ fn parse_message(value: Value) -> CodexEvent {
             return CodexEvent::Response {
                 id,
                 result: value.get("result").cloned(),
-                error: value.get("error").cloned(),
+                error: value.get("error").filter(|v| !v.is_null()).cloned(),
             };
         }
         if let Some(method) = method {
@@ -462,10 +429,7 @@ fn parse_server_request(id: Value, method: String, params: Value) -> CodexEvent 
                 .get("itemId")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            reason: params
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            reason: None,
         },
         "item/tool/requestUserInput" => CodexEvent::UserInputRequest {
             request_id: id,
@@ -480,7 +444,7 @@ fn parse_server_request(id: Value, method: String, params: Value) -> CodexEvent 
         },
         _ => CodexEvent::UnsupportedRequest {
             request_id: id,
-            method,
+            method: "unknown_native_method".into(),
         },
     }
 }
@@ -518,13 +482,11 @@ fn parse_notification(method: String, params: Value) -> CodexEvent {
                 status: turn
                     .get("status")
                     .and_then(Value::as_str)
+                    .filter(|s| matches!(*s,"completed"|"failed"|"interrupted"|"inProgress"))
                     .unwrap_or("unknown")
                     .to_string(),
-                error: turn
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                error: turn.get("error").filter(|v| !v.is_null())
+                    .map(crate::evidence::safe_native_error),
             }
         }
         "thread/status/changed" => {
@@ -536,7 +498,7 @@ fn parse_notification(method: String, params: Value) -> CodexEvent {
                     flags
                         .iter()
                         .filter_map(Value::as_str)
-                        .map(str::to_string)
+                        .map(|s| match s { "waitingOnApproval"|"waitingOnUserInput" => s, _ => "unknown" }.to_string())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -549,6 +511,7 @@ fn parse_notification(method: String, params: Value) -> CodexEvent {
                 status_type: status
                     .get("type")
                     .and_then(Value::as_str)
+                    .filter(|s| matches!(*s,"idle"|"active"|"notLoaded"|"systemError"))
                     .unwrap_or("unknown")
                     .to_string(),
                 active_flags,
@@ -615,14 +578,10 @@ fn parse_notification(method: String, params: Value) -> CodexEvent {
                 .get("review")
                 .and_then(|r| r.get("status"))
                 .and_then(Value::as_str)
-                .map(str::to_string),
+                .map(|s| match s { "approved"|"allowed" => "approved", "denied"|"declined"|"blocked"|"rejected" => "denied", "pending"|"inProgress" => "pending", _ => "unknown" }.to_string()),
         },
         "error" => CodexEvent::Error {
-            message: params
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("native error")
-                .to_string(),
+            message: crate::evidence::safe_native_error(params.get("error").unwrap_or(&params)),
             will_retry: params
                 .get("willRetry")
                 .and_then(Value::as_bool)
@@ -693,5 +652,22 @@ mod tests {
         assert_eq!(tools[0]["name"], "fractal_delegate");
         assert_eq!(tools[0]["inputSchema"]["properties"]["task"]["type"], "string");
         assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
+    }
+}
+
+#[cfg(test)]
+mod privacy_regressions {
+    use super::*;
+    #[test]
+    fn rpc_error_body_and_permission_reason_are_not_diagnostics() {
+        let event = parse_notification("error".into(), json!({"error":{"code":-32001,"message":"CANARY_9354"},"willRetry":false}));
+        match event { CodexEvent::Error {message,..} => assert!(!message.contains("CANARY_9354")), _ => panic!("wrong event") }
+        let event = parse_server_request(json!(1), "item/commandExecution/requestApproval".into(), json!({"reason":"CANARY_9354"}));
+        assert!(matches!(event, CodexEvent::ApprovalRequest { reason:None,.. }));
+    }
+    #[test]
+    fn completed_null_error_is_success_shaped_only_as_a_native_fact() {
+        let event = parse_notification("turn/completed".into(), json!({"threadId":"t","turn":{"id":"x","status":"completed","error":null}}));
+        assert!(matches!(event,CodexEvent::TurnCompleted{status,error:None,..} if status=="completed"));
     }
 }

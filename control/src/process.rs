@@ -1,38 +1,83 @@
-//! OS-level ownership primitives.
+//! Explicit native process specifications and OS-owned lifetime.
 //!
-//! On Windows the owner holds a named mutex (existence lease) and each native
-//! child is created suspended, assigned to its own job object, then resumed.
-//! That means a direct child cannot spawn descendants before it is inside the
-//! job.  Descendants created later inherit the job.  We never kill a shared
-//! daemon or a process we did not create; `kill_tree` terminates only the job
-//! owned by this process.
+//! Task content travels over stdin, never through a shell command string.
 
-use crate::evidence::{safe_stderr_summary, truncate_utf8};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::Read;
-use std::process::ChildStderr;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::path::Path;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc::{self, Receiver}};
 use std::thread::JoinHandle;
+use std::time::Duration;
+
+pub type NativeStdin = Box<dyn Write + Send>;
+pub type NativeStdout = Box<dyn Read + Send>;
+pub type NativeStderr = Box<dyn Read + Send>;
+
+#[derive(Clone)]
+pub struct NativeProcessSpec {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub inherit_env: bool,
+    pub env: Vec<(OsString, Option<OsString>)>,
+}
+impl fmt::Debug for NativeProcessSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeProcessSpec").field("argument_count", &self.args.len())
+            .field("inherit_env", &self.inherit_env).field("environment_override_count", &self.env.len()).finish()
+    }
+}
+
+impl NativeProcessSpec {
+    pub fn new(program: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Self {
+        Self { program: program.into(), cwd: cwd.into(), args: Vec::new(),
+            inherit_env: true, env: Vec::new() }
+    }
+    pub fn arg(&mut self, value: impl AsRef<OsStr>) -> &mut Self {
+        self.args.push(value.as_ref().to_owned()); self
+    }
+    pub fn args<I, S>(&mut self, values: I) -> &mut Self
+    where I: IntoIterator<Item = S>, S: AsRef<OsStr> {
+        self.args.extend(values.into_iter().map(|v| v.as_ref().to_owned())); self
+    }
+    pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
+        self.env.push((key.as_ref().to_owned(), Some(value.as_ref().to_owned()))); self
+    }
+    pub fn env_remove(&mut self, key: impl AsRef<OsStr>) -> &mut Self {
+        self.env.push((key.as_ref().to_owned(), None)); self
+    }
+    pub fn env_clear(&mut self) -> &mut Self { self.inherit_env = false; self }
+}
 
 #[derive(Debug)]
 pub enum ProcessError {
     Io(String),
     Os(String),
     Lease(String),
+    /// A process object existed. Its initial thread was not admitted by this
+    /// launcher; callers must not report that no process was ever created.
+    AfterCreate { stage: &'static str, code: u32, pid: u32, cleanup_confirmed: bool },
 }
 
+impl ProcessError {
+    pub fn process_was_created(&self) -> bool { matches!(self, Self::AfterCreate { .. }) }
+}
 impl fmt::Display for ProcessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(m) | Self::Os(m) | Self::Lease(m) => f.write_str(m),
+            Self::Io(s) | Self::Os(s) | Self::Lease(s) => f.write_str(s),
+            Self::AfterCreate { stage, code, pid, cleanup_confirmed } =>
+                write!(f, "native child {pid}: {stage} failed (OS code {code}); cleanup_confirmed={cleanup_confirmed}"),
         }
     }
 }
-
 impl std::error::Error for ProcessError {}
-
 impl From<std::io::Error> for ProcessError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value.to_string())
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(format!("native I/O failed (OS code {:?}, kind {:?})", e.raw_os_error(), e.kind()))
     }
 }
 
@@ -41,481 +86,121 @@ pub struct StderrInfo {
     pub bytes: usize,
     pub summary: Option<String>,
     pub truncated: bool,
+    pub complete: bool,
 }
-
 pub struct StderrDrain {
-    handle: JoinHandle<StderrInfo>,
+    handle: JoinHandle<()>,
+    result: Receiver<StderrInfo>,
+    bytes: Arc<AtomicUsize>,
 }
-
 impl StderrDrain {
-    pub fn spawn(mut stderr: ChildStderr, cap: usize) -> Self {
+    pub fn spawn(mut stderr: NativeStderr, _cap: usize) -> Self {
+        let (tx, result) = mpsc::sync_channel(1);
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let count = bytes.clone();
         let handle = std::thread::spawn(move || {
             let mut total = 0usize;
-            let mut tail: Vec<u8> = Vec::new();
             let mut buf = [0u8; 4096];
+            let mut failed = false;
             loop {
                 match stderr.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        total += n;
-                        tail.extend_from_slice(&buf[..n]);
-                        if tail.len() > cap {
-                            let drop = tail.len() - cap;
-                            tail.drain(..drop);
-                        }
-                    }
-                    Err(_) => break,
+                    Ok(n) => { total = total.saturating_add(n); count.store(total, Ordering::Relaxed); }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => { failed = true; break; }
                 }
             }
-            StderrInfo {
-                bytes: total,
-                summary: if total == 0 {
-                    None
-                } else {
-                    safe_stderr_summary(&tail)
-                },
-                truncated: total > tail.len(),
-            }
+            let info = StderrInfo { bytes: total,
+                summary: if failed { Some("native stderr read failed; details excluded".into()) }
+                    else if total > 0 { Some("native service output; details excluded".into()) }
+                    else { None },
+                // No source text is retained, including text without secret keywords.
+                truncated: total > 0, complete: !failed };
+            let _ = tx.send(info);
         });
-        Self { handle }
+        Self { handle, result, bytes }
     }
-
-    pub fn join(self) -> StderrInfo {
-        self.handle.join().unwrap_or_default()
+    pub fn join(self) -> StderrInfo { self.join_with_timeout(Duration::from_millis(500)) }
+    fn join_with_timeout(self, timeout: Duration) -> StderrInfo {
+        match self.result.recv_timeout(timeout) {
+            Ok(info) => { let _ = self.handle.join(); info }
+            Err(_) => StderrInfo { bytes: self.bytes.load(Ordering::Relaxed),
+                summary: Some("native stderr drain incomplete; details excluded".into()),
+                truncated: true, complete: false },
+        }
+        // A timed-out reader is detached. Dropping its owned native process
+        // closes the private job and unblocks inherited pipe writers; never
+        // wait for this reader before allowing process cleanup to occur.
     }
+}
+pub fn drain_stderr(reader: NativeStderr, cap: usize) -> StderrDrain {
+    StderrDrain::spawn(reader, cap)
 }
 
 #[cfg(windows)]
-mod win {
-    use super::{ProcessError, StderrDrain};
-    use std::ffi::c_void;
-    use std::os::windows::process::CommandExt;
-    use std::path::Path;
-    use std::process::{Child, Command, ExitStatus};
-    use std::time::{Duration, Instant};
-
-    type Handle = isize;
-    type Bool = i32;
-
-    const ERROR_ALREADY_EXISTS: u32 = 183;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-    const PROCESS_SET_QUOTA: u32 = 0x0100;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobBasicLimits {
-        per_process_user_time: i64,
-        per_job_user_time: i64,
-        limit_flags: u32,
-        minimum_working_set: usize,
-        maximum_working_set: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        read_operations: u64,
-        write_operations: u64,
-        other_operations: u64,
-        read_bytes: u64,
-        write_bytes: u64,
-        other_bytes: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobExtendedLimits {
-        basic: JobBasicLimits,
-        io: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(
-            job: Handle,
-            class: u32,
-            info: *const c_void,
-            len: u32,
-        ) -> Bool;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> Bool;
-        fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
-        fn CloseHandle(handle: Handle) -> Bool;
-        fn CreateMutexW(attrs: *mut c_void, initial: Bool, name: *const u16) -> Handle;
-        fn GetLastError() -> u32;
-    }
-
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtResumeProcess(process: Handle) -> i32;
-    }
-
-    pub struct Job {
-        handle: Handle,
-    }
-
-    impl Job {
-        pub fn create() -> Result<Self, ProcessError> {
-            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-            if handle == 0 {
-                return Err(ProcessError::Os(format!(
-                    "CreateJobObjectW failed: {}",
-                    unsafe { GetLastError() }
-                )));
-            }
-            let mut limits = JobExtendedLimits::default();
-            limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = unsafe {
-                SetInformationJobObject(
-                    handle,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                    &limits as *const _ as *const c_void,
-                    std::mem::size_of::<JobExtendedLimits>() as u32,
-                )
-            };
-            if ok == 0 {
-                let err = unsafe { GetLastError() };
-                unsafe { CloseHandle(handle) };
-                return Err(ProcessError::Os(format!(
-                    "SetInformationJobObject failed: {err}"
-                )));
-            }
-            Ok(Self { handle })
-        }
-
-        pub fn terminate(&self, exit_code: u32) {
-            unsafe {
-                TerminateJobObject(self.handle, exit_code);
-            }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.handle);
-            }
-        }
-    }
-
-    pub struct OwnedProcess {
-        child: Child,
-        job: Job,
-        pub pid: u32,
-        pub label: String,
-        finished: bool,
-    }
-
-    impl OwnedProcess {
-        /// Spawn suspended, assign to a private job, then resume.  A failure at
-        /// any step kills only this child and returns an error; no process is
-        /// left running outside the job.
-        pub fn spawn(cmd: &mut Command, label: &str) -> Result<Self, ProcessError> {
-            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-            let mut child = cmd.spawn()?;
-            let pid = child.id();
-            let job = match Job::create() {
-                Ok(job) => job,
-                Err(e) => {
-                    let _ = child.kill();
-                    return Err(e);
-                }
-            };
-            let process = unsafe {
-                OpenProcess(
-                    PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME,
-                    0,
-                    pid,
-                )
-            };
-            if process == 0 {
-                let err = unsafe { GetLastError() };
-                let _ = child.kill();
-                return Err(ProcessError::Os(format!(
-                    "OpenProcess({pid}) failed: {err}"
-                )));
-            }
-            let assigned = unsafe { AssignProcessToJobObject(job.handle, process) };
-            if assigned == 0 {
-                let err = unsafe { GetLastError() };
-                unsafe {
-                    CloseHandle(process);
-                }
-                let _ = child.kill();
-                return Err(ProcessError::Os(format!(
-                    "AssignProcessToJobObject({pid}) failed: {err} (a nested/unsupported job may be in effect)"
-                )));
-            }
-            let resumed = unsafe { NtResumeProcess(process) };
-            unsafe {
-                CloseHandle(process);
-            }
-            if resumed < 0 {
-                let _ = child.kill();
-                return Err(ProcessError::Os(format!(
-                    "NtResumeProcess({pid}) failed: {resumed}"
-                )));
-            }
-            Ok(Self {
-                child,
-                job,
-                pid,
-                label: label.to_string(),
-                finished: false,
-            })
-        }
-
-        pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
-            self.child.stdin.take()
-        }
-
-        pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
-            self.child.stdout.take()
-        }
-
-        pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
-            self.child.stderr.take()
-        }
-
-        pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
-            let result = self.child.try_wait()?;
-            if result.is_some() {
-                self.finished = true;
-            }
-            Ok(result)
-        }
-
-        pub fn wait_timeout(
-            &mut self,
-            timeout: Duration,
-        ) -> Result<Option<ExitStatus>, ProcessError> {
-            let deadline = Instant::now() + timeout;
-            loop {
-                if let Some(status) = self.try_wait()? {
-                    return Ok(Some(status));
-                }
-                if Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-
-        pub fn kill_tree(&mut self) -> Result<(), ProcessError> {
-            self.job.terminate(1);
-            let _ = self.child.kill();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match self.child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    _ => break,
-                }
-            }
-            self.finished = true;
-            Ok(())
-        }
-    }
-
-    impl Drop for OwnedProcess {
-        fn drop(&mut self) {
-            if !self.finished {
-                self.job.terminate(1);
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-        }
-    }
-
-    pub struct OwnerLease {
-        handle: Handle,
-        pub name: String,
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    impl OwnerLease {
-        pub fn acquire(home: &Path) -> Result<Self, ProcessError> {
-            let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-            let key = canonical.to_string_lossy().to_ascii_lowercase();
-            let hash = crate::ids::sha256_hex(key.as_bytes());
-            let name = format!("Local\\FractalControl-{}", &hash[..24]);
-            let name_w = wide(&name);
-            let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name_w.as_ptr()) };
-            if handle == 0 {
-                return Err(ProcessError::Lease(format!(
-                    "CreateMutexW failed: {}",
-                    unsafe { GetLastError() }
-                )));
-            }
-            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-                unsafe {
-                    CloseHandle(handle);
-                }
-                return Err(ProcessError::Lease(format!(
-                    "another owner already holds {name}"
-                )));
-            }
-            Ok(Self { handle, name })
-        }
-    }
-
-    impl Drop for OwnerLease {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.handle);
-            }
-        }
-    }
-
-    pub fn drain_stderr(reader: std::process::ChildStderr, cap: usize) -> StderrDrain {
-        StderrDrain::spawn(reader, cap)
-    }
-}
-
-#[cfg(not(windows))]
-mod fallback {
-    use super::{ProcessError, StderrDrain};
-    use std::path::Path;
-    use std::process::{Child, Command, ExitStatus};
-    use std::time::{Duration, Instant};
-
-    pub struct OwnerLease {
-        pub name: String,
-    }
-
-    impl OwnerLease {
-        pub fn acquire(_home: &Path) -> Result<Self, ProcessError> {
-            Err(ProcessError::Lease(
-                "this candidate's exclusive owner lease is implemented on Windows only".into(),
-            ))
-        }
-    }
-
-    pub struct OwnedProcess {
-        child: Child,
-        pub pid: u32,
-        pub label: String,
-        finished: bool,
-    }
-
-    impl OwnedProcess {
-        pub fn spawn(cmd: &mut Command, label: &str) -> Result<Self, ProcessError> {
-            let child = cmd.spawn()?;
-            let pid = child.id();
-            Ok(Self {
-                child,
-                pid,
-                label: label.into(),
-                finished: false,
-            })
-        }
-
-        pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
-            self.child.stdin.take()
-        }
-
-        pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
-            self.child.stdout.take()
-        }
-
-        pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
-            self.child.stderr.take()
-        }
-
-        pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
-            let result = self.child.try_wait()?;
-            if result.is_some() {
-                self.finished = true;
-            }
-            Ok(result)
-        }
-
-        pub fn wait_timeout(
-            &mut self,
-            timeout: Duration,
-        ) -> Result<Option<ExitStatus>, ProcessError> {
-            let deadline = Instant::now() + timeout;
-            loop {
-                if let Some(status) = self.try_wait()? {
-                    return Ok(Some(status));
-                }
-                if Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-
-        pub fn kill_tree(&mut self) -> Result<(), ProcessError> {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.finished = true;
-            Ok(())
-        }
-    }
-
-    pub fn drain_stderr(reader: std::process::ChildStderr, cap: usize) -> StderrDrain {
-        StderrDrain::spawn(reader, cap)
-    }
-}
-
+#[path = "win_spawn.rs"]
+mod win;
 #[cfg(windows)]
-pub use win::{OwnerLease, OwnedProcess, drain_stderr};
-#[cfg(not(windows))]
-pub use fallback::{OwnerLease, OwnedProcess, drain_stderr};
+pub use win::{OwnedProcess, OwnerLease};
 
-/// Truncate an in-memory diagnostic without retaining raw native output.
-pub fn bounded_diagnostic(text: &str) -> String {
-    truncate_utf8(text, 1024)
+#[cfg(not(windows))]
+mod unsupported {
+    use super::*;
+    use std::process::ExitStatus;
+    use std::time::Duration;
+    pub struct OwnerLease { pub name: String }
+    impl OwnerLease {
+        pub fn acquire(_: &Path) -> Result<Self, ProcessError> {
+            Err(ProcessError::Lease("exclusive owner is supported on Windows only".into()))
+        }
+    }
+    pub struct OwnedProcess { pub pid: u32, pub label: String }
+    impl OwnedProcess {
+        pub fn spawn(_: &NativeProcessSpec, _: &str) -> Result<Self, ProcessError> {
+            Err(ProcessError::Os("owned native launch is supported on Windows only".into()))
+        }
+        pub fn take_stdin(&mut self) -> Option<NativeStdin> { None }
+        pub fn take_stdout(&mut self) -> Option<NativeStdout> { None }
+        pub fn take_stderr(&mut self) -> Option<NativeStderr> { None }
+        pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
+            Err(ProcessError::Os("native process is unavailable".into()))
+        }
+        pub fn wait_timeout(&mut self, _: Duration) -> Result<Option<ExitStatus>, ProcessError> { self.try_wait() }
+        pub fn kill_tree(&mut self) -> Result<(), ProcessError> {
+            Err(ProcessError::Os("owned native process is unavailable".into()))
+        }
+    }
 }
+#[cfg(not(windows))]
+pub use unsupported::{OwnedProcess, OwnerLease};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    use std::process::Command;
-    use std::time::Duration;
-
     #[test]
-    fn lease_is_exclusive_and_released_on_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = OwnerLease::acquire(dir.path()).expect("first lease");
-        assert!(OwnerLease::acquire(dir.path()).is_err());
-        drop(first);
-        assert!(OwnerLease::acquire(dir.path()).is_ok());
+    fn stderr_does_not_retain_unlabelled_secret() {
+        let info = drain_stderr(Box::new(std::io::Cursor::new(b"CANARY_9354\n".to_vec())), 4096).join();
+        assert_eq!(info.bytes, 12);
+        assert!(info.complete);
+        assert!(!info.summary.as_deref().unwrap().contains("CANARY_9354"));
     }
-
-    #[cfg(windows)]
     #[test]
-    fn suspended_child_is_assigned_and_kill_tree_ends_it() {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/c", "ping", "-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null());
-        let mut child = OwnedProcess::spawn(&mut cmd, "job-test").expect("spawn owned child");
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(child.try_wait().unwrap().is_none(), "child should be running");
-        child.kill_tree().expect("kill tree");
-        let status = child
-            .wait_timeout(Duration::from_secs(2))
-            .expect("wait");
-        assert!(status.is_some(), "owned child must be terminal after kill");
+    fn incomplete_drain_does_not_hold_process_cleanup() {
+        use std::sync::{Condvar, Mutex};
+        struct Gate(Arc<(Mutex<bool>, Condvar)>);
+        impl Read for Gate {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let (lock, ready) = &*self.0;
+                let mut released = lock.lock().unwrap();
+                while !*released { released = ready.wait(released).unwrap(); }
+                Ok(0)
+            }
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let drain = drain_stderr(Box::new(Gate(gate.clone())), 0);
+        let info = drain.join_with_timeout(Duration::from_millis(15));
+        assert!(!info.complete);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
     }
 }

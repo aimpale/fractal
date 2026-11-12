@@ -5,7 +5,23 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesystemRights {
+    #[default]
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+/// User-authorized execution scope. Provider adapters must match this snapshot
+/// before creating a process; task text and current UI settings cannot widen it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPolicy {
+    pub project_root: String,
+    pub filesystem: FilesystemRights,
+}
 
 pub mod revision_state {
     pub const OPEN: &str = "open";
@@ -110,6 +126,7 @@ pub struct Grant {
     pub created_at_ms: i64,
     pub revoked_at_ms: Option<i64>,
     pub authority: String,
+    pub execution_policy: ExecutionPolicy,
 }
 
 impl Grant {
@@ -209,6 +226,31 @@ pub struct Notification {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOrigin { DirectUser, DelegatedResult, SystemContinuation }
+
+/// A result is data from a delegated attempt. This typed projection is the
+/// integration seam; it must never enter a direct-user memory-command parser.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReturnEnvelope<'a> {
+    pub origin_kind: InputOrigin,
+    pub work_id: &'a str,
+    pub revision: u64,
+    pub assignment_id: &'a str,
+    pub result_id: &'a str,
+    pub notification_id: &'a str,
+    pub target_connection: &'a str,
+    pub target_thread: &'a str,
+}
+impl Notification {
+    pub fn envelope(&self) -> ReturnEnvelope<'_> {
+        ReturnEnvelope { origin_kind: InputOrigin::DelegatedResult, work_id: &self.work_id,
+            revision: self.revision, assignment_id: &self.assignment_id, result_id: &self.result_id,
+            notification_id: &self.id, target_connection: &self.target_connection, target_thread: &self.target_thread }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Continuation {
     pub id: String,
@@ -271,6 +313,8 @@ pub struct StartRequest {
     pub authority: String,
     pub requested_model: Option<String>,
     pub requested_effort: Option<String>,
+    #[serde(default)]
+    pub worker_filesystem: FilesystemRights,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

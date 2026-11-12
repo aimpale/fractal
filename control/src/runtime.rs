@@ -149,6 +149,20 @@ impl<'a> Runtime<'a> {
         if grant.revoked_at_ms.is_some() {
             return Err(RuntimeError::Preflight("grant is revoked".into()));
         }
+        crate::scope::admit(owner.home(), &grant.execution_policy, &config.codex.cwd, &config.dsh.cwd)
+            .map_err(RuntimeError::Preflight)?;
+        if grant.destination != "dsh" || grant.execution_policy.filesystem != FilesystemRights::WorkspaceWrite {
+            return Err(RuntimeError::Preflight("unsupported_native_worker_rights; no native process launched".into()));
+        }
+        if config.dsh.permission_mode != "workspace-write" || config.dsh.approval_policy != "never" || config.codex.sandbox != "read-only" {
+            return Err(RuntimeError::Preflight("native_policy_does_not_match_scoped_grant".into()));
+        }
+        if config.timeout.is_zero() || Instant::now().checked_add(config.timeout).is_none() || config.primary_extra.len() > 16 * 1024 {
+            return Err(RuntimeError::Preflight("unsupported_runtime_limits".into()));
+        }
+        if owner.store().has_primary_intent(work_id, revision.revision).map_err(|e| RuntimeError::Preflight(e.to_string()))? {
+            return Err(RuntimeError::Preflight("existing_primary_intent; inspect or explicit new revision required".into()));
+        }
         config
             .codex
             .validate()
@@ -244,6 +258,19 @@ impl<'a> Runtime<'a> {
         self.finish()
     }
 
+    fn check_effect(&mut self) -> Result<(), String> {
+        self.owner.apply_revoke_markers().map_err(|e| e.to_string())?;
+        let work = self.owner.store().load_work(&self.work.id).map_err(|e| e.to_string())?.ok_or("work_unavailable")?;
+        let revision = self.owner.store().load_current_revision(&self.work.id).map_err(|e| e.to_string())?.ok_or("revision_unavailable")?;
+        let grant = self.owner.store().load_grant(&self.grant.id).map_err(|e| e.to_string())?.ok_or("grant_unavailable")?;
+        if work.revoked_at_ms.is_some() || revision.revision != self.revision.revision || revision.state != revision_state::OPEN
+            || grant.revoked_at_ms.is_some() || grant.execution_policy != self.grant.execution_policy {
+            return Err("current_authority_denied".into());
+        }
+        if self.started.elapsed() >= self.config.timeout { return Err("run_budget_elapsed".into()); }
+        crate::scope::admit(self.owner.home(), &grant.execution_policy, &self.config.codex.cwd, &self.config.dsh.cwd)
+    }
+
     fn diag(&mut self, text: impl Into<String>) {
         let text = text.into();
         if !self.state.diagnostics.iter().any(|d| d == &text) {
@@ -255,7 +282,10 @@ impl<'a> Runtime<'a> {
         self.owner
             .apply_revoke_markers()
             .map_err(|e| format!("revoke marker check failed: {e}"))?;
+        self.check_effect()?;
         let connection_id = new_id("conn");
+        let epoch = self.owner.epoch();
+        self.owner.store_mut().begin_primary_intent(&self.work.id, self.revision.revision, epoch, &connection_id).map_err(|e| e.to_string())?;
         let launch_id = new_id("launch");
         self.owner
             .store_mut()
@@ -335,6 +365,8 @@ impl<'a> Runtime<'a> {
             ))
             .map_err(|e| e.to_string())?;
 
+        self.check_effect()?;
+        self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "setup", "presend").map_err(|e| e.to_string())?;
         // initialize
         let init_id = self
             .codex
@@ -358,6 +390,8 @@ impl<'a> Runtime<'a> {
                 .map_err(|e| format!("initialized notification failed: {e}"))?;
         }
 
+        self.check_effect()?;
+        self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "session", "presend").map_err(|e| e.to_string())?;
         let thread_id = self
             .codex
             .as_mut()
@@ -446,6 +480,8 @@ impl<'a> Runtime<'a> {
     }
 
     fn start_initial_turn(&mut self) -> Result<(), String> {
+        self.check_effect()?;
+        self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "input", "presend").map_err(|e| e.to_string())?;
         self.owner
             .apply_revoke_markers()
             .map_err(|e| format!("revoke marker check failed: {e}"))?;
@@ -627,6 +663,7 @@ impl<'a> Runtime<'a> {
                     let Some(event) = event else { break };
                     progressed = true;
                     let eof = matches!(event, DshEvent::Eof);
+                    let fault = matches!(event, DshEvent::TransportFault(_));
                     self.state.worker_collected.observe(event);
                     if let (Some(attempt_id), Some(session_id)) = (
                         self.state.attempt_id.clone(),
@@ -637,8 +674,8 @@ impl<'a> Runtime<'a> {
                             .store_mut()
                             .set_attempt_session(&attempt_id, &session_id);
                     }
-                    if eof {
-                        self.finalize_worker(WorkerEnd::Natural);
+                    if eof || fault {
+                        self.finalize_worker(if fault { WorkerEnd::OwnerStop } else { WorkerEnd::Natural });
                         break;
                     }
                 }
@@ -961,6 +998,9 @@ impl<'a> Runtime<'a> {
                 text,
                 output_text,
             } => {
+                if !matches!(item_type.as_str(), "agentMessage"|"functionCallOutput"|"dynamicToolCall"|"reasoning") {
+                    return Err("unsupported_native_activity_in_private_origin".into());
+                }
                 if let Some(binding) = &self.state.binding {
                     if thread_id != binding.thread_id {
                         return Ok(());
@@ -972,7 +1012,7 @@ impl<'a> Runtime<'a> {
                         if !entry.is_empty() {
                             entry.push('\n');
                         }
-                        entry.push_str(&text);
+                        entry.push_str(&truncate_utf8(&text, (16 * 1024usize).saturating_sub(entry.len())));
                     }
                 }
                 if item_type == "functionCallOutput" {
@@ -1328,6 +1368,10 @@ impl<'a> Runtime<'a> {
                 }
                 return Err("Codex app-server stdio ended".into());
             }
+            CodexEvent::TransportFault(fault) => {
+                self.mark_return_unknown("native transport failed; automatic retry forbidden");
+                return Err(fault.to_string());
+            }
             CodexEvent::Oversized(size) => {
                 if self.state.return_request_id.is_some() && !self.state.notification_accepted {
                     self.mark_return_unknown("oversized Codex line during result return");
@@ -1380,7 +1424,7 @@ impl<'a> Runtime<'a> {
                         if !entry.is_empty() {
                             entry.push('\n');
                         }
-                        entry.push_str(&text);
+                        entry.push_str(&truncate_utf8(&text, (16 * 1024usize).saturating_sub(entry.len())));
                     }
                 }
                 Ok(())
@@ -1393,6 +1437,7 @@ impl<'a> Runtime<'a> {
                 Ok(())
             }
             CodexEvent::Eof => Err("Codex app-server stdio ended".into()),
+            CodexEvent::TransportFault(fault) => Err(fault.to_string()),
             CodexEvent::Oversized(size) => Err(format!("oversized Codex RPC line ({size} bytes)")),
             CodexEvent::ToolCall { request_id, .. } => {
                 if let Some(session) = self.codex.as_mut() {
@@ -1482,6 +1527,11 @@ impl<'a> Runtime<'a> {
     }
 
     fn on_turn_started(&mut self, turn_id: &str) {
+        if self.state.initial_turn.is_some() && self.state.return_request_id.is_none()
+            && self.state.initial_turn.as_deref() != Some(turn_id) {
+            self.state.fatal = Some("unexpected_native_autoturn; private-origin return unsupported".into());
+            return;
+        }
         if self.state.active_turn.is_none() {
             self.state.active_turn = Some(turn_id.to_string());
         }
@@ -1513,6 +1563,7 @@ impl<'a> Runtime<'a> {
         self.state.idle_query_confirmed = false;
         if Some(turn_id) == self.state.initial_turn.as_deref() {
             self.state.initial_done = true;
+            let _ = self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "input", if matches!(status,"completed"|"failed"|"interrupted") { "completed" } else { "unknown" });
         }
         if Some(turn_id) == self.state.return_turn.as_deref()
             || (self.state.return_response_turn.as_deref() == Some(turn_id)
@@ -1760,6 +1811,9 @@ impl<'a> Runtime<'a> {
             self.state.worker_finalized = true;
             return;
         };
+        if let Err(error) = self.check_effect() {
+            self.state.fatal = Some(error); return;
+        }
         match DshWorker::spawn(&self.config.dsh) {
             Ok(mut worker) => {
                 let pid = worker.pid();
@@ -1804,11 +1858,12 @@ impl<'a> Runtime<'a> {
                 self.state.worker_finalized = true;
                 let _ = self.owner.store_mut().finish_attempt(
                     &attempt_id,
-                    attempt_state::SPAWN_FAILED,
+                    if e.process_created { attempt_state::UNKNOWN } else { attempt_state::SPAWN_FAILED },
                     None,
-                    Some(&e),
+                    Some(&e.to_string()),
                 );
-                self.record_worker_failure(&attempt_id, &assignment_id, &e, None);
+                self.record_worker_failure(&attempt_id, &assignment_id, &e.to_string(),
+                    if e.process_created { Some("native process existed; startup outcome requires inspection") } else { None });
             }
         }
     }
@@ -1820,7 +1875,8 @@ impl<'a> Runtime<'a> {
         error: &str,
         blocked: Option<&str>,
     ) {
-        let text = format!("WORKER_FAILED\n{error}");
+        let _ = error;
+        let text = "{\"cause\":\"native_worker_failed\",\"details_excluded\":true}".to_string();
         let result = ResultArtifact {
             id: new_id("res"),
             assignment_id: assignment_id.to_string(),
@@ -1889,12 +1945,14 @@ impl<'a> Runtime<'a> {
                 &format!("dsh:final:{final_reason}"),
             );
         }
-        let terminal_state = match end {
+        let terminal_state = if self.state.worker_collected.transport_fault.is_some() {
+            attempt_state::UNKNOWN
+        } else { match end {
             WorkerEnd::Natural => attempt_state::EXITED,
             WorkerEnd::Timeout => attempt_state::TIMED_OUT,
             WorkerEnd::OwnerStop => attempt_state::INTERRUPTED,
             WorkerEnd::Revoked => attempt_state::CANCELLED,
-        };
+        }};
         let _ = self.owner.store_mut().finish_attempt(
             &attempt_id,
             terminal_state,
@@ -2000,6 +2058,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn maybe_deliver(&mut self) -> Result<(), String> {
+        self.check_effect()?;
         if self.state.notification_id.is_none() || self.state.return_request_id.is_some() {
             return Ok(());
         }
@@ -2284,6 +2343,8 @@ impl<'a> Runtime<'a> {
     }
 
     fn timeout_finalize(&mut self) {
+        let _ = self.owner.revoke_local(&self.work.id, "admitted run budget elapsed", "control-runtime-budget");
+        self.state.revoked = true;
         self.diag(format!(
             "run deadline reached after {:?}; no automatic retry",
             self.config.timeout
@@ -2312,6 +2373,11 @@ impl<'a> Runtime<'a> {
     }
 
     fn finish(mut self) -> RunOutcome {
+        if self.state.fatal.is_some() {
+            let _ = self.owner.revoke_local(&self.work.id, "native control failed; no further effects authorized", "control-runtime-failure");
+            let _ = self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "input", "unknown");
+            self.state.revoked = true;
+        }
         // Stop worker if still running; preserve a partial result once.  A
         // revoked/owner-stop terminal is distinct from the run deadline.
         if self.state.worker.is_some() {
@@ -2371,6 +2437,7 @@ impl<'a> Runtime<'a> {
                     "stderr_bytes": info.bytes,
                     "stderr_summary": info.summary,
                     "stderr_truncated": info.truncated,
+                    "stderr_complete": info.complete,
                 }),
             ));
         }
@@ -2672,14 +2739,16 @@ fn result_payload(
 ) -> String {
     let text = format!(
         "FRACTAL_CONTROL_RESULT\n\
+         origin_kind: delegated_result\n\
          delivery_id: {delivery_id}\n\
          work_id: {}\n\
          revision: {}\n\
          assignment_id: {}\n\
+         result_id: {}\n\
          result_status: {}\n\
          result_sha256: {}\n\
          result:\n{}",
-        work.id, revision.revision, result.assignment_id, result.status, result.sha256, result.text
+        work.id, revision.revision, result.assignment_id, result.id, result.status, result.sha256, result.text
     );
     truncate_utf8(&text, 20 * 1024)
 }
@@ -2712,13 +2781,7 @@ fn notification_grant_id(notification: &Notification, owner: &Owner) -> Result<S
     Ok(assignment.grant_id)
 }
 
-fn error_message(error: &Value) -> String {
-    error
-        .get("message")
-        .and_then(Value::as_str)
-        .map(|m| truncate_utf8(m, 1024))
-        .unwrap_or_else(|| "native error".into())
-}
+fn error_message(error: &Value) -> String { crate::evidence::safe_native_error(error) }
 
 fn check(name: &str, passed: bool, detail: String) -> Check {
     Check {
