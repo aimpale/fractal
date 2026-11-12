@@ -12,6 +12,7 @@
 use crate::model::{defaults_for, choose_effort, Choice, ModelChoice};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -590,6 +591,18 @@ fn start_live(
     }
 }
 
+// Select the native profile only for the Codex child. Never inspect or copy
+// profile/auth contents and never change the parent or other providers' env.
+fn configure_codex_home(
+    cmd: &mut ProcessCommand, provider: &str, args: &[String], configured: Option<OsString>,
+) {
+    if provider != "codex" { return; }
+    let home = crate::parse_arg(args, "--codex-home").map(OsString::from).or(configured);
+    if let Some(home) = home.filter(|home| !home.is_empty()) {
+        cmd.env("CODEX_HOME", home);
+    }
+}
+
 fn spawn_proc(
     provider: &str,
     cwd: &str,
@@ -646,6 +659,8 @@ fn spawn_proc(
         _ => return Err(format!("неизвестный провайдер: {provider}")),
     };
 
+    configure_codex_home(&mut cmd, provider, &std::env::args().collect::<Vec<_>>(),
+        std::env::var_os("FRACTAL_CODEX_HOME"));
     cmd.current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1786,6 +1801,15 @@ fn handle_notification(l: &mut Live, v: Value, tx: &Sender<Event>) {
     }
 }
 
+fn codex_error_text(p: &Value) -> String {
+    let message = p.pointer("/error/message").and_then(Value::as_str).unwrap_or("ошибка Codex");
+    match p.pointer("/error/codexErrorInfo/responseStreamDisconnected/httpStatusCode").and_then(Value::as_u64) {
+        Some(401) => format!("Codex: требуется авторизация в выбранном подключении (HTTP 401). {message}"),
+        Some(403) => format!("Codex: доступ отклонён (HTTP 403). {message}"),
+        _ => message.to_string(),
+    }
+}
+
 fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender<Event>) {
     if method.starts_with("item/") {
         let turn_id = p.get("turnId").and_then(|v| v.as_str()).unwrap_or("");
@@ -1989,11 +2013,7 @@ fn handle_codex_notification(c: &mut Codex, method: &str, p: &Value, tx: &Sender
             }
         }
         "error" => {
-            let message = p
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("ошибка Codex");
+            let message = codex_error_text(p);
             let retry = p.get("willRetry").and_then(|v| v.as_bool()).unwrap_or(false);
             let _ = tx.send(Event::Error(format!(
                 "{message}{}",
@@ -2421,6 +2441,41 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_explicit_native_home_wins_without_changing_other_providers() {
+        let args = vec!["fractal".into(), "--codex-home".into(), "Q:/native-profile".into()];
+        for provider in ["codex", "grok", "dsh"] {
+            let mut command = ProcessCommand::new("not-started");
+            command.env("CODEX_HOME", "parent-profile");
+            configure_codex_home(&mut command, provider, &args, Some("configured-profile".into()));
+            let home = command.get_envs().find(|(key, _)| *key == "CODEX_HOME")
+                .and_then(|(_, value)| value).unwrap();
+            assert_eq!(home, if provider == "codex" { "Q:/native-profile" } else { "parent-profile" });
+        }
+    }
+
+    #[test]
+    fn codex_native_home_env_is_optional_and_does_not_erase_inheritance() {
+        let mut command = ProcessCommand::new("not-started");
+        configure_codex_home(&mut command, "codex", &[], Some("configured-profile".into()));
+        assert_eq!(command.get_envs().find(|(key, _)| *key == "CODEX_HOME")
+            .and_then(|(_, value)| value).unwrap(), "configured-profile");
+        let mut command = ProcessCommand::new("not-started");
+        configure_codex_home(&mut command, "codex", &[], None);
+        assert!(command.get_envs().next().is_none());
+    }
+
+    #[test]
+    fn codex_auth_error_explains_status_without_exposing_additional_details() {
+        let params = json!({"error": {"message": "Reconnecting... 2/5",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 401}},
+            "additionalDetails": "private diagnostic must not enter UI"}, "willRetry": true});
+        let text = codex_error_text(&params);
+        assert!(text.contains("HTTP 401"));
+        assert!(!text.contains("private diagnostic"));
+        assert_eq!(codex_error_text(&json!({"error":{"message":"network is unavailable"}})), "network is unavailable");
+    }
 
     #[test]
     fn closed_backend_does_not_claim_to_have_accepted_a_prompt() {
