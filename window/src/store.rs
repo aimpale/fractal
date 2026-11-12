@@ -67,11 +67,13 @@ pub fn save(home: &Path, state: &AppState) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text)?;
-    if path.exists() {
-        // Windows rename does not replace an existing file.
-        let _ = fs::remove_file(&path);
-    }
+    use std::io::Write;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    // rename replaces an existing file on Windows too. Never unlink the last
+    // usable state before the replacement has succeeded.
     fs::rename(&tmp, &path)
 }
 

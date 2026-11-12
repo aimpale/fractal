@@ -40,6 +40,7 @@ pub struct ToolEvidence {
 pub struct PermissionOption {
     pub id: String,
     pub label: String,
+    pub kind: String,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,7 @@ pub struct PermissionRequest {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    ConnectionEpoch(u64),
     Status(String),
     Catalog {
         provider: String,
@@ -156,6 +158,11 @@ pub struct Backend {
 }
 
 impl Backend {
+    #[cfg(test)]
+    pub fn test_channel() -> (Self, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx, join: Mutex::new(None) }, rx)
+    }
     pub fn spawn(home: PathBuf, event_tx: Sender<Event>) -> Self {
         let (tx, rx) = mpsc::channel();
         let join = thread::spawn(move || run(home, event_tx, rx));
@@ -420,6 +427,7 @@ fn run(home: PathBuf, event_tx: Sender<Event>, rx: Receiver<Command>) {
                         old.kill();
                     }
                     generation = generation.wrapping_add(1);
+                    let _ = event_tx.send(Event::ConnectionEpoch(generation));
                     match start_live(
                         &provider,
                         &cwd,
@@ -941,6 +949,22 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &Sender<Event>) {
                 let _ = tx.send(Event::Notice(
                     "остановка относится к другому ходу; ничего не отправлено".into(),
                 ));
+                return;
+            }
+            let permission_ids: Vec<_> = a.permissions.keys().cloned().collect();
+            for id in permission_ids {
+                respond_acp_permission(a, &id, "cancelled", tx);
+            }
+            if a.pending_prompt.is_some() && !a.busy {
+                a.pending_prompt = None;
+                a.pending_configs.clear();
+                a.current_attempt = None;
+                a.cancel_pending = false;
+                let _ = tx.send(Event::TurnDone {
+                    attempt_id,
+                    status: "cancelled".into(),
+                    detail: "Отменено до отправки prompt".into(),
+                });
                 return;
             }
             if !a.busy || a.session_id.is_none() {
@@ -2216,17 +2240,12 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                     } else {
                         "Разрешение на изменение файлов"
                     };
-                    let detail = params
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| params.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                        .unwrap_or_else(|| method.clone());
+                    let detail = serde_json::to_string_pretty(&params).unwrap_or_else(|_| method.clone());
                     let options = vec![
-                        PermissionOption { id: "accept".into(), label: "Разрешить".into() },
-                        PermissionOption { id: "acceptForSession".into(), label: "Разрешить на сессию".into() },
-                        PermissionOption { id: "decline".into(), label: "Отклонить".into() },
-                        PermissionOption { id: "cancel".into(), label: "Остановить ход".into() },
+                        PermissionOption { id: "accept".into(), label: "Разрешить".into(), kind: "allow_once".into() },
+                        PermissionOption { id: "acceptForSession".into(), label: "Разрешить на сессию".into(), kind: "allow_always".into() },
+                        PermissionOption { id: "decline".into(), label: "Отклонить".into(), kind: "reject_once".into() },
+                        PermissionOption { id: "cancel".into(), label: "Остановить ход".into(), kind: "reject_once".into() },
                     ];
                     let key = id.to_string();
                     c.permissions.insert(
@@ -2240,7 +2259,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                     let _ = tx.send(Event::Permission(PermissionRequest {
                         id: key,
                         title: title.into(),
-                        detail: truncate(&detail, 1200),
+                        detail,
                         options,
                     }));
                 }
@@ -2251,8 +2270,8 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                         .unwrap_or("запрос дополнительных прав")
                         .to_string();
                     let options = vec![
-                        PermissionOption { id: "grant".into(), label: "Разрешить запрошенное".into() },
-                        PermissionOption { id: "deny".into(), label: "Отклонить".into() },
+                        PermissionOption { id: "grant".into(), label: "Разрешить запрошенное".into(), kind: "allow_once".into() },
+                        PermissionOption { id: "deny".into(), label: "Отклонить".into(), kind: "reject_once".into() },
                     ];
                     let key = id.to_string();
                     c.permissions.insert(
@@ -2289,11 +2308,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Запрос разрешения")
                     .to_string();
-                let detail = call
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let detail = serde_json::to_string_pretty(&call).unwrap_or_else(|_| "неизвестная операция".into());
                 let mut options = Vec::new();
                 if let Some(list) = params.get("options").and_then(|v| v.as_array()) {
                     for o in list {
@@ -2303,6 +2318,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                         }
                         options.push(PermissionOption {
                             id: oid.to_string(),
+                            kind: o.get("kind").and_then(Value::as_str).unwrap_or("").into(),
                             label: o
                                 .get("name")
                                 .and_then(|v| v.as_str())
@@ -2315,6 +2331,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                     options.push(PermissionOption {
                         id: "cancelled".into(),
                         label: "Отменить".into(),
+                        kind: "reject_once".into(),
                     });
                 }
                 let key = id.to_string();
@@ -2329,7 +2346,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                 let _ = tx.send(Event::Permission(PermissionRequest {
                     id: key,
                     title,
-                    detail: truncate(&detail, 800),
+                    detail,
                     options,
                 }));
             } else {
@@ -2466,9 +2483,8 @@ mod tests {
         assert_eq!(m.default_effort, "low");
     }
 
-    #[test]
-    fn acp_config_flattens_groups_and_keeps_opaque_values() {
-        let mut a = Acp {
+    fn test_acp() -> Acp {
+        Acp {
             proc: unreachable_proc(),
             provider: "dsh".into(),
             cwd: ".".into(),
@@ -2498,7 +2514,12 @@ mod tests {
             current_thought: None,
             current_thought_text: String::new(),
             tool_titles: HashMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn acp_config_flattens_groups_and_keeps_opaque_values() {
+        let mut a = test_acp();
         apply_acp_config(
             &mut a,
             &json!({"configOptions":[
@@ -2517,6 +2538,39 @@ mod tests {
         assert_eq!(a.selected_effort, "high");
     }
 
+    #[test]
+    fn acp_permission_preserves_opaque_choice_kind_and_full_operation() {
+        let mut live = Live::Acp(test_acp());
+        let (tx, rx) = mpsc::channel();
+        handle_server_request(&mut live, json!({"id":71,"method":"session/request_permission","params":{
+            "sessionId":"s","toolCall":{"toolCallId":"t","title":"Read","kind":"read",
+                "rawInput":{"path":"C:/scoped/probe.txt"}},
+            "options":[{"optionId":"opaque-yes","name":"This time","kind":"allow_once"},
+                {"optionId":"opaque-no","name":"Skip","kind":"reject_once"}]
+        }}), &tx);
+        let Event::Permission(permission) = rx.recv().unwrap() else { panic!("missing permission") };
+        assert_eq!(permission.options[0].id, "opaque-yes");
+        assert_eq!(permission.options[0].kind, "allow_once");
+        assert_eq!(permission.options[1].kind, "reject_once");
+        assert!(permission.detail.contains("C:/scoped/probe.txt"));
+    }
+
+    #[test]
+    fn acp_stop_during_configuration_never_dispatches_the_queued_prompt() {
+        let mut a = test_acp();
+        a.current_attempt = Some("attempt".into());
+        a.pending_prompt = Some("must not run".into());
+        a.pending_configs.push_back(("model".into(), "later".into()));
+        let mut live = Live::Acp(a);
+        let (tx, rx) = mpsc::channel();
+        handle_command(&mut live, Command::Cancel { attempt_id: "attempt".into() }, &tx);
+        assert!(matches!(rx.recv().unwrap(), Event::TurnDone { status, .. } if status == "cancelled"));
+        let Live::Acp(a) = &mut live else { unreachable!() };
+        assert!(a.current_attempt.is_none() && a.pending_prompt.is_none() && a.pending_configs.is_empty());
+        acp_send_next(a, &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
     fn unreachable_proc() -> Proc {
         // Tests never touch the child; use a real harmless process as a holder.
         #[cfg(windows)]
@@ -2530,7 +2584,7 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            let mut child = ProcessCommand::new("true").spawn().unwrap();
+            let mut child = ProcessCommand::new("true").stdin(Stdio::piped()).spawn().unwrap();
             let stdin = child.stdin.take().unwrap();
             Proc { epoch: 0, child, stdin, pid: 0, closed: false }
         }
