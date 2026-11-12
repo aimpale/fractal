@@ -14,6 +14,26 @@ use crate::model::{
 use crate::policy::Policy;
 use crate::scan::{self, ChangeSet, ScanOptions, ScannedFile};
 
+#[cfg(test)]
+thread_local! {
+    static CONFIRM_TOUCH: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: replace this file after the reuse candidate is hashed and before
+/// the confirming scan. One-shot, so a later build on the same thread is clean.
+#[cfg(test)]
+fn confirm_before_reuse() {
+    CONFIRM_TOUCH.with(|slot| {
+        if let Some(path) = slot.borrow_mut().take() {
+            let _ = std::fs::write(&path, b"// touched during confirm\n");
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn confirm_before_reuse() {}
+
 #[derive(Debug)]
 pub enum BuildError {
     Scan(String),
@@ -72,7 +92,25 @@ pub fn build(
                 && latest.manifest.extractor == EXTRACTOR_ID
                 && latest.manifest.index_schema == INDEX_SCHEMA
                 && latest.manifest.policy_hash == policy.hash
+                && scan::path_key(Path::new(&latest.manifest.root)) == scan::path_key(root)
             {
+                // Same bytes on the first pass are not yet FRESH: a writer can
+                // change a file after it was hashed. Confirm with a second pass
+                // before reusing the accepted snapshot.
+                confirm_before_reuse();
+                let second = scan::scan(
+                    root,
+                    policy,
+                    &ScanOptions {
+                        keep_bytes: false,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| BuildError::Scan(format!("verification scan failed: {e}")))?;
+                let changed = scan::compare_scans(&first, &second);
+                if !changed.is_empty() {
+                    return Err(BuildError::Changed(changed));
+                }
                 let view = index::snapshot_view(
                     &latest,
                     "FRESH",
@@ -380,6 +418,43 @@ pub fn unsupported_counts(files: &[ScannedFile]) -> Vec<ExtCount> {
 
 pub fn line_count(bytes: &[u8]) -> u32 {
     count_lines(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index;
+    use crate::policy::Policy;
+    use std::fs;
+
+    #[test]
+    fn reuse_is_not_fresh_when_bytes_change_before_the_confirming_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        let file = root.path().join("src/lib.rs");
+        fs::write(&file, "pub fn a() {}\n").unwrap();
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let policy = Policy::for_root(root.path());
+        let first = build(root.path(), &policy, data.path(), false).unwrap();
+        assert!(first.accepted);
+        let digest = first.snapshot.scope_digest.clone();
+        CONFIRM_TOUCH.with(|slot| *slot.borrow_mut() = Some(file.clone()));
+        match build(root.path(), &policy, data.path(), false) {
+            Err(BuildError::Changed(change)) => {
+                assert!(change.modified.iter().any(|p| p.ends_with("lib.rs")));
+            }
+            other => panic!("expected SNAPSHOT_CHANGED, got {other:?}"),
+        }
+        let latest = index::open_latest(data.path()).unwrap();
+        assert_eq!(latest.generation, first.generation);
+        assert_eq!(latest.manifest.scope_digest, digest);
+        assert!(fs::read_to_string(&file).unwrap().contains("touched"));
+    }
 }
 
 pub fn core_ids() -> (&'static str, u32, &'static str) {

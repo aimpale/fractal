@@ -249,6 +249,9 @@ fn run_status(ctx: &Context) -> Envelope {
     env.coverage = build::empty_coverage(&declared);
     match index::open_latest(&ctx.data) {
         Ok(latest) => {
+            if !projection_matches_root(&latest, &ctx.root) {
+                return foreign_projection(ctx, "status", None);
+            }
             let fresh = freshness(ctx, &latest);
             env.snapshot = Some(index::snapshot_view(
                 &latest,
@@ -318,6 +321,9 @@ fn run_impact(ctx: &Context, options: &CliOptions) -> Envelope {
             return impact_without_index(ctx, options, &requested, &declared, err);
         }
     };
+    if !projection_matches_root(&latest, &ctx.root) {
+        return foreign_projection(ctx, "impact", Some((options, &requested)));
+    }
     let fresh = freshness(ctx, &latest);
     let mut env = Envelope::new("impact");
     env.root = Some(ctx.root_display.clone());
@@ -406,7 +412,7 @@ fn run_impact(ctx: &Context, options: &CliOptions) -> Envelope {
             }
         }
         _ => {
-            let (mut consumers, transitive, mut unknowns, total_code_edges) =
+            let (mut consumers, mut transitive, mut unknowns, _total_code_edges) =
                 project.impact_edges(&target, options.depth, options.limit);
             let (doc_edges, doc_unknowns) = project.doc_edges_for(&target);
             consumers.extend(doc_edges);
@@ -419,7 +425,16 @@ fn run_impact(ctx: &Context, options: &CliOptions) -> Envelope {
                     && a.to.path == b.to.path
                     && a.to.symbol == b.to.symbol
             });
+            let consumers_total = consumers.len();
+            let transitive_total = transitive.len();
             consumers.truncate(options.limit);
+            if consumers.len() < consumers_total {
+                transitive.truncate(options.limit / 2);
+            } else {
+                transitive.truncate(options.limit.saturating_sub(consumers.len()));
+            }
+            let truncated_edges =
+                consumers.len() < consumers_total || transitive.len() < transitive_total;
             let (mut contracts, mut checks) = project.contracts_for(&target);
             contracts.truncate(100);
             checks.truncate(100);
@@ -459,9 +474,9 @@ fn run_impact(ctx: &Context, options: &CliOptions) -> Envelope {
             let total_unknowns = unknowns.len();
             let truncated_unknowns = total_unknowns > options.max_unknowns;
             unknowns.truncate(options.max_unknowns);
-            env.limits.edges_total = total_code_edges + contracts.len();
+            env.limits.edges_total = consumers_total + transitive_total;
             env.limits.unknowns_total = total_unknowns;
-            env.limits.truncated_edges = total_code_edges > options.limit;
+            env.limits.truncated_edges = truncated_edges;
             env.limits.truncated_unknowns = truncated_unknowns;
             env.limits.max_edges = options.limit;
             env.limits.max_unknowns = options.max_unknowns;
@@ -536,6 +551,88 @@ fn run_impact(ctx: &Context, options: &CliOptions) -> Envelope {
             );
             env
         }
+    }
+}
+
+fn projection_matches_root(latest: &index::Latest, root: &std::path::Path) -> bool {
+    scan::path_key(std::path::Path::new(&latest.manifest.root)) == scan::path_key(root)
+}
+
+/// The data directory has an accepted snapshot, but it was built for another
+/// root. Do not return that snapshot's paths, symbols, contracts or coverage.
+fn foreign_projection(
+    ctx: &Context,
+    command: &str,
+    impact: Option<(&CliOptions, &str)>,
+) -> Envelope {
+    let mut env = Envelope::new(command);
+    env.root = Some(ctx.root_display.clone());
+    env.data = Some(ctx.data.to_string_lossy().to_string());
+    env.status = "no_index".to_string();
+    env.ok = true;
+    env.error = Some(ErrorView {
+        code: "ROOT_MISMATCH".to_string(),
+        message: "the index data directory holds a snapshot for a different root; that snapshot was not used"
+            .to_string(),
+        retryable: false,
+    });
+    let declared = scan::declared_scope(&ctx.root, &ctx.policy);
+    env.notes.push(
+        "FRESH is not claimed: this root has no accepted snapshot in the data directory".to_string(),
+    );
+    if let Some((options, requested)) = impact {
+        env.target = Some(TargetView {
+            kind: "unresolved".to_string(),
+            requested: requested.to_string(),
+            ..Default::default()
+        });
+        let pattern = fallback_pattern(requested);
+        match fallback::text_scan(
+            &ctx.root,
+            &ctx.policy,
+            &pattern,
+            options.limit.min(100),
+            Some((
+                "ROOT_MISMATCH",
+                "snapshot belongs to a different root and was not used",
+            )),
+        ) {
+            Ok(f) => {
+                env.coverage = f.coverage;
+                env.fallback = Some(f.view);
+                env.unknowns = f.unknowns;
+                env.notes.push(
+                    "fallback is textual and limited to the selected root; the other root's projection was not read"
+                        .to_string(),
+                );
+                env
+            }
+            Err(message) => {
+                let mut fail = Envelope::fail(command, "FALLBACK_FAILED", message);
+                fail.root = Some(ctx.root_display.clone());
+                fail.data = Some(ctx.data.to_string_lossy().to_string());
+                fail.coverage = build::empty_coverage(&declared);
+                fail
+            }
+        }
+    } else {
+        match scan::scan(&ctx.root, &ctx.policy, &ScanOptions::default()) {
+            Ok(current) => {
+                env.coverage = scan::coverage_from_scan(&current, &declared);
+                env.coverage.notes.push(
+                    "coverage is the selected root only; the other root's projection was not read"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                env.coverage = build::empty_coverage(&declared);
+                env.notes
+                    .push(format!("selected root could not be scanned: {e}"));
+                env.status = "error".to_string();
+                env.ok = false;
+            }
+        }
+        env
     }
 }
 

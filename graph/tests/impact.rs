@@ -556,3 +556,102 @@ fn reparse_point_inside_root_is_not_followed() {
         .all(|x| !x.rel.starts_with("linked-outside/")));
     assert!(latest.data.coverage.skipped_symlinks >= 1);
 }
+
+#[test]
+fn public_reexport_path_resolves_to_the_underlying_symbol() {
+    let f = fixture();
+    build_fixture(&f);
+    let (env, code) = service::execute(&options(&f, "impact", Some("billing::charge_now")));
+    assert_eq!(code, 0, "{:?}", env.error);
+    let target = env.target.as_ref().expect("target");
+    assert_eq!(target.kind, "symbol", "{target:?}");
+    assert!(
+        target.symbol.as_deref().unwrap_or("").ends_with("charge"),
+        "{target:?}"
+    );
+    assert!(has_consumer(&env, "app/src/main.rs", 1, "use") || env.consumers.iter().any(|e| e.kind == "reexport"));
+    assert!(env.consumers.iter().any(|e| e.kind == "reexport"));
+}
+
+#[test]
+fn same_stem_path_and_local_method_are_not_current_links() {
+    let f = fixture();
+    fs::write(
+        f.root.join("docs/history.md"),
+        "Old tree `fc-hire/place/dsh/host` and `dev/other/billing/src/lib.rs` are not this tree.\nSee `billing/src/lib.rs`.\n",
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("billing/RESULT.md"),
+        "Historical probe: `cargo test --historic-only`\n",
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("app/src/not_slint.rs"),
+        "struct Card;\nimpl Card {\n    fn set_draft(&mut self) {}\n}\nfn poke(card: &mut Card) { card.set_draft(); }\n",
+    )
+    .unwrap();
+    build_fixture(&f);
+    let (billing, code) = service::execute(&options(&f, "impact", Some("billing/src/lib.rs")));
+    assert_eq!(code, 0, "{:?}", billing.error);
+    assert!(
+        !billing.consumers.iter().any(|e| e.basis.contains("fc-hire") || e.basis.contains("dev/other")),
+        "{:?}",
+        billing.consumers.iter().map(|e| e.basis.clone()).collect::<Vec<_>>()
+    );
+    assert!(billing.consumers.iter().any(|e| {
+        e.kind == "doc_mention" && e.from.path == "docs/history.md" && e.basis.contains("billing/src/lib.rs")
+    }));
+    assert!(!billing.checks.iter().any(|c| c.command.contains("historic-only")));
+    assert!(billing.checks.iter().any(|c| c.command.contains("cargo test -p report")));
+    for check in &billing.checks {
+        assert_eq!(check.status, "suggested");
+        assert!(check.not_run);
+    }
+    let (slint, code) = service::execute(&options(&f, "impact", Some("ui/app.slint")));
+    assert_eq!(code, 0, "{:?}", slint.error);
+    assert!(slint.consumers.iter().any(|e| {
+        e.kind == "slint_binding" && e.from.path == "app/src/slint_use.rs" && e.status == "conditional"
+    }));
+    assert!(!slint.consumers.iter().any(|e| e.from.path == "app/src/not_slint.rs"));
+}
+
+#[test]
+fn foreign_root_projection_is_not_served() {
+    let a = fixture();
+    let b = fixture();
+    fs::write(
+        a.root.join("app/src/marker.rs"),
+        "pub fn unique_marker_zz() {}\n",
+    )
+    .unwrap();
+    build_fixture(&a);
+    let (impact, code) = service::execute(&CliOptions {
+        root: b.root.clone(),
+        data: a.data.clone(),
+        target: Some("unique_marker_zz".to_string()),
+        ..options(&b, "impact", None)
+    });
+    assert_eq!(code, 0, "{:?}", impact.error);
+    assert_eq!(impact.status, "no_index");
+    assert_eq!(impact.error.as_ref().unwrap().code, "ROOT_MISMATCH");
+    assert!(impact.snapshot.is_none());
+    assert!(impact.consumers.is_empty());
+    assert!(impact.contracts.is_empty());
+    let fallback = impact.fallback.as_ref().unwrap();
+    assert!(!fallback.trustworthy);
+    assert!(!fallback.hits.iter().any(|h| h.path.contains("marker")));
+    let rendered = serde_json::to_string(&impact).unwrap().to_lowercase();
+    assert!(!rendered.contains(&a.root.to_string_lossy().to_lowercase()));
+    let (status, code) = service::execute(&CliOptions {
+        root: b.root.clone(),
+        data: a.data.clone(),
+        ..options(&b, "status", None)
+    });
+    assert_eq!(code, 0, "{:?}", status.error);
+    assert_eq!(status.error.as_ref().unwrap().code, "ROOT_MISMATCH");
+    assert!(status.snapshot.is_none());
+    let status_text = serde_json::to_string(&status).unwrap().to_lowercase();
+    assert!(!status_text.contains("unique_marker_zz"));
+    assert!(!status_text.contains(&a.root.to_string_lossy().to_lowercase()));
+}

@@ -50,9 +50,10 @@ fallback); `2` — отказ (`DENIED`, `USAGE`, `AMBIGUOUS_TARGET`, `STALE` п
 | `impact` | Потребители/договоры/проверки/unknown/транзитивные связи для `--target`. |
 
 `--target` — путь от корня (`window/src/model.rs`), квалифицированный символ
-(`fractal_window_prototype::model::AppState`), `путь::Символ` или имя пакета.
-Неоднозначное имя возвращает `AMBIGUOUS_TARGET` со списком кандидатов, а не
-угадывается.
+(`fractal_window_prototype::model::AppState`), публичный re-export
+(`fractal_mem::HostSession` → определение `fractal_mem::host::HostSession`),
+`путь::Символ` или имя пакета. Неоднозначное имя возвращает `AMBIGUOUS_TARGET`
+со списком кандидатов, а не угадывается.
 
 Лимиты: `--depth 1..=8` (по умолчанию 2), `--limit 1..=2000` (200),
 `--max-unknowns 1..=500` (100). Порядок детерминирован (depth, путь, строка,
@@ -99,8 +100,12 @@ fallback и отказа:
 
 `code`, `docs`, `registry` и память не смешиваются: `doc_link`/`doc_mention`
 означают «документ ссылается», `registry` — «строка реестра связывает», а не
-«договор соблюдён» или «проверка пройдена». `checks` всегда `suggested` и
-`not_run: true`.
+«договор соблюдён» или «проверка пройдена». Одинаковый stem (`fc-hire/.../host`) и более длинная историческая копия
+того же относительного пути не становятся связью. Точное
+`billing/src/lib.rs` или путь, который разрешается от документа, — да. `checks` всегда
+`suggested` и `not_run: true`. Их источник — README пакета и документ, который
+называет цель; исторический RESULT под каталогом пакета сам по себе проверкой
+не становится.
 
 ## Актуальность (FRESH/STALE)
 
@@ -118,8 +123,10 @@ fallback и отказа:
 stale отказывает с `STALE`.
 
 Изменение при скане: первый проход хэширует именно те байты, которые
-разбираются; второй проход перечитывает область. Расхождение отменяет
-публикацию (`SNAPSHOT_CHANGED`), принятый снимок остаётся. Сборка идёт в SQLite
+разбираются; второй проход перечитывает область, в том числе когда digest
+первого прохода совпал с уже принятым снимком. Расхождение отменяет
+публикацию (`SNAPSHOT_CHANGED`) и не называется `FRESH`; принятый снимок
+остаётся. Сборка идёт в SQLite
 транзакции; незавершённая/прерванная сборка не становится accepted. Поздний
 writer отсекается монотонным `build_gen`, выделяемым **до** чтения; снимок с
 меньшим `build_gen` получает `SUPERSEDED` и не затирает принятый.
@@ -133,8 +140,11 @@ writer отсекается монотонным `build_gen`, выделяемы
 - Markdown: относительные ссылки, inline-пути/символы, команды в code fences,
   строки таблицы реестра зависимостей (источник — сам `DEPENDENCIES.md`).
 - Slint: `property`/`callback`/`public function` ↔ generated
-  `get_/set_/on_/invoke_` по фактическому соглашению имён. Такие рёбра всегда
-  `conditional`; полная компиляционная семантика не обещается.
+  `get_/set_/on_/invoke_` по соглашению имён. Ребро всегда `conditional`.
+  Один вызов, который совпал и с локальным методом (`host.set_context` при
+  `HostSession::set_context`), не становится binding; receiver, на котором
+  собрано несколько generated-имён (`ui.set_*` / `ui.on_*`), остаётся
+  условной связью. Полная компиляционная семантика не обещается.
 - Пакеты: path-зависимости из manifest; транзитивные пакетные потребители
   строятся по ним, а не по эвристике имени.
 
@@ -178,11 +188,16 @@ is disposable; deleting it returns `NO_INDEX` + textual fallback.
 ## Отказы и их коды
 
 `DENIED` (root outside policy), `DATA_INSIDE_ROOT`, `ROOT_UNAVAILABLE`,
-`SCHEMA_MISMATCH`, `INDEX_CORRUPT`, `NO_INDEX`, `STALE` (only with
+`ROOT_MISMATCH` (индекс в `--data` принадлежит другому root и не читается в
+ответ), `SCHEMA_MISMATCH`, `INDEX_CORRUPT`, `NO_INDEX`, `STALE` (only with
 `--require-fresh`), `SNAPSHOT_CHANGED`/`BUILD_ABORTED`, `SUPERSEDED`,
 `AMBIGUOUS_TARGET`, `TARGET_NOT_FOUND`, `FALLBACK_FAILED`, `USAGE`, `SCAN_FAILED`.
-Отказ всегда несёт `schema/version/error`; `NO_INDEX` и `STALE` по умолчанию
-дают полезный, явно помеченный ответ, а не пустоту.
+Отказ всегда несёт `schema/version/error`; `NO_INDEX`, `ROOT_MISMATCH` и
+`STALE` по умолчанию дают полезный, явно помеченный ответ, а не пустоту.
+`ROOT_MISMATCH` не включает пути и символы чужого снимка; fallback, если он
+есть, ограничен выбранным root. `edges_total` считает consumers и transitive
+до усечения, включая doc/slint рёбра; `truncated_edges` истинен, если хоть
+одно из них не попало в ответ.
 
 
 

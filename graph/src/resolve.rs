@@ -1328,6 +1328,12 @@ impl<'a> Project<'a> {
         if let Some(sym) = self.symbols.get(req) {
             return TargetMatch::Symbol(sym.fqn.clone());
         }
+        // `pub use host::HostSession` is the name callers write
+        // (`fractal_mem::HostSession`). The definition stays at the underlying
+        // symbol; the re-export edge is still reported as a consumer.
+        if let Some(hit) = self.reexport_symbol(req) {
+            return hit;
+        }
         let mut hits: Vec<String> = self
             .symbols
             .values()
@@ -1588,10 +1594,21 @@ impl<'a> Project<'a> {
             }
             let _ = key;
         }
-        // Slint generated naming convention.
+        // Slint generated naming convention. A lone call that also names a
+        // local method (`host.set_context` vs `HostSession::set_context`) is
+        // not a binding. A receiver used with the generated API — several
+        // generated names, or one name that is not a local method — stays
+        // conditional.
         if let TargetMatch::File(slint_file) = target {
             if slint_file.ends_with(".slint") {
                 if let Some(decls) = self.files.get(&rel_key(slint_file)).map(|f| &f.slint_decls) {
+                    let local_methods: BTreeSet<String> = self
+                        .symbols
+                        .values()
+                        .filter(|s| s.fact.kind == "method")
+                        .map(|s| s.fact.name.clone())
+                        .collect();
+                    let mut cluster: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
                     for (key, f) in &self.files {
                         if f.kind != FileKind::Rust {
                             continue;
@@ -1600,17 +1617,32 @@ impl<'a> Project<'a> {
                             if !call.method {
                                 continue;
                             }
+                            if !decls.iter().any(|decl| slint_name_matches(call, decl)) {
+                                continue;
+                            }
+                            cluster
+                                .entry((key.clone(), receiver_key(call)))
+                                .or_default()
+                                .insert(call.name.clone());
+                        }
+                    }
+                    for (key, f) in &self.files {
+                        if f.kind != FileKind::Rust {
+                            continue;
+                        }
+                        for call in &f.calls {
+                            if !call.method {
+                                continue;
+                            }
+                            let names = cluster
+                                .get(&(key.clone(), receiver_key(call)))
+                                .map(|set| set.len())
+                                .unwrap_or(0);
+                            if names < 2 && local_methods.contains(&call.name) {
+                                continue;
+                            }
                             for decl in decls {
-                                let generated = match decl.kind.as_str() {
-                                    "property" => {
-                                        call.name == format!("set_{}", decl.snake)
-                                            || call.name == format!("get_{}", decl.snake)
-                                    }
-                                    "callback" => call.name == format!("on_{}", decl.snake),
-                                    "function" => call.name == format!("invoke_{}", decl.snake),
-                                    _ => false,
-                                };
-                                if !generated {
+                                if !slint_name_matches(call, decl) {
                                     continue;
                                 }
                                 edges.push(EdgeView {
@@ -1637,7 +1669,6 @@ impl<'a> Project<'a> {
                                 });
                             }
                         }
-                        let _ = key;
                     }
                 }
             }
@@ -1665,7 +1696,7 @@ impl<'a> Project<'a> {
         mention: &DocMentionFact,
         target_files: &BTreeSet<String>,
         target_symbols: &BTreeSet<String>,
-        target_name: &str,
+        _target_name: &str,
     ) -> (bool, Option<String>, bool) {
         let text = mention.text.trim();
         if text.is_empty() {
@@ -1683,12 +1714,18 @@ impl<'a> Project<'a> {
                     }
                 }
             }
-            if !target_name.is_empty()
-                && (text.ends_with(&format!("/{target_name}"))
-                    || text == target_name
-                    || text.ends_with(&format!("{target_name}.rs")))
-            {
-                return (true, None, true);
+            // An unresolved mention is a consumer only when it names this
+            // file's relative path. A same-stem historical path
+            // (`fc-hire/place/dsh/host` vs `mem/src/host.rs`) is not a link.
+            for tf in target_files {
+                let target_rel = self
+                    .files
+                    .get(tf)
+                    .map(|f| f.rel.replace('\\', "/"))
+                    .unwrap_or_else(|| tf.replace('\\', "/"));
+                if path_text_names(text, &target_rel) {
+                    return (true, Some(target_rel), true);
+                }
             }
             return (false, None, false);
         }
@@ -1773,11 +1810,12 @@ impl<'a> Project<'a> {
                     }
                 }
             }
-            // Package README/code docs commands are useful even when they do
-            // not name the target; they are still only suggestions.
+            // The package README is the current check list. A one-off result
+            // under the package tree is not. A document that names the target
+            // path can still suggest its own commands. None of these are run.
             let related_doc = target_package
                 .as_deref()
-                .is_some_and(|pkg| self.package_docs_contain(&f.rel, pkg))
+                .is_some_and(|pkg| self.is_package_readme(&f.rel, pkg))
                 || target_files.iter().any(|tf| {
                     self.files
                         .get(tf)
@@ -1814,18 +1852,58 @@ impl<'a> Project<'a> {
         (contracts, checks)
     }
 
-    fn package_docs_contain(&self, doc_rel: &str, package: &str) -> bool {
+    fn is_package_readme(&self, doc_rel: &str, package: &str) -> bool {
         let Some(pkg) = self.packages_by_name.get(&normalize_crate(package)) else {
             return false;
         };
-        let dir = pkg
-            .root_dir
-            .clone()
-            .unwrap_or_else(|| pkg.manifest.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default());
-        if dir.is_empty() {
-            doc_rel == "README.md"
+        let dir = pkg.root_dir.clone().unwrap_or_else(|| {
+            pkg.manifest
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default()
+        });
+        let readme = if dir.trim_matches('/').is_empty() {
+            "README.md".to_string()
         } else {
-            doc_rel.starts_with(&format!("{dir}/"))
+            format!("{}/README.md", dir.trim_matches('/'))
+        };
+        rel_key(doc_rel) == rel_key(&readme)
+    }
+
+    /// A public re-export path, or a name brought in by `pub use module::*`.
+    fn reexport_symbol(&self, req: &str) -> Option<TargetMatch> {
+        if let Some(re) = self.reexports.get(req) {
+            if let Resolved::Symbol(fqn) = &re.target {
+                if self.symbols.contains_key(fqn) {
+                    return Some(TargetMatch::Symbol(fqn.clone()));
+                }
+            }
+        }
+        let (module, name) = req.rsplit_once("::")?;
+        let mut hits = Vec::new();
+        for (origin, target_mod) in &self.glob_reexports {
+            if origin != module {
+                continue;
+            }
+            let candidate = format!("{target_mod}::{name}");
+            if self.symbols.contains_key(&candidate) {
+                hits.push(candidate);
+                continue;
+            }
+            if let Some(re) = self.reexports.get(&candidate) {
+                if let Resolved::Symbol(fqn) = &re.target {
+                    if self.symbols.contains_key(fqn) {
+                        hits.push(fqn.clone());
+                    }
+                }
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        match hits.len() {
+            0 => None,
+            1 => Some(TargetMatch::Symbol(hits.remove(0))),
+            _ => Some(TargetMatch::Ambiguous(hits)),
         }
     }
 
@@ -2293,15 +2371,11 @@ impl<'a> Project<'a> {
         }
         transitive.sort_by(|a, b| edge_order(a).cmp(&edge_order(b)));
         transitive.dedup_by(|a, b| edge_same(a, b));
+        let _ = limit;
         let total_edges = direct.len() + transitive.len();
         let unknowns = self.unresolved(target);
-        let truncated = total_edges > limit;
-        direct.truncate(limit);
-        if !truncated {
-            transitive.truncate(limit.saturating_sub(direct.len()));
-        } else {
-            transitive.truncate(limit / 2);
-        }
+        // Truncation happens after document edges are merged, so a doc edge
+        // cannot disappear without `truncated_edges`.
         (direct, transitive, unknowns, total_edges)
     }
 }
@@ -2456,6 +2530,53 @@ fn hex(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn slint_name_matches(call: &crate::model::CallFact, decl: &crate::model::SlintDeclFact) -> bool {
+    match decl.kind.as_str() {
+        "property" => {
+            call.name == format!("set_{}", decl.snake) || call.name == format!("get_{}", decl.snake)
+        }
+        "callback" => call.name == format!("on_{}", decl.snake),
+        "function" => call.name == format!("invoke_{}", decl.snake),
+        _ => false,
+    }
+}
+
+/// Leading identifier of a method receiver. `ui.global::<Palette>()` stays
+/// with `ui`; an expression that does not start with an identifier stays
+/// distinct so unrelated calls are not clustered together.
+fn receiver_key(call: &crate::model::CallFact) -> String {
+    let raw = call.receiver.as_deref().unwrap_or("").trim();
+    let mut key = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            key.push(c);
+        } else {
+            break;
+        }
+    }
+    if key.is_empty() {
+        format!("expr:{raw}")
+    } else {
+        key
+    }
+}
+
+/// True when `text` is exactly the target's project-relative path.
+/// A same stem (`…/host`) or a longer historical copy
+/// (`dev/other/window/ui/app.slint`) is not this file.
+fn path_text_names(text: &str, target_rel: &str) -> bool {
+    let text = text
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .replace('\\', "/");
+    let target = target_rel
+        .trim()
+        .trim_start_matches('/')
+        .replace('\\', "/");
+    !text.is_empty() && text == target
 }
 
 fn doc_mentions_file(doc: &FileFacts, target: &str) -> bool {
