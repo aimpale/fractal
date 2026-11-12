@@ -28,7 +28,7 @@ Sol, самостоятельная проверка/сложный остато
 |---|---|---|
 | Диагностика | diagnostics_grok; dev/sol/diagnostics-grok-20261112; ветка grok/cli-diagnostics-review-20261112 от182d8a5 | Исправлен точный кандидат: штатные protocol frames не теряются ради диагностик; stderr EOF не означает смерть stdout/CLI; snapshot не блокирует UI, отказ виден; diagnostic backlog конечен. Root проверяет |
 | Control/CLI backend | control_backend; dev/sol/control-backend-20261112 и work/control-backend-20261112; новая control/** от056a046e | Реальный cross-CLI async assign/return/continuation, один authority и согласованный journal+pending return; права/unknown/Stop/дубли/поздние события. Headless proof отдельно от готовности работающего UI |
-| Полный замысел памяти | memory_full_architecture; dev/sol/memory-architecture-20261112 | Исходные слои/хост/патент/нейросетевая гипотеза, статусы и покрытие MVP, полезные связи с control. Исследование, без переписывания mem |
+| Полный замысел памяти | memory_full_architecture завершён; dev/sol/memory-architecture-20261112 | REPORT+source/status map приняты Root как исследование;44источника/30выводов. Нужные causal/origin boundaries переданы control; новый memory код не назначен |
 | Целое | Root; canonical repo, бумага, приёмки/интеграция | Дельты проверены и сведены без изменения принятого UI/живых данных; ограничения и остаток объявлены |
 
 Диагностика владеет единственным existing Windows Cargo cache
