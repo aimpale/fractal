@@ -447,6 +447,7 @@ def _stable_read(
     limit: int,
     label: str,
     error_cls: type[HandoffError],
+    expected: os.stat_result | None = None,
 ) -> bytes:
     """Read at most ``limit`` bytes from one regular, verified file."""
 
@@ -458,6 +459,8 @@ def _stable_read(
         raise error_cls("unreadable_path", f"{label} is not readable") from exc
     except OSError as exc:
         raise error_cls("unreadable_path", f"{label} cannot be inspected") from exc
+    if expected is not None and not _same_file(expected, before):
+        raise error_cls("path_changed", f"{label} changed after path validation")
     if _is_reparse(before):
         raise error_cls("reparse_path", f"{label} is a reparse point")
     if not stat.S_ISREG(before.st_mode):
@@ -516,6 +519,17 @@ def _read_control(path: str, limit: int, label: str) -> tuple[str, bytes]:
     abs_path = os.path.abspath(os.fspath(path))
     _check_chain_abs(abs_path, UsageError, label)
     return abs_path, _stable_read(abs_path, limit, label, UsageError)
+
+
+def read_regular_bytes(abs_path: str, limit: int,
+                       expected: os.stat_result | None = None) -> bytes:
+    """Read a stable, single-link regular file through its verified descriptor.
+
+    The caller must validate its root and path chain first. This primitive does
+    not assign a root or allow access to a namespace on the caller's behalf.
+    ``expected`` binds that validation to the file opened before content reads.
+    """
+    return _stable_read(abs_path, limit, "repository source", Violation, expected)
 
 
 def _validate_root(root: str) -> str:
