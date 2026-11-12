@@ -1,0 +1,1 @@
+The synthetic invoice data is entirely in the delegated task. Delegate it exactly once, then end your turn. After the fractal_result arrives, produce the final JSON object and set worker_result_used to a short statement that you used the worker's returned corrected_total.
