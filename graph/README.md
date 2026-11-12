@@ -193,10 +193,10 @@ that root, and must check `Policy::from_file`/`for_root` before `scan`.
 `{data}/index.db` (WAL):
 
 ```sql
-meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)          -- schema, next_build_gen
-snapshots(gen INTEGER PRIMARY KEY, build_gen INTEGER UNIQUE,
-          snapshot_key TEXT, root_key TEXT, created_at_ms INTEGER,
-          manifest_json TEXT, data_json TEXT)
+meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) -- schema, next_build_gen
+snapshots(gen INTEGER PRIMARY KEY NOT NULL, build_gen INTEGER NOT NULL UNIQUE,
+          snapshot_key TEXT NOT NULL, root_key TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          manifest_json TEXT NOT NULL, data_json TEXT NOT NULL)
 ```
 
 Only the accepted generation is retained; `VACUUM` is best effort after publish.
@@ -210,11 +210,23 @@ original for either query or writing. Preflight inspects an owned temporary
 DB+WAL copy: READ_ONLY alone can create original WAL/SHM, and a live source is
 not declared immutable. Identity, size, modification time and SHA-256 of the
 whole pair are checked before/after copying and again before original admission.
+Column types, PK/NOT NULL and the required nonpartial unique build constraint
+are checked before init DDL. Negative, zero, saturated or inconsistent accepted
+generations are rejected before writer admission; an exhausted allocator does
+not reset or reissue an ID, while the last supported publication remains readable.
 The pair is limited to256MiB with a10s budget checked at IO boundaries; unsafe,
 changed, oversized or rollback-journal sources fail closed. This is not a live
 SQLite snapshot or hostile-process attestation. Graph writers keep their SQLite
 transaction boundaries. Temporary copies close in the call; cleanup failure
 reports the owned residual path rather than claiming successful cleanup.
+
+`open_ro` returns a frozen private in-memory view under `query_only`, with the
+same public Connection type. SQLite opens only the owned copy, so reading a valid
+original also does not create/use its WAL/SHM. The scratch directory closes before
+return; the Connection owns the view's lifetime and a256MiB main-page budget.
+This adds bounded RAM/copy cost, not a persistent reader cache. Reopen for a newer
+view; project byte freshness is still checked separately. Disabling query_only
+as a trusted library operator can change private main, not the source index.
 
 ## Отказы и их коды
 

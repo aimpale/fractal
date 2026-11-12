@@ -123,10 +123,22 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
 const PREFLIGHT_MAX_PAIR_BYTES: u64 = 256 * 1024 * 1024;
 const PREFLIGHT_MAX_TIME: Duration = Duration::from_secs(10);
 
-fn preflight(path: &Path) -> Result<SourcePair, StoreError> {
-    let started = Instant::now();
-    let mut source = SourcePair::open(path, started)?;
+fn preflight(path: &Path, require_allocatable: bool) -> Result<SourcePair, StoreError> {
+    let mut source = SourcePair::open(path, Instant::now())?;
     if source.empty() { return Ok(source); }
+    with_checked_copy(&mut source, |conn, _| {
+        if require_allocatable && read_next_build_gen(conn)? >= i64::MAX as u64 {
+            return Err(StoreError::Corrupt("next_build_gen is exhausted; no original SQLite open".into()));
+        }
+        Ok(())
+    })?;
+    Ok(source)
+}
+
+fn with_checked_copy<T>(
+    source: &mut SourcePair,
+    reader: impl FnOnce(&Connection, &Path) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("fgraph-preflight-");
     #[cfg(unix)] {
@@ -141,7 +153,10 @@ fn preflight(path: &Path) -> Result<SourcePair, StoreError> {
         let conn = Connection::open_with_flags(
             scratch.path().join(DB_FILE), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ).map_err(|error| StoreError::Corrupt(format!("index preflight cannot read SQLite: {error}")))?;
-        validate_schema(&conn)
+        validate_schema(&conn)?;
+        let value = reader(&conn, &scratch.path().join(DB_FILE))?;
+        source.verify()?;
+        Ok(value)
     })();
     // A cleanup failure is visible even if schema inspection also failed.
     let scratch_path = scratch.path().to_path_buf();
@@ -149,8 +164,7 @@ fn preflight(path: &Path) -> Result<SourcePair, StoreError> {
         "preflight copy cleanup pending at {}: {error}; inspection: {}", scratch_path.display(),
         result.as_ref().err().map(StoreError::message).unwrap_or("compatible")
     )))?;
-    result?;
-    Ok(source)
+    result
 }
 
 fn validate_schema(conn: &Connection) -> Result<(), StoreError> {
@@ -162,11 +176,6 @@ fn validate_schema(conn: &Connection) -> Result<(), StoreError> {
         Some(value) => return Err(StoreError::SchemaMismatch(format!("index schema {value} is not {INDEX_SCHEMA}"))),
         None => return Err(StoreError::Corrupt("index has no schema marker".into())),
     }
-    let next: String = conn.query_row("SELECT value FROM meta WHERE key='next_build_gen'", [], |row|row.get(0))
-        .map_err(|error|StoreError::Corrupt(format!("index generation metadata is unreadable: {error}")))?;
-    if next.parse::<u64>().ok().filter(|value|*value>0 && *value<i64::MAX as u64).is_none() {
-        return Err(StoreError::Corrupt("invalid/exhausted next_build_gen; no original SQLite open".into()));
-    }
     let objects: Vec<(String, String)> = conn.prepare(
         "SELECT name,type FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND type!='index' ORDER BY name",
     ).and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -174,15 +183,85 @@ fn validate_schema(conn: &Connection) -> Result<(), StoreError> {
     if objects != [("meta".to_string(), "table".to_string()), ("snapshots".to_string(), "table".to_string())] {
         return Err(StoreError::SchemaMismatch("index has foreign tables, views or triggers".into()));
     }
-    for (table, expected) in [
-        ("meta", &["key", "value"][..]),
-        ("snapshots", &["gen", "build_gen", "snapshot_key", "root_key", "created_at_ms", "manifest_json", "data_json"][..]),
-    ] {
-        let columns: Vec<String> = conn.prepare(&format!("PRAGMA table_info({table})"))
-            .and_then(|mut statement| statement.query_map([], |row| row.get(1))?.collect())
+    // The declared columns, types, NOT NULL and PK positions are required;
+    // column names alone do not attest the schema this writer may mutate.
+    type ColumnSpec = (&'static str, &'static str, i64, i64);
+    let meta: &[ColumnSpec] = &[("key", "TEXT", 1, 1), ("value", "TEXT", 1, 0)];
+    let snapshots: &[ColumnSpec] = &[
+        ("gen", "INTEGER", 1, 1), ("build_gen", "INTEGER", 1, 0),
+        ("snapshot_key", "TEXT", 1, 0), ("root_key", "TEXT", 1, 0),
+        ("created_at_ms", "INTEGER", 1, 0), ("manifest_json", "TEXT", 1, 0),
+        ("data_json", "TEXT", 1, 0),
+    ];
+    for (table, expected) in [("meta", meta), ("snapshots", snapshots)] {
+        let mut statement = conn.prepare(&format!("PRAGMA table_xinfo({table})"))
             .map_err(|error| StoreError::Corrupt(format!("index columns are unreadable: {error}")))?;
-        if columns.iter().map(String::as_str).collect::<Vec<_>>() != expected {
+        let columns = statement.query_map([], |row| Ok((
+            row.get::<_, String>(1)?, row.get::<_, String>(2)?.to_ascii_uppercase(),
+            row.get::<_, i64>(3)?, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?,
+        ))).map_err(|error| StoreError::Corrupt(format!("index column metadata is unreadable: {error}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| StoreError::Corrupt(format!("index column metadata is damaged: {error}")))?;
+        if columns.len() != expected.len() || columns.iter().zip(expected).any(|(column, spec)|
+            column.0 != spec.0 || column.1 != spec.1 || column.2 != spec.2
+                || column.3 != spec.3 || column.4 != 0) {
             return Err(StoreError::SchemaMismatch(format!("index {table} columns are incompatible")));
+        }
+    }
+    let mut statement = conn.prepare(
+        "SELECT name FROM pragma_index_list('snapshots') WHERE \"unique\"=1 AND partial=0",
+    ).map_err(|error| StoreError::Corrupt(format!("index constraints are unreadable: {error}")))?;
+    let names = statement.query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| StoreError::Corrupt(format!("index constraints are unreadable: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Corrupt(format!("index constraints are damaged: {error}")))?;
+    let mut unique_build = false;
+    for name in names {
+        let mut columns = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+            .map_err(|error| StoreError::Corrupt(format!("index unique columns are unreadable: {error}")))?;
+        let names = columns.query_map([name], |row| row.get::<_, Option<String>>(0))
+            .map_err(|error| StoreError::Corrupt(format!("index unique columns are unreadable: {error}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| StoreError::Corrupt(format!("index unique columns are damaged: {error}")))?;
+        unique_build |= names == [Some("build_gen".to_string())];
+    }
+    if !unique_build {
+        return Err(StoreError::SchemaMismatch("index requires a nonpartial unique build_gen constraint".into()));
+    }
+    validate_generation_rows(conn)
+}
+
+fn read_next_build_gen(conn: &Connection) -> Result<u64, StoreError> {
+    let next: String = conn.query_row(
+        "SELECT value FROM meta WHERE key='next_build_gen'", [], |row| row.get(0),
+    ).map_err(|error| StoreError::Corrupt(format!("index generation metadata is unreadable: {error}")))?;
+    next.parse::<u64>().ok().filter(|value| *value > 0 && *value <= i64::MAX as u64)
+        .ok_or_else(|| StoreError::Corrupt("invalid next_build_gen; generation was not reset".into()))
+}
+
+fn checked_snapshot_generations(generation: i64, build: i64) -> Result<(u64, u64), StoreError> {
+    if generation <= 0 || build <= 0 || generation >= i64::MAX || build >= i64::MAX
+        || generation > build {
+        return Err(StoreError::Corrupt("invalid/saturated snapshot generation or build watermark".into()));
+    }
+    Ok((generation as u64, build as u64))
+}
+
+fn validate_generation_rows(conn: &Connection) -> Result<(), StoreError> {
+    let next = read_next_build_gen(conn)?;
+    let mut statement = conn.prepare("SELECT gen,build_gen FROM snapshots")
+        .map_err(|error| StoreError::Corrupt(format!("snapshot generations are unreadable: {error}")))?;
+    let mut rows = statement.query([])
+        .map_err(|error| StoreError::Corrupt(format!("snapshot generations are unreadable: {error}")))?;
+    while let Some(row) = rows.next()
+        .map_err(|error| StoreError::Corrupt(format!("snapshot generations are damaged: {error}")))? {
+        let generation = row.get::<_, i64>(0)
+            .map_err(|error| StoreError::Corrupt(format!("snapshot generation is not an integer: {error}")))?;
+        let build = row.get::<_, i64>(1)
+            .map_err(|error| StoreError::Corrupt(format!("snapshot watermark is not an integer: {error}")))?;
+        let (_, build) = checked_snapshot_generations(generation, build)?;
+        if build >= next {
+            return Err(StoreError::Corrupt("next_build_gen does not exceed the accepted watermark".into()));
         }
     }
     Ok(())
@@ -321,8 +400,12 @@ impl SourcePair {
 }
 
 pub fn open_rw(data_dir: &Path) -> Result<Connection, StoreError> {
+    open_rw_checked(data_dir, false)
+}
+
+fn open_rw_checked(data_dir: &Path, require_allocatable: bool) -> Result<Connection, StoreError> {
     let path = db_path(data_dir);
-    let mut checked = preflight(&path)?;
+    let mut checked = preflight(&path, require_allocatable)?;
     ensure_data_dir(data_dir)?;
     // Recheck immediately before the original SQLite open. Graph writers retain
     // their existing SQLite transactions. Concurrent hostile replacement/schema
@@ -335,6 +418,9 @@ pub fn open_rw(data_dir: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// Return a private query-only view, never a SQLite connection to the source.
+/// Its in-memory lifetime belongs to the returned Connection; even disabling
+/// query_only can change only that private view, not the original DB/WAL/SHM.
 pub fn open_ro(data_dir: &Path) -> Result<Connection, StoreError> {
     let path = db_path(data_dir);
     if !path.exists() {
@@ -343,52 +429,57 @@ pub fn open_ro(data_dir: &Path) -> Result<Connection, StoreError> {
             path.display()
         )));
     }
-    let mut checked = preflight(&path)?;
-    checked.verify()?;
-    let conn = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| StoreError::Io(format!("cannot open index read-only: {e}")))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|e| StoreError::Sql(e.to_string()))?;
-    conn.execute_batch("PRAGMA query_only=ON;")
-        .map_err(|e| StoreError::Sql(e.to_string()))?;
-    let schema: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0))
-        .optional()
-        .map_err(|e| StoreError::Corrupt(format!("index metadata is unreadable: {e}")))?;
-    match schema.as_deref() {
-        Some(v) if v.parse::<u32>().ok() == Some(INDEX_SCHEMA) => {}
-        Some(v) => {
-            return Err(StoreError::SchemaMismatch(format!(
-                "index schema {v} is not {INDEX_SCHEMA}"
-            )));
-        }
-        None => {
-            return Err(StoreError::Corrupt(
-                "index has no schema marker".to_string(),
-            ));
-        }
+    let mut source = SourcePair::open(&path, Instant::now())?;
+    if source.empty() { return Err(StoreError::Corrupt("index is empty".into())); }
+    with_checked_copy(&mut source, |_, copied| private_reader(copied))
+}
+
+fn private_reader(copied: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_in_memory()
+        .map_err(|error| StoreError::Io(format!("cannot create private index reader: {error}")))?;
+    conn.execute_batch("PRAGMA temp_store=MEMORY;")
+        .map_err(|error| StoreError::Sql(error.to_string()))?;
+    let page_size: u64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(|error| StoreError::Sql(error.to_string()))?;
+    if page_size == 0 || page_size > PREFLIGHT_MAX_PAIR_BYTES {
+        return Err(StoreError::Io("private index page size exceeds its budget".into()));
     }
+    conn.pragma_update(None, "max_page_count", PREFLIGHT_MAX_PAIR_BYTES / page_size)
+        .map_err(|error| StoreError::Sql(error.to_string()))?;
+    // Reconstruct only our validated, declared tables in private memory. There
+    // is no new persistent schema or writer to the original. No rusqlite hooks,
+    // backup/serialize features or parked temporary directory are needed.
+    init_schema(&conn)?;
+    let copied = copied.to_str()
+        .ok_or_else(|| StoreError::Io("preflight copy path is not UTF-8".into()))?;
+    conn.execute("ATTACH DATABASE ?1 AS checked_source", [copied])
+        .map_err(|error| StoreError::Sql(format!("cannot attach owned index copy: {error}")))?;
+    conn.execute_batch(
+        "DELETE FROM main.meta;
+         INSERT INTO main.meta(key,value) SELECT key,value FROM checked_source.meta;
+         INSERT INTO main.snapshots(gen,build_gen,snapshot_key,root_key,created_at_ms,manifest_json,data_json)
+           SELECT gen,build_gen,snapshot_key,root_key,created_at_ms,manifest_json,data_json
+           FROM checked_source.snapshots;
+         DETACH DATABASE checked_source;",
+    ).map_err(|error| StoreError::Sql(format!("cannot prepare bounded private index view: {error}")))?;
+    validate_schema(&conn)?;
+    conn.execute_batch("PRAGMA query_only=ON;")
+        .map_err(|error| StoreError::Sql(error.to_string()))?;
     Ok(conn)
 }
 
 /// Allocate a monotonic scan generation before reading. This is the fence that
 /// rejects a late writer whose scan started before the accepted one.
 pub fn allocate_build_gen(data_dir: &Path) -> Result<u64, StoreError> {
-    let mut conn = open_rw(data_dir)?;
+    let mut conn = open_rw_checked(data_dir, true)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| StoreError::Sql(e.to_string()))?;
-    let current: String = tx
-        .query_row("SELECT value FROM meta WHERE key='next_build_gen'", [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| StoreError::Sql(e.to_string()))?;
-    let snapshot_gen = current.parse::<u64>().ok()
-        .filter(|value| *value > 0 && *value < i64::MAX as u64)
-        .ok_or_else(||StoreError::Corrupt("invalid/exhausted next_build_gen; generation was not reset".into()))?;
+    validate_generation_rows(&tx)?;
+    let snapshot_gen = read_next_build_gen(&tx)?;
+    if snapshot_gen >= i64::MAX as u64 {
+        return Err(StoreError::Corrupt("next_build_gen is exhausted; generation was not reset".into()));
+    }
     let next = snapshot_gen + 1;
     tx.execute(
         "INSERT INTO meta(key,value) VALUES('next_build_gen',?1) \
@@ -421,6 +512,7 @@ pub fn publish(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| StoreError::Sql(e.to_string()))?;
+    validate_generation_rows(&tx)?;
     let current: Option<(i64, i64, String)> = tx
         .query_row(
             "SELECT gen, build_gen, snapshot_key FROM snapshots ORDER BY gen DESC LIMIT 1",
@@ -429,10 +521,16 @@ pub fn publish(
         )
         .optional()
         .map_err(|e| StoreError::Sql(e.to_string()))?;
-    let (cur_gen, cur_build, cur_key) = current.unwrap_or((0, 0, String::new()));
+    let (cur_gen, cur_build, cur_key) = match current {
+        Some((generation, build, key)) => {
+            let (generation, build) = checked_snapshot_generations(generation, build)?;
+            (generation, build, key)
+        }
+        None => (0, 0, String::new()),
+    };
     if cur_gen > 0 && cur_key == data.manifest.scope_digest {
-        let accepted_build = (cur_build as u64).max(build_gen);
-        tx.execute("UPDATE snapshots SET build_gen=?1 WHERE gen=?2", params![accepted_build as i64, cur_gen])
+        let accepted_build = cur_build.max(build_gen);
+        tx.execute("UPDATE snapshots SET build_gen=?1 WHERE gen=?2", params![accepted_build as i64, cur_gen as i64])
             .map_err(|error| StoreError::Sql(error.to_string()))?;
         tx.execute(
             "UPDATE meta SET value=MAX(CAST(value AS INTEGER),?1) WHERE key='next_build_gen'",
@@ -442,22 +540,23 @@ pub fn publish(
         return Ok(PublishOutcome {
             accepted: true,
             superseded: false,
-            generation: cur_gen as u64,
+            generation: cur_gen,
             current_build_gen: accepted_build,
             same_content: true,
         });
     }
-    if build_gen <= cur_build as u64 {
+    if build_gen <= cur_build {
         tx.rollback().ok();
         return Ok(PublishOutcome {
             accepted: false,
             superseded: true,
-            generation: cur_gen as u64,
-            current_build_gen: cur_build as u64,
+            generation: cur_gen,
+            current_build_gen: cur_build,
             same_content: false,
         });
     }
-    let snapshot_gen = cur_gen + 1;
+    let snapshot_gen = cur_gen.checked_add(1).filter(|value| *value < i64::MAX as u64)
+        .ok_or_else(|| StoreError::Corrupt("content generation is exhausted; snapshot was not published".into()))?;
     let manifest_json = serde_json::to_string(&data.manifest)
         .map_err(|e| StoreError::Sql(format!("manifest serialization failed: {e}")))?;
     let data_json = serde_json::to_string(data)
@@ -466,7 +565,7 @@ pub fn publish(
         "INSERT INTO snapshots(gen,build_gen,snapshot_key,root_key,created_at_ms,manifest_json,data_json) \
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
-            snapshot_gen,
+            snapshot_gen as i64,
             build_gen as i64,
             data.manifest.scope_digest,
             data.manifest.root,
@@ -477,10 +576,10 @@ pub fn publish(
     )
     .map_err(|e| StoreError::Sql(format!("cannot insert snapshot: {e}")))?;
     // Keep only the accepted generation; the projection is disposable and
-    // contains no source text. Query freshness never needs an older snapshot.
+    // retains only bounded facts/excerpts. Query freshness needs no older snapshot.
     tx.execute(
         "DELETE FROM snapshots WHERE gen < ?1",
-        params![snapshot_gen],
+        params![snapshot_gen as i64],
     )
     .map_err(|e| StoreError::Sql(e.to_string()))?;
     tx.execute(
@@ -496,7 +595,7 @@ pub fn publish(
     Ok(PublishOutcome {
         accepted: true,
         superseded: false,
-        generation: snapshot_gen as u64,
+        generation: snapshot_gen,
         current_build_gen: build_gen,
         same_content: false,
     })
@@ -524,12 +623,13 @@ pub fn open_latest(data_dir: &Path) -> Result<Latest, StoreError> {
     let Some((snapshot_gen, build_gen, json)) = row else {
         return Err(StoreError::NoIndex("index has no published snapshot".to_string()));
     };
+    let (snapshot_gen, build_gen) = checked_snapshot_generations(snapshot_gen, build_gen)?;
     let data: SnapshotData = serde_json::from_str(&json)
         .map_err(|e| StoreError::Corrupt(format!("snapshot JSON is damaged: {e}")))?;
     let db_bytes = fs::metadata(db_path(data_dir)).map(|m| m.len()).unwrap_or(0);
     Ok(Latest {
-        generation: snapshot_gen as u64,
-        build_generation: build_gen as u64,
+        generation: snapshot_gen,
+        build_generation: build_gen,
         manifest: data.manifest.clone(),
         data,
         db_bytes,
@@ -689,8 +789,128 @@ mod tests {
         let before = directory_bytes(dir);
         assert!(allocate_build_gen(dir).is_err());
         assert_eq!(directory_bytes(dir), before, "writer preflight changed source bytes/sidecars");
+        assert!(publish(dir, 1, &sample("must-not-publish")).is_err());
+        assert_eq!(directory_bytes(dir), before, "publication changed rejected source bytes/sidecars");
         assert!(open_latest(dir).is_err());
         assert_eq!(directory_bytes(dir), before, "reader preflight changed source bytes/sidecars");
+    }
+
+    #[test]
+    fn invalid_snapshot_markers_are_rejected_without_original_writes() {
+        for column in ["gen", "build_gen"] {
+            for value in [-1, 0, i64::MAX] {
+                let dir = tempfile::tempdir().unwrap();
+                let generation = allocate_build_gen(dir.path()).unwrap();
+                publish(dir.path(), generation, &sample("valid-before-corruption")).unwrap();
+                let conn = Connection::open(db_path(dir.path())).unwrap();
+                conn.execute(&format!("UPDATE snapshots SET {column}=?1"), [value]).unwrap();
+                drop(conn);
+                assert_rejected_unchanged(dir.path());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let generation = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), generation, &sample("valid-before-corruption")).unwrap();
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        conn.execute("UPDATE snapshots SET build_gen='not-an-integer'", []).unwrap();
+        drop(conn);
+        assert_rejected_unchanged(dir.path());
+    }
+
+    #[test]
+    fn exhausted_allocator_preserves_the_last_supported_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), first, &sample("first")).unwrap();
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        conn.execute("UPDATE meta SET value=?1 WHERE key='next_build_gen'", [(i64::MAX - 1).to_string()]).unwrap();
+        drop(conn);
+        let last = allocate_build_gen(dir.path()).unwrap();
+        assert_eq!(last, (i64::MAX - 1) as u64);
+        publish(dir.path(), last, &sample("last-supported")).unwrap();
+        let before = directory_bytes(dir.path());
+        assert!(matches!(allocate_build_gen(dir.path()), Err(StoreError::Corrupt(_))));
+        assert_eq!(directory_bytes(dir.path()), before);
+        let current = open_latest(dir.path()).unwrap();
+        assert_eq!(current.build_generation, last);
+        assert_eq!(current.manifest.scope_digest, "last-supported");
+        assert_eq!(directory_bytes(dir.path()), before);
+    }
+
+    #[test]
+    fn counter_behind_the_accepted_watermark_is_not_reset_or_reissued() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), first, &sample("first")).unwrap();
+        let conn = Connection::open(db_path(dir.path())).unwrap();
+        conn.execute("UPDATE meta SET value='1' WHERE key='next_build_gen'", []).unwrap();
+        drop(conn);
+        assert_rejected_unchanged(dir.path());
+    }
+
+    #[test]
+    fn declared_names_without_required_types_pk_notnull_or_unique_are_foreign() {
+        let correct_meta = "CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);";
+        let correct_snapshots = "CREATE TABLE snapshots(
+            gen INTEGER PRIMARY KEY NOT NULL,build_gen INTEGER NOT NULL UNIQUE,
+            snapshot_key TEXT NOT NULL,root_key TEXT NOT NULL,created_at_ms INTEGER NOT NULL,
+            manifest_json TEXT NOT NULL,data_json TEXT NOT NULL);";
+        let cases = [
+            ("CREATE TABLE meta(key TEXT NOT NULL,value TEXT NOT NULL);".to_string(), correct_snapshots.to_string()),
+            ("CREATE TABLE meta(key TEXT PRIMARY KEY NOT NULL,value TEXT);".to_string(), correct_snapshots.to_string()),
+            (correct_meta.to_string(), correct_snapshots.replace("gen INTEGER PRIMARY KEY NOT NULL,", "gen INTEGER NOT NULL,")),
+            (correct_meta.to_string(), correct_snapshots.replace("build_gen INTEGER", "build_gen TEXT")),
+            (correct_meta.to_string(), correct_snapshots.replace("data_json TEXT NOT NULL", "data_json TEXT")),
+            (correct_meta.to_string(), correct_snapshots.replace(" NOT NULL UNIQUE", " NOT NULL")),
+            (correct_meta.to_string(), format!("{} CREATE UNIQUE INDEX partial_build ON snapshots(build_gen) WHERE build_gen>0;",
+                correct_snapshots.replace(" NOT NULL UNIQUE", " NOT NULL"))),
+        ];
+        for (meta, snapshots) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(db_path(dir.path())).unwrap();
+            conn.execute_batch(&format!("{meta} {snapshots}
+                INSERT INTO meta VALUES('schema','{INDEX_SCHEMA}');
+                INSERT INTO meta VALUES('next_build_gen','1');")).unwrap();
+            drop(conn);
+            assert_rejected_unchanged(dir.path());
+        }
+    }
+
+    #[test]
+    fn valid_reader_keeps_original_bytes_and_sidecars_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), first, &sample("reader-view")).unwrap();
+        let before = directory_bytes(dir.path());
+        let reader = open_ro(dir.path()).unwrap();
+        assert_eq!(reader.query_row("SELECT snapshot_key FROM snapshots", [], |row|row.get::<_,String>(0)).unwrap(), "reader-view");
+        assert!(reader.execute("DELETE FROM snapshots", []).is_err());
+        assert_eq!(directory_bytes(dir.path()), before);
+        // The public Connection owns only its private memory. Even an operator
+        // disabling query_only cannot change the source via main.
+        reader.execute_batch("PRAGMA query_only=OFF; DELETE FROM snapshots;").unwrap();
+        assert_eq!(directory_bytes(dir.path()), before);
+        drop(reader);
+        assert_eq!(open_latest(dir.path()).unwrap().manifest.scope_digest, "reader-view");
+        assert_eq!(directory_bytes(dir.path()), before);
+    }
+
+    #[test]
+    fn valid_live_wal_reader_does_not_use_original_shm() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = allocate_build_gen(dir.path()).unwrap();
+        publish(dir.path(), first, &sample("live-wal")).unwrap();
+        let writer = Connection::open(db_path(dir.path())).unwrap();
+        writer.execute("UPDATE meta SET value='9' WHERE key='next_build_gen'", []).unwrap();
+        let before = directory_bytes(dir.path());
+        assert!(dir.path().join("index.db-wal").exists());
+        assert!(dir.path().join("index.db-shm").exists());
+        let reader = open_ro(dir.path()).unwrap();
+        assert_eq!(reader.query_row("SELECT value FROM meta WHERE key='next_build_gen'", [], |row|row.get::<_,String>(0)).unwrap(), "9");
+        assert_eq!(directory_bytes(dir.path()), before);
+        drop(reader);
+        assert_eq!(directory_bytes(dir.path()), before);
+        drop(writer);
     }
 
     #[test]
