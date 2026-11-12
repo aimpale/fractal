@@ -1,6 +1,7 @@
 //! Regression checks for the actual UI controller; no native processes or UI fixtures.
 use super::*;
 use backend::PermissionOption;
+use diagnostics::{Diagnostic, Kind as DiagKind, Source as DiagSource, Stage as DiagStage};
 
 fn controller() -> (Ui, Receiver<Command>) {
     let home = std::env::temp_dir().join(new_id("fractal-ux"));
@@ -164,6 +165,377 @@ fn late_ack_keeps_the_new_draft_and_normal_completion_closes_progress() {
     assert_eq!(ui.active().unwrap().messages.iter().filter(|message| message.role == "you").count(), 1);
     assert!(ui.turn_tools[0].evidence.is_none());
     cleanup(ui);
+}
+
+fn auth_diagnostic(epoch: u64, attempt: &str) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new("codex", epoch);
+    diagnostic.stage = DiagStage::Turn;
+    diagnostic.source = DiagSource::NativeEvent;
+    diagnostic.attempt = Some(attempt.into());
+    diagnostic.set_kind(DiagKind::AuthError);
+    diagnostic.code = Some(401);
+    diagnostic.retrying = true;
+    diagnostic
+}
+
+#[test]
+fn current_system_cause_survives_thoughts_and_clears_on_recovery() {
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.apply_event(Event::Tool {
+        id: "thought-1".into(),
+        title: "thought".into(),
+        detail: "first thought".into(),
+        status: "running".into(),
+        evidence: None,
+    });
+    let cause = auth_diagnostic(1, "attempt-1");
+    let cause_text = cause.summary();
+    ui.apply_event(Event::Diagnostic(cause));
+    assert!(ui.status_line().contains("auth error"));
+    let session = ui.active().unwrap().clone();
+    assert!(ui.process_surface(&session).1.contains("auth error"));
+
+    ui.apply_event(Event::Tool {
+        id: "thought-1".into(),
+        title: "thought".into(),
+        detail: "later thought must not hide the cause".into(),
+        status: "running".into(),
+        evidence: None,
+    });
+    let session = ui.active().unwrap().clone();
+    let (label, text) = ui.process_surface(&session);
+    assert_eq!(label, "Система");
+    assert!(text.contains("auth error"), "{text}");
+    assert!(!text.contains("later thought"), "{text}");
+
+    let mut service = Diagnostic::new("codex", 1);
+    service.source = DiagSource::Stderr;
+    service.set_kind(DiagKind::ServiceOutput);
+    service.lines = Some(4);
+    ui.apply_event(Event::Diagnostic(service));
+    let session = ui.active().unwrap().clone();
+    assert!(ui.process_surface(&session).1.contains("auth error"));
+    assert_eq!(ui.status_line(), cause_text);
+
+    ui.apply_event(Event::TurnDone {
+        attempt_id: "attempt-1".into(),
+        status: "completed".into(),
+        detail: String::new(),
+    });
+    assert!(ui.active_diagnostic.is_none());
+    assert!(!ui.status_line().contains("auth error"));
+    cleanup(ui);
+}
+
+#[test]
+fn stale_epoch_and_old_attempt_diagnostics_cannot_replace_the_current_cause() {
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-2".into());
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(0, "attempt-2")));
+    assert!(ui.active_diagnostic.is_none());
+    assert!(ui.diagnostics.is_empty());
+
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(1, "attempt-1")));
+    assert!(ui.active_diagnostic.is_none());
+    assert_eq!(ui.diagnostics.len(), 1);
+
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(1, "attempt-2")));
+    assert!(ui.active_diagnostic.is_some());
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(0, "attempt-2")));
+    assert!(ui.active_diagnostic.is_some());
+    ui.apply_event(Event::ConnectionEpoch(0));
+    assert!(ui.active_diagnostic.is_some());
+    assert!(ui.accepting_events);
+    cleanup(ui);
+}
+
+#[test]
+fn busy_thought_provider_cause_through_real_fixture_does_not_leak_or_enter_memory() {
+    let (mut ui, commands) = controller();
+    let attempt = "attempt-1";
+    ui.busy = true;
+    ui.current_attempt = Some(attempt.into());
+    ui.pending_ctx = Some(TurnContext {
+        schema: handoff::SCHEMA,
+        at_ms: 1,
+        project_id: "probe-project".into(),
+        project_path: "C:\\synthetic".into(),
+        session_id: "probe-session".into(),
+        provider: "codex".into(),
+        native_session_id: Some("thread-1".into()),
+        model: "test-model".into(),
+        effort: "low".into(),
+        attempt_id: attempt.into(),
+        user_text: "diagnostic isolation probe".into(),
+        sent_text: "diagnostic isolation probe".into(),
+        capabilities: serde_json::Value::Null,
+    });
+    ui.handoff = Box::new(handoff::Spool::new(&ui.home));
+
+    let error = r#"{"jsonrpc":"2.0","method":"error","params":{"turnId":"turn-1","willRetry":true,"error":{"message":"SECRET_RPC_SENTINEL","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}},"additionalDetails":"SECRET_ADDITIONAL_SENTINEL"}}}"#;
+    let events = backend::test_support::run_codex_active_turn_fixture_events(
+        &ui.home,
+        &[error, r#"{"broken":SECRET_STDOUT_SENTINEL"#],
+        &["unknown service SECRET_STDERR_SENTINEL"],
+        1,
+        "turn-1",
+        attempt,
+    );
+    for event in events {
+        ui.apply_event(event);
+    }
+    assert_eq!(ui.last_turn_status, "unknown");
+    assert!(ui.active_diagnostic.is_some());
+    let session = ui.active().unwrap().clone();
+    assert!(ui.process_surface(&session).1.contains("native CLI"));
+    assert!(commands.try_iter().all(|command| !matches!(command, Command::Prompt { .. })));
+
+    ui.save();
+    assert!(ui.snapshots.wait_idle(std::time::Duration::from_secs(2)));
+    ui.refresh_snapshot_note();
+    assert!(!ui.snapshot_fault);
+    let snapshot = ui.home.join("diagnostics").join(diagnostics::SNAPSHOT_FILE);
+    assert!(snapshot.is_file());
+    let bytes = std::fs::read(&snapshot).unwrap();
+    assert!(bytes.len() <= diagnostics::SNAPSHOT_MAX_BYTES);
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["schema"], diagnostics::SCHEMA);
+    assert!(value["events"].as_array().unwrap().len() <= diagnostics::HISTORY_CAP);
+
+    let mut stack = vec![ui.home.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let content = std::fs::read(&path).unwrap();
+            if !path.starts_with(ui.home.join(diagnostics::SNAPSHOT_DIR)) {
+                assert!(!content.windows(b"HTTP 401".len()).any(|bytes| bytes == b"HTTP 401"),
+                    "transient native auth diagnostic entered conversation/handoff data: {}", path.display());
+            }
+            for sentinel in [
+                b"SECRET_RPC_SENTINEL".as_slice(),
+                b"SECRET_ADDITIONAL_SENTINEL".as_slice(),
+                b"SECRET_STDOUT_SENTINEL".as_slice(),
+                b"SECRET_STDERR_SENTINEL".as_slice(),
+            ] {
+                assert!(
+                    !content.windows(sentinel.len()).any(|window| window == sentinel),
+                    "sentinel leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    cleanup(ui);
+}
+
+#[test]
+fn sol_delayed_phase_diagnostics_do_not_resurrect_after_recovery() {
+    let (mut ui, _commands) = controller();
+    ui.apply_event(Event::SessionReady { native_id: "native-1".into() });
+    let mut old = auth_diagnostic(1, "unused");
+    old.stage = DiagStage::Handshake;
+    old.attempt = None;
+    ui.record_diagnostic(old);
+    assert!(ui.active_diagnostic.is_none());
+    assert_eq!(ui.diagnostics.len(), 1, "safe history still records the old fact");
+
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.apply_event(Event::TurnDone { attempt_id: "attempt-1".into(),
+        status: "completed".into(), detail: String::new() });
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-1"));
+    let mut unscoped = auth_diagnostic(1, "unused");
+    unscoped.attempt = None;
+    ui.record_diagnostic(unscoped);
+    assert!(ui.active_diagnostic.is_none(), "late old turn alarm reappeared after success");
+
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-2".into());
+    ui.apply_event(Event::TurnDone { attempt_id: "attempt-2".into(),
+        status: "failed".into(), detail: "synthetic failure".into() });
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-2"));
+    assert!(ui.status_line().contains("auth error"), "late failure cause was lost");
+    cleanup(ui);
+}
+
+#[test]
+fn sol_generic_eof_and_exit_do_not_hide_a_known_system_error() {
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-1"));
+    for kind in [DiagKind::Retry, DiagKind::Eof, DiagKind::Exit] {
+        let mut event = Diagnostic::new("codex", 1);
+        event.stage = DiagStage::Turn;
+        event.attempt = Some("attempt-1".into());
+        event.set_kind(kind);
+        ui.record_diagnostic(event);
+    }
+    assert!(ui.status_line().contains("auth error"));
+    ui.apply_event(Event::TurnDone { attempt_id: "attempt-1".into(),
+        status: "completed".into(), detail: String::new() });
+    assert!(ui.active_diagnostic.is_none());
+    cleanup(ui);
+}
+
+#[test]
+fn sol_unproven_rpc_origin_cannot_replace_the_new_attempt_cause() {
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("new-attempt".into());
+    ui.record_diagnostic(auth_diagnostic(1, "new-attempt"));
+    let mut old = Diagnostic::new("codex", 1);
+    old.stage = DiagStage::Turn;
+    old.source = DiagSource::Rpc;
+    old.history_only = true;
+    old.set_kind(DiagKind::RpcError);
+    ui.record_diagnostic(old);
+    assert!(ui.status_line().contains("auth error"));
+    assert_eq!(ui.diagnostics.len(), 2);
+    assert!(ui.diagnostics.back().unwrap().history_only);
+    cleanup(ui);
+}
+
+#[test]
+fn sol_diagnostic_updates_do_not_dirty_state_and_mailbox_loss_is_counted_once() {
+    let (mut ui, commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.dirty = false;
+    ui.apply_diagnostic_batch(diagnostics::DiagBatch {
+        events: vec![auth_diagnostic(1, "attempt-1")], lost: 7,
+    });
+    assert_eq!(ui.diagnostics_lost, 7);
+    assert!(ui.diagnostics.iter().all(|event| event.kind != DiagKind::QueueLoss),
+        "cross-provider mailbox loss was attributed to the current native provider");
+    assert!(!ui.dirty, "diagnostic-only update would trigger synchronous state I/O");
+    assert!(ui.active().unwrap().messages.is_empty());
+    ui.clear_diagnostic();
+    assert!(!ui.dirty);
+    assert!(commands.try_iter().all(|command| !matches!(command, Command::Prompt { .. })));
+    cleanup(ui);
+}
+
+#[test]
+fn sol_real_snapshot_io_failure_is_visible_without_new_native_input() {
+    let (mut ui, _commands) = controller();
+    std::fs::write(ui.home.join(diagnostics::SNAPSHOT_DIR), b"unavailable directory").unwrap();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.dirty = false;
+    ui.record_diagnostic(auth_diagnostic(1, "attempt-1"));
+    assert!(ui.snapshots.wait_idle(Duration::from_secs(2)));
+    assert!(ui.refresh_snapshot_note(), "async failure did not request a UI refresh");
+    let text = ui.process_surface(ui.active().unwrap()).1;
+    assert!(text.contains("auth error") && text.contains(diagnostics::SNAPSHOT_FAULT_LABEL));
+    assert!(!text.contains(&ui.home.to_string_lossy().to_string()), "OS/path details reached the UI");
+    assert!(!ui.dirty);
+    cleanup(ui);
+}
+
+struct CountingSink {
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl diagnostics::SnapshotCommit for CountingSink {
+    fn commit(&self, _bytes: &[u8]) -> std::io::Result<()> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other("synthetic snapshot failure"))
+    }
+}
+
+#[test]
+fn unavailable_snapshot_stays_visible_and_does_not_hide_the_cause_or_retry() {
+    let calls = std::sync::Arc::new(CountingSink {
+        calls: std::sync::atomic::AtomicU64::new(0),
+    });
+    install_snapshot_worker_for_test(diagnostics::SnapshotWorker::with_commit(calls.clone()));
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(1, "attempt-1")));
+    for n in 0..12u64 {
+        let mut event = Diagnostic::new("codex", 1);
+        event.seq = n;
+        event.source = DiagSource::Stderr;
+        event.set_kind(DiagKind::ServiceOutput);
+        event.lines = Some(1);
+        ui.apply_event(Event::Diagnostic(event));
+    }
+    assert!(ui.snapshots.wait_idle(std::time::Duration::from_secs(2)));
+    ui.refresh_snapshot_note();
+    let seen = calls.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(seen >= 1 && seen <= 13, "{seen}");
+    let session = ui.active().unwrap().clone();
+    let text = ui.process_surface(&session).1;
+    assert!(text.contains("auth error"), "{text}");
+    assert!(text.contains(diagnostics::SNAPSHOT_FAULT_LABEL), "{text}");
+    assert!(ui.status_line().contains("auth error"));
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(calls.calls.load(std::sync::atomic::Ordering::SeqCst), seen);
+    cleanup(ui);
+}
+
+struct HoldingSink {
+    hold: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl diagnostics::SnapshotCommit for HoldingSink {
+    fn commit(&self, _bytes: &[u8]) -> std::io::Result<()> {
+        let mut hold = self.hold.lock().unwrap();
+        while *hold {
+            hold = self.cv.wait(hold).unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn slow_snapshot_sink_keeps_the_controller_responsive() {
+    let gate = std::sync::Arc::new(HoldingSink {
+        hold: std::sync::Mutex::new(true),
+        cv: std::sync::Condvar::new(),
+    });
+    install_snapshot_worker_for_test(diagnostics::SnapshotWorker::with_commit(gate.clone()));
+    let (mut ui, _commands) = controller();
+    ui.busy = true;
+    ui.current_attempt = Some("attempt-1".into());
+    let started = std::time::Instant::now();
+    ui.apply_event(Event::Diagnostic(auth_diagnostic(1, "attempt-1")));
+    for n in 0..20u64 {
+        let mut event = Diagnostic::new("codex", 1);
+        event.seq = n;
+        event.set_kind(DiagKind::ServiceOutput);
+        event.lines = Some(1);
+        ui.apply_event(Event::Diagnostic(event));
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "snapshot submit stalled the controller: {:?}",
+        started.elapsed()
+    );
+    let session = ui.active().unwrap().clone();
+    assert!(ui.process_surface(&session).1.contains("auth error"));
+    let home = ui.home.clone();
+    let started = std::time::Instant::now();
+    drop(ui);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "stopping waited on the snapshot sink: {:?}",
+        started.elapsed()
+    );
+    *gate.hold.lock().unwrap() = false;
+    gate.cv.notify_all();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(home);
 }
 
 fn drive_native(ui: &mut Ui, events: &Receiver<Event>, done: impl Fn(&Ui) -> bool, stop_on_tool: bool) {

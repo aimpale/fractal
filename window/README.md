@@ -96,10 +96,84 @@ ACP не предоставил, не выдумываются. При отка�
 лог включается явно через `FRACTAL_WINDOW_DEBUG_LOG=1`; он находится в `home/logs`
 и предназначен для конкретного разбора с последующей уборкой владельцем.
 
+## Диагностика native CLI
+
+Сквозной путь: факт процесса/протокола → typed diagnostic event → ограниченная
+история → существующая process/status поверхность. Схема события —
+`fractal.window.diagnostics.v1`: provider, connection epoch, stage
+(spawn/handshake/catalog/session/turn/unknown), source (spawn/stdin/stdout/
+stderr/RPC/native event/EOF/exit), kind, severity, известный числовой code,
+`retrying` из протокола, monotonic `seq`/`at_ms`, измеренная `duration_ms` и
+honest counters. Attempt прикрепляется только там, где контекст это доказывает
+(например, уведомление с совпавшим turn id). Для RPC epoch/attempt фиксируются
+в существующей pending-записи при send, до записи в stdin. Поздний ответ не
+получает current attempt нового хода. Непроверенное или уже retired
+происхождение помечается `history_only`: факт остаётся в истории, не заменяя
+текущую причину даже при пустом attempt. Session/turn IDs остаются непрозрачными.
+Позднее событие старого epoch игнорируется и не меняет нового
+владельца.
+
+Сохраняемые поля — allowlist. Сырые stdout/stderr-строки, malformed JSON,
+RPC `message`/`data`/`additionalDetails`, args, env, headers, credentials и
+prompt/tool text в диагностику не попадают. Известный структурированный
+HTTP401 означает auth error, но не доказывает неправильный профиль; обычная
+строка stderr — служебный вывод («детали исключены»), не красная ошибка.
+Сырой opt-in `FRACTAL_WINDOW_DEBUG_LOG` этим путём не включается и не
+умножается.
+
+Одна stdout-запись ограничена 16 MiB, stderr — 16 KiB. Это локальная защитная
+граница адаптера: для закреплённых native CLI выше не установлен максимальный
+размер RPC/tool frame. Валидный большой JSON тоже может её превысить. Такая
+запись дренируется, появляется отдельный `record_limit`, соединение прерывается
+через существующее завершение owned-процесса, открытый ход получает unknown.
+Поздний completion не делает потерянный результат полным; автоповтора нет.
+Обычный outcome сообщает только прерывание подключения, подробность recorder
+остаётся в diagnostics.
+
+Native JSON сохраняет прежнюю unbounded очередь. Новый блокирующий предел
+в этом месте создавал цикл ожидания при большой записи prompt в stdin и
+встречном stdout burst. Полный native protocol/event backlog здесь не объявлен
+конечным. Ограничен новый diagnostic-поток: reader-счётчики stderr/invalid stdout
+идут очередью на 16 записей, коалесцируются не чаще 250 мс; пропущенные доставки
+считаются, агрегированные счётчики могут сохраниться до следующей доставки.
+Owner применяет не больше 64 записей подряд и между пачками обслуживает
+Command/Stop. stderr EOF не закрывает соединение и не убивает процесс.
+stdout EOF через 150 мс завершает соединение даже при открытом stderr.
+
+UI-mailbox — 32 записи плюс по одному новейшему служебному событию и причине;
+служебный flood не вытесняет ещё не показанную причину. Один poll получает не
+больше 34 записей; замены и пропуски учитываются один раз. Потери mailbox —
+общий счётчик, без выдуманного provider/epoch. История — 32 события и
+8 stage-замеров. В `home/diagnostics/recent.json` один snapshot до 24 KiB.
+Worker имеет один активный commit, один новейший pending snapshot и одну
+заметку результата; mutex не удерживается во время I/O. Diagnostic-only
+обновление не ставит state на синхронное сохранение. Отказ записи — видимый
+безопасный факт «снимок диагностики не записан», без текста ОС, новой записи
+об ошибке и скрытия native-причины. Shutdown даёт worker до 200 мс; застрявшую
+в ядре запись отменить здесь нельзя, такой поток отсоединяется до её возврата
+либо завершения процесса.
+
+Во время busy/retry текущая существенная причина показывается в
+process-label/text как «Система» и не стирается последующей thought. Успешные
+session/thread handshake, новый принятый attempt и подтверждённое terminal
+завершение снимают устаревшую причину; отложенная диагностика завершённого
+этапа не возвращает alarm после recovery. Последняя failed/unknown попытка
+сохраняет доступную причину до нового хода/подключения. EOF/rc0 не делает ход
+completed. Stage durations — интервалы между реально полученными границами
+адаптера, не доказательство network/model latency; неизвестные границы не
+показываются. Diagnostic events/summary/history не входят в prompt,
+conversation text, normalized handoff или автоматическую память и не меняют
+policy retry/permission/Stop/lifecycle.
+
+Синтетические тесты используют временный home и harmless stdio peer:
+структурированный 401/retry, benign/unknown stderr, malformed/oversized/
+non-UTF8 stdout, EOF/read/write failure, flood/loss, stage-замеры, busy thought
+и secret sentinels. Реальные native CLIs эти проверки не запускают.
+
 ## Проверка
 
 ```powershell
-cargo test --locked --manifest-path window/Cargo.toml --bin fractal-window-prototype
+cargo test --locked --manifest-path window/Cargo.toml
 ```
 
 Реальная проверка трёх CLI находится в `tests/native_memory.rs` и штатно ignored.

@@ -1,6 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod diagnostics;
 mod handoff;
 mod mascot;
 mod model;
@@ -12,6 +13,7 @@ mod session_tabs;
 mod ux_tests;
 
 use backend::{Backend, Command, Event, PermissionRequest};
+use diagnostics::{Diagnostic, Kind as DiagKind, Stage as DiagStage};
 use handoff::{
     MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome,
 };
@@ -32,6 +34,27 @@ use std::time::{Duration, Instant};
 slint::include_modules!();
 
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_SNAPSHOT_WORKER: std::cell::RefCell<Option<diagnostics::SnapshotWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn install_snapshot_worker_for_test(worker: diagnostics::SnapshotWorker) {
+    NEXT_SNAPSHOT_WORKER.with(|slot| *slot.borrow_mut() = Some(worker));
+}
+
+fn open_snapshot_worker(home: &std::path::Path) -> diagnostics::SnapshotWorker {
+    #[cfg(test)]
+    {
+        if let Some(worker) = NEXT_SNAPSHOT_WORKER.with(|slot| slot.borrow_mut().take()) {
+            return worker;
+        }
+    }
+    diagnostics::SnapshotWorker::fs(home.to_path_buf())
+}
 
 const MAX_PROMPT_CHARS: usize = 120_000;
 
@@ -200,6 +223,11 @@ struct Catalog {
     efforts: Vec<Choice>,
 }
 
+struct ActiveDiagnostic {
+    event: Diagnostic,
+    display: String,
+}
+
 struct Smoke {
     provider: String,
     prompt: String,
@@ -229,6 +257,14 @@ struct Ui {
     stopping: bool,
     selection_valid: bool,
     status: String,
+    diagnostics: VecDeque<Diagnostic>,
+    stage_diagnostics: VecDeque<Diagnostic>,
+    diagnostics_dropped: u64,
+    diagnostics_lost: u64,
+    active_diagnostic: Option<ActiveDiagnostic>,
+    diagnostic_attempt: Option<String>,
+    snapshots: diagnostics::SnapshotWorker,
+    snapshot_fault: bool,
     pending_attempt: Option<String>,
     current_attempt: Option<String>,
     pending_text: Option<String>,
@@ -327,6 +363,7 @@ impl Ui {
             }
         }
 
+        let snapshots = open_snapshot_worker(&home);
         let mut ui = Self {
             handoff: Box::new(memory::AutomaticMemory::new(&home)),
             home,
@@ -342,6 +379,14 @@ impl Ui {
             stopping: false,
             selection_valid: false,
             status: note.unwrap_or_else(|| "Запуск…".into()),
+            diagnostics: VecDeque::new(),
+            stage_diagnostics: VecDeque::new(),
+            diagnostics_dropped: 0,
+            diagnostics_lost: 0,
+            active_diagnostic: None,
+            diagnostic_attempt: None,
+            snapshots,
+            snapshot_fault: false,
             pending_attempt: None,
             current_attempt: None,
             pending_text: None,
@@ -395,6 +440,7 @@ impl Ui {
     }
 
     fn reset_for_session(&mut self) {
+        self.diagnostic_attempt = None;
         self.connected = false;
         self.busy = false;
         self.stopping = false;
@@ -423,6 +469,7 @@ impl Ui {
     }
 
     fn connect(&mut self) {
+        self.diagnostic_attempt = None;
         let Some(project) = self.state.active_project().cloned() else {
             self.status = "Нет проекта".into();
             return;
@@ -1076,6 +1123,10 @@ impl Ui {
     }
 
     fn finish_turn(&mut self, status: String, detail: String) {
+        // A delayed diagnostic for the latest failed/unknown attempt can still
+        // explain that outcome, but cannot become current after success or a
+        // newer attempt. This is UI-only provenance, never persisted state.
+        self.diagnostic_attempt = self.current_attempt.clone().or(self.pending_attempt.clone());
         if let Some(session) = self.active_mut() {
             session.in_flight = None;
         }
@@ -1203,14 +1254,179 @@ impl Ui {
         self.dirty = true;
     }
 
+    fn record_diagnostic(&mut self, event: Diagnostic) {
+        if !self.accepting_events || event.epoch != self.connection_epoch {
+            return;
+        }
+        if event.kind == DiagKind::Stage {
+            while self.stage_diagnostics.len() >= diagnostics::STAGE_CAP {
+                self.stage_diagnostics.pop_front();
+                self.diagnostics_dropped = self.diagnostics_dropped.saturating_add(1);
+            }
+            self.stage_diagnostics.push_back(event.clone());
+        }
+        while self.diagnostics.len() >= diagnostics::HISTORY_CAP {
+            self.diagnostics.pop_front();
+            self.diagnostics_dropped = self.diagnostics_dropped.saturating_add(1);
+        }
+        self.diagnostics.push_back(event.clone());
+        if event.kind == DiagKind::QueueLoss {
+            self.diagnostics_lost = self.diagnostics_lost.saturating_add(event.lost.unwrap_or(0));
+        }
+        if event.kind.is_cause() && !event.history_only {
+            let terminal_recovered = !self.busy && self.current_attempt.is_none()
+                && self.pending_attempt.is_none()
+                && matches!(self.last_turn_status.as_str(),
+                    "completed" | "done" | "end_turn" | "cancelled" | "interrupted");
+            let phase_recovered = (self.connected && matches!(event.stage,
+                DiagStage::Spawn | DiagStage::Handshake | DiagStage::Catalog | DiagStage::Session))
+                || (event.stage == DiagStage::Turn && terminal_recovered);
+            let attempt_matches = event
+                .attempt
+                .as_deref()
+                .map(|attempt| {
+                    self.current_attempt.as_deref() == Some(attempt)
+                        || self.pending_attempt.as_deref() == Some(attempt)
+                        || (!self.busy && self.current_attempt.is_none()
+                            && self.pending_attempt.is_none() && !terminal_recovered
+                            && self.diagnostic_attempt.as_deref() == Some(attempt))
+                })
+                .unwrap_or(true);
+            let preserve_known_cause = self.active_diagnostic.as_ref().is_some_and(|active| {
+                active.event.severity == diagnostics::Severity::Error
+                    && matches!(event.kind,
+                        DiagKind::Eof | DiagKind::Exit | DiagKind::Unknown | DiagKind::Retry)
+                    && (event.attempt.is_none() || active.event.attempt.is_none()
+                        || event.attempt == active.event.attempt)
+            });
+            if attempt_matches && !phase_recovered && !preserve_known_cause {
+                let display = event.summary();
+                self.status = display.clone();
+                self.active_diagnostic = Some(ActiveDiagnostic { event, display });
+            }
+        } else if event.kind == DiagKind::ServiceOutput
+            && !self.busy
+            && self.active_diagnostic.is_none()
+        {
+            // A service/stderr fact is shown as a status fact while idle, but
+            // never as a red error and never above a current thought.
+            self.status = event.summary();
+        }
+        self.request_snapshot();
+    }
+
+    fn apply_diagnostic_batch(&mut self, batch: diagnostics::DiagBatch) -> bool {
+        let changed = batch.lost > 0 || !batch.events.is_empty();
+        if batch.lost > 0 {
+            // Mailbox loss is global across its epochs/providers, not a new
+            // native failure attributed to whichever provider is active now.
+            self.diagnostics_lost = self.diagnostics_lost.saturating_add(batch.lost);
+            self.request_snapshot();
+        }
+        for event in batch.events {
+            self.record_diagnostic(event);
+        }
+        changed
+    }
+
+    fn request_snapshot(&mut self) {
+        self.refresh_snapshot_note();
+        match diagnostics::render_snapshot(
+            &self.diagnostics,
+            &self.stage_diagnostics,
+            self.diagnostics_dropped,
+            self.diagnostics_lost,
+            now_ms(),
+        ) {
+            Ok(bytes) => self.snapshots.submit(bytes),
+            Err(_) => self.snapshot_fault = true,
+        }
+    }
+
+    fn refresh_snapshot_note(&mut self) -> bool {
+        // A failure note is not itself written again. Native causes stay put.
+        let previous = self.snapshot_fault;
+        match self.snapshots.poll_note() {
+            Some(diagnostics::SnapNote::Failed) => self.snapshot_fault = true,
+            Some(diagnostics::SnapNote::Saved) => self.snapshot_fault = false,
+            None => {}
+        }
+        previous != self.snapshot_fault
+    }
+
+    fn clear_diagnostic(&mut self) {
+        self.active_diagnostic = None;
+    }
+
+    fn status_line(&self) -> String {
+        let base = self
+            .active_diagnostic
+            .as_ref()
+            .map(|active| active.display.clone())
+            .unwrap_or_else(|| self.status.clone());
+        if self.snapshot_fault {
+            format!("{base} · {}", diagnostics::SNAPSHOT_FAULT_LABEL)
+        } else {
+            base
+        }
+    }
+
+    /// The existing process/status surface. A current system cause has priority
+    /// over the latest thought; a thought/update can never hide it. The text is
+    /// the safe diagnostic summary, not native stderr/stdout.
+    fn process_surface(&self, session: &model::Session) -> (String, String) {
+        if let Some(active) = &self.active_diagnostic {
+            return ("Система".into(), self.with_snapshot_fault(&active.display));
+        }
+        let thought = session.messages.iter().rev().take_while(|m| m.role != "you").find(|m| {
+            m.role == "tool"
+                && (m.author.eq_ignore_ascii_case("thought")
+                    || m.author.eq_ignore_ascii_case("reasoning"))
+        });
+        let progress = if self.busy {
+            thought.map(|m| m.body.as_str()).unwrap_or(&self.status)
+        } else {
+            &self.status
+        };
+        let label = if self.busy && thought.is_some() {
+            session.display_title()
+        } else {
+            String::new()
+        };
+        (label, self.with_snapshot_fault(progress))
+    }
+
+    fn with_snapshot_fault(&self, text: &str) -> String {
+        if self.snapshot_fault {
+            format!("{text} · {}", diagnostics::SNAPSHOT_FAULT_LABEL)
+        } else {
+            text.to_string()
+        }
+    }
+
     fn apply_event(&mut self, ev: Event) {
         if let Event::ConnectionEpoch(epoch) = ev {
-            self.accepting_events = epoch == self.connection_epoch;
+            if epoch < self.connection_epoch {
+                // A late marker from an already retired attempt/epoch must not
+                // gate or mutate the new connection.
+                return;
+            }
+            let current = epoch == self.connection_epoch;
+            self.accepting_events = current;
+            if current {
+                // Only the matching new epoch retires the current cause; a
+                // late old-epoch marker must not change the new connection.
+                self.active_diagnostic = None;
+                self.diagnostic_attempt = None;
+            }
             return;
         }
         if !self.accepting_events { return; }
         match ev {
             Event::ConnectionEpoch(_) => unreachable!(),
+            Event::Diagnostic(event) => {
+                self.record_diagnostic(event);
+            }
             Event::Status(text) => self.status = text,
             Event::Capabilities {
                 provider,
@@ -1248,6 +1464,16 @@ impl Ui {
                 }
                 self.connected = true;
                 self.status = "Соединение готово".into();
+                // A successful session/thread handshake resolves a
+                // connection-stage cause. A turn-stage cause is scoped to the
+                // turn and is cleared by its outcome/new attempt instead.
+                if self
+                    .active_diagnostic
+                    .as_ref()
+                    .is_some_and(|active| active.event.stage != DiagStage::Turn)
+                {
+                    self.clear_diagnostic();
+                }
                 let provider = self.provider();
                 if let Some(caps) = self.capabilities.get(&provider).cloned() {
                     self.handoff
@@ -1394,6 +1620,16 @@ impl Ui {
                 if !matches {
                     return;
                 }
+                // A new accepted attempt retires an older cause. A cause that
+                // is explicitly scoped to this exact attempt stays visible.
+                let same_attempt = self
+                    .active_diagnostic
+                    .as_ref()
+                    .and_then(|active| active.event.attempt.as_deref())
+                    .is_some_and(|active_attempt| active_attempt == attempt_id);
+                if !same_attempt {
+                    self.clear_diagnostic();
+                }
                 self.current_attempt = Some(attempt_id);
                 self.current_turn_id = turn_id;
                 self.turn_id_source = if self.provider() == "codex" {
@@ -1430,7 +1666,13 @@ impl Ui {
                     // current one.
                     return;
                 }
+                let resolved = matches!(status.as_str(), "completed" | "cancelled" | "interrupted");
                 self.finish_turn(status, detail);
+                if resolved {
+                    // A confirmed terminal outcome resolves the current
+                    // turn-stage cause; a failed turn keeps it for diagnosis.
+                    self.clear_diagnostic();
+                }
             }
             Event::StopPending { attempt_id } => {
                 if self.current_attempt.as_deref() == Some(attempt_id.as_str()) {
@@ -1798,20 +2040,18 @@ impl Ui {
         ui.set_connected(self.connected);
         ui.set_busy(self.busy);
         ui.set_stopping(self.stopping);
-        ui.set_status(self.status.clone().into());
-        ui.set_note(self.status.clone().into());
-        let thought = session.messages.iter().rev().take_while(|m| m.role != "you").find(|m| {
-            m.role == "tool" && (m.author.eq_ignore_ascii_case("thought") || m.author.eq_ignore_ascii_case("reasoning"))
-        });
-        let progress = if self.busy { thought.map(|m| m.body.as_str()).unwrap_or(&self.status) } else { &self.status };
-        ui.set_process_label(if self.busy && thought.is_some() { session.display_title() } else { String::new() }.into());
-        ui.set_process_text(short_chars(&progress.split_whitespace().collect::<Vec<_>>().join(" "), 360).into());
+        let status_line = self.status_line();
+        ui.set_status(status_line.clone().into());
+        ui.set_note(status_line.clone().into());
+        let (process_label, process_text) = self.process_surface(&session);
+        ui.set_process_label(process_label.into());
+        ui.set_process_text(short_chars(&process_text.split_whitespace().collect::<Vec<_>>().join(" "), 360).into());
         ui.set_permission_pending(self.current_permission().is_some());
         ui.set_can_allow_once(self.current_permission().is_some_and(|p| pick_permission_option(p, "allow-once").is_some()));
         ui.set_can_deny(self.current_permission().is_some_and(|p| pick_permission_option(p, "deny").is_some()));
         ui.set_session_title(session.display_title().into());
         ui.set_session_title_short(short_chars(&session.display_title(), 26).into());
-        ui.set_status_short(short_chars(&self.status, 28).into());
+        ui.set_status_short(short_chars(&status_line, 28).into());
         ui.set_selected_model(session.model.clone().into());
         ui.set_selected_effort(session.effort.clone().into());
         ui.set_native_note(self.native_note().into());
@@ -2340,10 +2580,15 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         if let Some(ui) = weak_events.upgrade() {
             let mut st = state_events.borrow_mut();
-            let had = !batch.is_empty();
+            let mut had = !batch.is_empty();
             for ev in batch {
                 st.apply_event(ev);
             }
+            if st.accepting_events {
+                let diag = st.backend.poll_diagnostics();
+                had |= st.apply_diagnostic_batch(diag);
+            }
+            had |= st.refresh_snapshot_note();
             if had {
                 st.sync(&ui);
             }
