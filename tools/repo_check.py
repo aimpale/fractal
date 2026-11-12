@@ -40,8 +40,12 @@ Exit codes: 0 clean, 1 violations found, 2 usage/repository problem.
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import ntpath
 import os
+import posixpath
 import re
+import stat
 import sys
 
 ACTIVE_DOCS = [
@@ -125,9 +129,154 @@ class Result:
         self.errors.append(f"{where}: {message}")
 
 
-def read_text(path: str) -> str:
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return fh.read()
+def _load_file_guard():
+    # Use the sibling stdlib-only reader without depending on cwd/sys.path.
+    path = os.path.join(os.path.dirname(__file__), "handoff.py")
+    spec = importlib.util.spec_from_file_location("_repo_check_file_guard", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+_file_guard = _load_file_guard()
+
+
+class SourceBoundaryError(Exception):
+    def __init__(self, cause: str) -> None:
+        super().__init__(cause)
+        self.cause = cause
+
+
+def _component(part: str) -> None:
+    if (not part or part in (".", "..") or ":" in part
+            or any(ord(ch) < 32 for ch in part) or part.endswith((" ", "."))
+            or part.split(".", 1)[0].upper() in _file_guard.RESERVED_NAMES):
+        raise SourceBoundaryError("invalid path component")
+    if part.casefold() in _file_guard.PROTECTED_COMPONENTS:
+        raise SourceBoundaryError("protected namespace")
+
+
+def _relative(rel: str) -> list[str]:
+    if (not isinstance(rel, str) or not rel or "\\" in rel
+            or rel.startswith("/") or ntpath.splitdrive(rel)[0]):
+        raise SourceBoundaryError("path must be repository-relative")
+    parts = rel.split("/")
+    for part in parts:
+        _component(part)
+    return parts
+
+
+def _link_path(here: str, target: str) -> str:
+    # Check Windows drives/UNC on every platform; C: is never an external URI.
+    if (not target or ntpath.splitdrive(target)[0]
+            or target.startswith(("/", "\\")) or "\\" in target):
+        raise SourceBoundaryError("link must be repository-relative")
+    for part in target.split("/"):
+        if part not in (".", ".."):
+            _component(part)
+    resolved = posixpath.normpath(posixpath.join(here, target))
+    if resolved == ".." or resolved.startswith("../"):
+        raise SourceBoundaryError("link escapes the repository")
+    if resolved != ".":
+        _relative(resolved)
+    return resolved
+
+
+def _stat(path: str):
+    try:
+        value = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise SourceBoundaryError("missing path") from exc
+    except OSError as exc:
+        raise SourceBoundaryError("unreadable path") from exc
+    if (stat.S_ISLNK(value.st_mode)
+            or getattr(value, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise SourceBoundaryError("reparse point")
+    return value
+
+
+class Sources:
+    """Repository-local input boundary; contents only through a verified FD.
+
+    This is the same cooperating-file model as handoff, not an OS sandbox
+    against hostile concurrent directory replacement.
+    """
+    def __init__(self, root: str) -> None:
+        raw = os.fspath(root)
+        if raw.startswith(("\\\\", "//")):
+            raise SourceBoundaryError("UNC/device root is unsupported")
+        self.root = os.path.abspath(raw)
+        drive, tail = os.path.splitdrive(self.root)
+        parts = [part for part in tail.split(os.sep) if part]
+        if not parts:
+            raise SourceBoundaryError("root is too broad")
+        current = drive + os.sep
+        # Reject the whole lexical namespace before inspecting any component.
+        for part in parts:
+            _component(part)
+        for part in parts:
+            current = os.path.join(current, part)
+            if not stat.S_ISDIR(_stat(current).st_mode):
+                raise SourceBoundaryError("root chain is not a directory")
+
+    def inspect(self, rel: str):
+        parts = [] if rel == "." else _relative(rel)
+        # Re-check the root as well as children for every read/probe.
+        Sources(self.root)
+        current = self.root
+        value = _stat(current)
+        for index, part in enumerate(parts):
+            current = os.path.join(current, part)
+            value = _stat(current)
+            if index < len(parts) - 1 and not stat.S_ISDIR(value.st_mode):
+                raise SourceBoundaryError("non-directory path component")
+        if stat.S_ISREG(value.st_mode):
+            if value.st_nlink != 1:
+                raise SourceBoundaryError("hardlinked file")
+        elif not stat.S_ISDIR(value.st_mode):
+            raise SourceBoundaryError("not a regular file or directory")
+        return value
+
+    def read_text(self, rel: str) -> str:
+        value = self.inspect(rel)
+        if not stat.S_ISREG(value.st_mode):
+            raise SourceBoundaryError("not a regular file")
+        path = os.path.join(self.root, *_relative(rel))
+        try:
+            # Preserve the old read-all semantics, bounded by this file's
+            # observed size; no unrelated handoff packet-size policy is added.
+            data = _file_guard.read_regular_bytes(path, value.st_size, expected=value)
+        except _file_guard.HandoffError as exc:
+            raise SourceBoundaryError(exc.cause) from exc
+        self.inspect(rel)
+        return data.decode("utf-8", errors="replace")
+
+
+def _input_error(result: Result, rel: str, error: SourceBoundaryError,
+                 missing: str) -> None:
+    result.error(rel, missing if error.cause == "missing path"
+                 else f"repository input refused: {error.cause}")
+
+
+def read_text(root: str, rel: str, result: Result, missing: str,
+              where: str | None = None) -> str | None:
+    try:
+        return Sources(root).read_text(rel)
+    except SourceBoundaryError as exc:
+        _input_error(result, where or rel, exc, missing)
+        return None
+
+
+def inspect_input(root: str, rel: str, result: Result, missing: str | None = None,
+                  where: str | None = None):
+    try:
+        return Sources(root).inspect(rel)
+    except SourceBoundaryError as exc:
+        if exc.cause != "missing path" or missing is not None:
+            _input_error(result, where or rel, exc, missing or "missing input")
+        return None
 
 
 def strip_code(text: str) -> str:
@@ -188,9 +337,11 @@ def anchors_of(text: str) -> set:
 
 
 def check_links(root: str, rel_doc: str, result: Result) -> None:
-    path = os.path.join(root, rel_doc)
-    text = strip_code(read_text(path))
-    here = os.path.dirname(rel_doc)
+    raw = read_text(root, rel_doc, result, "document is missing")
+    if raw is None:
+        return
+    text = strip_code(raw)
+    here = posixpath.dirname(rel_doc)
     for match in LINK_RE.finditer(text):
         target = match.group(1).strip()
         line = text.count("\n", 0, match.start()) + 1
@@ -201,7 +352,7 @@ def check_links(root: str, rel_doc: str, result: Result) -> None:
         if target.startswith("#"):
             result.checked_anchors += 1
             frag = target[1:]
-            if frag and frag not in anchors_of(read_text(path)):
+            if frag and frag not in anchors_of(raw):
                 result.error(f"{rel_doc}:{line}", f"anchor not found: {target}")
             continue
         path_part, _, frag = target.partition("#")
@@ -209,18 +360,21 @@ def check_links(root: str, rel_doc: str, result: Result) -> None:
         if not path_part:
             continue
         result.checked_links += 1
-        resolved = os.path.normpath(os.path.join(here, path_part))
-        if resolved.startswith(".."):
-            result.error(f"{rel_doc}:{line}", f"link escapes the repository: {target}")
+        try:
+            resolved = _link_path(here, path_part)
+        except SourceBoundaryError as exc:
+            result.error(f"{rel_doc}:{line}", f"{exc.cause}: {target}")
             continue
-        absolute = os.path.join(root, resolved)
-        if not os.path.exists(absolute):
-            result.error(f"{rel_doc}:{line}", f"missing target: {target}")
+        entry = inspect_input(root, resolved, result, f"missing target: {target}",
+                              where=f"{rel_doc}:{line}")
+        if entry is None:
             continue
         if frag:
             result.checked_anchors += 1
-            if os.path.isfile(absolute) and absolute.lower().endswith(".md"):
-                if frag not in anchors_of(read_text(absolute)):
+            if resolved.lower().endswith(".md"):
+                target_text = read_text(root, resolved, result, f"missing target: {target}",
+                                        where=f"{rel_doc}:{line}")
+                if target_text is not None and frag not in anchors_of(target_text):
                     result.error(f"{rel_doc}:{line}", f"anchor not found: {target}")
 
 
@@ -231,12 +385,11 @@ def check_entry_routes(root: str, result: Result) -> None:
     Comments and code examples cannot stand in for a user-visible entry link.
     """
     for rel_doc in ENTRY_ROUTE_DOCS:
-        path = os.path.join(root, rel_doc)
-        if not os.path.isfile(path):
-            result.error(rel_doc, "conditional entry route input is missing")
+        raw = read_text(root, rel_doc, result, "conditional entry route input is missing")
+        if raw is None:
             continue
-        text = strip_code(read_text(path))
-        here = os.path.dirname(rel_doc)
+        text = strip_code(raw)
+        here = posixpath.dirname(rel_doc)
         found = False
         for match in LINK_RE.finditer(text):
             # An image or an empty label is not a visible navigation link.
@@ -255,8 +408,11 @@ def check_entry_routes(root: str, result: Result) -> None:
                     or path_part.startswith(("/", "\\"))):
                 continue
             path_part = path_part.split("?", 1)[0]
-            resolved = os.path.normpath(os.path.join(here, path_part))
-            if resolved == os.path.normpath(ENTRY_TARGET):
+            try:
+                resolved = _link_path(here, path_part)
+            except SourceBoundaryError:
+                continue
+            if resolved == ENTRY_TARGET:
                 found = True
                 break
         if not found:
@@ -268,34 +424,32 @@ def check_entry_routes(root: str, result: Result) -> None:
 
 def check_required(root: str, result: Result) -> None:
     for rel in REQUIRED_NONEMPTY:
-        path = os.path.join(root, rel)
-        if not os.path.exists(path):
-            result.error(rel, "required input is missing")
-        elif os.path.getsize(path) < 200:
-            result.error(rel, f"required input is suspiciously small ({os.path.getsize(path)} bytes)")
+        entry = inspect_input(root, rel, result, "required input is missing")
+        if entry is None:
+            continue
+        if not stat.S_ISREG(entry.st_mode):
+            result.error(rel, "required input is not a regular file")
+        elif entry.st_size < 200:
+            result.error(rel, f"required input is suspiciously small ({entry.st_size} bytes)")
 
 
-def active_module_readmes(root: str) -> list[str]:
+def active_module_readmes(root: str, result: Result | None = None) -> list[str]:
     """Return READMEs required by modules that actually exist.
 
     A minimal fixture without a module must not need that module's README. If
     the module directory exists, however, its README is an active formal input,
     not an optional historical file.
     """
-    return [
-        rel for module, rel in MODULE_READMES
-        if os.path.isdir(os.path.join(root, module))
-    ]
+    result = result if result is not None else Result()
+    return [rel for module, rel in MODULE_READMES
+            if (entry := inspect_input(root, module, result)) is not None
+            and stat.S_ISDIR(entry.st_mode)]
 
 
 def check_module_readmes(root: str, result: Result) -> None:
-    for rel in active_module_readmes(root):
-        path = os.path.join(root, rel)
-        if not os.path.exists(path):
-            result.error(rel, "module README is missing")
-        elif not os.path.isfile(path):
-            result.error(rel, "module README is not a regular file")
-        elif not read_text(path).strip():
+    for rel in active_module_readmes(root, result):
+        text = read_text(root, rel, result, "module README is missing")
+        if text is not None and not text.strip():
             result.error(rel, "module README is empty")
 
 
@@ -306,11 +460,10 @@ def check_active_task(root: str, result: Result) -> list:
     the card is not consulted. Missing, repeated or unrecognised declarations
     are violations: an omitted declaration must not become a silent green.
     """
-    path = os.path.join(root, "NEXT.md")
-    if not os.path.exists(path):
-        result.error("NEXT.md", "active card is missing")
+    raw_text = read_text(root, "NEXT.md", result, "active card is missing")
+    if raw_text is None:
         return []
-    text = FENCE_RE.sub("", read_text(path))
+    text = FENCE_RE.sub("", raw_text)
     rows = ACTIVE_ROW_RE.findall(text)
     if not rows:
         result.error("NEXT.md", "no explicit active task declaration ('| Активное поручение | ... |')")
@@ -330,11 +483,10 @@ def check_active_task(root: str, result: Result) -> list:
     else:
         result.error("NEXT.md", f"unrecognized active task declaration: {raw}")
         return []
-    target = os.path.join(root, rel)
-    if not os.path.isfile(target):
-        result.error(rel, "declared active task does not exist")
+    task_text = read_text(root, rel, result, "declared active task does not exist")
+    if task_text is None:
         return []
-    if not read_text(target).strip():
+    if not task_text.strip():
         result.error(rel, "active task is empty")
     return [rel]
 
@@ -358,11 +510,10 @@ def check_hashes(root: str, result: Result, manifests=None) -> None:
                 or any(part in ("", ".", "..") for part in parts)):
             result.error(str(raw), "explicit hash manifest must be a repo-relative path")
             continue
-        path = os.path.join(root, *parts)
-        if not os.path.isfile(path):
-            result.error(rel, "explicit hash manifest is missing")
+        text = read_text(root, rel, result, "explicit hash manifest is missing")
+        if text is None:
             continue
-        for number, line in enumerate(read_text(path).splitlines(), start=1):
+        for number, line in enumerate(text.splitlines(), start=1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             result.checked_hashes += 1
@@ -386,11 +537,12 @@ def main() -> int:
         help="explicit historical hash manifest to syntax-check (repeatable)",
     )
     args = parser.parse_args()
-    root = os.path.abspath(args.root)
-    if not os.path.isdir(root):
-        print(f"repo-check: root is not a directory: {root}")
+    try:
+        root = Sources(args.root).root
+    except SourceBoundaryError as exc:
+        print(f"repo-check: root refused: {exc.cause}")
         return 2
-    if not os.path.exists(os.path.join(root, "AGENTS.md")) and not os.path.exists(os.path.join(root, "README.md")):
+    if not any(os.path.lexists(os.path.join(root, rel)) for rel in ("AGENTS.md", "README.md")):
         print(f"repo-check: {root} does not look like the repository root (no AGENTS.md/README.md)")
         return 2
 
@@ -398,16 +550,16 @@ def main() -> int:
     active_tasks = check_active_task(root, result)
     documents = list(ACTIVE_DOCS)
     for rel in OPTIONAL_ACTIVE_DOCS:
-        if os.path.isfile(os.path.join(root, rel)) and rel not in documents:
+        if inspect_input(root, rel, result) is not None and rel not in documents:
             documents.append(rel)
-    for rel in active_module_readmes(root):
+    for rel in active_module_readmes(root, result):
         if rel not in documents:
             documents.append(rel)
     for rel in active_tasks:
         if rel not in documents:
             documents.append(rel)
     for rel in documents:
-        if os.path.exists(os.path.join(root, rel)):
+        if inspect_input(root, rel, result) is not None:
             check_links(root, rel, result)
     check_entry_routes(root, result)
     check_required(root, result)

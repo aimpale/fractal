@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CHECKER = Path(__file__).with_name("repo_check.py")
 
@@ -89,16 +90,12 @@ class RepoCheckTests(unittest.TestCase):
         self.write(rel, self.read(rel) + text)
 
     def run_check(self, extra_args: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
         return subprocess.run(
-            [sys.executable, "-B", str(CHECKER), "--root", str(self.root), *extra_args],
+            [sys.executable, "-B", "-X", "utf8", str(CHECKER), "--root", str(self.root), *extra_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=env,
             timeout=60,
             check=False,
         )
@@ -277,6 +274,247 @@ class RepoCheckTests(unittest.TestCase):
             "# OLD TASK\n\n[old](missing-history-target.md)\n",
         )
         self.assert_clean()
+
+    def outside_fixture(self, name: str, text: str) -> Path:
+        """Owned stand-in only; no real auth/private namespace is inspected."""
+        tmp = tempfile.TemporaryDirectory(prefix="repo-check-owned-outside-")
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def checked_without_opening(self, module, forbidden: Path, action):
+        opened = []
+        original = module._file_guard.read_regular_bytes
+
+        def checked(path, limit, expected=None):
+            opened.append(os.path.normcase(os.fspath(path)))
+            self.assertNotEqual(os.path.normcase(os.fspath(path)),
+                                os.path.normcase(str(forbidden)),
+                                "unsafe target reached the content reader")
+            return original(path, limit, expected=expected)
+
+        with mock.patch.object(module._file_guard, "read_regular_bytes", checked):
+            result = module.Result()
+            action(result)
+        self.assertTrue(result.errors, "unsafe input was accepted")
+        self.assertNotIn(os.path.normcase(str(forbidden)), opened)
+        return result
+
+    def test_absolute_drive_unc_and_device_links_are_refused_without_reads(self) -> None:
+        outside = self.outside_fixture("fixture.md", "# OWNED ONLY\n")
+        targets = [outside.as_posix(), "C:/owned-fake-protected/fixture.md",
+                   "C:fixture.md", "//owned-fake-host/share/fixture.md",
+                   "\\\\owned-fake-host\\share\\fixture.md",
+                   "\\\\?\\C:\\owned-fake-protected\\fixture.md",
+                   "/owned-fake-protected/fixture.md", "file:///owned-fake/fixture.md"]
+        module = load_checker()
+        for target in targets:
+            with self.subTest(target=target):
+                self.write("README.md", f"[unsafe]({target}#owned-only)\n")
+                result = self.checked_without_opening(
+                    module, outside,
+                    lambda result: module.check_links(str(self.root), "README.md", result))
+                self.assertEqual(result.checked_anchors, 0)
+
+    def test_protected_link_components_are_refused_before_stat_or_read(self) -> None:
+        module = load_checker()
+        for namespace in (".codex", ".codex-arch", "private", "auth", "skills",
+                          "Fractal-data", ".git", "credentials"):
+            with self.subTest(namespace=namespace):
+                target = self.root / namespace / "owned-only.md"
+                self.write(f"{namespace}/owned-only.md", "# OWNED ONLY\n")
+                self.write("README.md", f"[unsafe]({namespace}/owned-only.md#owned-only)\n")
+                original = module.os.lstat
+
+                def inspected(path, *args, **kwargs):
+                    self.assertFalse(Path(path).is_relative_to(self.root / namespace),
+                                     "protected namespace reached metadata inspection")
+                    return original(path, *args, **kwargs)
+
+                with mock.patch.object(module.os, "lstat", inspected):
+                    result = self.checked_without_opening(
+                        module, target,
+                        lambda result: module.check_links(str(self.root), "README.md", result))
+                self.assertTrue(any("protected" in error for error in result.errors))
+
+    def test_anchor_hardlink_to_owned_outside_is_rejected_before_read(self) -> None:
+        outside = self.outside_fixture("fixture.md", "# OWNED ONLY\n")
+        alias = self.root / "alias.md"
+        os.link(outside, alias)
+        self.write("README.md", "[unsafe](alias.md#owned-only)\n")
+        module = load_checker()
+        result = self.checked_without_opening(
+            module, alias,
+            lambda result: module.check_links(str(self.root), "README.md", result))
+        self.assertTrue(any("hardlinked" in error for error in result.errors))
+
+    def test_explicit_hash_manifest_hardlink_is_rejected_before_read(self) -> None:
+        outside = self.outside_fixture("manifest.txt", "a" * 64 + " 10 missing.txt\n")
+        alias = self.root / "manifest.txt"
+        os.link(outside, alias)
+        module = load_checker()
+        result = self.checked_without_opening(
+            module, alias,
+            lambda result: module.check_hashes(str(self.root), result, ["manifest.txt"]))
+        self.assertEqual(result.checked_hashes, 0)
+
+    def test_protected_and_absolute_hash_inputs_are_rejected_without_read(self) -> None:
+        outside = self.outside_fixture("manifest.txt", "a" * 64 + " 10 missing.txt\n")
+        self.write("auth/manifest.txt", "a" * 64 + " 10 missing.txt\n")
+        module = load_checker()
+        for target in (str(outside), "auth/manifest.txt", "C:manifest.txt",
+                       "//owned-fake-host/manifest.txt", "../manifest.txt"):
+            with self.subTest(target=target):
+                result = self.checked_without_opening(
+                    module, self.root / "auth/manifest.txt",
+                    lambda result: module.check_hashes(str(self.root), result, [target]))
+                self.assertEqual(result.checked_hashes, 0)
+
+    def test_document_sources_task_and_entry_routes_share_the_read_guard(self) -> None:
+        module = load_checker()
+        actions = {
+            "NEXT.md": lambda result: module.check_active_task(str(self.root), result),
+            "tasks/active.md": lambda result: module.check_active_task(str(self.root), result),
+            "AGENTS.md": lambda result: module.check_entry_routes(str(self.root), result),
+            "window/README.md": lambda result: module.check_module_readmes(str(self.root), result),
+            "tools/README.md": lambda result: module.check_links(str(self.root), "tools/README.md", result),
+        }
+        for rel, action in actions.items():
+            with self.subTest(rel=rel):
+                path = self.root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                original = path.read_bytes() if path.exists() else None
+                outside = self.outside_fixture("owned-only.md", "# OWNED ONLY\n")
+                if path.exists():
+                    path.unlink()
+                os.link(outside, path)
+                try:
+                    result = self.checked_without_opening(module, path, action)
+                    self.assertTrue(any("hardlinked" in error for error in result.errors))
+                finally:
+                    path.unlink()
+                    if original is not None:
+                        path.write_bytes(original)
+
+    def test_directory_cannot_be_read_as_a_document_or_hash_manifest(self) -> None:
+        module = load_checker()
+        directory = self.root / "directory.md"
+        directory.mkdir()
+        self.write("README.md", "[unsafe](directory.md#heading)\n")
+        for action in (
+            lambda result: module.check_links(str(self.root), "README.md", result),
+            lambda result: module.check_hashes(str(self.root), result, ["directory.md"]),
+        ):
+            result = self.checked_without_opening(module, directory, action)
+            self.assertTrue(any("regular file" in error for error in result.errors))
+
+    def test_parent_relative_local_links_and_external_history_remain_supported(self) -> None:
+        self.append("method/sol.md", "\n[parent](../PRODUCT.md#product)\n"
+                    "[dir](..)\n[external](https://example.invalid/auth/never-fetched.md#x)\n")
+        self.write("..notes.md", "# LOCAL NOTES\n")
+        self.append("README.md", "\n[dot prefix](..notes.md#local-notes)\n")
+        self.assert_clean()
+
+    def test_manifest_records_remain_syntax_only_without_target_access(self) -> None:
+        outside = self.outside_fixture("owned-only.md", "# OWNED ONLY\n")
+        self.write("manifest.txt", "a" * 64 + f" 10 {outside.as_posix()}\n")
+        module = load_checker()
+        original_stat = module.os.lstat
+
+        def inspected(path, *args, **kwargs):
+            self.assertNotEqual(os.path.normcase(os.fspath(path)),
+                                os.path.normcase(str(outside)))
+            return original_stat(path, *args, **kwargs)
+
+        with mock.patch.object(module.os, "lstat", inspected):
+            result = module.Result()
+            module.check_hashes(str(self.root), result, ["manifest.txt"])
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.checked_hashes, 1)
+
+    def test_protected_root_is_rejected_before_metadata_or_content_access(self) -> None:
+        module = load_checker()
+        protected = self.root / "auth"
+        self.write("auth/README.md", "# OWNED ONLY\n")
+        with mock.patch.object(module.os, "lstat",
+                               side_effect=AssertionError("protected root was inspected")):
+            with self.assertRaisesRegex(module.SourceBoundaryError, "protected"):
+                module.Sources(str(protected))
+
+    def test_real_descriptor_is_verified_before_any_content_read(self) -> None:
+        module = load_checker()
+        outside = self.outside_fixture("owned-only.md", "# OWNED ONLY\n")
+        source = self.root / "README.md"
+        original_open = module.os.open
+
+        def switched(path, flags, *args, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(str(source)):
+                return original_open(outside, flags, *args, **kwargs)
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(module.os, "open", switched), mock.patch.object(
+                module.os, "read", side_effect=AssertionError("unverified descriptor was read")):
+            result = module.Result()
+            module.check_links(str(self.root), "README.md", result)
+        self.assertTrue(any("path_changed" in error for error in result.errors))
+
+    def test_validated_file_identity_is_bound_before_content_reader(self) -> None:
+        module = load_checker()
+        source = self.root / "README.md"
+        outside = self.outside_fixture("owned-only.md", "# OWNED ONLY\n")
+        original = module._file_guard.read_regular_bytes
+
+        def changed(path, limit, expected=None):
+            # A directory replacement between chain validation and the reader
+            # would change this same path's lstat identity in exactly this way.
+            with mock.patch.object(module._file_guard.os, "lstat", return_value=outside.stat()):
+                return original(path, limit, expected=expected)
+
+        with mock.patch.object(module._file_guard, "read_regular_bytes", changed), mock.patch.object(
+                module.os, "read", side_effect=AssertionError("replaced path contents were read")):
+            result = module.Result()
+            module.check_links(str(self.root), "README.md", result)
+        self.assertTrue(any("path_changed" in error for error in result.errors))
+
+    @unittest.skipUnless(os.name == "nt", "junction fixture is Windows-specific")
+    def test_junction_sources_targets_modules_and_root_are_refused(self) -> None:
+        module = load_checker()
+        outside = self.outside_fixture("owned-only.md", "# OWNED ONLY\n")
+        (outside.parent / "manifest.txt").write_text("a" * 64 + " 10 missing.txt\n", encoding="utf-8")
+        (outside.parent / "README.md").write_text("# OWNED ONLY\n", encoding="utf-8")
+        link = self.root / "alias"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside.parent)],
+                              capture_output=True, check=False)
+        self.assertEqual(made.returncode, 0, "owned junction fixture could not be created")
+        self.addCleanup(lambda: os.rmdir(link) if os.path.lexists(link) else None)
+        self.write("README.md", "[unsafe](alias/owned-only.md#owned-only)\n")
+        for action, forbidden in (
+            (lambda result: module.check_links(str(self.root), "README.md", result), link / "owned-only.md"),
+            (lambda result: module.check_links(str(self.root), "alias/README.md", result), link / "README.md"),
+            (lambda result: module.check_hashes(str(self.root), result, ["alias/manifest.txt"]), link / "manifest.txt"),
+        ):
+            result = self.checked_without_opening(module, forbidden, action)
+            self.assertTrue(any("reparse" in error for error in result.errors))
+        (outside.parent / "nested").mkdir()
+        (outside.parent / "nested/README.md").write_text("# OWNED ONLY\n", encoding="utf-8")
+        for root in (link, link / "nested"):
+            with self.subTest(root=str(root)):
+                root_result = self.run_check(("--root", str(root)))
+                self.assertEqual(root_result.returncode, 2)
+                self.assertIn("reparse", root_result.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "junction fixture is Windows-specific")
+    def test_in_root_module_junction_is_not_followed(self) -> None:
+        target = self.root / "owned-target"
+        target.mkdir()
+        (target / "README.md").write_text("# OWNED ONLY\n", encoding="utf-8")
+        link = self.root / "mem"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                              capture_output=True, check=False)
+        self.assertEqual(made.returncode, 0, "owned junction fixture could not be created")
+        self.addCleanup(lambda: os.rmdir(link) if os.path.lexists(link) else None)
+        self.assert_violation("reparse point")
 
 
 if __name__ == "__main__":
