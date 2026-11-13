@@ -496,18 +496,42 @@ impl super::Memory {
     }
 
     fn delete_registered_snapshots(&mut self) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-        let rows: Vec<(String,String)> = self.conn.prepare("SELECT id,path FROM snapshots WHERE state IN ('registered','tainted') ORDER BY path")?
-            .query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<(String,String,String,String,String)> = self.conn.prepare("SELECT id,path,state,note,sha256 FROM snapshots WHERE state IN ('registered','tainted') ORDER BY path")?
+            .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut deleted = Vec::new(); let mut missing = Vec::new(); let mut pending = Vec::new();
-        for (sid,path) in rows {
+        for (sid,path,state,note,expected_hash) in rows {
             let p = Path::new(&path);
             if !p.exists() {
+                if crate::snapshot::has_sidecars(p) {
+                    pending.push(path.clone());
+                    continue;
+                }
                 missing.push(path.clone());
                 self.conn.execute("UPDATE snapshots SET state='missing',sha256='' WHERE id=?1", [&sid])?;
                 continue;
             }
+            if state == "tainted" {
+                let cleaned = if self.failpoint.as_deref() == Some("snapshot_cleanup_denied") {
+                    Err(MemError::Invalid("controlled snapshot cleanup denied".into()))
+                } else { crate::snapshot::cleanup_tainted(p, &note) };
+                if cleaned.is_err() { pending.push(path.clone()); }
+                else {
+                    deleted.push(path.clone());
+                    self.conn.execute("UPDATE snapshots SET state='deleted',sha256='',note='' WHERE id=?1", [&sid])?;
+                }
+                continue;
+            }
+            let mut source = match crate::source_copy::SourcePair::open(p, std::time::Instant::now()) {
+                Ok(source) => source,
+                Err(_) => {
+                    pending.push(path.clone());
+                    self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note='snapshot inspection unavailable' WHERE id=?1", [&sid])?;
+                    continue;
+                }
+            };
             let inspected = (|| -> Result<bool> {
-                let c = Connection::open_with_flags(p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+              let lost = source.inspect(false, |c, _| {
+                schema::validate_main(c)?;
                 c.execute("ATTACH DATABASE ?1 AS current_guard", [self.guard_path.to_string_lossy().to_string()])?;
                 let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
                 if version != SCHEMA_VERSION { return Err(MemError::Incompatible(format!("snapshot schema {version}; cannot attest provenance"))); }
@@ -520,15 +544,21 @@ impl super::Memory {
                     OR EXISTS(SELECT 1 FROM turns t WHERE (prompt!='' OR outcome_evidence!='') AND (\
                         EXISTS(SELECT 1 FROM current_guard.event_cancellations c WHERE c.event_uid=t.user_event_uid) \
                         OR EXISTS(SELECT 1 FROM events root JOIN current_guard.event_cancellations c ON c.event_uid=root.uid WHERE root.turn_id=t.id)))"), [], |r| r.get(0))?)
+              })?;
+              if source.db_hash().as_deref() != Some(expected_hash.as_str()) {
+                  return Err(MemError::Invalid("registered snapshot bytes changed".into()));
+              }
+              Ok(lost)
             })();
             let error = match inspected {
                 Ok(false) => continue,
-                Ok(true) => secure_delete_file(p).err().map(|e| e.to_string()),
+                Ok(true) => crate::snapshot::cleanup_expected(p, source.db_identity()?).err().map(|e| e.to_string()),
                 Err(e) => Some(e.to_string()),
             };
             if let Some(error) = error {
                 pending.push(path.clone());
-                self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note=?1 WHERE id=?2",params![error,sid])?;
+                let _ = error;
+                self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note='snapshot inspection/cleanup pending' WHERE id=?1",[&sid])?;
             } else {
                 deleted.push(path.clone());
                 self.conn.execute("UPDATE snapshots SET state='deleted',sha256='',note='' WHERE id=?1",[&sid])?;
@@ -683,9 +713,11 @@ fn verify_conn(conn: &Connection) -> Result<VerifyReport> {
 }
 
 pub fn verify_path(path: &Path) -> Result<VerifyReport> {
-    let conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    verify_conn(&conn)
+    let mut source = crate::source_copy::SourcePair::open(path, std::time::Instant::now())?;
+    source.inspect(true, |conn, _| {
+        schema::validate_main(conn)?;
+        verify_conn(conn)
+    })
 }
 
 /// Diagnostic helper for the NTFS canary: returns whether a byte marker is still

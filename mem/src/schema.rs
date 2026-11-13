@@ -1,6 +1,9 @@
 use crate::error::{MemError, Result};
 use crate::model::{ENGINE_MIN_VERSION_NUMBER, EngineInfo, SCHEMA_VERSION};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
+use crate::source_copy::SourcePair;
+use std::path::Path;
+use std::time::Instant;
 
 const CORE_TABLES: &[&str] = &[
     "meta",
@@ -233,20 +236,26 @@ INSERT OR IGNORE INTO meta(key, value) VALUES('epoch', '0');
 "#;
 
 pub fn preflight(path: &std::path::Path) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let meta = std::fs::metadata(path)?;
-    if meta.len() == 0 {
-        return Ok(());
-    }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut source = checked_main(path, Instant::now())?;
+    source.verify()
+}
+
+fn checked_main(path: &Path, started: Instant) -> Result<SourcePair> {
+    let mut source = SourcePair::open(path, started)?;
+    if !source.empty() { source.inspect(false, |conn, _| validate_main(conn))?; }
+    Ok(source)
+}
+
+pub(crate) fn validate_main(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(MemError::FutureSchema {
             found: version,
             supported: SCHEMA_VERSION,
         });
+    }
+    if !matches!(version, 0 | 1 | 2 | 3) {
+        return Err(MemError::Incompatible("unsupported negative memory schema version".into()));
     }
     let tables: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -257,10 +266,7 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     if version == 0 && !tables.is_empty() {
-        return Err(MemError::Incompatible(format!(
-            "unrecognized schema at user_version 0 (tables: {})",
-            tables.join(", ")
-        )));
+        return Err(MemError::Incompatible("unrecognized schema at user_version 0".into()));
     }
     if version == 1 || version == 2 || version == SCHEMA_VERSION {
         for required in CORE_TABLES {
@@ -304,16 +310,85 @@ pub fn preflight(path: &std::path::Path) -> Result<()> {
             let found: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name='dedup_text')", [], |r| r.get(0))?;
             if !found { return Err(MemError::Incompatible("memories has no erasable dedup_text column".into())); }
         }
+        validate_columns(conn, false, version)?;
     }
     Ok(())
 }
 
+fn validate_columns(conn: &Connection, guard: bool, version: i64) -> Result<()> {
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(if guard { GUARD_SQL } else { SCHEMA_SQL })?;
+    if !guard { expected.execute_batch(PROVENANCE_SQL)?; }
+    let tables: Vec<String> = if guard {
+        vec!["meta".into(), "tombstones".into(), "event_cancellations".into()]
+    } else {
+        CORE_TABLES.iter().map(|table| (*table).to_string())
+            .chain((version >= 2).then_some(["memory_bases", "basis_events", "basis_memories", "memory_occurrences"])
+                .into_iter().flatten().map(str::to_string)).collect()
+    };
+    for table in tables {
+        let kind: Option<String> = conn.query_row(
+            "SELECT type FROM sqlite_schema WHERE name=?1", [&table], |row| row.get(0)).optional()?;
+        if kind.as_deref() != Some("table") {
+            return Err(MemError::Incompatible(format!("required {table} is not a table")));
+        }
+        let columns = |connection: &Connection| -> rusqlite::Result<Vec<(String, String, i64, i64)>> {
+            let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+            let mut columns = statement.query_map([], |row| Ok((row.get(1)?,
+                row.get::<_, String>(2)?.to_ascii_uppercase(), row.get(3)?, row.get(5)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            columns.sort();
+            Ok(columns)
+        };
+        let actual = columns(conn)?;
+        let mut wanted = columns(&expected)?;
+        if !guard && version < 3 { wanted.retain(|column| table != "memories" || column.0 != "dedup_text"); }
+        if !guard && version == 1 {
+            wanted.retain(|column| table != "turns" || !["user_event_uid", "user_authority", "global_allowed", "capture_suppressed", "control_json"].contains(&column.0.as_str()));
+        }
+        if actual != wanted { return Err(MemError::Incompatible(format!("incompatible {table} column shape"))); }
+    }
+    if !guard {
+        let fts: String = conn.query_row("SELECT sql FROM sqlite_schema WHERE name='memory_fts'", [], |row| row.get(0))?;
+        let compact: String = fts.to_ascii_lowercase().replace('"', "'").chars().filter(|ch| !ch.is_whitespace()).collect();
+        if !compact.contains("usingfts5(") || !compact.contains("content='memories'") {
+            return Err(MemError::Incompatible("memory_fts is not the supported external-content index".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Admission { main: SourcePair, guard: SourcePair }
+impl Admission {
+    pub(crate) fn verify(&mut self) -> Result<()> { self.main.verify()?; self.guard.verify() }
+}
+
+pub(crate) fn preflight_sources(main: &Path, guard: &Path) -> Result<Admission> {
+    let started = Instant::now();
+    let mut main = SourcePair::open(main, started)?;
+    let mut guard = SourcePair::open(guard, started)?;
+    if main.bytes().saturating_add(guard.bytes()) > 256 * 1024 * 1024 {
+        return Err(MemError::Incompatible("combined main/guard preflight exceeds 256 MiB".into()));
+    }
+    if !main.empty() { main.inspect(false, |conn, _| validate_main(conn))?; }
+    if !guard.empty() { guard.inspect(false, |conn, _| validate_guard(conn))?; }
+    let mut admission = Admission { main, guard };
+    admission.verify()?;
+    Ok(admission)
+}
+
 pub fn open_store(path: &std::path::Path) -> Result<Connection> {
+    let mut source = checked_main(path, Instant::now())?;
+    source.verify()?;
+    open_store_validated(path)
+}
+
+pub(crate) fn open_store_validated(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    preflight(path)?;
     let mut conn = Connection::open(path)?;
+    validate_main(&conn)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\
@@ -398,21 +473,37 @@ fn legacy_is_empty(conn: &Connection) -> Result<bool> {
 }
 
 pub fn preflight_guard(path: &std::path::Path) -> Result<()> {
-    if !path.exists() || std::fs::metadata(path)?.len() == 0 { return Ok(()); }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut source = checked_guard(path, Instant::now())?;
+    source.verify()
+}
+
+fn checked_guard(path: &Path, started: Instant) -> Result<SourcePair> {
+    let mut source = SourcePair::open(path, started)?;
+    if !source.empty() { source.inspect(false, |conn, _| validate_guard(conn))?; }
+    Ok(source)
+}
+
+fn validate_guard(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(MemError::FutureSchema {found:version,supported:SCHEMA_VERSION});
     }
-    if version == SCHEMA_VERSION { return Ok(()); }
-    if version != 0 {
+    if version != 0 && version != SCHEMA_VERSION {
         return Err(MemError::Incompatible(format!("legacy guard schema {version} requires an explicitly new guard")));
     }
     let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    if tables.is_empty() { return Ok(()); }
+    if tables.is_empty() && version == 0 { return Ok(()); }
     if tables != ["event_cancellations", "meta", "tombstones"] {
         return Err(MemError::Incompatible("unrecognized legacy guard; no DDL attempted".into()));
+    }
+    validate_columns(conn, true, version)?;
+    if version == SCHEMA_VERSION {
+        let epoch: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='epoch'", [], |row| row.get(0)).optional()?;
+        if epoch.and_then(|value| value.parse::<i64>().ok()).is_none_or(|value| value < 0) {
+            return Err(MemError::Incompatible("guard has no valid epoch".into()));
+        }
+        return Ok(());
     }
     let empty: bool = conn.query_row("SELECT NOT(EXISTS(SELECT 1 FROM tombstones) OR EXISTS(SELECT 1 FROM event_cancellations) \
         OR EXISTS(SELECT 1 FROM meta WHERE key!='epoch' OR CAST(value AS INTEGER)!=0))",[],|r|r.get(0))?;
@@ -423,7 +514,12 @@ pub fn preflight_guard(path: &std::path::Path) -> Result<()> {
 }
 
 pub fn init_guard(path: &std::path::Path) -> Result<()> {
-    preflight_guard(path)?;
+    let mut source = checked_guard(path, Instant::now())?;
+    source.verify()?;
+    init_guard_validated(path)
+}
+
+pub(crate) fn init_guard_validated(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -437,7 +533,7 @@ pub fn init_guard(path: &std::path::Path) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Recheck under the writer lock: a legacy writer must not slip a digest ID
     // between the read-only preflight and the versioned guard initialization.
-    preflight_guard(path)?;
+    validate_guard(&tx)?;
     tx.execute_batch(GUARD_SQL)?;
     tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
     tx.commit()?;

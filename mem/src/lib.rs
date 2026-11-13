@@ -6,6 +6,7 @@ pub mod model;
 mod provenance;
 pub mod schema;
 pub mod search;
+mod source_copy;
 pub mod snapshot;
 
 pub use error::{MemError, Result};
@@ -112,12 +113,15 @@ impl Memory {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let db_path = path.as_ref().to_path_buf();
         let guard_path = guard_path.as_ref().to_path_buf();
-        schema::preflight(&db_path)?;
+        let mut admission = schema::preflight_sources(&db_path, &guard_path)?;
+        // Both sources passed before any original SQLite writer/guard admission.
+        // The cooperative-writer gap is explicit; this is not an atomic OS seal.
+        admission.verify()?;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        schema::init_guard(&guard_path)?;
-        let conn = schema::open_store(&db_path)?;
+        schema::init_guard_validated(&guard_path)?;
+        let conn = schema::open_store_validated(&db_path)?;
         schema::attach_guard(&conn, &guard_path)?;
         schema::check_engine(&conn)?;
         let mut mem = Self {
