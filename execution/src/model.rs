@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROVIDERS: [&str; 3] = ["codex", "grok", "dsh"];
+pub const STATE_VERSION: u32 = 2;
+pub const MODE_CHAT: &str = "chat";
+pub const MODE_CODEX_DSH_PRIVATE_V1: &str = "codex-dsh-private-v1";
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -22,10 +25,16 @@ pub fn new_id(prefix: &str) -> String {
 #[serde(default)]
 pub struct AppState {
     pub version: u32,
+    /// Last host epoch allocated on this home. A fresh writer never reuses it.
+    pub host_epoch_last: u64,
+    /// False means the previous host did not complete a graceful shutdown.
+    pub clean_shutdown: bool,
     pub projects: Vec<Project>,
     pub active_project: Option<String>,
     pub active_session: Option<String>,
     pub last_provider: String,
+    pub works: Vec<WorkRecord>,
+    pub receipts: Vec<ReceiptRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -51,6 +60,11 @@ pub struct Session {
     pub draft: String,
     pub updated_at: u64,
     pub in_flight: Option<String>,
+    /// Explicit logical mode; version2 keeps coordinated work distinct from an
+    /// ordinary chat even if an older consumer ignores unknown fields.
+    pub mode: String,
+    /// Authority work record linked to this logical session, if any.
+    pub work_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -65,14 +79,14 @@ pub struct ChatMessage {
     pub updated_at: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Choice {
     pub id: String,
     pub label: String,
     pub detail: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelChoice {
     pub id: String,
     pub label: String,
@@ -85,11 +99,15 @@ impl AppState {
     pub fn default_for(cwd: &Path) -> Self {
         let project = Project::new(cwd);
         Self {
-            version: 1,
+            version: STATE_VERSION,
+            host_epoch_last: 0,
+            clean_shutdown: true,
             active_project: Some(project.id.clone()),
             active_session: None,
             projects: vec![project],
             last_provider: "codex".into(),
+            works: Vec::new(),
+            receipts: Vec::new(),
         }
     }
 
@@ -174,6 +192,30 @@ impl AppState {
             false
         }
     }
+
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id)
+    }
+
+    pub fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
+        self.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|s| s.id == id)
+    }
+
+    pub fn project_of_session(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.sessions.iter().any(|s| s.id == id))
+    }
+
+    pub fn work(&self, work_id: &str) -> Option<&WorkRecord> {
+        self.works.iter().find(|w| w.work_id == work_id)
+    }
+
+    pub fn work_mut(&mut self, work_id: &str) -> Option<&mut WorkRecord> {
+        self.works.iter_mut().find(|w| w.work_id == work_id)
+    }
+
+    pub fn live_work(&self) -> Option<&WorkRecord> {
+        self.works.iter().rev().find(|w| w.terminal_at_ms.is_none() && w.revoke_adopted_at_ms.is_none())
+    }
 }
 
 impl Project {
@@ -207,6 +249,8 @@ impl Session {
             draft: String::new(),
             updated_at: now_ms(),
             in_flight: None,
+            mode: MODE_CHAT.into(),
+            work_id: None,
         }
     }
 
@@ -232,6 +276,10 @@ impl Session {
             self.title.clone()
         }
     }
+
+    pub fn is_work(&self) -> bool {
+        self.mode == MODE_CODEX_DSH_PRIVATE_V1
+    }
 }
 
 impl ChatMessage {
@@ -247,6 +295,143 @@ impl ChatMessage {
         }
     }
 }
+
+/// One source-bound display fact. The authority keeps the original typed
+/// evidence in control.db/state2; this is the bounded viewer projection.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WorkFactRecord {
+    pub label: String,
+    pub value: String,
+    pub status: String,
+    pub source: String,
+    pub event_ref: String,
+    pub epistemic: String,
+}
+
+/// Canonical, bounded work projection owned by the host. Display text and
+/// capability flags are derived from observed authority/store facts; IDs are
+/// opaque to the renderer and never grant authority.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkRecord {
+    pub work_id: String,
+    pub revision: u64,
+    pub request_id: String,
+    pub session_id: String,
+    pub project_id: String,
+    pub mode: String,
+    pub goal: String,
+    pub goal_sha256: String,
+    pub criteria: String,
+    pub project_root: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub stage: String,
+    pub stage_label: String,
+    pub needs_human: bool,
+    pub direct_outcome: bool,
+    pub revoke_requested_at_ms: Option<u64>,
+    pub revoke_adopted_at_ms: Option<u64>,
+    pub terminal_at_ms: Option<u64>,
+    pub terminal_status: String,
+    pub result_status: String,
+    pub result_text: String,
+    pub result_sha256: String,
+    pub primary_final_text: String,
+    pub primary_model_requested: String,
+    pub primary_model_reported: String,
+    pub primary_effort_requested: String,
+    pub primary_effort_reported: String,
+    pub worker_model_requested: String,
+    pub worker_model_reported: String,
+    pub worker_effort_requested: String,
+    pub worker_effort_reported: String,
+    pub binding_id: String,
+    pub native_thread_id: String,
+    pub native_connection_id: String,
+    pub assignment_id: String,
+    pub attempt_id: String,
+    pub result_id: String,
+    pub notification_id: String,
+    pub continuation_id: String,
+    pub delivery_state: String,
+    pub continuation_state: String,
+    pub accepted_at_ms: Option<u64>,
+    pub observed_at_ms: Option<u64>,
+    pub continued_at_ms: Option<u64>,
+    pub can_inspect: bool,
+    pub can_revoke: bool,
+    pub can_stop: bool,
+    pub facts: Vec<WorkFactRecord>,
+    pub last_error: String,
+    pub proof_path: String,
+}
+
+impl WorkRecord {
+    pub fn is_unknown(&self) -> bool {
+        self.stage == "unknown" || self.terminal_status == "unknown"
+    }
+}
+
+/// Durable idempotency receipt for one mutating command. Payload/target hashes
+/// are content digests, never raw authority tokens.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReceiptRecord {
+    pub request_id: String,
+    pub op: String,
+    pub target_hash: String,
+    pub payload_hash: String,
+    pub outcome: String,
+    pub code: String,
+    pub message: String,
+    pub seq: u64,
+    pub at_ms: u64,
+    pub result_json: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandReceipt {
+    pub request_id: String,
+    pub op: String,
+    pub outcome: String,
+    pub code: String,
+    pub message: String,
+    pub seq: u64,
+    pub at_ms: u64,
+    pub result: serde_json::Value,
+}
+
+impl CommandReceipt {
+    pub fn accepted(request_id: &str, op: &str, seq: u64, message: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            op: op.into(),
+            outcome: "accepted".into(),
+            code: "ok".into(),
+            message: message.into(),
+            seq,
+            at_ms: now_ms(),
+            result: serde_json::Value::Null,
+        }
+    }
+
+    pub fn rejected(request_id: &str, op: &str, seq: u64, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            op: op.into(),
+            outcome: "rejected".into(),
+            code: code.into(),
+            message: message.into(),
+            seq,
+            at_ms: now_ms(),
+            result: serde_json::Value::Null,
+        }
+    }
+}
+
 
 pub fn defaults_for(_provider: &str) -> (String, String) {
     // The window never invents a model or effort. Both are filled from the

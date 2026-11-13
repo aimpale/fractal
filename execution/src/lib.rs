@@ -1,0 +1,27 @@
+//! Fractal common execution authority.
+//!
+//! The library owns the single per-home host: logical state, native adapter
+//! sessions, the demand-host IPC door, and the coordinated Codex(read-only) →
+//! official dsh(workspace-write) work path. Slint stays in the window crate.
+
+pub mod backend;
+pub mod queue;
+pub mod journal;
+pub mod viewer;
+pub mod client;
+pub mod diagnostics;
+pub mod handoff;
+pub mod host;
+pub mod history;
+mod health;
+pub mod ipc;
+pub mod memory;
+pub mod model;
+pub mod protocol;
+pub mod store;
+pub mod work;
+
+pub use model::{
+    AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project, ReceiptRecord, Session,
+    WorkFactRecord, WorkRecord, MODE_CHAT, MODE_CODEX_DSH_PRIVATE_V1, STATE_VERSION,
+};

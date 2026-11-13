@@ -3,7 +3,7 @@ use crate::model::*;
 use crate::schema;
 use crate::{
     clean_text, correct_tx, hash_event_uid, insert_memory_tx, load_memory_tx,
-    now_ms, redact_secrets, stale_dependents_tx, NewMemory, TurnState,
+    now_ms, redact_secrets, safe_text, stale_dependents_tx, NewMemory, TurnState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{Seek, SeekFrom, Write};
@@ -200,7 +200,7 @@ impl super::Memory {
 
     pub fn retract(&mut self, id: &str, expected_revision: i64, reason: &str) -> Result<i64> {
         let id = id.to_string();
-        let reason = clean_text(reason, 600);
+        let reason = safe_text(reason, 600);
         let now = now_ms();
         self.write_tx(move |tx| {
             let old = load_memory_tx(tx, &id)?;
@@ -407,6 +407,11 @@ impl super::Memory {
             self.conn
                 .execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')", [])?;
             report.fts_rebuilt = true;
+            self.failpoint("housekeeping_after_rebuild")?;
+            let verified = verify_conn(&self.conn)?;
+            if !verified.ok {
+                return Err(MemError::Verify("maintenance repair was not verified".into()));
+            }
         }
         self.conn.execute(
             "INSERT INTO meta(key,value) VALUES('last_housekeeping',?1) \
@@ -464,7 +469,7 @@ impl super::Memory {
             "INSERT INTO tombstones(memory_id,epoch,at,reason) VALUES(?1,?2,?3,?4) \
              ON CONFLICT(memory_id) DO UPDATE SET epoch=excluded.epoch, at=excluded.at,\
              reason=excluded.reason",
-            params![id, epoch, now_ms(), reason],
+            params![id, epoch, now_ms(), safe_text(reason, 600)],
         )?;
         for uid in roots {
             tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,'memory forgotten') ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms()])?;
@@ -484,25 +489,49 @@ impl super::Memory {
         let epoch = current + 1;
         tx.execute("UPDATE meta SET value=?1 WHERE key='epoch'", [epoch])?;
         for uid in uids {
-            tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms(),clean_text(reason,600)])?;
+            tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms(),safe_text(reason,600)])?;
         }
         tx.commit()?;
         Ok(epoch)
     }
 
     fn delete_registered_snapshots(&mut self) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-        let rows: Vec<(String,String)> = self.conn.prepare("SELECT id,path FROM snapshots WHERE state IN ('registered','tainted') ORDER BY path")?
-            .query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<(String,String,String,String,String)> = self.conn.prepare("SELECT id,path,state,note,sha256 FROM snapshots WHERE state IN ('registered','tainted') ORDER BY path")?
+            .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut deleted = Vec::new(); let mut missing = Vec::new(); let mut pending = Vec::new();
-        for (sid,path) in rows {
+        for (sid,path,state,note,expected_hash) in rows {
             let p = Path::new(&path);
             if !p.exists() {
+                if crate::snapshot::has_sidecars(p) {
+                    pending.push(path.clone());
+                    continue;
+                }
                 missing.push(path.clone());
                 self.conn.execute("UPDATE snapshots SET state='missing',sha256='' WHERE id=?1", [&sid])?;
                 continue;
             }
+            if state == "tainted" {
+                let cleaned = if self.failpoint.as_deref() == Some("snapshot_cleanup_denied") {
+                    Err(MemError::Invalid("controlled snapshot cleanup denied".into()))
+                } else { crate::snapshot::cleanup_tainted(p, &note) };
+                if cleaned.is_err() { pending.push(path.clone()); }
+                else {
+                    deleted.push(path.clone());
+                    self.conn.execute("UPDATE snapshots SET state='deleted',sha256='',note='' WHERE id=?1", [&sid])?;
+                }
+                continue;
+            }
+            let mut source = match crate::source_copy::SourcePair::open(p, std::time::Instant::now()) {
+                Ok(source) => source,
+                Err(_) => {
+                    pending.push(path.clone());
+                    self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note='snapshot inspection unavailable' WHERE id=?1", [&sid])?;
+                    continue;
+                }
+            };
             let inspected = (|| -> Result<bool> {
-                let c = Connection::open_with_flags(p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+              let lost = source.inspect(false, |c, _| {
+                schema::validate_main(c)?;
                 c.execute("ATTACH DATABASE ?1 AS current_guard", [self.guard_path.to_string_lossy().to_string()])?;
                 let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
                 if version != SCHEMA_VERSION { return Err(MemError::Incompatible(format!("snapshot schema {version}; cannot attest provenance"))); }
@@ -515,15 +544,21 @@ impl super::Memory {
                     OR EXISTS(SELECT 1 FROM turns t WHERE (prompt!='' OR outcome_evidence!='') AND (\
                         EXISTS(SELECT 1 FROM current_guard.event_cancellations c WHERE c.event_uid=t.user_event_uid) \
                         OR EXISTS(SELECT 1 FROM events root JOIN current_guard.event_cancellations c ON c.event_uid=root.uid WHERE root.turn_id=t.id)))"), [], |r| r.get(0))?)
+              })?;
+              if source.db_hash().as_deref() != Some(expected_hash.as_str()) {
+                  return Err(MemError::Invalid("registered snapshot bytes changed".into()));
+              }
+              Ok(lost)
             })();
             let error = match inspected {
                 Ok(false) => continue,
-                Ok(true) => secure_delete_file(p).err().map(|e| e.to_string()),
+                Ok(true) => crate::snapshot::cleanup_expected(p, source.db_identity()?).err().map(|e| e.to_string()),
                 Err(e) => Some(e.to_string()),
             };
             if let Some(error) = error {
                 pending.push(path.clone());
-                self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note=?1 WHERE id=?2",params![error,sid])?;
+                let _ = error;
+                self.conn.execute("UPDATE snapshots SET state='tainted',sha256='',note='snapshot inspection/cleanup pending' WHERE id=?1",[&sid])?;
             } else {
                 deleted.push(path.clone());
                 self.conn.execute("UPDATE snapshots SET state='deleted',sha256='',note='' WHERE id=?1",[&sid])?;
@@ -678,9 +713,11 @@ fn verify_conn(conn: &Connection) -> Result<VerifyReport> {
 }
 
 pub fn verify_path(path: &Path) -> Result<VerifyReport> {
-    let conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    verify_conn(&conn)
+    let mut source = crate::source_copy::SourcePair::open(path, std::time::Instant::now())?;
+    source.inspect(true, |conn, _| {
+        schema::validate_main(conn)?;
+        verify_conn(conn)
+    })
 }
 
 /// Diagnostic helper for the NTFS canary: returns whether a byte marker is still

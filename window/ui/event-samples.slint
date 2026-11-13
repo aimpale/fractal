@@ -2,41 +2,48 @@
 export struct DiffLine { text: string, added: bool }
 export struct PlanItem { text: string, state: string }
 export struct ToolExample { call-id: string, name: string, path: string, state: string, state-label: string, args: string, result: string, changes: [DiffLine] }
-export struct EventExample { kind: string, title: string, body: string, detail: string, path: string, expanded: bool, tools: [ToolExample], items: [PlanItem], changes: [DiffLine] }
+// Display-only work projection. The trusted projector owns the enum strings and values.
+// An unrecognized stage is not a success glyph, and stage-label does not grant a command.
+// event-ref stays on the fact for details; the summary row does not draw it.
+// can-inspect, can-revoke and can-stop are capabilities, not buttons.
+// The pages below are ordinary chat: none use kind "work", and an empty work value adds no card.
+export struct WorkFact { label: string, value: string, status: string, source: string, event-ref: string, epistemic: string }
+export struct WorkExample { key: string, executor: string, subject: string, stage: string, stage-label: string, needs-human: bool, facts: [WorkFact], quote-title: string, quote: string, note: string, tech: string, can-inspect: bool, can-revoke: bool, can-stop: bool }
+export struct EventExample { kind: string, title: string, body: string, detail: string, path: string, expanded: bool, tools: [ToolExample], items: [PlanItem], changes: [DiffLine], work: WorkExample }
 export global EventSamples {
     out property <[EventExample]> page1: [
-        { kind: "user", title: "Вы · 13:04 МСК", body: "Покажи события чата на нашем дизайне.", detail: "chat-events.md  ·  12 КБ", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "text", title: "Ассистент · печатает", body: "Сохраняю Moon Silver. События — в одной ленте, без лишних панелей. ▎", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "reasoning", title: "Мысли · 2,1 с", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "reasoning", title: "Мысли · 2,1 с", body: "Пример полученного пояснения: сверить эталон, затем показать\nдействия, сохранив рейки и композер.", detail: "", path: "", expanded: true, tools: [], items: [], changes: [] },
-        { kind: "tools", title: "", body: "", detail: "", path: "", expanded: false, tools: [{ call-id: "call_s1", name: "search", path: "«пал…»", state: "pending", state-label: "ожидает", args: "{\"query\":\"пал…", result: "Аргументы поступают; инструмент не запущен.", changes: [] }, { call-id: "call_r2", name: "read", path: "view/composer.slint", state: "running", state-label: "в работе · 2/3", args: "{\"path\":\"view/composer.slint\"}", result: "Получено 2 из 3 фрагментов; итог пока не получен.", changes: [] }, { call-id: "call_r1", name: "read", path: "view/palette.slint", state: "completed", state-label: "готово", args: "{\"path\":\"view/palette.slint\",\"line\":12}", result: "background: #E6EAF0; foreground: #1A2030;", changes: [] }], items: [], changes: [] },
-        { kind: "source", title: "Источник · palette.slint:12–13 · локальный документ", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "meta", title: "demo/moon  ·  medium  ·  4,2 с  ·  812 вх / 45 вых ток.", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "meta", title: "/compact · /clear   /   demo/moon · medium", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
+        { kind: "user", title: "Вы · 13:04 МСК", body: "Покажи события чата на нашем дизайне.", detail: "chat-events.md  ·  12 КБ", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "text", title: "Ассистент · печатает", body: "Сохраняю Moon Silver. События — в одной ленте, без лишних панелей. ▎", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "reasoning", title: "Мысли · 2,1 с", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "reasoning", title: "Мысли · 2,1 с", body: "Пример полученного пояснения: сверить эталон, затем показать\nдействия, сохранив рейки и композер.", detail: "", path: "", expanded: true, tools: [], items: [], changes: [], work: {} },
+        { kind: "tools", title: "", body: "", detail: "", path: "", expanded: false, tools: [{ call-id: "call_s1", name: "search", path: "«пал…»", state: "pending", state-label: "ожидает", args: "{\"query\":\"пал…", result: "Аргументы поступают; инструмент не запущен.", changes: [] }, { call-id: "call_r2", name: "read", path: "view/composer.slint", state: "running", state-label: "в работе · 2/3", args: "{\"path\":\"view/composer.slint\"}", result: "Получено 2 из 3 фрагментов; итог пока не получен.", changes: [] }, { call-id: "call_r1", name: "read", path: "view/palette.slint", state: "completed", state-label: "готово", args: "{\"path\":\"view/palette.slint\",\"line\":12}", result: "background: #E6EAF0; foreground: #1A2030;", changes: [] }], items: [], changes: [], work: {} },
+        { kind: "source", title: "Источник · palette.slint:12–13 · локальный документ", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "meta", title: "demo/moon  ·  medium  ·  4,2 с  ·  812 вх / 45 вых ток.", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "meta", title: "/compact · /clear   /   demo/moon · medium", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
     ];
     out property <[EventExample]> page2: [
-        { kind: "divider", title: "Шаг 02 · действия", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "steering", title: "↳ Вы: «Только ленту. Рейки и композер не трогай».", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "tools", title: "", body: "", detail: "", path: "", expanded: false, tools: [{ call-id: "call_e1", name: "edit", path: "view/palette.slint", state: "failed", state-label: "ошибка", args: "{\"path\":\"view/palette.slint\"}", result: "Файл только для чтения. Изменений нет.", changes: [] }, { call-id: "call_x1", name: "execute", path: "cargo test", state: "cancelled", state-label: "отменён", args: "{\"command\":\"cargo test\"}", result: "Отменён вами. Подтверждённого результата нет.", changes: [] }, { call-id: "call_f1", name: "fetch", path: "запрос", state: "incomplete", state-label: "нет итога", args: "не получены", result: "Поток прерван. Успех не подтверждён.", changes: [] }], items: [], changes: [] },
-        { kind: "plan", title: "План · 1/4 готово", body: "✓  Сверить эталон · выполнено                  ◴  Показать события · в работе\n○  Читаемость · ожидает                              ⊘  Менять рейки · отменено", detail: "", path: "", expanded: false, tools: [], items: [{ text: "Сверить одобренный эталон", state: "completed" }, { text: "Показать события чата", state: "in_progress" }, { text: "Проверить читаемость", state: "pending" }, { text: "Менять рейки и композер", state: "cancelled" }], changes: [] },
-        { kind: "diff", title: "Правки · 1 файл", body: "−  text: \"Готово\";\n+  text: stream.text;     +  cursor: stream.running;", detail: "", path: "view/chat.slint", expanded: false, tools: [], items: [], changes: [{ text: "text: \"Готово\";", added: false }, { text: "text: stream.text;   cursor: stream.running;", added: true }] },
-        { kind: "terminal", title: "Терминал · call_x2 · exit 0", body: "$ cargo test --offline\n12 passed; 0 failed", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "subagent", title: "↳ Помощник «Проверка» · дочерний шаг · 3/3 готово", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "queue", title: "В очереди · «Покажи тёмную тему»", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "meta", title: "demo/moon  ·  medium  ·  8,6 с  ·  1 240 вх / 180 вых ток.", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
+        { kind: "divider", title: "Шаг 02 · действия", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "steering", title: "↳ Вы: «Только ленту. Рейки и композер не трогай».", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "tools", title: "", body: "", detail: "", path: "", expanded: false, tools: [{ call-id: "call_e1", name: "edit", path: "view/palette.slint", state: "failed", state-label: "ошибка", args: "{\"path\":\"view/palette.slint\"}", result: "Файл только для чтения. Изменений нет.", changes: [] }, { call-id: "call_x1", name: "execute", path: "cargo test", state: "cancelled", state-label: "отменён", args: "{\"command\":\"cargo test\"}", result: "Отменён вами. Подтверждённого результата нет.", changes: [] }, { call-id: "call_f1", name: "fetch", path: "запрос", state: "incomplete", state-label: "нет итога", args: "не получены", result: "Поток прерван. Успех не подтверждён.", changes: [] }], items: [], changes: [], work: {} },
+        { kind: "plan", title: "План · 1/4 готово", body: "✓  Сверить эталон · выполнено                  ◴  Показать события · в работе\n○  Читаемость · ожидает                              ⊘  Менять рейки · отменено", detail: "", path: "", expanded: false, tools: [], items: [{ text: "Сверить одобренный эталон", state: "completed" }, { text: "Показать события чата", state: "in_progress" }, { text: "Проверить читаемость", state: "pending" }, { text: "Менять рейки и композер", state: "cancelled" }], changes: [], work: {} },
+        { kind: "diff", title: "Правки · 1 файл", body: "−  text: \"Готово\";\n+  text: stream.text;     +  cursor: stream.running;", detail: "", path: "view/chat.slint", expanded: false, tools: [], items: [], changes: [{ text: "text: \"Готово\";", added: false }, { text: "text: stream.text;   cursor: stream.running;", added: true }], work: {} },
+        { kind: "terminal", title: "Терминал · call_x2 · exit 0", body: "$ cargo test --offline\n12 passed; 0 failed", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "subagent", title: "↳ Помощник «Проверка» · дочерний шаг · 3/3 готово", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "queue", title: "В очереди · «Покажи тёмную тему»", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "meta", title: "demo/moon  ·  medium  ·  8,6 с  ·  1 240 вх / 180 вых ток.", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
     ];
     out property <[EventExample]> page3: [
-        { kind: "divider", title: "новая сессия", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "compaction", title: "Сжатие началось · заполненность пока неизвестна", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "compaction", title: "Контекст сжат · сводка", body: "Сохранены Moon Silver, маскот в рейке, море и композер.\nДальше — примеры событий.", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "quota", title: "Квота исчерпана · QUOTA_EXCEEDED", body: "Черновик сохранён. Повтор — только вручную.", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "auth", title: "Нужен вход · AUTH_REQUIRED", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "stopped", title: "⊘ Ход остановлен вами · незавершённые действия отменены", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "interrupted", title: "… Ответ прерван · полученная часть сохранена", body: "«Палитра совпала. Остаётся проверить…»", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "permission", title: "Разрешить запись view/chat.slint?", body: "Инструмент ждёт решения.", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "ask", title: "Вопрос инструмента · elicitation", body: "Режим проверки?", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "status", title: "◌ Ожидаю решения · активных инструментов: 0", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "notice", title: "Журнал восстановлен · 1 неизвестная запись не интерпретирована", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
-        { kind: "meta", title: "demo/moon  ·  medium  ·  2,8 с  ·  токены: неизвестно", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [] },
+        { kind: "divider", title: "новая сессия", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "compaction", title: "Сжатие началось · заполненность пока неизвестна", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "compaction", title: "Контекст сжат · сводка", body: "Сохранены Moon Silver, маскот в рейке, море и композер.\nДальше — примеры событий.", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "quota", title: "Квота исчерпана · QUOTA_EXCEEDED", body: "Черновик сохранён. Повтор — только вручную.", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "auth", title: "Нужен вход · AUTH_REQUIRED", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "stopped", title: "⊘ Ход остановлен вами · незавершённые действия отменены", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "interrupted", title: "… Ответ прерван · полученная часть сохранена", body: "«Палитра совпала. Остаётся проверить…»", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "permission", title: "Разрешить запись view/chat.slint?", body: "Инструмент ждёт решения.", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "ask", title: "Вопрос инструмента · elicitation", body: "Режим проверки?", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "status", title: "◌ Ожидаю решения · активных инструментов: 0", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "notice", title: "Журнал восстановлен · 1 неизвестная запись не интерпретирована", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
+        { kind: "meta", title: "demo/moon  ·  medium  ·  2,8 с  ·  токены: неизвестно", body: "", detail: "", path: "", expanded: false, tools: [], items: [], changes: [], work: {} },
     ];
 }

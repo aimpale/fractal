@@ -547,6 +547,21 @@ pub struct HousekeepingReport {
     pub ran_at: i64,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenancePhase { Housekeeping }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceCause { Busy, Io, Sqlite, Verification, Other }
+
+/// Bounded host diagnostic; no raw SQL, paths, credentials or payloads.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceNotice {
+    pub phase: MaintenancePhase,
+    pub cause: MaintenanceCause,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct LegacyInspection {

@@ -44,7 +44,7 @@ pub struct ToolRecord {
     pub evidence: Option<crate::backend::ToolEvidence>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TurnOutcome {
     pub status: String,
     pub detail: String,

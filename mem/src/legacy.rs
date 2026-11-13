@@ -1,28 +1,26 @@
 use crate::error::Result;
 use crate::model::LegacyInspection;
 use crate::{clean_text, now_ms};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 
 /// Read-only inspection of an explicitly named foreign database. There is no
 /// assigned legacy source in this task, so this never imports or migrates. It
 /// reports what it found and refuses unknown shapes before any write could occur.
 pub fn inspect_legacy(path: &Path) -> Result<LegacyInspection> {
+    let mut source = crate::source_copy::SourcePair::open(path, std::time::Instant::now())?;
+    if source.empty() {
+        return Ok(LegacyInspection { path: path.to_string_lossy().to_string(),
+            decision: "refuse".into(), note: "input is absent or empty".into(), ..Default::default() });
+    }
+    source.inspect(false, |conn, _| inspect_connection(conn, path))
+}
+
+fn inspect_connection(conn: &Connection, path: &Path) -> Result<LegacyInspection> {
     let mut out = LegacyInspection {
         path: path.to_string_lossy().to_string(),
         decision: "refuse".into(),
         ..Default::default()
-    };
-    if !path.exists() {
-        out.note = "file does not exist".into();
-        return Ok(out);
-    }
-    let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(c) => c,
-        Err(e) => {
-            out.note = format!("not readable as SQLite: {e}");
-            return Ok(out);
-        }
     };
     out.readable = true;
     out.user_version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;

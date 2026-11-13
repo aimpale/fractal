@@ -6,6 +6,7 @@ pub mod model;
 mod provenance;
 pub mod schema;
 pub mod search;
+mod source_copy;
 pub mod snapshot;
 
 pub use error::{MemError, Result};
@@ -37,6 +38,7 @@ pub struct Memory {
     db_path: PathBuf,
     guard_path: PathBuf,
     failpoint: Option<String>,
+    maintenance_notices: Vec<MaintenanceNotice>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,12 +113,15 @@ impl Memory {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let db_path = path.as_ref().to_path_buf();
         let guard_path = guard_path.as_ref().to_path_buf();
-        schema::preflight(&db_path)?;
+        let mut admission = schema::preflight_sources(&db_path, &guard_path)?;
+        // Both sources passed before any original SQLite writer/guard admission.
+        // The cooperative-writer gap is explicit; this is not an atomic OS seal.
+        admission.verify()?;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        schema::init_guard(&guard_path)?;
-        let conn = schema::open_store(&db_path)?;
+        schema::init_guard_validated(&guard_path)?;
+        let conn = schema::open_store_validated(&db_path)?;
         schema::attach_guard(&conn, &guard_path)?;
         schema::check_engine(&conn)?;
         let mut mem = Self {
@@ -124,9 +129,12 @@ impl Memory {
             db_path,
             guard_path,
             failpoint: std::env::var("FRACTAL_MEM_FAILPOINT").ok(),
+            maintenance_notices: Vec::new(),
         };
         mem.init_meta()?;
-        let _ = mem.run_housekeeping_if_due();
+        if let Err(error) = mem.run_housekeeping_if_due() {
+            mem.record_maintenance_failure(&error);
+        }
         Ok(mem)
     }
 
@@ -146,6 +154,24 @@ impl Memory {
     }
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    pub fn take_maintenance_notices(&mut self) -> Vec<MaintenanceNotice> {
+        std::mem::take(&mut self.maintenance_notices)
+    }
+
+    fn record_maintenance_failure(&mut self, error: &MemError) {
+        let cause = if error::is_busy(error) { MaintenanceCause::Busy } else { match error {
+            MemError::Busy(_) => MaintenanceCause::Busy,
+            MemError::Io(_) => MaintenanceCause::Io,
+            MemError::Sqlite(_) => MaintenanceCause::Sqlite,
+            MemError::Verify(_) => MaintenanceCause::Verification,
+            _ => MaintenanceCause::Other,
+        }};
+        if self.maintenance_notices.len() == 8 { self.maintenance_notices.remove(0); }
+        self.maintenance_notices.push(MaintenanceNotice {
+            phase: MaintenancePhase::Housekeeping, cause,
+        });
     }
 
     /// Test-only deterministic failure injection. The normal path never sets this.
@@ -382,7 +408,7 @@ impl Memory {
         reason: &str,
     ) -> Result<i64> {
         let turn_id = turn_id.to_string();
-        let reason = clean_text(reason, 400);
+        let reason = safe_text(reason, 400);
         let now = now_ms();
         self.write_tx(move |tx| {
             let changed = tx.execute(
@@ -544,7 +570,7 @@ impl Memory {
                      outcome_evidence=?2, revision=revision+1 WHERE id=?3 AND revision=?4",
                     params![
                         now,
-                        if suppress_raw { String::new() } else { clean_text(&completion.outcome_evidence, 400) },
+                        if suppress_raw { String::new() } else { safe_text(&completion.outcome_evidence, 400) },
                         turn_id,
                         expected_revision
                     ],
@@ -567,7 +593,7 @@ impl Memory {
                      outcome_evidence=?2, revision=revision+1 WHERE id=?3 AND revision=?4",
                     params![
                         now,
-                        if suppress_raw { String::new() } else { clean_text(&completion.outcome_evidence, 400) },
+                        if suppress_raw { String::new() } else { safe_text(&completion.outcome_evidence, 400) },
                         turn_id,
                         expected_revision
                     ],
@@ -689,7 +715,7 @@ impl Memory {
                 params![
                     now,
                     completion.outcome.as_str(),
-                    if suppress_raw { String::new() } else { clean_text(&completion.outcome_evidence, 400) },
+                    if suppress_raw { String::new() } else { safe_text(&completion.outcome_evidence, 400) },
                     result_json,
                     turn_id,
                     expected_revision
@@ -717,7 +743,7 @@ impl Memory {
     ) -> Result<()> {
         let turn_id = turn_id.to_string();
         let memory_id = memory_id.to_string();
-        let evidence = clean_text(evidence, 400);
+        let evidence = safe_text(evidence, 400);
         let now = now_ms();
         self.write_tx(move |tx| {
             let item: Option<(i64, String, i64)> = tx
@@ -988,6 +1014,10 @@ fn clean_text(text: &str, max: usize) -> String {
     out.trim().to_string()
 }
 
+fn safe_text(text: &str, max: usize) -> String {
+    clean_text(&redact_secrets(&clean_text(text, max)).0, max)
+}
+
 /// Register/mask secrets before persistence. This is deliberately conservative:
 /// a suspicious credential is replaced, and a message that still points at a
 /// private CLI home is not promoted into shared memory.
@@ -1013,43 +1043,82 @@ pub fn redact_secrets(text: &str) -> (String, bool, bool) {
         }
     }
     let mut out = String::with_capacity(text.len());
-    for (i, word) in text.split_inclusive(char::is_whitespace).enumerate() {
-        let _ = i;
+    let secret_keys = ["password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
+        "пароль", "токен", "секрет", "ключ"];
+    let closes_quote = |value: &str, quote: char| {
+        let mut escaped = false;
+        for ch in value.chars() {
+            if escaped { escaped = false; continue; }
+            if ch == '\\' { escaped = true; continue; }
+            if ch == quote { return true; }
+        }
+        false
+    };
+    let starts_open_quote = |value: &str| {
+        let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\'' | '`'))?;
+        (!closes_quote(&value[quote.len_utf8()..], quote)).then_some(quote)
+    };
+    let mut next_secret_value = false;
+    let mut next_separator = false;
+    let mut value_quote: Option<char> = None;
+    for word in text.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim();
-        let lower_trim = trimmed.to_lowercase();
-        let secretish = trimmed.len() >= 12
-            && (trimmed.starts_with("sk-")
-                || trimmed.starts_with("ghp_")
-                || trimmed.starts_with("github_pat_")
-                || trimmed.starts_with("xoxb-")
-                || trimmed.starts_with("xoxp-")
-                || trimmed.starts_with("AKIA")
-                || (lower_trim.starts_with("bearer") && trimmed.len() > 24));
-        let assignment = [
-            "password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
-            "пароль", "токен", "секрет", "ключ",
-        ]
-        .iter()
-        .any(|k| lower_trim.starts_with(k) && (trimmed.contains('=') || trimmed.contains(':')));
-        if secretish || assignment {
+        if trimmed.is_empty() { out.push_str(word); continue; }
+        let token = trimmed.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'));
+        let lower_trim = token.to_lowercase();
+        let suffix = &word[word.trim_end_matches(char::is_whitespace).len()..];
+        let private_word = private_markers.iter().any(|marker| lower_trim.contains(marker));
+        let pending_value = std::mem::take(&mut next_secret_value);
+        let pending_separator = std::mem::take(&mut next_separator);
+        let structural_marker = value_quote.is_none()
+            && (trimmed == ">" || trimmed.starts_with("```") || trimmed.starts_with("~~~"));
+        let continued_value = (pending_value || value_quote.is_some()) && !structural_marker;
+        let direct_assignment = trimmed.trim_start_matches(|ch| matches!(ch,
+                '"' | '\'' | '`' | '(' | '[' | '{'))
+            .split_once(|ch| ch == ':' || ch == '=')
+            .filter(|(key, _)| secret_keys.contains(&key.trim_matches(|ch|
+                matches!(ch, '"' | '\'' | '`')).to_lowercase().as_str()));
+        let assignment = direct_assignment.is_some()
+            || (pending_separator && (token.starts_with(':') || token.starts_with('=')));
+        if structural_marker {
+            next_secret_value = false;
+            next_separator = false;
+        } else if let Some(quote) = value_quote {
+            if closes_quote(trimmed, quote) { value_quote = None; }
+        } else if pending_value {
+            value_quote = starts_open_quote(trimmed);
+            next_secret_value = token.chars().all(|ch| ch == ':' || ch == '=')
+                || lower_trim.trim_end_matches(':') == "bearer";
+        } else if assignment {
+            let value = direct_assignment.map(|(_, value)| value).unwrap_or(trimmed)
+                .trim_start_matches(|ch| ch == ':' || ch == '=');
+            next_secret_value = value.is_empty();
+            value_quote = starts_open_quote(value);
+        } else {
+            next_secret_value = lower_trim.trim_end_matches(':') == "bearer";
+            next_separator = secret_keys.contains(&lower_trim.as_str());
+        }
+        let secretish = continued_value || (token.len() >= 12
+            && (token.starts_with("sk-")
+                || token.starts_with("ghp_")
+                || token.starts_with("github_pat_")
+                || token.starts_with("xoxb-")
+                || token.starts_with("xoxp-")
+                || token.starts_with("AKIA")
+                || (lower_trim.starts_with("bearer") && token.len() > 24)));
+        if private_word {
+            had_private = true;
+            out.push_str("[redacted:private-home]");
+            out.push_str(suffix);
+        } else if secretish || assignment {
             had_secret = true;
             out.push_str("[redacted:secret]");
-            if word.ends_with(char::is_whitespace) {
-                out.push(' ');
-            }
+            out.push_str(suffix);
         } else {
             out.push_str(word);
         }
     }
-    let mut fixed = out.clone();
-    for m in private_markers {
-        // Do not keep a concrete private-home path in ordinary memory.
-        if fixed.to_lowercase().contains(m) {
-            had_private = true;
-            fixed = fixed.replace(m, "[private-home]");
-        }
-    }
-    (fixed, had_secret, had_private)
+    (out, had_secret, had_private)
 }
 
 #[derive(Clone, Debug)]
@@ -1072,18 +1141,31 @@ fn merge_directives(out: &mut CompletionResult, directives: DirectiveOutcome) {
     out.corrected_ids.extend(directives.corrected);
 }
 
-fn parse_directives(text: &str) -> Vec<Directive> {
+fn direct_user_lines(text: &str, max_lines: usize) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut fence: Option<&str> = None;
-    for raw in text.lines().take(80) {
+    let mut fence: Option<(char, usize)> = None;
+    for raw in text.lines().take(max_lines) {
         let line = raw.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            let marker = &line[..3];
-            if fence == Some(marker) { fence = None; }
-            else if fence.is_none() { fence = Some(marker); }
+        if line.starts_with('>') { continue; }
+        let marker = line.chars().next().filter(|ch| *ch == '`' || *ch == '~')
+            .map(|ch| (ch, line.chars().take_while(|value| *value == ch).count()));
+        if let Some((kind, length)) = fence {
+            if marker.is_some_and(|(ch, count)| ch == kind && count >= length
+                && line[count..].trim().is_empty()) { fence = None; }
             continue;
         }
-        if fence.is_some() || line.starts_with('>') { continue; }
+        if let Some((kind, length)) = marker.filter(|(_, count)| *count >= 3) {
+            fence = Some((kind, length));
+            continue;
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn parse_directives(text: &str) -> Vec<Directive> {
+    let mut out = Vec::new();
+    for line in direct_user_lines(text, 80) {
         if line.is_empty() {
             continue;
         }
@@ -1279,8 +1361,7 @@ struct UserCandidate {
 
 fn extract_user_candidates(text: &str) -> Vec<UserCandidate> {
     let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
+    for line in direct_user_lines(text, usize::MAX) {
         if line.len() < 12 || line.len() > 600 {
             continue;
         }
@@ -1548,16 +1629,16 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
     } else {
         clean_text(&title_raw, MAX_TITLE_CHARS)
     };
-    let conditions = clean_text(&m.conditions, 600);
-    let tags = clean_text(&m.tags, 400);
+    let conditions = safe_text(&m.conditions, 600);
+    let tags = safe_text(&m.tags, 400);
     // The retained ID has no input from the remembered text. Matching text is
     // an erasable payload projection, not an identity or a permanent blacklist.
     let dedup_text = search::normalize_text(&body);
-    let existing: Option<(String,String)> = tx.query_row(
+    let existing: Option<(String,String)> = if m.supersedes_id.is_some() { None } else { tx.query_row(
         "SELECT id,status FROM memories WHERE scope=?1 AND project_id IS ?2 AND kind=?3 AND dedup_text=?4 \
          ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'retracted' THEN 1 WHEN 'stale' THEN 2 ELSE 3 END,rowid DESC LIMIT 1",
         params![m.scope.as_str(),m.project_id,m.kind.as_str(),dedup_text],
-        |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        |r|Ok((r.get(0)?,r.get(1)?))).optional()? };
     if let Some((existing_id,status)) = existing {
         if status == "active" {
             if m.independent_basis {
@@ -1671,7 +1752,7 @@ fn retract_tx(
     let changed = tx.execute(
         "UPDATE memories SET status='retracted', revision=revision+1, updated_at=?1,\
          retracted_reason=?2 WHERE id=?3 AND revision=?4",
-        params![now, clean_text(reason, 600), id, old.revision],
+        params![now, safe_text(reason, 600), id, old.revision],
     )?;
     if changed != 1 {
         return Err(MemError::Conflict {
@@ -1715,11 +1796,17 @@ fn correct_tx(
     }
     let kind = Kind::parse(&old.kind).unwrap_or(Kind::Fact);
     let scope = Scope::parse(&old.scope).unwrap_or(Scope::Project);
-    let (body, _, private) = redact_secrets(new_text);
+    let (body, _, private) = redact_secrets(&clean_text(new_text, MAX_BODY_CHARS));
     if private || body.trim().is_empty() {
         return Err(MemError::Skipped(
             "correction contains private/empty content".into(),
         ));
+    }
+    if old.status == "active" && body == old.body {
+        let valid: bool = tx.query_row(&format!(
+            "SELECT {} FROM memories m WHERE m.id=?1", provenance::valid_memory("m")),
+            [&old.id], |row| row.get(0))?;
+        if valid { return Ok(old.id.clone()); }
     }
     let m = NewMemory {
         project_id: old.project_id.clone(),

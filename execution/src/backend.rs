@@ -16,12 +16,13 @@ use crate::model::{defaults_for, choose_effort, Choice, ModelChoice};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::process::{Command as ProcessCommand, Stdio};
+use fractal_control::process::{NativeProcessSpec, OwnedProcess};
+use fractal_control::transport::BoundedWriter;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,9 +32,8 @@ use std::time::{Duration, Instant};
 const STDOUT_RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// stderr is untrusted service text; only counts leave the reader.
 const STDERR_RECORD_LIMIT: usize = 16 * 1024;
-/// Native JSON retains the existing unbounded protocol channel. A bounded
-/// blocking send here can deadlock with the owner writing a large stdin prompt.
-/// Only the new diagnostic paths have bounded queues.
+/// Native lanes are nonblocking and bound records plus serialized bytes. Their
+/// reserved terminal fault slot prevents overflow from becoming fake completion.
 /// Reader faults only. Full coalesces/drops with an honest counter and does
 /// not stall native RPC delivery.
 const DIAG_WIRE_CAPACITY: usize = 16;
@@ -60,14 +60,14 @@ pub struct ToolEvidence {
     pub source: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PermissionOption {
     pub id: String,
     pub label: String,
     pub kind: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PermissionRequest {
     pub id: String,
     pub title: String,
@@ -75,7 +75,7 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub enum Event {
     ConnectionEpoch(u64),
     Status(String),
@@ -180,8 +180,14 @@ pub enum Command {
     Disconnect,
 }
 
+pub fn event_channel() -> (crate::queue::Sender<Event>, crate::queue::Receiver<Event>) {
+    crate::queue::channel(2048, 32 * 1024 * 1024, crate::queue::serialized_cost,
+        |_| Event::Disconnected("native event queue overflow; partial state unknown, no replay".into()))
+}
+
 pub struct Backend {
-    tx: Sender<Command>,
+    closed: AtomicBool,
+    tx: SyncSender<Command>,
     join: Mutex<Option<JoinHandle<()>>>,
     diagnostics: Mutex<diagnostics::DiagInbox>,
 }
@@ -189,10 +195,11 @@ pub struct Backend {
 impl Backend {
     #[cfg(test)]
     pub fn test_channel() -> (Self, Receiver<Command>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(32);
         let (_diag_tx, diag_rx) = diagnostics::diag_bus(1);
         (
             Self {
+                closed: AtomicBool::new(false),
                 tx,
                 join: Mutex::new(None),
                 diagnostics: Mutex::new(diag_rx),
@@ -200,11 +207,12 @@ impl Backend {
             rx,
         )
     }
-    pub fn spawn(home: PathBuf, event_tx: Sender<Event>) -> Self {
-        let (tx, rx) = mpsc::channel();
+    pub fn spawn(home: PathBuf, event_tx: crate::queue::Sender<Event>) -> Self {
+        let (tx, rx) = mpsc::sync_channel(32);
         let (diag_tx, diag_rx) = diagnostics::diag_bus(diagnostics::UI_DIAG_CAPACITY);
         let join = thread::spawn(move || run(home, event_tx, rx, diag_tx));
         Self {
+            closed: AtomicBool::new(false),
             tx,
             join: Mutex::new(Some(join)),
             diagnostics: Mutex::new(diag_rx),
@@ -221,13 +229,18 @@ impl Backend {
     }
 
     pub fn send(&self, cmd: Command) -> bool {
-        self.tx.send(cmd).is_ok()
+        !self.closed.load(Ordering::SeqCst) && self.tx.try_send(cmd).is_ok()
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(Command::Disconnect);
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(Command::Disconnect);
         let join = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(join) = join { let _ = join.join(); }
+        if let Some(join) = join {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !join.is_finished() && Instant::now() < deadline { thread::sleep(Duration::from_millis(5)); }
+            if join.is_finished() { let _ = join.join(); }
+        }
     }
 }
 
@@ -237,6 +250,7 @@ impl Drop for Backend {
     }
 }
 
+#[derive(serde::Serialize)]
 enum Wire {
     Json(u64, Value),
     /// A stdout record that exceeded the record limit. It is a protocol fact,
@@ -256,6 +270,24 @@ enum Wire {
     Closed(u64),
 }
 
+fn wire_channel() -> (crate::queue::Sender<Wire>, crate::queue::Receiver<Wire>) {
+    crate::queue::channel(2048, 32 * 1024 * 1024, crate::queue::serialized_cost, |wire| {
+        let epoch = match wire {
+            Wire::Json(epoch, _) | Wire::Closed(epoch) => *epoch,
+            Wire::Rejected { epoch, .. } | Wire::ReaderFault { epoch, .. } => *epoch,
+        };
+        Wire::Rejected { epoch, bytes: 32 * 1024 * 1024 }
+    })
+}
+
+trait WireInbox { fn next_wire(&self) -> Result<Wire, mpsc::TryRecvError>; }
+impl WireInbox for Receiver<Wire> {
+    fn next_wire(&self) -> Result<Wire, mpsc::TryRecvError> { self.try_recv() }
+}
+impl WireInbox for crate::queue::Receiver<Wire> {
+    fn next_wire(&self) -> Result<Wire, mpsc::TryRecvError> { self.try_recv() }
+}
+
 /// Measured adapter boundaries for one connection. All marks are optional:
 /// an absent mark is reported as unknown, never as zero.
 #[derive(Default)]
@@ -267,9 +299,8 @@ struct Timing {
 
 struct Proc {
     epoch: u64,
-    child: Child,
-    stdin: ChildStdin,
-    pid: u32,
+    child: OwnedProcess,
+    stdin: BoundedWriter,
     closed: bool,
     spawned_at: Instant,
     spawn_ms: u64,
@@ -280,10 +311,8 @@ impl Proc {
     fn write(&mut self, msg: &Value) -> Result<(), String> {
         let mut text = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         text.push('\n');
-        self.stdin
-            .write_all(text.as_bytes())
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("stdin: {e}"))
+        self.stdin.write(text.into_bytes(), Duration::from_secs(2))
+            .map_err(|e| format!("stdin possibly sent; no retry: {e}"))
     }
 
     fn try_exit_code(&mut self) -> Option<i32> {
@@ -304,22 +333,8 @@ impl Proc {
     fn kill(&mut self) {
         if self.closed { return; }
         self.closed = true;
-        let running = matches!(self.child.try_wait(), Ok(None));
-        #[cfg(windows)]
-        {
-            if running && self.pid != 0 && self.child.id() == self.pid {
-                let taskkill = r"C:\Windows\System32\taskkill.exe";
-                let mut c = ProcessCommand::new(taskkill);
-                c.args(["/PID", &self.pid.to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                c.creation_flags(CREATE_NO_WINDOW);
-                let _ = c.status();
-            }
-        }
-        if running { let _ = self.child.kill(); }
-        let _ = self.child.wait();
+        self.stdin.close();
+        let _ = self.child.kill_tree();
     }
 }
 
@@ -409,7 +424,7 @@ impl DiagEmitter {
             .unwrap_or_default()
     }
 
-    fn emit(&mut self, _tx: &Sender<Event>, mut event: Diagnostic) {
+    fn emit(&mut self, _tx: &crate::queue::Sender<Event>, mut event: Diagnostic) {
         event.schema = diagnostics::SCHEMA;
         event.seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
@@ -422,7 +437,7 @@ impl DiagEmitter {
 
     fn stage(
         &mut self,
-        tx: &Sender<Event>,
+        tx: &crate::queue::Sender<Event>,
         provider: &str,
         epoch: u64,
         stage: DiagStage,
@@ -434,7 +449,7 @@ impl DiagEmitter {
         self.emit(tx, event);
     }
 
-    fn loss(&mut self, tx: &Sender<Event>, provider: &str, epoch: u64, lost: u64) {
+    fn loss(&mut self, tx: &crate::queue::Sender<Event>, provider: &str, epoch: u64, lost: u64) {
         if lost == 0 {
             return;
         }
@@ -480,7 +495,7 @@ impl PendingRequest {
 }
 
 enum PermissionKind {
-    CodexCommand,
+    CodexCommand { allowed: Vec<String> },
     CodexPermission { params: Value },
     Acp,
 }
@@ -565,11 +580,11 @@ fn close_live(l: &mut Live) {
 
 fn run(
     home: PathBuf,
-    event_tx: Sender<Event>,
+    event_tx: crate::queue::Sender<Event>,
     rx: Receiver<Command>,
     diag_bus: diagnostics::DiagSender,
 ) {
-    let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+    let (proto_tx, proto_rx) = wire_channel();
     let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
     owner_loop(
         home,
@@ -591,10 +606,10 @@ fn run(
 /// production; tests use it to hold the owner on each protocol record.
 fn owner_loop(
     home: PathBuf,
-    event_tx: Sender<Event>,
+    event_tx: crate::queue::Sender<Event>,
     rx: Receiver<Command>,
-    proto_tx: Sender<Wire>,
-    proto_rx: Receiver<Wire>,
+    proto_tx: crate::queue::Sender<Wire>,
+    proto_rx: crate::queue::Receiver<Wire>,
     diag_tx: SyncSender<Wire>,
     diag_rx: Receiver<Wire>,
     mut diag: DiagEmitter,
@@ -603,6 +618,18 @@ fn owner_loop(
     pause_each: Duration,
 ) {
     loop {
+        let writer_fault = live.as_ref().is_some_and(|l| match l {
+            Live::Codex(c) => c.proc.stdin.fault.get().is_some(),
+            Live::Acp(a) => a.proc.stdin.fault.get().is_some(),
+        });
+        if event_tx.is_closed() || writer_fault {
+            if let Some(mut connection) = live.take() {
+                close_turn_unknown(&mut connection, &event_tx, &mut diag);
+                connection.kill();
+            }
+            let _ = event_tx.send(Event::Disconnected("native writer/viewer lane closed; partial outcome unknown, no replay".into()));
+            return;
+        }
         // Diagnostic loss is counted per connection. An old epoch's counter is
         // not attributed to the new connection. Protocol records are not part
         // of this counter: they wait instead of being dropped.
@@ -738,16 +765,16 @@ fn owner_loop(
 }
 
 fn drain_wires(
-    rx: &Receiver<Wire>,
+    rx: &impl WireInbox,
     budget: usize,
     live: &mut Option<Live>,
     diag: &mut DiagEmitter,
-    event_tx: &Sender<Event>,
+    event_tx: &crate::queue::Sender<Event>,
     pause_each: Duration,
 ) -> usize {
     let mut drained = 0;
     while drained < budget {
-        match rx.try_recv() {
+        match rx.next_wire() {
             Ok(wire) => {
                 handle_wire(live, wire, diag, event_tx);
                 drained += 1;
@@ -767,7 +794,7 @@ fn handle_wire(
     live: &mut Option<Live>,
     wire: Wire,
     diag: &mut DiagEmitter,
-    event_tx: &Sender<Event>,
+    event_tx: &crate::queue::Sender<Event>,
 ) {
     match wire {
         Wire::Json(epoch, value) => {
@@ -879,10 +906,10 @@ fn start_live(
     resume: Option<String>,
     epoch: u64,
     home: &Path,
-    proto_tx: &Sender<Wire>,
+    proto_tx: &crate::queue::Sender<Wire>,
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
-    event_tx: &Sender<Event>,
+    event_tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
 ) -> Result<Live, String> {
     let p = provider.to_ascii_lowercase();
@@ -1040,7 +1067,7 @@ fn spawn_proc(
     cwd: &str,
     epoch: u64,
     home: &Path,
-    proto_tx: &Sender<Wire>,
+    proto_tx: &crate::queue::Sender<Wire>,
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
 ) -> Result<Proc, String> {
@@ -1059,10 +1086,8 @@ fn spawn_proc(
                 if !Path::new(&fallback).is_file() {
                     return Err(format!("Codex CLI не найден: {exe} / {fallback}"));
                 }
-                let mut c = ProcessCommand::new("cmd.exe");
-                c.arg("/c")
-                    .arg(&fallback)
-                    .args(["app-server", "--listen", "stdio://"]);
+                let mut c = ProcessCommand::new(fallback);
+                c.args(["app-server", "--listen", "stdio://"]);
                 c
             }
         }
@@ -1108,55 +1133,42 @@ fn spawn_proc(
 /// Kept separate from provider selection so synthetic tests exercise the same
 /// reader/owner path with their own harmless stdio peer.
 fn spawn_command(
-    mut cmd: ProcessCommand,
+    cmd: ProcessCommand,
     provider: &str,
     cwd: &str,
     epoch: u64,
     home: &Path,
-    proto_tx: &Sender<Wire>,
+    proto_tx: &crate::queue::Sender<Wire>,
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
 ) -> Result<Proc, String> {
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
+    let program = resolve_image(cmd.get_program())?;
+    let cwd_path = cmd.get_current_dir().map(PathBuf::from)
+        .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+    let mut spec = NativeProcessSpec::new(program,
+        std::fs::canonicalize(cwd_path).map_err(|e| format!("native cwd: {e}"))?);
+    spec.args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value { spec.env(key, value); }
+        else { spec.env_remove(key); }
+    }
+    let mut child = OwnedProcess::spawn(&spec, provider)
         .map_err(|e| format!("не удалось запустить {provider}: {e}"))?;
     let spawn_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let pid = child.id();
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+    let Some(stdout) = child.take_stdout() else {
         return Err("no stdout".into());
     };
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
+    let Some(stderr) = child.take_stderr() else {
         return Err("no stderr".into());
     };
-    let Some(stdin) = child.stdin.take() else {
-        let _ = child.kill();
+    let Some(stdin) = child.take_stdin() else {
         return Err("no stdin".into());
     };
 
-    // The opt-in raw debug log is unchanged and independent of diagnostics.
-    // Diagnostics never use it and tests never enable it.
-    let log_path = home.join("logs").join(format!("{provider}.log"));
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut log = if std::env::var("FRACTAL_WINDOW_DEBUG_LOG").as_deref() == Ok("1") {
-        OpenOptions::new().create(true).append(true).open(&log_path).ok()
-    } else {
-        None
-    };
-    if let Some(f) = log.as_mut() {
-        let _ = writeln!(
-            f,
-            "\n===== {} {} cwd={} pid={} =====",
-            provider,
-            crate::model::now_ms(),
-            cwd,
-            pid
-        );
-    }
+    // The common host never duplicates raw native stderr/auth/reasoning into
+    // a transcript log, including when a legacy debug environment is inherited.
+    let log = None;
 
     let stdout_tx = proto_tx.clone();
     let stdout_diag = diag_tx.clone();
@@ -1178,8 +1190,7 @@ fn spawn_command(
     Ok(Proc {
         epoch,
         child,
-        stdin,
-        pid,
+        stdin: BoundedWriter::spawn_with_limit(stdin, 1024 * 1024),
         closed: false,
         spawned_at: Instant::now(),
         spawn_ms,
@@ -1187,7 +1198,22 @@ fn spawn_command(
     })
 }
 
-fn finish_stdout(epoch: u64, tx: Sender<Wire>) {
+fn resolve_image(program: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let path = PathBuf::from(program);
+    if path.is_absolute() && path.is_file() { return Ok(path); }
+    if path.components().count() > 1 {
+        return std::fs::canonicalize(path).map_err(|e| format!("native image: {e}"));
+    }
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        for suffix in ["", ".exe", ".cmd", ".bat"] {
+            let candidate = dir.join(format!("{}{suffix}", program.to_string_lossy()));
+            if candidate.is_file() { return std::fs::canonicalize(candidate).map_err(|e| format!("native image: {e}")); }
+        }
+    }
+    Err("native executable was not found on PATH".into())
+}
+
+fn finish_stdout(epoch: u64, tx: crate::queue::Sender<Wire>) {
     thread::spawn(move || {
         thread::sleep(READER_CLOSE_GRACE);
         // Closed is lifecycle, not a droppable diagnostic.
@@ -1197,7 +1223,7 @@ fn finish_stdout(epoch: u64, tx: Sender<Wire>) {
 }
 
 /// Preserve the native protocol path without introducing a pipe/queue wait cycle.
-fn send_proto(tx: &Sender<Wire>, wire: Wire) -> bool {
+fn send_proto(tx: &crate::queue::Sender<Wire>, wire: Wire) -> bool {
     tx.send(wire).is_ok()
 }
 
@@ -1351,7 +1377,7 @@ fn report_faults(
 fn pump_stdout<R: Read>(
     mut reader: R,
     epoch: u64,
-    proto: &Sender<Wire>,
+    proto: &crate::queue::Sender<Wire>,
     diag: &SyncSender<Wire>,
     dropped: &AtomicU64,
 ) {
@@ -1539,7 +1565,7 @@ fn send_acp_notification(a: &mut Acp, method: &str, params: Value) -> Result<(),
         .write(&acp_message(json!({"method": method, "params": params})))
 }
 
-fn turn_failed(tx: &Sender<Event>, attempt_id: &str, detail: impl Into<String>) {
+fn turn_failed(tx: &crate::queue::Sender<Event>, attempt_id: &str, detail: impl Into<String>) {
     let _ = tx.send(Event::TurnDone {
         attempt_id: attempt_id.to_string(),
         status: "failed".into(),
@@ -1548,7 +1574,7 @@ fn turn_failed(tx: &Sender<Event>, attempt_id: &str, detail: impl Into<String>) 
 }
 
 fn emit_write_failed(
-    tx: &Sender<Event>,
+    tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
     provider: &str,
     epoch: u64,
@@ -1563,7 +1589,7 @@ fn emit_write_failed(
     diag.emit(tx, event);
 }
 
-fn handle_command(l: &mut Live, cmd: Command, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     match (l, cmd) {
         (
             Live::Codex(c),
@@ -1605,7 +1631,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &Sender<Event>, diag: &mut Dia
                 c.current_attempt = None;
                 emit_write_failed(tx, diag, "codex", c.proc.epoch, DiagStage::Turn,
                     Some(attempt_id.clone()));
-                turn_failed(tx, &attempt_id, format!("turn/start: {e}"));
+                let _ = tx.send(Event::TurnDone { attempt_id:attempt_id.clone(), status:"unknown".into(), detail:format!("turn/start possibly sent; no retry: {e}") });
             } else {
                 c.timing.turn_at = Some(sent_at);
                 let _ = tx.send(Event::Status("Ход отправлен".into()));
@@ -1780,7 +1806,7 @@ impl Acp {
     }
 }
 
-fn confirm_acp_prompt(a: &mut Acp, tx: &Sender<Event>) {
+fn confirm_acp_prompt(a: &mut Acp, tx: &crate::queue::Sender<Event>) {
     let Some(attempt_id) = a.current_attempt.clone() else { return };
     let _ = tx.send(Event::TurnStarted { turn_id: attempt_id.clone(), attempt_id });
 }
@@ -1799,7 +1825,7 @@ fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
     })
 }
 
-fn acp_send_next(a: &mut Acp, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     if let Some((config_id, value)) = a.pending_configs.pop_front() {
         let Some(session_id) = a.session_id.clone() else {
             let attempt = a.current_attempt.take().unwrap_or_default();
@@ -1872,7 +1898,7 @@ fn acp_send_next(a: &mut Acp, tx: &Sender<Event>, diag: &mut DiagEmitter) {
 
 /// An oversized stdout record was drained. It is not a successful response and
 /// it must not leave a turn or pending RPC waiting forever.
-fn resolve_rejected(live: &mut Live, bytes: u64, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn resolve_rejected(live: &mut Live, bytes: u64, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let mut event = Diagnostic::new(live.provider(), live.epoch());
     // This is a connection-wide local refusal, not proof of malformed JSON or
     // a provider error. The frame may have been a valid, large native payload.
@@ -1889,7 +1915,7 @@ fn resolve_rejected(live: &mut Live, bytes: u64, tx: &Sender<Event>, diag: &mut 
     ));
 }
 
-fn close_turn_unknown(live: &mut Live, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn close_turn_unknown(live: &mut Live, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     // The normal outcome contract receives only the transport outcome. The
     // recorder-specific cause and counters stay on the diagnostic lane.
     let detail = "подключение прервано; исход хода неизвестен";
@@ -1928,7 +1954,7 @@ fn close_turn_unknown(live: &mut Live, tx: &Sender<Event>, diag: &mut DiagEmitte
     }
 }
 
-fn handle_json(l: &mut Live, v: Value, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn handle_json(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let id = v.get("id").and_then(|id| id.as_i64());
     if let Some(id) = id {
         if v.get("result").is_some() || v.get("error").is_some() {
@@ -1992,7 +2018,7 @@ fn safe_rpc_error_text(p: &Pending, code: Option<i32>) -> String {
 }
 
 fn emit_rpc_error(
-    tx: &Sender<Event>,
+    tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
     provider: &str,
     epoch: u64,
@@ -2013,7 +2039,7 @@ fn emit_rpc_error(
 }
 
 fn emit_turn_timing(
-    tx: &Sender<Event>,
+    tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
     provider: &str,
     epoch: u64,
@@ -2033,7 +2059,7 @@ fn emit_turn_timing(
     );
 }
 
-fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let pending = match l {
         Live::Codex(c) => c.pending.remove(&id),
         Live::Acp(a) => a.pending.remove(&id),
@@ -2096,7 +2122,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
                     c.busy = false;
                     c.turn_id = None;
                     c.cancel_deadline = None;
-                    turn_failed(tx, &attempt, safe_text);
+                    let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
                 }
             }
             Pending::AcpPrompt => {
@@ -2108,7 +2134,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
                     a.busy = false;
                     a.pending_prompt = None;
                     a.cancel_deadline = None;
-                    turn_failed(tx, &attempt, safe_text);
+                    let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
                 }
             }
             Pending::AcpSetConfig => {
@@ -2380,7 +2406,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
             let stop = result
                 .get("stopReason")
                 .and_then(|v| v.as_str())
-                .unwrap_or("end_turn");
+                .unwrap_or("unknown");
             a.busy = false;
             a.cancel_deadline = None;
             a.cancel_pending = false;
@@ -2394,7 +2420,8 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &Sender<Event>, diag: &m
                 "cancelled" => "cancelled",
                 "refusal" => "refused",
                 "max_tokens" => "max_tokens",
-                _ => "completed",
+                "end_turn" => "completed",
+                _ => "unknown",
             };
             let _ = tx.send(Event::TurnDone {
                 attempt_id,
@@ -2480,7 +2507,7 @@ fn parse_codex_models_page(c: &mut Codex, result: &Value) {
     }
 }
 
-fn emit_codex_catalog(c: &Codex, tx: &Sender<Event>) {
+fn emit_codex_catalog(c: &Codex, tx: &crate::queue::Sender<Event>) {
     let current = c
         .models
         .iter()
@@ -2720,7 +2747,7 @@ fn apply_acp_config(a: &mut Acp, result: &Value) {
     }
 }
 
-fn emit_acp_catalog(a: &Acp, tx: &Sender<Event>) {
+fn emit_acp_catalog(a: &Acp, tx: &crate::queue::Sender<Event>) {
     let _ = tx.send(Event::Catalog {
         provider: a.provider.clone(),
         models: a.models.clone(),
@@ -2730,7 +2757,7 @@ fn emit_acp_catalog(a: &Acp, tx: &Sender<Event>) {
     });
 }
 
-fn handle_notification(l: &mut Live, v: Value, tx: &Sender<Event>, diag: &mut DiagEmitter) {
+fn handle_notification(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = v.get("params").cloned().unwrap_or(Value::Null);
     match l {
@@ -2774,9 +2801,11 @@ fn handle_codex_notification(
     c: &mut Codex,
     method: &str,
     p: &Value,
-    tx: &Sender<Event>,
+    tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
 ) {
+    if p.get("threadId").and_then(Value::as_str).is_some_and(|id| c.thread_id.as_deref() != Some(id)) { return; }
+    if method.starts_with("item/") && p.get("turnId").and_then(Value::as_str) != c.turn_id.as_deref() { return; }
     if method.starts_with("item/") {
         let turn_id = p.get("turnId").and_then(|v| v.as_str()).unwrap_or("");
         if !turn_id.is_empty() && c.turn_id.as_deref() != Some(turn_id) {
@@ -2806,7 +2835,7 @@ fn handle_codex_notification(
             let status = match turn
                 .get("status")
                 .and_then(|v| v.as_str())
-                .unwrap_or("completed")
+                .unwrap_or("unknown")
             {
                 known @ ("completed" | "failed" | "interrupted" | "cancelled") => {
                     known.to_string()
@@ -3060,8 +3089,9 @@ fn handle_codex_notification(
     }
 }
 
-fn handle_acp_notification(a: &mut Acp, method: &str, p: &Value, tx: &Sender<Event>) {
+fn handle_acp_notification(a: &mut Acp, method: &str, p: &Value, tx: &crate::queue::Sender<Event>) {
     if method == "session/update" {
+        if p.get("sessionId").and_then(Value::as_str) != a.session_id.as_deref() { return; }
         let update = p.get("update").cloned().unwrap_or(Value::Null);
         handle_acp_update(a, &update, tx);
     } else if method == "_x.ai/session_notification" {
@@ -3115,7 +3145,7 @@ fn handle_acp_notification(a: &mut Acp, method: &str, p: &Value, tx: &Sender<Eve
     }
 }
 
-fn handle_acp_update(a: &mut Acp, u: &Value, tx: &Sender<Event>) {
+fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
     let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
         "agent_message_chunk" => {
@@ -3251,7 +3281,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &Sender<Event>) {
     }
 }
 
-fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
+fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>) {
     let id = v.get("id").cloned().unwrap_or(Value::Null);
     let method = v
         .get("method")
@@ -3261,6 +3291,8 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
     let params = v.get("params").cloned().unwrap_or(Value::Null);
     match l {
         Live::Codex(c) => {
+            if params.get("threadId").and_then(Value::as_str).is_some_and(|id| c.thread_id.as_deref() != Some(id))
+                || params.get("turnId").and_then(Value::as_str).is_some_and(|id| c.turn_id.as_deref() != Some(id)) { return; }
             match method.as_str() {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                     let title = if method.contains("command") {
@@ -3269,18 +3301,13 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
                         "Разрешение на изменение файлов"
                     };
                     let detail = serde_json::to_string_pretty(&params).unwrap_or_else(|_| method.clone());
-                    let options = vec![
-                        PermissionOption { id: "accept".into(), label: "Разрешить".into(), kind: "allow_once".into() },
-                        PermissionOption { id: "acceptForSession".into(), label: "Разрешить на сессию".into(), kind: "allow_always".into() },
-                        PermissionOption { id: "decline".into(), label: "Отклонить".into(), kind: "reject_once".into() },
-                        PermissionOption { id: "cancel".into(), label: "Остановить ход".into(), kind: "reject_once".into() },
-                    ];
+                    let options = codex_approval_options(&method, &params);
                     let key = id.to_string();
                     c.permissions.insert(
                         key.clone(),
                         PermissionEntry {
                             id: id.clone(),
-                            kind: PermissionKind::CodexCommand,
+                            kind: PermissionKind::CodexCommand { allowed:options.iter().map(|o| o.id.clone()).collect() },
                             method: method.clone(),
                         },
                     );
@@ -3330,6 +3357,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
         }
         Live::Acp(a) => {
             if method == "session/request_permission" {
+                if params.get("sessionId").and_then(Value::as_str) != a.session_id.as_deref() { return; }
                 let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
                 let title = call
                     .get("title")
@@ -3390,13 +3418,19 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &Sender<Event>) {
     }
 }
 
-fn respond_codex_permission(c: &mut Codex, key: &str, option: &str, tx: &Sender<Event>) {
-    let Some(entry) = c.permissions.remove(key) else {
+fn respond_codex_permission(c: &mut Codex, key: &str, option: &str, tx: &crate::queue::Sender<Event>) {
+    let Some(entry) = c.permissions.get(key) else {
         let _ = tx.send(Event::Error("запрос разрешения уже неактуален".into()));
         return;
     };
-    let result = match entry.kind {
-        PermissionKind::CodexCommand => json!({"decision": option}),
+    let result = match &entry.kind {
+        PermissionKind::CodexCommand { allowed } => {
+            if !allowed.iter().any(|id| id == option) {
+                let _ = tx.send(Event::Error("этот вариант не был предложен native CLI; ответ не отправлен".into()));
+                return;
+            }
+            json!({"decision": option})
+        }
         PermissionKind::CodexPermission { params } => {
             if option == "grant" {
                 json!({"permissions": params.get("permissions").cloned().unwrap_or(json!({})), "scope": "turn"})
@@ -3407,19 +3441,64 @@ fn respond_codex_permission(c: &mut Codex, key: &str, option: &str, tx: &Sender<
         PermissionKind::Acp => json!({}),
     };
     let msg = codex_message(json!({"id": entry.id, "result": result}));
+    let method = entry.method.clone();
     if let Err(e) = c.proc.write(&msg) {
         let _ = tx.send(Event::Error(format!("ответ на разрешение: {e}")));
     } else {
+        c.permissions.remove(key);
         let _ = tx.send(Event::PermissionResolved { id: key.into() });
         let _ = tx.send(Event::Notice(format!(
             "разрешение: {} ({})",
-            option, entry.method
+            option, method
         )));
     }
 }
 
-fn respond_acp_permission(a: &mut Acp, key: &str, option: &str, tx: &Sender<Event>) {
-    let Some(entry) = a.permissions.remove(key) else {
+fn codex_approval_options(method: &str, params: &Value) -> Vec<PermissionOption> {
+    if !params.is_object() {
+        return Vec::new();
+    }
+    // Native 0.167.2 has an optional, nullable command decision list and no
+    // decision-list field on file-change requests. Missing/null therefore uses
+    // the method's documented string decisions; an explicit list stays binding.
+    let defaults: &[&str] = match method {
+        "item/commandExecution/requestApproval" => match params.get("kind") {
+            None => &["accept", "acceptForSession", "decline", "cancel"],
+            Some(Value::String(kind)) if matches!(kind.as_str(), "command" | "writeStdin") =>
+                &["accept", "acceptForSession", "decline", "cancel"],
+            Some(Value::String(kind)) if kind == "humanCommand" => &["accept", "decline", "cancel"],
+            _ => return Vec::new(),
+        },
+        "item/fileChange/requestApproval" => &["accept", "acceptForSession", "decline", "cancel"],
+        _ => return Vec::new(),
+    };
+    let decisions: Vec<&str> = match params.get("availableDecisions") {
+        None | Some(Value::Null) => defaults.to_vec(),
+        Some(Value::Array(decisions)) => decisions.iter().filter_map(Value::as_str).collect(),
+        _ => return Vec::new(),
+    };
+    let mut options = Vec::new();
+    for decision in decisions {
+        if !defaults.contains(&decision) || options.iter().any(|o: &PermissionOption| o.id == decision) {
+            continue;
+        }
+        let (label, kind) = match decision {
+            "accept" => ("Разрешить один раз", "allow_once"),
+            "acceptForSession" => ("Разрешить на сессию", "allow_always"),
+            "decline" if method == "item/fileChange/requestApproval" => ("Отклонить изменение файлов", "reject_once"),
+            "decline" => ("Отклонить команду", "reject_once"),
+            "cancel" => ("Отменить текущий ход", "cancel_turn"),
+            // Structured exec/network policy amendments require a separate
+            // native response shape; they are never an allow-always alias.
+            _ => continue,
+        };
+        options.push(PermissionOption { id:decision.into(), label:label.into(), kind:kind.into() });
+    }
+    options
+}
+
+fn respond_acp_permission(a: &mut Acp, key: &str, option: &str, tx: &crate::queue::Sender<Event>) {
+    let Some(entry) = a.permissions.get(key) else {
         let _ = tx.send(Event::Error("запрос разрешения уже неактуален".into()));
         return;
     };
@@ -3432,6 +3511,7 @@ fn respond_acp_permission(a: &mut Acp, key: &str, option: &str, tx: &Sender<Even
     if let Err(e) = a.proc.write(&msg) {
         let _ = tx.send(Event::Error(format!("ответ на разрешение: {e}")));
     } else {
+        a.permissions.remove(key);
         let _ = tx.send(Event::PermissionResolved { id: key.into() });
         let _ = tx.send(Event::Notice(format!("разрешение: {option}")));
     }
@@ -3509,7 +3589,7 @@ pub(crate) mod test_support {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let proc = spawn_command(
@@ -3526,7 +3606,7 @@ pub(crate) mod test_support {
         let mut codex = test_codex(proc);
         configure(&mut codex);
         let mut live = Some(Live::Codex(codex));
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = event_channel();
         let mut diag = DiagEmitter::new();
         let deadline = Instant::now() + Duration::from_secs(15);
         while live.is_some() {
@@ -3591,6 +3671,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_approval_uses_only_reported_supported_decisions_and_rejects_unoffered_reply() {
+        let params = json!({"availableDecisions":["accept", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["owned-command"]}}, "cancel"]});
+        let options = codex_approval_options("item/commandExecution/requestApproval", &params);
+        assert_eq!(options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accept", "cancel"]);
+        assert_eq!(options[0].kind, "allow_once");
+        assert_eq!(options[1].label, "Отменить текущий ход");
+        assert_eq!(options[1].kind, "cancel_turn");
+        assert!(options.iter().all(|o| o.kind != "allow_always"));
+        let (tx, rx) = event_channel();
+        let mut live = Live::Codex(test_support::test_codex(unreachable_proc()));
+        handle_server_request(&mut live, json!({"id":8,"method":"item/commandExecution/requestApproval","params":params}), &tx);
+        let Event::Permission(permission) = rx.try_recv().unwrap() else { panic!("missing approval") };
+        assert_eq!(serde_json::to_value(&permission.options).unwrap(), serde_json::to_value(&options).unwrap());
+        let Live::Codex(c) = &mut live else { unreachable!() };
+        for unoffered in ["acceptForSession", "decline", "acceptWithExecpolicyAmendment"] {
+            respond_codex_permission(c, &permission.id, unoffered, &tx);
+            assert!(c.proc.stdin.fault.get().is_none(), "an unoffered decision reached native stdin");
+            assert!(c.permissions.contains_key(&permission.id));
+            assert!(matches!(rx.try_recv().unwrap(), Event::Error(_)));
+        }
+    }
+
+    #[test]
+    fn codex_approval_optional_lists_use_method_defaults_but_explicit_lists_are_binding() {
+        let command = "item/commandExecution/requestApproval";
+        let file_change = "item/fileChange/requestApproval";
+        for method in [command, file_change] {
+            for params in [json!({}), json!({"availableDecisions":null})] {
+                let options = codex_approval_options(method, &params);
+                assert_eq!(options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                    ["accept", "acceptForSession", "decline", "cancel"]);
+                assert_eq!(options[2].kind, "reject_once");
+                assert_eq!(options[3].kind, "cancel_turn");
+            }
+            for params in [json!({"availableDecisions":[]}), json!({"availableDecisions":"accept"}),
+                json!({"availableDecisions":["future", {"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.invalid","action":"allow"}}}]})] {
+                assert!(codex_approval_options(method, &params).is_empty());
+            }
+            let cancel = codex_approval_options(method, &json!({"availableDecisions":["cancel", "cancel"]}));
+            assert_eq!(cancel.len(), 1);
+            assert_eq!(cancel[0].kind, "cancel_turn");
+        }
+        let human = codex_approval_options(command, &json!({"kind":"humanCommand"}));
+        assert_eq!(human.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accept", "decline", "cancel"]);
+        assert!(codex_approval_options(command, &Value::Null).is_empty());
+        assert!(codex_approval_options(command, &json!({"kind":"future","availableDecisions":["accept"]})).is_empty());
+        assert!(codex_approval_options("future/approval", &json!({"availableDecisions":["accept"]})).is_empty());
+    }
+
+    #[test]
+    fn foreign_or_unattributable_native_updates_do_not_enter_current_turn() {
+        let (tx, rx) = event_channel();
+        let mut acp = test_acp();
+        let update = json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":"current reply"}});
+        handle_acp_notification(&mut acp, "session/update", &json!({"sessionId":"foreign","update":update}), &tx);
+        handle_acp_notification(&mut acp, "session/update", &json!({"update":update}), &tx);
+        assert!(rx.try_recv().is_err());
+        handle_acp_notification(&mut acp, "session/update", &json!({"sessionId":"s","update":update}), &tx);
+        assert!(rx.try_iter().any(|event| matches!(event, Event::AssistantDelta { delta, .. } if delta == "current reply")));
+        let mut codex = test_support::test_codex(unreachable_proc());
+        codex.thread_id = Some("thread".into());
+        codex.turn_id = Some("turn".into());
+        let mut diag = DiagEmitter::new();
+        handle_codex_notification(&mut codex, "item/agentMessage/delta", &json!({"threadId":"foreign","turnId":"turn","itemId":"m","delta":"wrong"}), &tx, &mut diag);
+        handle_codex_notification(&mut codex, "item/agentMessage/delta", &json!({"threadId":"thread","itemId":"m","delta":"unattributed"}), &tx, &mut diag);
+        assert!(rx.try_recv().is_err());
+        handle_codex_notification(&mut codex, "item/agentMessage/delta", &json!({"threadId":"thread","turnId":"turn","itemId":"m","delta":"current"}), &tx, &mut diag);
+        assert!(rx.try_iter().any(|event| matches!(event, Event::AssistantDelta { delta, .. } if delta == "current")));
+    }
+
+    #[test]
+    fn missing_or_unknown_native_terminal_is_unknown_and_permission_failure_stays_pending() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.current_attempt = Some("a".into());
+        c.turn_id = Some("t".into());
+        let mut diag = DiagEmitter::new();
+        handle_codex_notification(&mut c, "turn/completed", &json!({"turn":{"id":"t"}}), &tx, &mut diag);
+        assert!(rx.try_iter().any(|e| matches!(e, Event::TurnDone { status, .. } if status == "unknown")));
+        for result in [json!({}), json!({"stopReason":"future-stop-reason"})] {
+            let mut a = test_acp();
+            a.current_attempt = Some("a".into());
+            a.pending.insert(1, PendingRequest::capture(Pending::AcpPrompt, a.proc.epoch, Some("a".into())));
+            let mut live = Live::Acp(a);
+            handle_response(&mut live, 1, json!({"id":1,"result":result}), &tx, &mut diag);
+            assert!(rx.try_iter().any(|e| matches!(e, Event::TurnDone { status, .. } if status == "unknown")));
+        }
+        c.permissions.insert("p".into(), PermissionEntry { id:json!(9), kind:PermissionKind::CodexCommand { allowed:vec!["accept".into()] }, method:"approval".into() });
+        respond_codex_permission(&mut c, "p", "accept", &tx);
+        assert!(c.permissions.contains_key("p"));
+        assert!(!rx.try_iter().any(|e| matches!(e, Event::PermissionResolved { .. })));
+    }
+
+    #[test]
     fn codex_explicit_native_home_wins_without_changing_other_providers() {
         let args = vec!["fractal".into(), "--codex-home".into(), "Q:/native-profile".into()];
         for provider in ["codex", "grok", "dsh"] {
@@ -3630,7 +3804,7 @@ mod tests {
 
     #[test]
     fn closed_backend_does_not_claim_to_have_accepted_a_prompt() {
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = event_channel();
         let backend = Backend::spawn(std::env::temp_dir(), tx);
         backend.shutdown();
         assert!(!backend.send(Command::Prompt {
@@ -3749,14 +3923,14 @@ mod tests {
     #[test]
     fn acp_permission_preserves_opaque_choice_kind_and_full_operation() {
         let mut live = Live::Acp(test_acp());
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         handle_server_request(&mut live, json!({"id":71,"method":"session/request_permission","params":{
             "sessionId":"s","toolCall":{"toolCallId":"t","title":"Read","kind":"read",
                 "rawInput":{"path":"C:/scoped/probe.txt"}},
             "options":[{"optionId":"opaque-yes","name":"This time","kind":"allow_once"},
                 {"optionId":"opaque-no","name":"Skip","kind":"reject_once"}]
         }}), &tx);
-        let Event::Permission(permission) = rx.recv().unwrap() else { panic!("missing permission") };
+        let Event::Permission(permission) = rx.try_recv().unwrap() else { panic!("missing permission") };
         assert_eq!(permission.options[0].id, "opaque-yes");
         assert_eq!(permission.options[0].kind, "allow_once");
         assert_eq!(permission.options[1].kind, "reject_once");
@@ -3770,10 +3944,10 @@ mod tests {
         a.pending_prompt = Some("must not run".into());
         a.pending_configs.push_back(("model".into(), "later".into()));
         let mut live = Live::Acp(a);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Cancel { attempt_id: "attempt".into() }, &tx, &mut diag);
-        assert!(matches!(rx.recv().unwrap(), Event::TurnDone { status, .. } if status == "cancelled"));
+        assert!(matches!(rx.try_recv().unwrap(), Event::TurnDone { status, .. } if status == "cancelled"));
         let Live::Acp(a) = &mut live else { unreachable!() };
         assert!(a.current_attempt.is_none() && a.pending_prompt.is_none() && a.pending_configs.is_empty());
         acp_send_next(a, &tx, &mut diag);
@@ -3901,7 +4075,7 @@ mod tests {
     }
 
     #[test]
-    fn stdin_write_failure_is_typed_and_fails_the_turn() {
+    fn stdin_write_failure_is_typed_and_leaves_the_turn_unknown() {
         let home = test_home("diag-write");
         let mut cmd = ProcessCommand::new("cmd.exe");
         #[cfg(windows)]
@@ -3911,7 +4085,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (proto_tx, _proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, _proto_rx) = wire_channel();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(8);
         let dropped = Arc::new(AtomicU64::new(0));
         let proc = spawn_command(cmd, "codex", ".", 5, &home, &proto_tx, &diag_tx, &dropped).unwrap();
@@ -3919,7 +4093,7 @@ mod tests {
         codex.thread_id = Some("thread-1".into());
         codex.proc.kill();
         let mut live = Live::Codex(codex);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(
             &mut live,
@@ -3943,13 +4117,13 @@ mod tests {
         assert_eq!(write.stage, DiagStage::Turn);
         assert_eq!(write.attempt.as_deref(), Some("attempt-write"));
         assert!(events.iter().any(|event| matches!(event,
-            Event::TurnDone { status, .. } if status == "failed")));
+            Event::TurnDone { status, .. } if status == "unknown")));
         let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
     fn reader_bounds_oversized_without_newline_and_counts_invalid_bytes() {
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(8);
         let dropped = AtomicU64::new(0);
         let mut data = Vec::new();
@@ -3988,7 +4162,7 @@ mod tests {
 
     #[test]
     fn protocol_burst_preserves_rpc_permission_and_completion() {
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(4);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_reader = dropped.clone();
@@ -4089,7 +4263,7 @@ mod tests {
 
     #[test]
     fn read_failure_is_a_typed_reader_fact() {
-        let (proto_tx, _proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, _proto_rx) = wire_channel();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(8);
         let dropped = AtomicU64::new(0);
         pump_stdout(FailingReader { remaining: 8 }, 10, &proto_tx, &diag_tx, &dropped);
@@ -4102,7 +4276,7 @@ mod tests {
 
     #[test]
     fn stage_timings_use_received_boundaries_and_attempt_proof() {
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = event_channel();
         let mut diag = DiagEmitter::new();
         let mut codex = test_support::test_codex(unreachable_proc());
         codex.proc.spawned_at = Instant::now() - Duration::from_millis(40);
@@ -4160,7 +4334,7 @@ mod tests {
         let mut codex = test_support::test_codex(unreachable_proc());
         codex.proc.epoch = 7;
         let mut live = Some(Live::Codex(codex));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_wire(
             &mut live,
@@ -4202,7 +4376,7 @@ mod tests {
         let mut peer = python_peer(home, "import sys\nfor line in sys.stdin:\n pass\n");
         #[cfg(windows)]
         peer.creation_flags(CREATE_NO_WINDOW);
-        let (proto_tx, _proto_rx) = mpsc::channel();
+        let (proto_tx, _proto_rx) = wire_channel();
         let (diag_tx, _diag_rx) = mpsc::sync_channel(DIAG_WIRE_CAPACITY);
         spawn_command(peer, "codex", &home.to_string_lossy(), epoch, home,
             &proto_tx, &diag_tx, &Arc::new(AtomicU64::new(0))).unwrap()
@@ -4217,7 +4391,7 @@ mod tests {
         codex.current_attempt = Some("old-attempt".into());
         codex.busy = true;
         let mut live = Live::Codex(codex);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Cancel { attempt_id: "old-attempt".into() }, &tx, &mut diag);
         if let Live::Codex(c) = &mut live {
@@ -4251,7 +4425,7 @@ mod tests {
         let mut acp = test_acp();
         acp.proc = readable_stdin_peer(&home, 9);
         let mut live = Live::Acp(acp);
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
             text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into() }, &tx, &mut diag);
@@ -4285,7 +4459,7 @@ mod tests {
         let mut acp = test_acp();
         acp.proc = readable_stdin_peer(&home, 9);
         let mut live = Live::Acp(acp);
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
             text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into() }, &tx, &mut diag);
@@ -4306,7 +4480,7 @@ mod tests {
 
     #[test]
     fn sol_rpc_without_a_proven_turn_origin_is_history_only() {
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = event_channel();
         let mut diag = DiagEmitter::new();
         emit_rpc_error(&tx, &mut diag, "grok", 8, &Pending::AcpSetConfig, Some(-32603), None, true);
         let event = diag.drain().pop().unwrap();
@@ -4329,7 +4503,7 @@ mod tests {
         ));
         #[cfg(windows)]
         peer.creation_flags(CREATE_NO_WINDOW);
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let mut proc = spawn_command(peer, "codex", &home.to_string_lossy(), 1, &home,
@@ -4387,7 +4561,7 @@ mod tests {
         codex.turn_id = Some("new-turn".into());
         codex.current_attempt = Some("new-attempt".into());
         codex.busy = true;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_codex_notification(&mut codex, "error", &json!({"turnId":"old-turn",
             "willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}}}}),
@@ -4402,7 +4576,7 @@ mod tests {
         codex.turn_id = Some("turn-1".into());
         codex.current_attempt = Some("attempt-1".into());
         codex.busy = true;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_codex_notification(&mut codex, "error", &json!({"turnId":"turn-1",
             "willRetry":true,"error":{"message":"SECRET_NATIVE_RETRY",
@@ -4419,7 +4593,7 @@ mod tests {
         codex.turn_id = Some("turn-1".into());
         codex.current_attempt = Some("attempt-1".into());
         codex.busy = true;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         let input = json!({"turnId":"turn-1","willRetry":true,"error":{
             "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}}}});
@@ -4491,7 +4665,7 @@ mod tests {
             codex.turn_id = Some("turn-1".into());
             codex.current_attempt = Some("attempt-1".into());
             codex.busy = true;
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = event_channel();
             let mut diag = DiagEmitter::new();
             handle_codex_notification(&mut codex, "turn/completed", &json!({"turn":{
                 "id":"turn-1","status":status,"error":error}}), &tx, &mut diag);
@@ -4512,7 +4686,7 @@ mod tests {
     }
 
     fn collect_until_closed(home: &Path, cmd: ProcessCommand, epoch: u64, configure: impl FnOnce(&mut Codex)) -> (Vec<Event>, Duration) {
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let started = Instant::now();
@@ -4522,7 +4696,7 @@ mod tests {
         let mut codex = test_support::test_codex(proc);
         configure(&mut codex);
         let mut live = Some(Live::Codex(codex));
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = event_channel();
         let mut diag = DiagEmitter::new();
         let deadline = Instant::now() + Duration::from_secs(8);
         while live.is_some() {
@@ -4625,7 +4799,7 @@ mod tests {
         codex.busy = true;
         codex.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, codex.proc.epoch, codex.current_attempt.clone()));
         let mut live = Some(Live::Codex(codex));
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(4);
         let dropped = AtomicU64::new(0);
         let mut data = Vec::new();
@@ -4633,7 +4807,7 @@ mod tests {
         data.push(b'\n');
         pump_stdout(std::io::Cursor::new(data), 4, &proto_tx, &diag_tx, &dropped);
         drop(proto_tx);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
         while let Ok(wire) = proto_rx.recv_timeout(Duration::from_secs(2)) {
             handle_wire(&mut live, wire, &mut diag, &tx);
@@ -4653,13 +4827,13 @@ mod tests {
     fn stop_is_served_during_a_protocol_backlog_and_native_records_arrive() {
         let home = test_home("diag-stop-backlog");
         let owner_home = home.clone();
-        let (proto_tx, proto_rx) = mpsc::channel::<Wire>();
+        let (proto_tx, proto_rx) = wire_channel();
         let producer_tx = proto_tx.clone();
         let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(8);
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = event_channel();
         let (bus, inbox) = diagnostics::diag_bus(diagnostics::UI_DIAG_CAPACITY);
-        let mut codex = test_support::test_codex(unreachable_proc());
+        let mut codex = test_support::test_codex(readable_stdin_peer(&home, 4));
         codex.proc.epoch = 4;
         codex.thread_id = Some("thread-1".into());
         codex.turn_id = Some("turn-1".into());
@@ -4763,25 +4937,55 @@ mod tests {
     }
 
     fn unreachable_proc() -> Proc {
-        // Tests never touch the child; use a real harmless process as a holder.
-        #[cfg(windows)]
-        {
-            let mut c = ProcessCommand::new("cmd.exe");
-            c.creation_flags(CREATE_NO_WINDOW);
-            c.args(["/c", "exit", "0"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-            let mut child = c.spawn().unwrap();
-            let stdin = child.stdin.take().unwrap();
-            Proc { epoch: 0, child, stdin, pid: 0, closed: false,
-                spawned_at: Instant::now(), spawn_ms: 0,
-                dropped: Arc::new(AtomicU64::new(0)) }
+        let mut spec = NativeProcessSpec::new(resolve_image(std::ffi::OsStr::new("cmd.exe")).unwrap(), std::env::current_dir().unwrap());
+        spec.args(["/c", "exit", "0"]);
+        let mut child = OwnedProcess::spawn(&spec, "unit-holder").unwrap();
+        let stdin = child.take_stdin().unwrap();
+        child.wait_timeout(Duration::from_secs(2)).unwrap();
+        Proc { epoch: 0, child, stdin: BoundedWriter::spawn(stdin), closed: false,
+            spawned_at: Instant::now(), spawn_ms: 0,
+            dropped: Arc::new(AtomicU64::new(0)) }
+    }
+
+    #[test]
+    fn nonreading_native_stdin_cannot_hold_shutdown_or_trigger_a_second_send() {
+        let home = test_home("nonreading-stdin");
+        let command = python_peer(&home, "import time\ntime.sleep(20)\n");
+        let (proto_tx, proto_rx) = wire_channel();
+        let (diag_tx, diag_rx) = mpsc::sync_channel(DIAG_WIRE_CAPACITY);
+        let proc = spawn_command(command, "codex", &home.to_string_lossy(), 1, &home,
+            &proto_tx, &diag_tx, &Arc::new(AtomicU64::new(0))).unwrap();
+        let mut codex = test_support::test_codex(proc);
+        codex.thread_id = Some("owned-thread".into());
+        let (events, observed) = event_channel();
+        let (commands, incoming) = mpsc::sync_channel(32);
+        let (bus, inbox) = diagnostics::diag_bus(diagnostics::UI_DIAG_CAPACITY);
+        let owner_home = home.clone();
+        let join = thread::spawn(move || owner_loop(owner_home, events, incoming, proto_tx, proto_rx,
+            diag_tx, diag_rx, DiagEmitter::from_bus(bus), Some(Live::Codex(codex)), 1, Duration::ZERO));
+        let backend = Backend { closed:AtomicBool::new(false), tx:commands, join:Mutex::new(Some(join)), diagnostics:Mutex::new(inbox) };
+        assert!(backend.send(Command::Prompt { attempt_id:"stalled-write".into(), text:"x".repeat(512 * 1024), model:"fixture".into(), effort:"low".into() }));
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        backend.shutdown();
+        assert!(started.elapsed() < Duration::from_millis(900), "shutdown waited on a nonreading native stdin");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut unknown = 0;
+        let mut disconnected = false;
+        while Instant::now() < deadline && !disconnected {
+            match observed.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::TurnDone { attempt_id, status, .. }) if attempt_id == "stalled-write" => {
+                    assert_eq!(status, "unknown"); unknown += 1;
+                }
+                Ok(Event::Disconnected(_)) => disconnected = true,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
         }
-        #[cfg(not(windows))]
-        {
-            let mut child = ProcessCommand::new("true").stdin(Stdio::piped()).spawn().unwrap();
-            let stdin = child.stdin.take().unwrap();
-            Proc { epoch: 0, child, stdin, pid: 0, closed: false,
-                spawned_at: Instant::now(), spawn_ms: 0,
-                dropped: Arc::new(AtomicU64::new(0)) }
-        }
+        assert!(disconnected, "owned process did not retire after its finite writer deadline");
+        assert_eq!(unknown, 1, "possibly-sent attempt was retried or lost");
+        assert!(!backend.send(Command::Cancel { attempt_id:"stalled-write".into() }));
+        drop(backend);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

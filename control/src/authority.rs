@@ -59,6 +59,7 @@ pub struct Owner {
 
 impl Owner {
     pub fn open(home: &Path) -> Result<Self> {
+        Store::preflight(home)?;
         std::fs::create_dir_all(home)
             .map_err(|e| AuthorityError::Io(format!("cannot create control home: {e}")))?;
         let lease = Arc::new(OwnerLease::acquire(home)?);

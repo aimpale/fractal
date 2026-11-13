@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HANDLE, GetLastError, SetHandleInformation,
+use windows_sys::Win32::Foundation::{HANDLE, GetLastError, SetHandleInformation, CloseHandle,
     HANDLE_FLAG_INHERIT, ERROR_BROKEN_PIPE,
     WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
@@ -32,6 +32,7 @@ use windows_sys::Win32::System::Threading::{CreateProcessW,
     STARTUPINFOEXW, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     STARTF_USESTDHANDLES, CREATE_SUSPENDED, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT};
+use windows_sys::Win32::System::Threading::{DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP, CREATE_BREAKAWAY_FROM_JOB};
 
 fn raw(handle: &OwnedHandle) -> HANDLE { handle.as_raw_handle() }
 fn os_error(stage: &'static str) -> ProcessError {
@@ -256,6 +257,47 @@ pub struct OwnedProcess {
     pub pid: u32,
     pub label: String,
 }
+
+/// A demand host outlives its viewer and owns its own jobs. Only the selected
+/// NUL handle is inherited; the viewer's capture pipes/other inheritable handles
+/// cannot keep CLI stdout/stderr open after the CLI exits.
+pub fn spawn_detached(spec: &NativeProcessSpec) -> Result<u32, ProcessError> {
+    let (_process, pid) = spawn_detached_inner(spec, true)?;
+    Ok(pid)
+}
+
+fn spawn_detached_inner(spec: &NativeProcessSpec, breakaway: bool) -> Result<(OwnedHandle, u32), ProcessError> {
+    let (image, mut line) = command_line(spec)?;
+    let image = wide(image.as_os_str())?;
+    let cwd = wide(spec.cwd.as_os_str())?;
+    let env = environment(spec)?;
+    let null_io = OpenOptions::new().read(true).write(true).open("NUL")?;
+    let handle = null_io.as_raw_handle();
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(os_error("host NUL inheritance"));
+    }
+    let handles = [handle];
+    let attributes = Attributes::handles(&handles)?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handle;
+    startup.StartupInfo.hStdOutput = handle;
+    startup.StartupInfo.hStdError = handle;
+    startup.lpAttributeList = attributes.ptr;
+    let mut info = PROCESS_INFORMATION::default();
+    let env_ptr = env.as_ref().map(|v| v.as_ptr().cast::<c_void>()).unwrap_or(null());
+    if unsafe { CreateProcessW(image.as_ptr(), line.as_mut_ptr(), null(), null(), 1,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 } | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+        env_ptr, cwd.as_ptr(), &startup.StartupInfo, &mut info) } == 0 {
+        return Err(os_error("detached host CreateProcessW"));
+    }
+    // No fallible operation follows successful creation. Closing these process
+    // handles deliberately does not terminate the independent host.
+    unsafe { CloseHandle(info.hThread); }
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    Ok((process, info.dwProcessId))
+}
 impl OwnedProcess {
     pub fn spawn(spec: &NativeProcessSpec, label: &str) -> Result<Self, ProcessError> {
         Self::spawn_inner(spec, label, |_, _| Ok(()))
@@ -381,6 +423,25 @@ mod tests {
     use windows_sys::Win32::Foundation::GetHandleInformation;
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    #[test]
+    fn detached_host_inherits_only_nul_and_releases_parent_capture_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let sa = SECURITY_ATTRIBUTES { nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor:null_mut(), bInheritHandle:1 };
+        let event = unsafe { CreateEventW(&sa, 1, 0, null()) };
+        assert!(!event.is_null());
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let mut spec = child_spec(dir.path(), "inherit_check");
+        spec.env("FRACTAL_PROCESS_TEST_EVENT", (raw(&event) as usize).to_string());
+        // Cargo's own test job disallows breakaway. Test the exact selected-handle
+        // path inside that job; production always requests independent lifetime.
+        let (process, _) = spawn_detached_inner(&spec, false).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(raw(&process), 5000) }, WAIT_OBJECT_0);
+        assert!(dir.path().join("marker").exists(), "owned child did not run its handle probe");
+        assert_eq!(unsafe { WaitForSingleObject(raw(&event), 0) }, WAIT_TIMEOUT,
+            "an unlisted inheritable parent handle escaped to the detached host");
+    }
 
     const ENTRY: &str = "process::win::tests::owned_child_entry";
     const MODE: &str = "FRACTAL_PROCESS_TEST_MODE";

@@ -1,0 +1,504 @@
+//! Host authority regressions. All native effects end at a held mock channel.
+//! No model, live profile or user database is opened by this fixture.
+
+use super::*;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+struct Fixture {
+    host: Host,
+    native: Receiver<NativeCommand>,
+    bridge_commands: Receiver<BridgeCommand>,
+    _bridge_events: Sender<BridgeEvent>,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = ipc::canonical_home(&dir.path().join("authority")).unwrap();
+        let project = dir.path().join("project-a");
+        std::fs::create_dir(&project).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        let lease = store::claim_home(&home).unwrap();
+        let mut state = AppState::default_for(&project);
+        let session = state.new_session("codex").unwrap();
+        state.host_epoch_last = 7;
+        state.clean_shutdown = false;
+        store::save(&home, &state).unwrap();
+        let journal = crate::journal::Journal::open(&home, false).unwrap();
+        let (bridge_tx, bridge_commands) = mpsc::channel();
+        let (bridge_events, bridge_rx) = mpsc::channel();
+        let server = ipc::start_server(&home, 7).unwrap();
+        let observer = work::Observer::start(&home).unwrap();
+        let diagnostics = crate::health::Health::new(&home);
+        let (backend, native) = Backend::test_channel();
+        let mut live = LiveSession::new(&home);
+        live.backend = Some(backend);
+        live.backend_started = true;
+        live.connected = true;
+        live.connection_epoch = 11;
+        let mut lives = HashMap::new();
+        lives.insert(session, live);
+        Self {
+            host: Host {
+                home,
+                _lease: lease,
+                epoch: 7,
+                seq: 0,
+                state,
+                journal,
+                diagnostics,
+                live: lives,
+                bridge: Bridge { tx: bridge_tx, rx: bridge_rx },
+                observer,
+                pending_inspect: None,
+                admitting_project: None,
+                server,
+                notices: VecDeque::new(),
+                status_line: String::new(),
+                process_label: String::new(),
+                process_text: String::new(),
+                dirty: false,
+                last_save: Instant::now(),
+                last_work_poll: Instant::now(),
+                work_stop: None,
+                work_session: None,
+                shutdown: false,
+                no_clients_since: None,
+            },
+            native,
+            bridge_commands,
+            _bridge_events: bridge_events,
+            _dir: dir,
+        }
+    }
+
+    fn session(&self) -> String {
+        self.host.state.active_session.clone().unwrap()
+    }
+
+    fn command(&self, id: &str, op: &str, target: serde_json::Value, payload: serde_json::Value) -> CommandEnvelope {
+        CommandEnvelope {
+            protocol: PROTOCOL,
+            kind: "command".into(),
+            request_id: id.into(),
+            op: op.into(),
+            target,
+            payload,
+            expected_seq: None,
+            expected_epoch: Some(self.host.epoch),
+        }
+    }
+
+    fn no_effect(&self) {
+        assert!(matches!(self.native.try_recv(), Err(TryRecvError::Empty)), "native effect escaped the authority fence");
+        assert!(matches!(self.bridge_commands.try_recv(), Err(TryRecvError::Empty)), "control effect escaped the authority fence");
+    }
+
+    fn two_works(&mut self) -> (String, String, Arc<AtomicBool>) {
+        let old_session = self.session();
+        let project_id = self.host.state.active_project.clone().unwrap();
+        let old = self.host.state.session_mut(&old_session).unwrap();
+        old.mode = MODE_CODEX_DSH_PRIVATE_V1.into();
+        old.work_id = Some("work-a".into());
+        let current_session = self.host.state.new_session("codex").unwrap();
+        let current = self.host.state.session_mut(&current_session).unwrap();
+        current.mode = MODE_CODEX_DSH_PRIVATE_V1.into();
+        current.work_id = Some("work-b".into());
+        current.in_flight = Some("work-work-b".into());
+        self.host.state.works.push(WorkRecord {
+            work_id: "work-a".into(),
+            revision: 1,
+            session_id: old_session.clone(),
+            project_id: project_id.clone(),
+            mode: MODE_CODEX_DSH_PRIVATE_V1.into(),
+            attempt_id: "attempt-a".into(),
+            terminal_at_ms: Some(1),
+            stage: "continuation_terminal".into(),
+            ..Default::default()
+        });
+        self.host.state.works.push(WorkRecord {
+            work_id: "work-b".into(),
+            revision: 1,
+            session_id: current_session.clone(),
+            project_id,
+            mode: MODE_CODEX_DSH_PRIVATE_V1.into(),
+            attempt_id: "attempt-b".into(),
+            stage: "worker_running".into(),
+            can_stop: true,
+            ..Default::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        self.host.work_stop = Some(stop.clone());
+        self.host.work_session = Some(current_session.clone());
+        (old_session, current_session, stop)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.host.server.stop();
+    }
+}
+
+#[test]
+fn stale_host_epoch_refuses_before_journal_or_effect() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    let before = std::fs::read(f.host.home.join("command-journal-v1.jsonl")).unwrap();
+    let mut request = f.command("stale-epoch", OP_DRAFT_SET,
+        serde_json::json!({"session_id":session}), serde_json::json!({"text":"must not persist"}));
+    request.expected_epoch = Some(6);
+    let reply = f.host.handle_command(request);
+    assert_eq!(reply.receipt.code, "stale_epoch");
+    assert!(f.host.state.session(&session).unwrap().draft.is_empty());
+    assert_eq!(std::fs::read(f.host.home.join("command-journal-v1.jsonl")).unwrap(), before);
+    f.no_effect();
+}
+
+#[test]
+fn durable_presend_reopen_and_missing_viewer_cache_never_resends() {
+    let mut f = Fixture::new();
+    let request = f.command("possibly-sent", OP_CHAT_SEND,
+        serde_json::json!({"session_id":f.session()}), serde_json::json!({"text":"one intent"}));
+    let mut presend = CommandReceipt::accepted(&request.request_id, &request.op, 0, "possibly sent");
+    presend.outcome = "unknown".into();
+    presend.code = "presend".into();
+    f.host.persist_receipt(&presend, &target_hash(&request), &payload_hash(&request)).unwrap();
+    // The durable journal survives a missing/pruned viewer receipt cache and a reopen.
+    f.host.state.receipts.clear();
+    f.host.journal = crate::journal::Journal::open(&f.host.home, false).unwrap();
+    let reply = f.host.handle_command(request.clone());
+    assert_eq!(reply.receipt.outcome, "unknown");
+    assert_eq!(reply.receipt.code, "presend");
+    assert!(f.host.state.session(&f.session()).unwrap().in_flight.is_none());
+    assert!(f.host.state.session(&f.session()).unwrap().messages.is_empty());
+    let mut changed = request;
+    changed.payload = serde_json::json!({"text":"different intent"});
+    assert_eq!(f.host.handle_command(changed).receipt.code, "request_id_conflict");
+    f.no_effect();
+}
+
+#[test]
+fn final_receipt_replay_does_not_reapply_after_newer_draft_or_cache_loss() {
+    let mut f = Fixture::new();
+    let target = serde_json::json!({"session_id":f.session()});
+    let first = f.command("draft-first", OP_DRAFT_SET, target.clone(), serde_json::json!({"text":"first"}));
+    assert_eq!(f.host.handle_command(first.clone()).receipt.outcome, "accepted");
+    let second = f.command("draft-second", OP_DRAFT_SET, target, serde_json::json!({"text":"newer"}));
+    assert_eq!(f.host.handle_command(second).receipt.outcome, "accepted");
+    f.host.state.receipts.clear();
+    f.host.journal = crate::journal::Journal::open(&f.host.home, false).unwrap();
+    assert_eq!(f.host.handle_command(first.clone()).receipt.outcome, "accepted");
+    assert_eq!(f.host.state.session(&f.session()).unwrap().draft, "newer");
+    let mut conflict = first;
+    conflict.op = OP_CHAT_SEND.into();
+    assert_eq!(f.host.handle_command(conflict).receipt.code, "request_id_conflict");
+    f.no_effect();
+}
+
+#[test]
+fn work_start_source_session_from_another_exact_project_never_issues() {
+    let mut f = Fixture::new();
+    let source = f.session();
+    let other = f._dir.path().join("project-b");
+    std::fs::create_dir(&other).unwrap();
+    f.host.state.ensure_project(&std::fs::canonicalize(other).unwrap());
+    let project_id = f.host.state.active_project.clone().unwrap();
+    let request = f.command("wrong-source-project", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_id":project_id,"from_session":source,"goal":"bounded goal"}));
+    let reply = f.host.handle_command(request);
+    assert_eq!(reply.receipt.code, "target_mismatch");
+    assert!(f.host.state.works.is_empty());
+    assert!(f.host.admitting_project.is_none());
+    f.no_effect();
+}
+
+#[test]
+fn delayed_issued_for_old_intent_cannot_bind_or_run_the_new_goal() {
+    let mut f = Fixture::new();
+    let source = f.session();
+    let project = f.host.state.active_project.clone().unwrap();
+    f._bridge_events.send(BridgeEvent::Issued {
+        request_id: "old-timed-out-intent".into(), work_id:"old-work".into(),
+        revision:1, grant_id:"old-grant".into(),
+    }).unwrap();
+    f._bridge_events.send(BridgeEvent::Issued {
+        request_id: "new-intent".into(), work_id:"new-work".into(),
+        revision:1, grant_id:"new-grant".into(),
+    }).unwrap();
+    let request = f.command("new-intent", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_id":project,"from_session":source,"goal":"only the new exact goal"}));
+    let reply = f.host.handle_command(request);
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    assert_eq!(reply.receipt.result["work_id"], "new-work");
+    assert_eq!(f.host.state.works.len(), 1);
+    let current = f.host.state.work("new-work").unwrap();
+    assert_eq!(current.request_id, "new-intent");
+    assert_eq!(current.goal, "only the new exact goal");
+    assert!(f.host.state.work("old-work").is_none());
+    match f.bridge_commands.try_recv().unwrap() {
+        BridgeCommand::Issue(issued) => {
+            assert_eq!(issued.request_id, "new-intent");
+            assert_eq!(issued.goal, "only the new exact goal");
+        }
+        other => panic!("unexpected bridge command: {other:?}"),
+    }
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Run { work_id, .. } if work_id=="new-work"));
+    f.no_effect();
+}
+
+#[test]
+fn future_control_refuses_startup_before_state_journal_or_default_project_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = ipc::canonical_home(&dir.path().join("authority")).unwrap();
+    let project = dir.path().join("existing-project");
+    std::fs::create_dir(&project).unwrap();
+    let project = std::fs::canonicalize(project).unwrap();
+    let mut state = AppState::default_for(&project);
+    state.new_session("codex").unwrap();
+    state.host_epoch_last = 8;
+    store::save(&home, &state).unwrap();
+    // Create only this fixture's SQL store; no Runtime or native process exists.
+    {
+        let owner = fractal_control::authority::Owner::open(&home).unwrap();
+        owner.store().raw_conn().execute("UPDATE meta SET value='999' WHERE key='schema'", []).unwrap();
+    }
+    let original_state = std::fs::read(store::state_path(&home)).unwrap();
+    let original_control = std::fs::read(home.join("control.db")).unwrap();
+    let absent_project = dir.path().join("must-not-be-created");
+    assert!(!home.join("command-journal-v1.jsonl").exists());
+    assert!(run(HostOptions { home:home.clone(), cwd:Some(absent_project.clone()) }).is_err());
+    assert_eq!(std::fs::read(store::state_path(&home)).unwrap(), original_state);
+    assert_eq!(std::fs::read(home.join("control.db")).unwrap(), original_control);
+    assert!(!home.join("command-journal-v1.jsonl").exists());
+    assert!(!absent_project.exists());
+}
+
+#[test]
+fn stale_work_stop_and_old_work_session_cannot_stop_current_work() {
+    let mut f = Fixture::new();
+    let (old_session, _, stop) = f.two_works();
+    let cases = [
+        f.command("old-work", OP_WORK_STOP, serde_json::json!({"work_id":"work-a"}), serde_json::Value::Null),
+        f.command("old-work-session", OP_CHAT_STOP, serde_json::json!({"session_id":old_session}), serde_json::json!({"attempt_id":"attempt-a"})),
+        f.command("missing-work-target", OP_WORK_STOP, serde_json::Value::Null, serde_json::Value::Null),
+        f.command("stale-current-attempt", OP_WORK_STOP, serde_json::json!({"work_id":"work-b"}), serde_json::json!({"attempt_id":"attempt-a"})),
+        f.command("stale-current-revision", OP_WORK_STOP, serde_json::json!({"work_id":"work-b"}), serde_json::json!({"revision":0})),
+    ];
+    for request in cases {
+        let reply = f.host.handle_command(request);
+        assert_eq!(reply.receipt.outcome, "rejected", "{}", reply.receipt.message);
+        assert!(!stop.load(Ordering::SeqCst), "a stale target cancelled another native actor");
+        let current = f.host.state.work("work-b").unwrap();
+        assert_eq!(current.stage, "worker_running");
+        assert!(current.facts.is_empty());
+    }
+    f.no_effect();
+}
+
+#[test]
+fn current_exact_work_stop_is_accepted_without_revoking_the_grant() {
+    let mut f = Fixture::new();
+    let (_, current_session, stop) = f.two_works();
+    let request = f.command("current-stop", OP_WORK_STOP, serde_json::json!({"work_id":"work-b"}),
+        serde_json::json!({"revision":1,"attempt_id":"attempt-b"}));
+    assert_eq!(f.host.handle_command(request).receipt.outcome, "accepted");
+    assert!(stop.load(Ordering::SeqCst));
+    let current = f.host.state.work("work-b").unwrap();
+    assert!(current.revoke_requested_at_ms.is_none());
+    assert!(current.revoke_adopted_at_ms.is_none());
+    assert!(current.terminal_at_ms.is_none());
+    assert!(current.facts.iter().any(|fact| fact.label == "Stop"));
+    assert_eq!(f.host.work_session.as_deref(), Some(current_session.as_str()));
+    f.no_effect();
+}
+
+#[test]
+fn permission_from_old_connection_does_not_consume_current_request() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    f.host.live.get_mut(&session).unwrap().permissions.push_back(PermissionRequest {
+        id: "permission-1".into(), title: "fixture".into(), detail: "fixture".into(),
+        options: vec![crate::backend::PermissionOption { id:"once".into(), label:"Once".into(), kind:"allow_once".into() }],
+    });
+    let request = f.command("old-permission-epoch", OP_CHAT_PERMISSION, serde_json::json!({"session_id":session}),
+        serde_json::json!({"permission_id":"permission-1","option":"once","connection_epoch":10}));
+    assert_eq!(f.host.handle_command(request).receipt.code, "stale_connection");
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.permissions.len(), 1);
+    assert!(live.permission_replies.is_empty());
+    f.no_effect();
+    let request = f.command("current-permission-epoch", OP_CHAT_PERMISSION, serde_json::json!({"session_id":session}),
+        serde_json::json!({"permission_id":"permission-1","option":"once","connection_epoch":11}));
+    assert_eq!(f.host.handle_command(request.clone()).receipt.outcome, "accepted");
+    assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Permission { id, option } if id=="permission-1" && option=="once"));
+    f.host.state.receipts.clear();
+    assert_eq!(f.host.handle_command(request).receipt.outcome, "accepted");
+    let second = f.command("duplicate-permission-new-id", OP_CHAT_PERMISSION, serde_json::json!({"session_id":session}),
+        serde_json::json!({"permission_id":"permission-1","option":"once","connection_epoch":11}));
+    assert_eq!(f.host.handle_command(second).receipt.code, "possibly_sent");
+    assert_eq!(f.host.live.get(&session).unwrap().permissions.len(), 1);
+    f.no_effect();
+}
+
+#[test]
+fn work_projection_keeps_result_delivery_and_terminal_evidence_distinct() {
+    // These are consumer outcomes, not a traversal of implementation branches.
+    let cases = [
+        (false, None, Some("failed"), true, "continued", false, Some("failed")),
+        (false, None, Some("unknown"), true, "continued", false, Some("unknown")),
+        (false, None, Some("unknown_after_crash"), true, "observed", false, Some("unknown")),
+        (false, None, Some("unsupported_future_terminal"), true, "continued", false, Some("unknown")),
+        (false, None, None, true, "continued", false, Some("unknown")),
+        (false, None, Some("cancelled"), true, "continued", false, Some("stopped")),
+        (false, None, Some("completed"), true, "continued", false, Some("continuation_terminal")),
+        (false, None, Some("completed"), false, "continued", false, Some("unknown")),
+        (false, None, None, false, "continued", false, Some("unknown")),
+        (false, Some("partial"), Some("completed"), true, "continued", false, Some("partial")),
+        (false, Some("failed"), Some("completed"), true, "continued", false, Some("failed")),
+        (false, Some("stale_revoked"), Some("completed"), true, "continued", false, Some("stale_revoked")),
+        (false, Some("stale_revision"), Some("completed"), true, "continued", false, Some("stale_revision")),
+        (false, None, None, false, "accepted", false, Some("native_accepted")),
+        (false, None, None, false, "observed", false, Some("output_observed")),
+        (false, None, None, false, "accepted", true, Some("unknown")),
+        (true, Some("useful"), Some("completed"), true, "continued", false, Some("revoke_adopted")),
+    ];
+    for (revoked, result, continuation, ended, delivery, attempt_unknown, expected) in cases {
+        assert_eq!(classified_work_stage(revoked, result, continuation, ended, delivery, attempt_unknown), expected,
+            "result={result:?}, continuation={continuation:?}, ended={ended}, delivery={delivery}");
+    }
+}
+
+#[test]
+fn missing_journal_on_initialized_home_refuses_before_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = ipc::canonical_home(&dir.path().join("authority")).unwrap();
+    let project = dir.path().join("existing-project");
+    std::fs::create_dir(&project).unwrap();
+    let mut state = AppState::default_for(&std::fs::canonicalize(project).unwrap());
+    state.new_session("codex").unwrap();
+    state.host_epoch_last = 1;
+    store::save(&home, &state).unwrap();
+    let before = std::fs::read(store::state_path(&home)).unwrap();
+    let absent_project = dir.path().join("must-not-be-created");
+    assert!(run(HostOptions { home:home.clone(), cwd:Some(absent_project.clone()) }).is_err());
+    assert_eq!(std::fs::read(store::state_path(&home)).unwrap(), before);
+    assert!(!home.join("command-journal-v1.jsonl").exists());
+    assert!(!home.join("control.db").exists());
+    assert!(!store::lock_path(&home).exists());
+    assert!(!absent_project.exists());
+}
+
+#[test]
+fn detached_attempt_deadline_has_an_exact_finite_boundary_without_sleeping() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(30 * 60);
+    assert!(!detached_attempt_expired(0, start, deadline - Duration::from_nanos(1)));
+    assert!(detached_attempt_expired(0, start, deadline));
+    assert!(detached_attempt_expired(0, start, deadline + Duration::from_secs(1)));
+    assert!(!detached_attempt_expired(1, start, deadline + Duration::from_secs(1)));
+    assert!(!detached_attempt_expired(32, start, deadline));
+    assert!(!detached_attempt_expired(0, deadline, start));
+}
+
+#[test]
+fn native_terminal_summary_does_not_detach_the_still_owned_coordinator() {
+    let mut f = Fixture::new();
+    f.two_works();
+    f.host.state.work_mut("work-b").unwrap().terminal_at_ms = Some(now_ms());
+    f.host.no_clients_since = Some(Instant::now() - IDLE_GRACE - Duration::from_secs(1));
+    f.host.update_idle_grace();
+    assert!(!f.host.shutdown, "observer terminal summary ended the host before Bridge::Finished adoption");
+    let shutdown = f.command("early-shutdown", OP_SHUTDOWN, serde_json::Value::Null, serde_json::Value::Null);
+    assert_eq!(f.host.handle_command(shutdown).receipt.code, "busy");
+    f.no_effect();
+}
+
+#[test]
+fn stop_before_handshake_cancels_the_local_queue_and_cannot_later_send_prompt() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    f.host.live.get_mut(&session).unwrap().connected = false;
+    let request = f.command("queued-before-handshake", OP_CHAT_SEND,
+        serde_json::json!({"session_id":session}), serde_json::json!({"text":"keep my queued draft"}));
+    assert_eq!(f.host.handle_command(request).receipt.outcome, "accepted");
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    assert!(f.host.live.get(&session).unwrap().queued.is_some());
+    f.no_effect();
+    let stop = f.command("stop-local-queue", OP_CHAT_STOP, serde_json::json!({"session_id":session}),
+        serde_json::json!({"attempt_id":attempt}));
+    assert_eq!(f.host.handle_command(stop).receipt.outcome, "accepted");
+    assert!(f.host.live.get(&session).unwrap().queued.is_none());
+    assert!(!f.host.live.get(&session).unwrap().busy());
+    let durable = f.host.state.session(&session).unwrap();
+    assert!(durable.in_flight.is_none());
+    assert_eq!(durable.draft, "keep my queued draft");
+    assert_eq!(durable.messages.iter().find(|m| m.id==format!("user-{attempt}")).unwrap().status, "cancelled");
+    f.host.apply_native(&session, NativeEvent::SessionReady { native_id:"fixture-handshake-after-stop".into() });
+    f.host.apply_native(&session, NativeEvent::Catalog {
+        provider:"codex".into(),
+        models:vec![crate::model::ModelChoice { id:"fixture-model".into(), label:"Fixture".into(),
+            detail:String::new(), efforts:vec![], default_effort:String::new() }],
+        efforts:vec![], current_model:"fixture-model".into(), current_effort:String::new(),
+    });
+    f.host.poll_native();
+    f.no_effect();
+}
+
+#[test]
+fn diagnostic_cause_survives_service_and_unknown_but_not_confirmed_recovery_or_stale_origin() {
+    use crate::diagnostics::{Diagnostic, Kind, Source, Stage};
+    fn cause(attempt: &str, kind: Kind, code: i32) -> Diagnostic {
+        let mut event = Diagnostic::new("codex", 1);
+        event.attempt = Some(attempt.into());
+        event.stage = Stage::Turn;
+        event.source = Source::Rpc;
+        event.code = Some(code);
+        event.set_kind(kind);
+        event
+    }
+    fn push(f: &mut Fixture, session: &str, event: Diagnostic) {
+        f.host.apply_diagnostics(session, DiagBatch { events:vec![event], lost:0 });
+    }
+    fn begin(f: &mut Fixture, session: &str, attempt: &str) {
+        f.host.state.session_mut(session).unwrap().in_flight = Some(attempt.into());
+        let live = f.host.live.get_mut(session).unwrap();
+        live.native_epoch = 1;
+        live.turn.attempt_id = Some(attempt.into());
+        live.turn.confirmed = true;
+        live.diagnostic = None;
+    }
+    let mut f = Fixture::new();
+    let session = f.session();
+    begin(&mut f, &session, "attempt-a");
+    push(&mut f, &session, cause("attempt-a", Kind::AuthError, 401));
+    f.host.apply_native(&session, NativeEvent::Status("thinking; service update".into()));
+    push(&mut f, &session, cause("attempt-a", Kind::ServiceOutput, 0));
+    push(&mut f, &session, cause("attempt-a", Kind::Eof, 0));
+    assert_eq!(f.host.live.get(&session).unwrap().diagnostic.as_ref().unwrap().kind, Kind::AuthError);
+    f.host.apply_native(&session, NativeEvent::TurnDone { attempt_id:"attempt-a".into(), status:"completed".into(), detail:String::new() });
+    assert!(f.host.live.get(&session).unwrap().diagnostic.is_none());
+    push(&mut f, &session, cause("attempt-a", Kind::AuthError, 401));
+    assert!(f.host.live.get(&session).unwrap().diagnostic.is_none(), "late cause resurrected a recovered turn alarm");
+
+    for (attempt, terminal) in [("attempt-b", "unknown"), ("attempt-c", "failed")] {
+        begin(&mut f, &session, attempt);
+        push(&mut f, &session, cause(attempt, Kind::AuthError, 401));
+        f.host.apply_native(&session, NativeEvent::TurnDone { attempt_id:attempt.into(), status:terminal.into(), detail:"fixture terminal".into() });
+        assert_eq!(f.host.live.get(&session).unwrap().diagnostic.as_ref().unwrap().code, Some(401));
+        push(&mut f, &session, cause(attempt, Kind::AuthError, 402));
+        assert_eq!(f.host.live.get(&session).unwrap().diagnostic.as_ref().unwrap().code, Some(402), "matching late failure cause was discarded");
+        let mut old_epoch = cause(attempt, Kind::RpcError, 499);
+        old_epoch.epoch = 0;
+        push(&mut f, &session, old_epoch);
+        push(&mut f, &session, cause("attempt-a", Kind::RpcError, 500));
+        let mut history = cause(attempt, Kind::RpcError, 501);
+        history.history_only = true;
+        push(&mut f, &session, history);
+        assert_eq!(f.host.live.get(&session).unwrap().diagnostic.as_ref().unwrap().code, Some(402));
+    }
+    assert!(f.host.diagnostics.history.iter().any(|event| event.kind==Kind::AuthError));
+    assert!(!f.host.diagnostics.history.iter().any(|event| event.epoch==0));
+    f.no_effect();
+}

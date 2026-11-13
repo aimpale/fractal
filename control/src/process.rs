@@ -141,7 +141,7 @@ pub fn drain_stderr(reader: NativeStderr, cap: usize) -> StderrDrain {
 #[path = "win_spawn.rs"]
 mod win;
 #[cfg(windows)]
-pub use win::{OwnedProcess, OwnerLease};
+pub use win::{OwnedProcess, OwnerLease, spawn_detached};
 
 #[cfg(not(windows))]
 mod unsupported {

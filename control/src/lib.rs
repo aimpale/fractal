@@ -17,6 +17,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod scope;
 pub mod store;
+mod source_copy;
 pub mod transport;
 
 pub use authority::{AuthorityError, Owner};

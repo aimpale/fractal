@@ -164,9 +164,15 @@ struct WriteJob {
 pub struct BoundedWriter {
     tx: Option<mpsc::SyncSender<WriteJob>>,
     pub fault: FaultLatch,
+    max_write_bytes: usize,
 }
 impl BoundedWriter {
-    pub fn spawn<W: Write + Send + 'static>(mut writer: W) -> Self {
+    pub fn spawn<W: Write + Send + 'static>(writer: W) -> Self {
+        Self::spawn_with_limit(writer, MAX_WRITE_BYTES)
+    }
+    /// Adapter-specific finite bound; callers may preserve a larger existing
+    /// native prompt contract without changing the coordination wire limit.
+    pub fn spawn_with_limit<W: Write + Send + 'static>(mut writer: W, max_write_bytes: usize) -> Self {
         let (tx, rx) = mpsc::sync_channel::<WriteJob>(QUEUE_DEPTH);
         let fault = FaultLatch::default();
         let latch = fault.clone();
@@ -182,12 +188,12 @@ impl BoundedWriter {
             // Owned native stdin closes here. A timed-out write is unblocked by
             // terminating the private owned process scope, never by retrying.
         });
-        Self { tx: Some(tx), fault }
+        Self { tx: Some(tx), fault, max_write_bytes }
     }
     pub fn write(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), TransportFault> {
         if let Some(error) = self.fault.get() { return Err(error); }
         let count = bytes.len();
-        if count > MAX_WRITE_BYTES { return Err(self.fault.fail(FaultKind::WriteTooLarge, count)); }
+        if count > self.max_write_bytes { return Err(self.fault.fail(FaultKind::WriteTooLarge, count)); }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let tx = self.tx.as_ref().ok_or_else(|| self.fault.fail(FaultKind::WriterClosed, count))?;
         match tx.try_send(WriteJob { bytes, ack: ack_tx }) {

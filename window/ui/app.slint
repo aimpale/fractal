@@ -6,7 +6,7 @@ import { Palette, Copy, Caption, Mono, QuietButton, TextButton } from "ink.slint
 import { EventFeed } from "event-feed.slint";
 export { Palette } from "ink.slint";
 export { EventState } from "event-feed.slint";
-export { EventExample, ToolExample, DiffLine, PlanItem } from "event-samples.slint";
+export { EventExample, ToolExample, DiffLine, PlanItem, WorkFact, WorkExample } from "event-samples.slint";
 
 component Grain inherits Rectangle {
     x: 0px; y: 0px;
@@ -66,7 +66,9 @@ export component AppWindow inherits Window {
     title: "Fractal";
     icon: @image-url("../assets/icon.png");
     preferred-width: 1600px; preferred-height: 1000px;
-    min-width: 1100px; min-height: 740px;
+    // Accepted 900px frame. A // comment ends at the newline in Slint 1.18, so the height stays a property.
+    min-width: 880px;
+    min-height: 740px;
     no-frame: true;
     background: Palette.bg;
     default-font-family: "Inter"; default-font-size: 13px;
@@ -130,6 +132,7 @@ export component AppWindow inherits Window {
     in-out property <[EventExample]> live-page2;
     in-out property <[EventExample]> live-page3;
     callback submit(string); callback stop(); callback draft-changed(string);
+    callback work-disclosure-changed(key: string, expanded: bool);
     callback provider-picked(string); callback new-session(); callback session-close(string);
     callback model-cycle(); callback effort-cycle(); callback model-picked(string); callback effort-picked(string);
     callback project-open(string); callback session-picked(string);
@@ -227,6 +230,7 @@ export component AppWindow inherits Window {
             live-page1: root.live-page1; live-page2: root.live-page2; live-page3: root.live-page3;
             can-allow-once: root.can-allow-once; can-deny: root.can-deny;
             action(a) => { root.demo-action(a); }
+            work-disclosure-changed(key, expanded) => { root.work-disclosure-changed(key, expanded); }
         }
 
         // One baseline, aligned with input ink, carries native progress.

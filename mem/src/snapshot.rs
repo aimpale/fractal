@@ -2,8 +2,8 @@ use crate::error::{MemError, Result};
 use crate::model::*;
 use crate::schema;
 use crate::{now_ms, sha256_hex};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::io::Read;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 impl super::Memory {
@@ -21,53 +21,71 @@ impl super::Memory {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if out.exists() {
+        if ["", "-wal", "-shm", "-journal"].iter().any(|suffix|
+            PathBuf::from(format!("{}{suffix}", out.display())).exists()) {
             return Err(MemError::Invalid(format!(
                 "snapshot target already exists: {}",
                 out.display()
             )));
         }
         let out_text = out.to_string_lossy().to_string();
-        self.conn
-            .execute("VACUUM INTO ?1", [&out_text])
-            .map_err(|e| MemError::Invalid(format!("VACUUM INTO failed: {e}")))?;
-        let checked = match verify_snapshot(&out) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = std::fs::remove_file(&out);
-                return Err(e);
-            }
-        };
-        if checked.schema_version != SCHEMA_VERSION {
-            let _ = std::fs::remove_file(&out);
-            return Err(MemError::Incompatible(format!(
-                "snapshot schema {} != {SCHEMA_VERSION}",
-                checked.schema_version
-            )));
-        }
-        if !checked.ok {
-            let _ = std::fs::remove_file(&out);
-            return Err(MemError::Verify(format!(
-                "snapshot failed verification: {} / fts {}",
-                checked.integrity, checked.fts_integrity
-            )));
-        }
-        let size = std::fs::metadata(&out)?.len();
-        let sha = sha256_file(&out)?;
         let id = new_id("snap");
+        let created_at = now_ms();
+        // Durable before even creating an empty output, and therefore before
+        // VACUUM INTO can leave a full unregistered payload behind.
         self.conn.execute(
             "INSERT INTO snapshots(id,path,sha256,size,schema_version,created_at,state,note) \
-             VALUES(?1,?2,?3,?4,?5,?6,'registered','')",
-            params![id, out_text, sha, size as i64, checked.schema_version, now_ms()],
+             VALUES(?1,?2,'',0,?3,?4,'tainted','snapshot_reserved')",
+            params![id, out_text, SCHEMA_VERSION, created_at],
         )?;
-        Ok(SnapshotInfo {
-            id,
-            path: out_text,
-            sha256: sha,
-            size,
-            schema_version: checked.schema_version,
-            created_at: now_ms(),
-        })
+        let mut owned: Option<std::fs::File> = None;
+        let mut ownership = String::new();
+        let result = (|| -> Result<SnapshotInfo> {
+            let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&out)?;
+            owned = Some(file);
+            let identity = crate::source_copy::identity(owned.as_ref().unwrap())?;
+            ownership = serde_json::json!({"owned": [identity.0, identity.1], "phase": "pending_copy"}).to_string();
+            self.conn.execute("UPDATE snapshots SET note=?1 WHERE id=?2", params![ownership, id])?;
+            self.conn.execute("VACUUM INTO ?1", [&out_text])?;
+            self.failpoint("snapshot_after_copy")?;
+            self.failpoint("snapshot_cleanup_denied")?;
+            self.failpoint("snapshot_verify")?;
+            if !crate::source_copy::same_file(owned.as_ref().unwrap(), &out)? {
+                return Err(MemError::Invalid("snapshot output identity changed".into()));
+            }
+            let checked = verify_snapshot(&out)?;
+            if checked.schema_version != SCHEMA_VERSION || !checked.ok {
+                return Err(MemError::Verify("new snapshot failed schema/integrity verification".into()));
+            }
+            let size = owned.as_ref().unwrap().metadata()?.len();
+            let stored_size = i64::try_from(size).map_err(|_| MemError::Invalid("snapshot size is unsupported".into()))?;
+            self.failpoint("snapshot_hash")?;
+            let sha = sha256_file(&out)?;
+            if !crate::source_copy::same_file(owned.as_ref().unwrap(), &out)? {
+                return Err(MemError::Invalid("snapshot output changed before registration".into()));
+            }
+            self.failpoint("snapshot_register")?;
+            let promoted = self.conn.execute(
+                "UPDATE snapshots SET sha256=?1,size=?2,state='registered',note='' WHERE id=?3 AND state='tainted'",
+                params![sha, stored_size, id])?;
+            if promoted != 1 { return Err(MemError::Invalid("snapshot registration was not committed".into())); }
+            Ok(SnapshotInfo { id: id.clone(), path: out_text.clone(), sha256: sha, size,
+                schema_version: checked.schema_version, created_at })
+        })();
+        if let Err(error) = result {
+            let cleanup = if let Some(file) = owned.as_mut() {
+                if self.failpoint.as_deref() == Some("snapshot_cleanup_denied") {
+                    Err(MemError::Invalid("controlled snapshot cleanup denied".into()))
+                } else { wipe_owned(&out, file) }
+            } else { Ok(()) };
+            if cleanup.is_err() {
+                self.conn.execute("UPDATE snapshots SET note=?1 WHERE id=?2", params![ownership, id])?;
+                return Err(MemError::Invalid(format!("snapshot failed; controlled copy cleanup pending at {}: {error}", out.display())));
+            }
+            self.conn.execute("UPDATE snapshots SET state='missing',note='',sha256='',size=0 WHERE id=?1", [&id])?;
+            return Err(error);
+        }
+        result
     }
 
     pub fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
@@ -104,14 +122,7 @@ impl super::Memory {
         // Retain an existing target, even when a historical caller sets overwrite.
         // Deleting it before validating/sanitizing an archive is not safe restore.
         if target.exists() { return Err(MemError::Invalid("restore target exists; choose a new file".into())); }
-        schema::preflight(&snapshot)?;
-        let src = Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let version: i64 = src.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
-            return Err(MemError::Incompatible(format!("snapshot schema {version} != {SCHEMA_VERSION}; v1 lost multi-root provenance, migrate explicitly before making a new snapshot")));
-        }
-        let integrity: String = src.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if integrity != "ok" { return Err(MemError::Verify(format!("snapshot integrity_check: {integrity}"))); }
+        let mut source = crate::source_copy::SourcePair::open(&snapshot, std::time::Instant::now())?;
         let parent = target.parent().ok_or_else(|| MemError::Invalid("restore target has no parent".into()))?;
         std::fs::create_dir_all(parent)?;
         let nonce = new_id("restore");
@@ -120,7 +131,17 @@ impl super::Memory {
         let target_guard = target.with_file_name("guard.db");
         let same_guard = same_path(&target_guard, &self.guard_path);
         let result = (|| -> Result<RestoreReport> {
-            src.execute("VACUUM INTO ?1", [stage.to_string_lossy().to_string()])?;
+            source.inspect(false, |src, _| {
+                schema::validate_main(src)?;
+                let version = schema::schema_version(src)?;
+                if version != SCHEMA_VERSION {
+                    return Err(MemError::Incompatible("restore requires the current snapshot schema".into()));
+                }
+                let integrity: String = src.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+                if integrity != "ok" { return Err(MemError::Verify("snapshot integrity check failed".into())); }
+                src.execute("VACUUM INTO ?1", [stage.to_string_lossy().to_string()])?;
+                Ok(())
+            })?;
             schema::init_guard(&target_guard)?;
             if !same_guard { self.copy_guard_to(&target_guard)?; }
             let mut staged = super::Memory::open_with_guard(&stage, &target_guard)?;
@@ -167,6 +188,7 @@ impl super::Memory {
             // Wipe the raw staging files BEFORE the requested name exists.
             cleanup_private_stage(&stage)?;
             std::fs::OpenOptions::new().read(true).write(true).open(&ready)?.sync_all()?;
+            source.verify()?;
             // Same-directory hard-link publication refuses to clobber a target
             // created concurrently. The ready file already contains sanitized data.
             std::fs::hard_link(&ready, &target)?;
@@ -262,6 +284,53 @@ fn same_path(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+fn wipe_owned(path: &Path, file: &mut std::fs::File) -> Result<()> {
+    if has_sidecars(path) {
+        return Err(MemError::Invalid("snapshot sidecar residue needs confirmed cleanup".into()));
+    }
+    if !crate::source_copy::same_file(file, path)? {
+        return Err(MemError::Invalid("snapshot cleanup target is no longer owned".into()));
+    }
+    let mut remaining = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+    let zeros = [0_u8; 64 * 1024];
+    while remaining > 0 {
+        let count = remaining.min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..count])?;
+        remaining -= count as u64;
+    }
+    file.flush()?;
+    file.sync_all()?;
+    if !crate::source_copy::same_file(file, path)? {
+        return Err(MemError::Invalid("snapshot cleanup target changed before removal".into()));
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+pub(crate) fn has_sidecars(path: &Path) -> bool {
+    ["-wal", "-shm", "-journal"].iter().any(|suffix|
+        PathBuf::from(format!("{}{suffix}", path.display())).exists())
+}
+
+pub(crate) fn cleanup_expected(path: &Path, expected: (u64, u64)) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    if crate::source_copy::identity(&file)? != expected {
+        return Err(MemError::Invalid("snapshot cleanup path names a different file".into()));
+    }
+    wipe_owned(path, &mut file)
+}
+
+pub(crate) fn cleanup_tainted(path: &Path, note: &str) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_str(note)
+        .map_err(|_| MemError::Invalid("tainted snapshot ownership is unconfirmed".into()))?;
+    let owned = value.get("owned").and_then(|value| value.as_array())
+        .filter(|values| values.len() == 2)
+        .and_then(|values| Some((values[0].as_u64()?, values[1].as_u64()?)))
+        .ok_or_else(|| MemError::Invalid("tainted snapshot has no owned file identity".into()))?;
+    cleanup_expected(path, owned)
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
