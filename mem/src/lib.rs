@@ -161,13 +161,13 @@ impl Memory {
     }
 
     fn record_maintenance_failure(&mut self, error: &MemError) {
-        let cause = match error {
+        let cause = if error::is_busy(error) { MaintenanceCause::Busy } else { match error {
             MemError::Busy(_) => MaintenanceCause::Busy,
             MemError::Io(_) => MaintenanceCause::Io,
             MemError::Sqlite(_) => MaintenanceCause::Sqlite,
             MemError::Verify(_) => MaintenanceCause::Verification,
             _ => MaintenanceCause::Other,
-        };
+        }};
         if self.maintenance_notices.len() == 8 { self.maintenance_notices.remove(0); }
         self.maintenance_notices.push(MaintenanceNotice {
             phase: MaintenancePhase::Housekeeping, cause,

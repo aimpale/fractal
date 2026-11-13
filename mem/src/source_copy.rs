@@ -16,6 +16,30 @@ const COPY_NAME: &str = "source.db";
 
 fn refused(message: &str) -> MemError { MemError::Incompatible(message.into()) }
 
+fn reject_alias_chain(path: &Path) -> std::io::Result<()> {
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    let mut chain: Vec<_> = absolute.ancestors().collect();
+    chain.reverse();
+    for component in chain {
+        let metadata = match fs::symlink_metadata(component) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = false;
+        if metadata.file_type().is_symlink() || reparse {
+            return Err(std::io::Error::other("aliased source path is unsupported"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Stamp { identity: (u64, u64), bytes: u64, modified: SystemTime }
 
@@ -38,6 +62,7 @@ fn stamp(file: &File) -> std::io::Result<Stamp> {
 pub(crate) fn identity(file: &File) -> Result<(u64, u64)> { Ok(stamp(file)?.identity) }
 
 pub(crate) fn same_file(file: &File, path: &Path) -> Result<bool> {
+    reject_alias_chain(path)?;
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() { return Ok(false); }
     Ok(identity(file)? == identity(&File::open(path)?)?)
@@ -47,6 +72,7 @@ struct SourceFile { path: PathBuf, file: File, stamp: Stamp, digest: Option<Vec<
 
 impl SourceFile {
     fn open(path: PathBuf) -> Result<Option<Self>> {
+        reject_alias_chain(&path)?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => return Err(refused("symlink source is unsupported")),
             Ok(_) => {},
@@ -78,6 +104,7 @@ impl SourceFile {
     }
 
     fn verify(&mut self, started: Instant) -> Result<()> {
+        reject_alias_chain(&self.path)?;
         if stamp(&self.file)? != self.stamp || stamp(&File::open(&self.path)?)? != self.stamp {
             return Err(refused("source identity/size changed during preflight"));
         }
@@ -95,6 +122,8 @@ impl SourceFile {
 pub(crate) struct SourcePair {
     db: Option<SourceFile>, wal: Option<SourceFile>,
     db_path: PathBuf, wal_path: PathBuf, started: Instant,
+    #[cfg(test)] fail_cleanup: bool,
+    #[cfg(test)] stage_parent: Option<PathBuf>,
 }
 
 impl SourcePair {
@@ -102,7 +131,10 @@ impl SourcePair {
         let db = SourceFile::open(path.to_path_buf())?;
         let wal_path = PathBuf::from(format!("{}-wal", path.display()));
         let wal = SourceFile::open(wal_path.clone())?;
-        let pair = Self { db, wal, db_path: path.to_path_buf(), wal_path, started };
+        let pair = Self { db, wal, db_path: path.to_path_buf(), wal_path, started,
+            #[cfg(test)] fail_cleanup: false,
+            #[cfg(test)] stage_parent: None,
+        };
         if pair.bytes() > MAX_BYTES { return Err(refused("preflight DB+WAL exceeds 256 MiB")); }
         if pair.empty() && pair.wal.is_some() { return Err(refused("WAL without a nonempty database")); }
         match fs::symlink_metadata(format!("{}-journal", path.display())) {
@@ -152,6 +184,9 @@ impl SourcePair {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
+        #[cfg(test)]
+        let scratch = if let Some(parent) = &self.stage_parent { builder.tempdir_in(parent)? } else { builder.tempdir()? };
+        #[cfg(not(test))]
         let scratch = builder.tempdir()?;
         let result = (|| {
             #[cfg(windows)] windows::make_private(scratch.path())?;
@@ -172,10 +207,103 @@ impl SourcePair {
             Ok(value)
         })();
         let path = scratch.path().to_path_buf();
+        #[cfg(test)]
+        if self.fail_cleanup {
+            // Keep an actual owned residue to test the failure contract. The
+            // fixture's parent TempDir removes it after observing the report.
+            std::mem::forget(scratch);
+            return Err(MemError::Invalid(format!("owned preflight cleanup pending at {}: injected failure", path.display())));
+        }
         if let Err(error) = scratch.close() {
             return Err(MemError::Invalid(format!("owned preflight cleanup pending at {}: {error}", path.display())));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database(path: &Path) {
+        let connection = Connection::open(path).unwrap();
+        connection.execute_batch("CREATE TABLE owned(value TEXT); INSERT INTO owned VALUES('owned-only');").unwrap();
+    }
+
+    #[test]
+    fn changing_source_is_refused_after_private_copy_before_any_admission() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.db");
+        database(&path);
+        let mut source = SourcePair::open(&path, Instant::now()).unwrap();
+        let error = source.inspect(false, |conn, _| {
+            let value: String = conn.query_row("SELECT value FROM owned", [], |row| row.get(0))?;
+            assert_eq!(value, "owned-only");
+            let mut original = fs::OpenOptions::new().write(true).open(&path)?;
+            original.seek(SeekFrom::End(-1))?;
+            original.write_all(b"X")?;
+            original.sync_all()?;
+            Ok(())
+        }).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn source_budget_refuses_before_copying_an_oversized_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("oversized.db");
+        File::create(&path).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        let error = match SourcePair::open(&path, Instant::now()) {
+            Ok(_) => panic!("oversized source was admitted"), Err(error) => error,
+        };
+        assert!(error.to_string().contains("256 MiB"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn elapsed_budget_refuses_before_sqlite_reader_runs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.db");
+        database(&path);
+        let before = fs::read(&path).unwrap();
+        let mut source = SourcePair::open(&path, Instant::now()).unwrap();
+        source.started = Instant::now().checked_sub(MAX_TIME + Duration::from_secs(1)).unwrap();
+        let error = source.inspect::<()>(false, |_, _| panic!("expired input reached SQLite reader")).unwrap_err();
+        assert!(error.to_string().contains("time budget"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn cleanup_error_reports_and_retains_owned_private_stage() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.db");
+        database(&path);
+        let before = fs::read(&path).unwrap();
+        let mut source = SourcePair::open(&path, Instant::now()).unwrap();
+        source.stage_parent = Some(dir.path().to_path_buf());
+        source.fail_cleanup = true;
+        let error = source.inspect(false, |conn, _| {
+            let value: String = conn.query_row("SELECT value FROM owned", [], |row| row.get(0))?;
+            Ok(value)
+        }).unwrap_err();
+        assert!(error.to_string().contains("cleanup pending"));
+        let stages: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir()).collect();
+        assert_eq!(stages.len(), 1);
+        assert!(error.to_string().contains(&stages[0].display().to_string()));
+        assert!(stages[0].join(COPY_NAME).is_file());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn hardlinked_source_is_refused_before_any_copy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("source.db");
+        database(&path);
+        let alias = dir.path().join("alias.db");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(SourcePair::open(&alias, Instant::now()).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
 
