@@ -1043,7 +1043,24 @@ pub fn redact_secrets(text: &str) -> (String, bool, bool) {
         }
     }
     let mut out = String::with_capacity(text.len());
-    let mut bearer_value = false;
+    let secret_keys = ["password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
+        "пароль", "токен", "секрет", "ключ"];
+    let closes_quote = |value: &str, quote: char| {
+        let mut escaped = false;
+        for ch in value.chars() {
+            if escaped { escaped = false; continue; }
+            if ch == '\\' { escaped = true; continue; }
+            if ch == quote { return true; }
+        }
+        false
+    };
+    let starts_open_quote = |value: &str| {
+        let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\'' | '`'))?;
+        (!closes_quote(&value[quote.len_utf8()..], quote)).then_some(quote)
+    };
+    let mut next_secret_value = false;
+    let mut next_separator = false;
+    let mut value_quote: Option<char> = None;
     for word in text.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim();
         if trimmed.is_empty() { out.push_str(word); continue; }
@@ -1051,7 +1068,37 @@ pub fn redact_secrets(text: &str) -> (String, bool, bool) {
         let lower_trim = token.to_lowercase();
         let suffix = &word[word.trim_end_matches(char::is_whitespace).len()..];
         let private_word = private_markers.iter().any(|marker| lower_trim.contains(marker));
-        let secretish = bearer_value || (token.len() >= 12
+        let pending_value = std::mem::take(&mut next_secret_value);
+        let pending_separator = std::mem::take(&mut next_separator);
+        let structural_marker = value_quote.is_none()
+            && (trimmed == ">" || trimmed.starts_with("```") || trimmed.starts_with("~~~"));
+        let continued_value = (pending_value || value_quote.is_some()) && !structural_marker;
+        let direct_assignment = trimmed.trim_start_matches(|ch| matches!(ch,
+                '"' | '\'' | '`' | '(' | '[' | '{'))
+            .split_once(|ch| ch == ':' || ch == '=')
+            .filter(|(key, _)| secret_keys.contains(&key.trim_matches(|ch|
+                matches!(ch, '"' | '\'' | '`')).to_lowercase().as_str()));
+        let assignment = direct_assignment.is_some()
+            || (pending_separator && (token.starts_with(':') || token.starts_with('=')));
+        if structural_marker {
+            next_secret_value = false;
+            next_separator = false;
+        } else if let Some(quote) = value_quote {
+            if closes_quote(trimmed, quote) { value_quote = None; }
+        } else if pending_value {
+            value_quote = starts_open_quote(trimmed);
+            next_secret_value = token.chars().all(|ch| ch == ':' || ch == '=')
+                || lower_trim.trim_end_matches(':') == "bearer";
+        } else if assignment {
+            let value = direct_assignment.map(|(_, value)| value).unwrap_or(trimmed)
+                .trim_start_matches(|ch| ch == ':' || ch == '=');
+            next_secret_value = value.is_empty();
+            value_quote = starts_open_quote(value);
+        } else {
+            next_secret_value = lower_trim.trim_end_matches(':') == "bearer";
+            next_separator = secret_keys.contains(&lower_trim.as_str());
+        }
+        let secretish = continued_value || (token.len() >= 12
             && (token.starts_with("sk-")
                 || token.starts_with("ghp_")
                 || token.starts_with("github_pat_")
@@ -1059,13 +1106,6 @@ pub fn redact_secrets(text: &str) -> (String, bool, bool) {
                 || token.starts_with("xoxp-")
                 || token.starts_with("AKIA")
                 || (lower_trim.starts_with("bearer") && token.len() > 24)));
-        bearer_value = lower_trim.trim_end_matches(':') == "bearer";
-        let assignment = [
-            "password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
-            "пароль", "токен", "секрет", "ключ",
-        ]
-        .iter()
-        .any(|k| lower_trim.starts_with(k) && (token.contains('=') || token.contains(':')));
         if private_word {
             had_private = true;
             out.push_str("[redacted:private-home]");

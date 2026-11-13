@@ -129,6 +129,52 @@ fn separated_bearer_token_is_masked_without_losing_safe_context() {
 }
 
 #[test]
+fn separated_assignment_values_and_quoted_values_are_masked_without_changing_ordinary_text() {
+    let canary = "MEMSAFEASSIGNMENTCANARY123456789";
+    for expression in [format!("password: {canary}"), format!("api_key = {canary}"),
+        format!("token : {canary}"), format!("\"password: {canary}\""),
+        format!("password: \"prefix {canary}\""), format!("api_key='prefix {canary}'"),
+        format!("Authorization: Bearer {canary}"), format!("token: Bearer {canary}")] {
+        let (safe, had_secret, private) = redact_secrets(&format!("safe-prefix {expression} safe-tail"));
+        assert!(had_secret && !private, "{expression}");
+        assert!(!safe.contains(canary), "assignment value survived: {safe}");
+        assert!(safe.contains("safe-prefix") && safe.contains("safe-tail"), "{safe}");
+    }
+    let ordinary = "The password policy names api_key labels; token budgets remain ordinary text.";
+    assert_eq!(redact_secrets(ordinary), (ordinary.into(), false, false));
+    let fenced = "password:\n```text\nВсегда используй QUOTEDMARKER для заметок.\n```";
+    assert!(redact_secrets(fenced).0.contains("\n```text\n"), "missing value must not erase a fence marker");
+    assert!(redact_secrets("token:\n> quoted example").0.contains("\n> "));
+}
+
+#[test]
+fn separated_assignment_values_are_removed_from_conditions_and_outcome_evidence_copies() {
+    for field in ["conditions", "evidence"] {
+        for value in ["password: MEMSAFESEPARATEVALUECANARY12345",
+                      "api_key = MEMSAFESEPARATEVALUECANARY12345",
+                      "token : 'prefix MEMSAFESEPARATEVALUECANARY12345'"] {
+            let (dir, mut memory, project) = setup();
+            memory.remember(&RememberRequest {
+                project: project.clone(), text: "Safe assignment fixture observation.".into(),
+                conditions: if field == "conditions" { value.into() } else { String::new() },
+                ..Default::default()
+            }).unwrap();
+            if field == "evidence" {
+                let prepared = memory.begin_turn(&BeginTurn {
+                    project, prompt: "Owned assignment evidence fixture.".into(), ..Default::default()
+                }).unwrap();
+                let revision = memory.mark_delivered(&prepared.turn_id, prepared.revision).unwrap();
+                memory.complete_turn(&TurnCompletion {
+                    turn_id: prepared.turn_id, expected_revision: revision, outcome: Outcome::Success,
+                    outcome_evidence: value.into(), ..Default::default()
+                }).unwrap();
+            }
+            assert_no_canary(&mut memory, &dir, "MEMSAFESEPARATEVALUECANARY12345");
+        }
+    }
+}
+
+#[test]
 fn remembered_and_corrected_free_text_fields_share_the_secret_policy() {
     for field in ["body", "title", "conditions", "tags"] {
         for bearer in [false, true] {
