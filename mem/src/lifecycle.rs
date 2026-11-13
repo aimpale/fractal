@@ -3,7 +3,7 @@ use crate::model::*;
 use crate::schema;
 use crate::{
     clean_text, correct_tx, hash_event_uid, insert_memory_tx, load_memory_tx,
-    now_ms, redact_secrets, stale_dependents_tx, NewMemory, TurnState,
+    now_ms, redact_secrets, safe_text, stale_dependents_tx, NewMemory, TurnState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{Seek, SeekFrom, Write};
@@ -200,7 +200,7 @@ impl super::Memory {
 
     pub fn retract(&mut self, id: &str, expected_revision: i64, reason: &str) -> Result<i64> {
         let id = id.to_string();
-        let reason = clean_text(reason, 600);
+        let reason = safe_text(reason, 600);
         let now = now_ms();
         self.write_tx(move |tx| {
             let old = load_memory_tx(tx, &id)?;
@@ -407,6 +407,11 @@ impl super::Memory {
             self.conn
                 .execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')", [])?;
             report.fts_rebuilt = true;
+            self.failpoint("housekeeping_after_rebuild")?;
+            let verified = verify_conn(&self.conn)?;
+            if !verified.ok {
+                return Err(MemError::Verify("maintenance repair was not verified".into()));
+            }
         }
         self.conn.execute(
             "INSERT INTO meta(key,value) VALUES('last_housekeeping',?1) \
@@ -464,7 +469,7 @@ impl super::Memory {
             "INSERT INTO tombstones(memory_id,epoch,at,reason) VALUES(?1,?2,?3,?4) \
              ON CONFLICT(memory_id) DO UPDATE SET epoch=excluded.epoch, at=excluded.at,\
              reason=excluded.reason",
-            params![id, epoch, now_ms(), reason],
+            params![id, epoch, now_ms(), safe_text(reason, 600)],
         )?;
         for uid in roots {
             tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,'memory forgotten') ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms()])?;
@@ -484,7 +489,7 @@ impl super::Memory {
         let epoch = current + 1;
         tx.execute("UPDATE meta SET value=?1 WHERE key='epoch'", [epoch])?;
         for uid in uids {
-            tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms(),clean_text(reason,600)])?;
+            tx.execute("INSERT INTO event_cancellations(event_uid,epoch,at,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(event_uid) DO NOTHING", params![uid,epoch,now_ms(),safe_text(reason,600)])?;
         }
         tx.commit()?;
         Ok(epoch)
