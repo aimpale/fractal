@@ -21,16 +21,15 @@ use crate::protocol::{
     WireReply, OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP,
     OP_DRAFT_SET, OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT,
     OP_SHUTDOWN, OP_SNAPSHOT, OP_WORK_INSPECT, OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS,
-    OP_WORK_STOP, PROTOCOL,
+    OP_WORK_STOP, OP_HISTORY, PROTOCOL,
 };
 use crate::store;
 use crate::work::{self, Bridge, BridgeCommand, BridgeEvent, GeneralWorkRequest};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,19 +80,22 @@ impl Default for TurnState {
 
 struct LiveSession {
     backend: Option<Backend>,
-    events: Option<Receiver<NativeEvent>>,
+    events: Option<crate::queue::Receiver<NativeEvent>>,
     connected: bool,
     connection_epoch: u64,
+    native_epoch: u64,
     backend_started: bool,
     catalog: CatalogView,
     queued: Option<QueuedPrompt>,
     turn: TurnState,
     permissions: VecDeque<PermissionRequest>,
+    permission_replies: HashSet<String>,
     context_used: u64,
     context_size: u64,
     capabilities: serde_json::Value,
     status: String,
-    diagnostic: Option<String>,
+    diagnostic: Option<crate::diagnostics::Diagnostic>,
+    last_attempt: Option<String>,
     diagnostics_lost: u64,
     memory: AutomaticMemory,
 }
@@ -105,16 +107,19 @@ impl LiveSession {
             events: None,
             connected: false,
             connection_epoch: 0,
+            native_epoch: 0,
             backend_started: false,
             catalog: CatalogView::default(),
             queued: None,
             turn: TurnState::default(),
             permissions: VecDeque::new(),
+            permission_replies: HashSet::new(),
             context_used: 0,
             context_size: 0,
             capabilities: serde_json::Value::Null,
             status: String::new(),
             diagnostic: None,
+            last_attempt: None,
             diagnostics_lost: 0,
             memory: AutomaticMemory::new(home),
         }
@@ -136,8 +141,13 @@ pub struct Host {
     epoch: u64,
     seq: u64,
     state: AppState,
+    journal: crate::journal::Journal,
+    diagnostics: crate::health::Health,
     live: HashMap<String, LiveSession>,
     bridge: Bridge,
+    observer: work::Observer,
+    pending_inspect: Option<String>,
+    admitting_project: Option<String>,
     server: ServerHandle,
     notices: VecDeque<String>,
     status_line: String,
@@ -157,7 +167,11 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     let default_cwd = options
         .cwd
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| home.join("projects").join("default")));
-    std::fs::create_dir_all(&default_cwd).map_err(|e| format!("default project unavailable: {e}"))?;
+    // Validate the composite home before creating a project/lease/journal or
+    // changing host epoch. SQLite sees only a bounded private DB+WAL copy.
+    let checked = store::load_writer(&home, &default_cwd).map_err(|e| format!("state preflight refused: {e}"))?;
+    fractal_control::Store::preflight(&home).map_err(|e| format!("control preflight refused: {e}"))?;
+    crate::journal::Journal::preflight(&home, authority_initialized(&checked.state)).map_err(|e| format!("command journal preflight refused: {e}"))?;
 
     // Authority-store consistency check before creating a fresh writer. A
     // control database without state2 is a foreign/legacy writer home.
@@ -168,9 +182,15 @@ pub fn run(options: HostOptions) -> Result<(), String> {
             return Err("control authority exists without state version2; no silent fallback or migration".into());
         }
     }
+    if matches!(class, store::StateClass::Fresh) && home.join("mem").join("store.db").exists() {
+        return Err("memory store without state version2 is inspect-only; no automatic import into a fresh host".into());
+    }
     let _lease = store::claim_home(&home).map_err(|e| format!("cannot claim state writer lease: {e}"))?;
     let loaded = store::load_writer(&home, &default_cwd).map_err(|e| format!("state load refused: {e}"))?;
+    std::fs::create_dir_all(&default_cwd).map_err(|e| format!("default project unavailable: {e}"))?;
     let mut state = loaded.state;
+    let journal = crate::journal::Journal::open(&home, authority_initialized(&state))
+        .map_err(|e| format!("command journal refused: {e}"))?;
     let recovered = if state.clean_shutdown { 0 } else { store::recover_interrupted(&mut state) };
     state.host_epoch_last = state.host_epoch_last.saturating_add(1).max(1);
     let epoch = state.host_epoch_last;
@@ -181,14 +201,20 @@ pub fn run(options: HostOptions) -> Result<(), String> {
 
     let bridge = work::start(&home).map_err(|e| format!("control bridge refused: {e}"))?;
     let server = ipc::start_server(&home, epoch).map_err(|e| format!("IPC endpoint failed: {e}"))?;
+    let observer = work::Observer::start(&home)?;
     let mut host = Host {
         home: home.clone(),
         _lease,
         epoch,
         seq: 0,
         state,
+        journal,
+        diagnostics: crate::health::Health::new(&home),
         live: HashMap::new(),
         bridge,
+        observer,
+        pending_inspect: None,
+        admitting_project: None,
         server,
         notices: VecDeque::new(),
         status_line: if recovered > 0 {
@@ -214,6 +240,15 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     }
     host.run_loop()
 }
+
+fn authority_initialized(state: &AppState) -> bool {
+    state.host_epoch_last > 0 || !state.receipts.is_empty() || !state.works.is_empty()
+        || state.projects.iter().flat_map(|p| &p.sessions).any(|s| !s.messages.is_empty() || s.native_session_id.is_some() || s.in_flight.is_some())
+}
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;
 
 fn ensure_default_workspace(state: &mut AppState, cwd: &Path) {
     if state.projects.is_empty() || state.active_project().is_none() {
@@ -244,7 +279,7 @@ impl Host {
     fn run_loop(&mut self) -> Result<(), String> {
         let mut last_tick = Instant::now();
         while !self.shutdown {
-            loop {
+            for _ in 0..32 {
                 match self.server.incoming.try_recv() {
                     Ok(ServerIncoming::Command { command, reply }) => {
                         if std::env::var_os("FRACTAL_DEBUG_IPC").is_some() {
@@ -252,12 +287,22 @@ impl Host {
                         }
                         let op = command.op.clone();
                         let mut response = self.handle_command(command);
-                        if op != OP_SNAPSHOT {
+                        if !matches!(op.as_str(), OP_SNAPSHOT | OP_HISTORY | OP_WORK_STATUS | OP_WORK_INSPECT) {
                             self.seq = self.seq.saturating_add(1);
                         }
                         response.snapshot_seq = self.seq;
-                        response.snapshot = Some(self.snapshot(Some(self.seq)));
-                        if reply.send(response).is_err() {
+                        if op != OP_HISTORY {
+                            match crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))) {
+                                Ok(snapshot) => response.snapshot = Some(snapshot),
+                                Err(error) => {
+                                    response.snapshot = None;
+                                    response.receipt.code = "projection_too_large".into();
+                                    response.receipt.message.push_str(&format!("; reset required: {error}"));
+                                    if op == OP_SNAPSHOT { response.receipt.outcome = "rejected".into(); }
+                                }
+                            }
+                        }
+                        if reply.try_send(response).is_err() {
                             if std::env::var_os("FRACTAL_DEBUG_IPC").is_some() {
                                 eprintln!("fractal host: client reply channel closed");
                             }
@@ -274,9 +319,8 @@ impl Host {
                     }
                 }
             }
-            self.poll_native();
-            self.poll_bridge();
-            self.poll_work();
+            let changed = self.poll_native() | self.poll_bridge() | self.poll_work() | self.diagnostics.poll();
+            if changed { self.seq = self.seq.saturating_add(1); }
             if self.dirty && self.last_save.elapsed() >= SAVE_INTERVAL {
                 self.save_state()?;
             }
@@ -380,6 +424,7 @@ impl Host {
             for request in &live.permissions {
                 permissions.push(PermissionView {
                     session_id: session_id.clone(),
+                    connection_epoch: live.connection_epoch,
                     request: request.clone(),
                 });
             }
@@ -427,18 +472,19 @@ impl Host {
         let session = self.state.active_session().map(|s| s.id.clone());
         if let Some(id) = session {
             if let Some(live) = self.live.get(&id) {
-                let diagnostic = live.diagnostic.clone().unwrap_or_default();
-                let status = if diagnostic.is_empty() {
+                let diagnostic = live.diagnostic.as_ref().map(|d| d.summary()).unwrap_or_default();
+                let mut status = if diagnostic.is_empty() {
                     if live.status.is_empty() { self.status_line.clone() } else { live.status.clone() }
                 } else {
                     diagnostic.clone()
                 };
+                if self.diagnostics.fault { status.push_str(&format!(" · {}", crate::diagnostics::SNAPSHOT_FAULT_LABEL)); }
                 let process = if self.state.session(&id).map(|s| s.in_flight.is_some()).unwrap_or(false) {
                     short_chars(&status, 360)
                 } else {
                     short_chars(&status, 360)
                 };
-                return (status, String::new(), process);
+                return (status, if diagnostic.is_empty() { String::new() } else { "Система".into() }, process);
             }
         }
         (self.status_line.clone(), String::new(), short_chars(&self.status_line, 360))
@@ -446,17 +492,28 @@ impl Host {
 
     fn update_idle_grace(&mut self) {
         let clients = self.server.client_count();
+        if clients > 0 { self.no_clients_since = None; return; }
+        let now = Instant::now();
+        let since = *self.no_clients_since.get_or_insert(now);
+        if detached_attempt_expired(clients, since, now) {
+            let expired = self.live.iter().filter(|(_, live)| live.busy()).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            for id in expired {
+                self.finish_direct_turn(&id, "unknown".into(), "detached ordinary attempt exceeded its 30 minute budget; partial result retained, no replay".into());
+                self.drop_backend(&id);
+            }
+        }
         let work_live = self.state.live_work().is_some();
         let direct_live = self.live.values().any(LiveSession::busy);
         if clients == 0 && !work_live && !direct_live {
-            let since = self.no_clients_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= IDLE_GRACE {
                 self.shutdown = true;
             }
-        } else {
-            self.no_clients_since = None;
         }
     }
+}
+
+fn detached_attempt_expired(clients: usize, detached_since: Instant, now: Instant) -> bool {
+    clients == 0 && now.saturating_duration_since(detached_since) >= WORK_TIMEOUT
 }
 
 fn short_chars(text: &str, max: usize) -> String {
@@ -515,25 +572,35 @@ impl Host {
     fn handle_command(&mut self, command: CommandEnvelope) -> WireReply {
         let op = command.op.clone();
         let request_id = command.request_id.clone();
+        if op.len() > 64 {
+            return self.reply(CommandReceipt::rejected(&short_chars(&request_id, 100), &short_chars(&op, 50), self.seq,
+                "invalid_operation", "operation name exceeds its wire budget; no effect"), None);
+        }
+        if request_id.is_empty() || request_id.len() > 160 {
+            return self.reply(CommandReceipt::rejected(&short_chars(&request_id, 100), &short_chars(&op, 100), self.seq,
+                "invalid_request_id", "request ID must be 1..160 bytes; no effect"), None);
+        }
         if command.protocol != PROTOCOL || command.kind != "command" {
             return self.reply(
                 CommandReceipt::rejected(&request_id, &op, self.seq, "protocol_mismatch", "unsupported wire protocol"),
                 None,
             );
         }
+        if command.expected_epoch != Some(self.epoch) {
+            return self.reply(self.reject(&command, "stale_epoch", "host epoch mismatch; reset/reattach required, no replay"), None);
+        }
         if command.op == OP_SNAPSHOT {
             let receipt = CommandReceipt::accepted(&request_id, &op, self.seq, "snapshot");
             let snapshot = self.snapshot(Some(self.seq));
             return self.reply(receipt, Some(snapshot));
         }
+        if command.op == OP_HISTORY {
+            let receipt = crate::history::handle(&self.state, &command, self.seq);
+            return self.reply(receipt, None);
+        }
         let th = target_hash(&command);
         let ph = payload_hash(&command);
-        if let Some(existing) = self
-            .state
-            .receipts
-            .iter()
-            .find(|r| r.request_id == request_id)
-            .cloned()
+        if let Some(existing) = self.journal.lookup(&request_id).cloned()
         {
             if existing.op == op && existing.target_hash == th && existing.payload_hash == ph {
                 let result = serde_json::from_str(&existing.result_json)
@@ -572,7 +639,26 @@ impl Host {
             }
         }
 
-        let receipt = match op.as_str() {
+        let read_only = matches!(op.as_str(), OP_WORK_STATUS | OP_WORK_INSPECT);
+        if request_id.is_empty() || request_id.len() > 160 {
+            return self.reply(self.reject(&command, "invalid_request_id", "request ID must be 1..160 bytes"), None);
+        }
+        let emergency = matches!(op.as_str(), OP_CHAT_STOP | OP_WORK_STOP | OP_WORK_REVOKE | OP_SHUTDOWN);
+        let mut durable = !read_only;
+        if !read_only {
+            let mut presend = CommandReceipt::accepted(&request_id, &op, self.seq, "admission persisted; possibly sent outcome unknown; never retry");
+            presend.outcome = "unknown".into();
+            presend.code = "presend".into();
+            if let Err(error) = self.persist_receipt(&presend, &th, &ph) {
+                if emergency {
+                    durable = false;
+                    self.notice("Журнал команд недоступен; разрешены только точная остановка/отзыв прав и завершение host.");
+                } else {
+                    return self.reply(self.reject(&command, "storage_failed", format!("presend journal not durable; no effect: {error}")), None);
+                }
+            }
+        }
+        let mut receipt = match op.as_str() {
             OP_PROJECT_ENSURE => self.command_project(&command),
             OP_SESSION_CREATE => self.command_new_session(&command),
             OP_SESSION_SELECT => self.command_select_session(&command),
@@ -597,7 +683,24 @@ impl Host {
                 "unknown operation; no effect",
             ),
         };
-        self.remember_receipt(&receipt, &th, &ph);
+        if receipt.outcome == "accepted" {
+            let source = command.payload.get("source_session_id").and_then(|v| v.as_str());
+            let submitted = command.payload.get("source_draft").and_then(|v| v.as_str());
+            if let (Some(source), Some(submitted)) = (source, submitted) {
+                if submitted.starts_with('/') {
+                    if let Some(session) = self.state.session_mut(source) {
+                        if session.draft == submitted { session.draft.clear(); self.dirty = true; }
+                    }
+                }
+            }
+        }
+        if durable {
+            if let Err(error) = self.persist_receipt(&receipt, &th, &ph) {
+                receipt.outcome = "unknown".into();
+                receipt.code = "receipt_not_durable".into();
+                receipt.message = format!("effect may have occurred; final receipt not durable; no retry: {error}");
+            }
+        }
         self.reply(receipt, None)
     }
 
@@ -644,6 +747,18 @@ impl Host {
         self.dirty = true;
     }
 
+    fn persist_receipt(&mut self, receipt: &CommandReceipt, th: &str, ph: &str) -> std::io::Result<()> {
+        let record = ReceiptRecord {
+            request_id:receipt.request_id.clone(), op:receipt.op.clone(),
+            target_hash:th.into(), payload_hash:ph.into(), outcome:receipt.outcome.clone(),
+            code:receipt.code.clone(), message:receipt.message.clone(), seq:receipt.seq,
+            at_ms:receipt.at_ms, result_json:serde_json::to_string(&receipt.result).unwrap_or_else(|_| "null".into()),
+        };
+        self.journal.append(record)?;
+        self.remember_receipt(receipt, th, ph);
+        Ok(())
+    }
+
     fn reject(&self, command: &CommandEnvelope, code: &str, message: impl Into<String>) -> CommandReceipt {
         CommandReceipt::rejected(
             &command.request_id,
@@ -675,16 +790,15 @@ impl Host {
         if let Err(e) = self.save_state() {
             return self.reject(command, "storage_failed", e);
         }
-        if let Err(e) = self.ensure_backend(&session_id) {
-            self.status_line = e.clone();
-            return self.reject(command, "native_unavailable", e);
-        }
-        CommandReceipt::accepted(
+        if let Err(e) = self.ensure_backend(&session_id) { self.status_line = e; }
+        let mut receipt = CommandReceipt::accepted(
             &command.request_id,
             &command.op,
             self.seq.saturating_add(1),
             "project opened; active session preserved",
-        )
+        );
+        receipt.result = serde_json::json!({"project_id": self.state.active_project, "session_id": session_id});
+        receipt
     }
 
     fn command_new_session(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -697,20 +811,21 @@ impl Host {
         if !crate::model::PROVIDERS.contains(&provider.as_str()) {
             return self.reject(command, "unsupported_provider", "unknown provider");
         }
-        if self.state.active_project().is_none() {
-            return self.reject(command, "no_project", "no active project");
-        }
+        let Some(project_id) = command.payload.get("project_id").and_then(|v| v.as_str()).map(str::to_string) else {
+            return self.reject(command, "invalid_argument", "exact project_id missing for session creation");
+        };
+        if !self.state.projects.iter().any(|p| p.id == project_id) { return self.reject(command, "no_project", "exact project not found"); }
+        self.state.active_project = Some(project_id);
         let Some(id) = self.state.new_session(&provider) else {
             return self.reject(command, "no_project", "no active project");
         };
-        if let Err(e) = self.ensure_backend(&id) {
-            self.status_line = e.clone();
-            return self.reject(command, "native_unavailable", e);
-        }
+        if let Err(e) = self.ensure_backend(&id) { self.status_line = e; }
         if let Err(e) = self.save_state() {
             return self.reject(command, "storage_failed", e);
         }
-        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "session created")
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "session created");
+        receipt.result = serde_json::json!({"session_id":id});
+        receipt
     }
 
     fn command_select_session(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -725,8 +840,7 @@ impl Host {
         }
         if !session.is_work() {
             if let Err(e) = self.ensure_backend(&id) {
-                self.status_line = e.clone();
-                return self.reject(command, "native_unavailable", e);
+                self.status_line = e;
             }
         }
         if let Err(e) = self.save_state() {
@@ -827,14 +941,19 @@ impl Host {
         let Some(live) = self.live.get_mut(&id) else {
             return self.reject(command, "not_found", "live session not found");
         };
+        if command.payload.get("connection_epoch").and_then(|v| v.as_u64()) != Some(live.connection_epoch) {
+            return self.reject(command, "stale_connection", "permission reply refers to another native connection");
+        }
         let Some(pos) = live.permissions.iter().position(|p| p.id == permission_id) else {
             return self.reject(command, "not_found", "permission request is not current");
         };
         let request = live.permissions[pos].clone();
+        if live.permission_replies.contains(permission_id) {
+            return self.reject(command, "possibly_sent", "permission reply already admitted; native outcome pending/unknown, no retry");
+        }
         if !request.options.iter().any(|o| o.id == option) {
             return self.reject(command, "invalid_argument", "option was not offered by the native request");
         }
-        live.permissions.remove(pos);
         let Some(backend) = &live.backend else {
             return self.reject(command, "native_unavailable", "backend is not live");
         };
@@ -844,6 +963,7 @@ impl Host {
         }) {
             return self.reject(command, "native_unavailable", "native connection did not accept the permission reply");
         }
+        live.permission_replies.insert(permission_id.to_string());
         CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "permission option sent to exact request")
     }
 }
@@ -871,14 +991,20 @@ impl Host {
         if already {
             return Ok(());
         }
+        if self.live.iter().any(|(id, live)| id != session_id && live.backend.is_some() && live.busy()) {
+            return Err("ordinary actor capacity busy; selected session remains viewable".into());
+        }
+        let idle_others = self.live.iter().filter(|(id, live)| id.as_str() != session_id && live.backend.is_some())
+            .map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in idle_others { self.drop_backend(&id); }
         let Some(project) = self.state.project_of_session(session_id).cloned() else {
             return Err("project not found for session".into());
         };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::backend::event_channel();
         let backend = Backend::spawn(self.home.clone(), tx);
         let connect = NativeCommand::Connect {
             provider: session.provider.clone(),
-            cwd: project.path.clone(),
+            cwd: normalize_windows_path(Path::new(&project.path)).to_string_lossy().into_owned(),
             model: session.model.clone(),
             effort: session.effort.clone(),
             resume: session.native_session_id.clone(),
@@ -908,7 +1034,9 @@ impl Host {
             live.connected = false;
             live.backend_started = false;
             live.permissions.clear();
+            live.permission_replies.clear();
             live.catalog = CatalogView::default();
+            live.memory = AutomaticMemory::new(&self.home);
         }
     }
 
@@ -934,6 +1062,16 @@ impl Host {
         }
         if session.in_flight.is_some() {
             return self.reject(command, "busy", "native turn is in flight; input/draft preserved");
+        }
+        let project_id = self.state.project_of_session(&session_id).map(|p| p.id.as_str());
+        if self.state.live_work().is_some_and(|w| Some(w.project_id.as_str()) == project_id)
+            || self.admitting_project.as_deref().is_some_and(|id| Some(id) == project_id) {
+            return self.reject(command, "busy", "project has coordinated work authority; concurrent ordinary writes are refused");
+        }
+        if let Some(project) = self.state.project_of_session(&session_id) {
+            if let Err(error) = fractal_control::scope::separate_home(&self.home, Path::new(&project.path)) {
+                return self.reject(command, "scope_rejected", format!("ordinary writable project overlaps authority home: {error}"));
+            }
         }
         if !self.live.contains_key(&session_id) {
             if let Err(e) = self.ensure_backend(&session_id) {
@@ -1006,6 +1144,7 @@ impl Host {
             return self.reject(command, "native_unavailable", "live session missing");
         };
         live.turn.pending_attempt = Some(attempt_id.clone());
+        live.last_attempt = Some(attempt_id.clone());
         live.turn.attempt_id = Some(attempt_id.clone());
         live.turn.ctx = Some(ctx.clone());
         live.turn.confirmed = false;
@@ -1125,15 +1264,13 @@ impl Host {
                     effort: effort.clone(),
                 })
             }).unwrap_or(false);
-            if !send_ok {
-                live.queued = Some(queued.clone());
-            }
             (sent_text, notices, send_ok)
         };
         for notice in notices {
             self.notice(notice);
         }
         if !send_ok {
+            self.fail_queued_before_send(session_id, &queued, "unknown", "adapter admission failed; no automatic retry");
             return Err("backend did not accept prompt; input remains unknown, no automatic retry".into());
         }
         if let Some(session) = self.state.session_mut(session_id) {
@@ -1165,6 +1302,9 @@ impl Host {
             live.turn.attempt_id = None;
             live.queued = None;
             live.status = detail.into();
+            live.memory.after_turn(&queued.ctx, &TurnOutcome {
+                status:status.into(), detail:detail.into(), turn_id_source:"none".into(), ..Default::default()
+            });
         }
         if let Some(session) = self.state.session_mut(session_id) {
             session.in_flight = None;
@@ -1211,6 +1351,10 @@ impl Host {
         {
             return self.reject(command, "stale_revision", "Stop refers to another attempt");
         }
+        if let Some(queued) = live.queued.take() {
+            self.fail_queued_before_send(&session_id, &queued, "cancelled", "Stop cancelled the local queued input before native admission");
+            return CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "local queued input cancelled before native admission");
+        }
         let Some(backend) = &live.backend else {
             return self.reject(command, "native_unavailable", "native connection is not live");
         };
@@ -1232,6 +1376,15 @@ fn provider_display(provider: &str) -> &'static str {
 
 impl Host {
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        if self.admitting_project.is_some() { return self.reject(command, "busy", "another work admission is in progress"); }
+        if command.payload.get("mode").and_then(|v| v.as_str()).is_some_and(|mode| mode != MODE_CODEX_DSH_PRIVATE_V1) {
+            return self.reject(command, "unsupported_mode", "unknown work mode; no primary switch or policy downgrade");
+        }
+        if command.payload.as_object().is_some_and(|payload| payload.keys().any(|key| ![
+            "project_id", "goal", "criteria", "model", "effort", "from_session", "mode", "source_session_id", "source_draft"
+        ].contains(&key.as_str()))) {
+            return self.reject(command, "unsupported_argument", "work route/cwd/profile/rights are frozen by the typed host mode");
+        }
         let goal = command
             .payload
             .get("goal")
@@ -1245,6 +1398,15 @@ impl Host {
         if goal.len() > GOAL_LIMIT_BYTES {
             return self.reject(command, "too_large", "coordinated goal exceeds 16 KiB");
         }
+        let Some(project_id) = command.payload.get("project_id").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "work project_id missing; current viewer selection is not a route");
+        };
+        let Some(project) = self.state.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return self.reject(command, "no_project", "exact work project not found");
+        };
+        if project.sessions.iter().any(|s| s.in_flight.is_some()) {
+            return self.reject(command, "busy", "exact project has an ordinary turn in flight; no overlapping worker writes admitted");
+        }
         if let Some(from) = command
             .payload
             .get("from_session")
@@ -1257,6 +1419,9 @@ impl Host {
             if session.provider != "codex" || session.is_work() {
                 return self.reject(command, "unsupported", "/work requires selected ordinary Codex session; no hidden primary switch");
             }
+            if !project.sessions.iter().any(|session| session.id == from) {
+                return self.reject(command, "target_mismatch", "source session does not belong to the exact work project");
+            }
         }
         if let Some(work) = self.state.live_work() {
             return self.reject(
@@ -1265,9 +1430,6 @@ impl Host {
                 format!("coordinated work {} is still active; one work per home", work.work_id),
             );
         }
-        let Some(project) = self.state.active_project().cloned() else {
-            return self.reject(command, "no_project", "no active project");
-        };
         let project_root = match std::fs::canonicalize(&project.path) {
             Ok(path) if path.is_dir() => normalize_windows_path(&path),
             _ => return self.reject(command, "invalid_argument", "project root unavailable; no writable admission"),
@@ -1284,9 +1446,10 @@ impl Host {
             .get("criteria")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .chars()
-            .take(8 * 1024)
-            .collect::<String>();
+            .to_string();
+        if criteria.len() > 8 * 1024 {
+            return self.reject(command, "too_large", "work criteria exceed the exact 8 KiB UTF-8 byte budget; no truncated criteria admitted");
+        }
         let requested_model = command
             .payload
             .get("model")
@@ -1300,10 +1463,11 @@ impl Host {
             .unwrap_or("")
             .to_string();
         let request = GeneralWorkRequest {
+            request_id: command.request_id.clone(),
             project_label: project.name.clone(),
             project_root: project_root.clone(),
             goal: goal.clone(),
-            criteria,
+            criteria: criteria.clone(),
             requested_model: requested_model.clone(),
             requested_effort: requested_effort.clone(),
             timeout: WORK_TIMEOUT,
@@ -1311,25 +1475,48 @@ impl Host {
         if self.bridge.tx.send(BridgeCommand::Issue(request)).is_err() {
             return self.reject(command, "control_unavailable", "control coordinator is not live");
         }
+        self.admitting_project = Some(project.id.clone());
+        let deadline = Instant::now() + Duration::from_secs(30);
         let issued = loop {
-            match self.bridge.rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(BridgeEvent::Issued { work_id, revision, grant_id }) => {
-                    break Some((work_id, revision, grant_id))
+            match self.bridge.rx.try_recv() {
+                Ok(BridgeEvent::Issued { request_id, work_id, revision, grant_id }) if request_id == command.request_id => {
+                    break Ok((work_id, revision, grant_id))
                 }
-                Ok(BridgeEvent::IssueFailed { code, message }) => {
-                    return self.reject(command, &code, message);
+                Ok(BridgeEvent::IssueFailed { request_id, code, message }) if request_id == command.request_id => {
+                    break Err((code, message));
                 }
                 Ok(BridgeEvent::Fatal { message }) => {
-                    return self.reject(command, "control_unavailable", message);
+                    break Err(("control_unavailable".into(), message));
                 }
                 Ok(_) => continue,
-                Err(_) => return self.reject(command, "control_timeout", "control work admission did not answer"),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(("control_unavailable".into(), "control bridge closed during admission".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+            if Instant::now() >= deadline { break Err(("control_timeout".into(), "work admission outcome unknown; no replay".into())); }
+            // Keep the one serial authority responsive while SQLite admission
+            // runs on its owner thread. The frozen project above is immutable.
+            if self.poll_native() | self.poll_work() { self.seq = self.seq.saturating_add(1); }
+            for _ in 0..4 {
+                let Ok(incoming) = self.server.incoming.try_recv() else { break };
+                if let ServerIncoming::Command { command, reply } = incoming {
+                    let mut response = self.handle_command(command);
+                    self.seq = self.seq.saturating_add(1);
+                    response.snapshot_seq = self.seq;
+                    response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
+                    let _ = reply.try_send(response);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
         };
-        let Some((work_id, revision, grant_id)) = issued else {
-            return self.reject(command, "control_unavailable", "control work admission failed");
+        self.admitting_project = None;
+        let (work_id, revision, grant_id) = match issued {
+            Ok(issued) => issued,
+            Err((code, message)) => return self.reject(command, &code, message),
         };
         let title = format!("Работа · {} · {MODE_CODEX_DSH_PRIVATE_V1}", short_chars(&goal, 56));
+        let previous_project = self.state.active_project.clone();
+        let previous_session = self.state.active_session.clone();
+        let previous_project_session = self.state.projects.iter().find(|p| p.id == project.id).and_then(|p| p.active_session.clone());
         let mut session = Session::new("codex", &title);
         session.mode = MODE_CODEX_DSH_PRIVATE_V1.into();
         session.work_id = Some(work_id.clone());
@@ -1360,18 +1547,14 @@ impl Host {
         self.state.active_session = Some(session_id.clone());
         let mut record = WorkRecord {
             work_id: work_id.clone(),
+            revision,
             request_id: command.request_id.clone(),
             session_id: session_id.clone(),
             project_id: project.id.clone(),
             mode: MODE_CODEX_DSH_PRIVATE_V1.into(),
             goal: goal.clone(),
             goal_sha256: sha256(&goal),
-            criteria: command
-                .payload
-                .get("criteria")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            criteria,
             project_root: project_root.display().to_string(),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
@@ -1427,8 +1610,12 @@ impl Host {
                 reason: "host could not durably record work/session before native launch".into(),
             });
             self.state.works.retain(|w| w.work_id != work_id);
-            self.state.projects.iter_mut().for_each(|p| p.sessions.retain(|s| s.id != session_id));
-            self.state.active_session = None;
+            for p in &mut self.state.projects {
+                p.sessions.retain(|s| s.id != session_id);
+                if p.id == project.id { p.active_session = previous_project_session.clone(); }
+            }
+            self.state.active_project = previous_project;
+            self.state.active_session = previous_session;
             self.work_stop = None;
             self.work_session = None;
             return self.reject(command, "storage_failed", format!("work/session not saved; native run not started: {e}"));
@@ -1536,19 +1723,27 @@ impl Host {
     }
 
     fn stop_work(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        if let Some(stop) = &self.work_stop {
-            stop.store(true, Ordering::SeqCst);
+        let target = if command.op == OP_CHAT_STOP {
+            session_id_from(command).and_then(|id| self.state.session(&id).and_then(|s| s.work_id.clone()))
+        } else {
+            command.target.get("work_id").or_else(|| command.payload.get("work_id"))
+                .and_then(|v| v.as_str()).map(str::to_string)
+        };
+        let Some(work_id) = target else { return self.reject(command, "invalid_argument", "exact work/session target missing for Stop"); };
+        let Some(current) = self.state.live_work().filter(|w| w.work_id == work_id).cloned() else {
+            return self.reject(command, "stale_target", "Stop target is not the active coordinated work");
+        };
+        if self.work_session.as_deref() != Some(current.session_id.as_str()) {
+            return self.reject(command, "stale_target", "Stop coordinator/session binding is not current");
         }
-        let work_id = self
-            .state
-            .live_work()
-            .map(|w| w.work_id.clone())
-            .unwrap_or_default();
-        if work_id.is_empty() {
-            return self.reject(command, "not_found", "no live coordinated work to stop");
+        if command.payload.get("revision").and_then(|v| v.as_u64()).is_some_and(|v| v != current.revision)
+            || command.payload.get("attempt_id").and_then(|v| v.as_str()).is_some_and(|id| id != current.attempt_id) {
+            return self.reject(command, "stale_target", "Stop revision/attempt is not current");
         }
+        let Some(stop) = &self.work_stop else { return self.reject(command, "not_found", "coordinator is not live"); };
+        stop.store(true, Ordering::SeqCst);
         if let Some(record) = self.state.work_mut(&work_id) {
-            record.stage = "unknown".into();
+            record.stage = "stop-requested".into();
             record.stage_label = "остановка запрошена; native terminal не подтверждён".into();
             record.needs_human = true;
             record.updated_at_ms = now_ms();
@@ -1637,29 +1832,31 @@ impl Host {
     }
 
     fn apply_diagnostics(&mut self, session_id: &str, batch: DiagBatch) -> bool {
-        let mut changed = false;
-        let mut lost = 0u64;
-        let mut cause: Option<String> = None;
-        for event in &batch.events {
-            if let Some(n) = event.lost {
-                lost = lost.saturating_add(n);
-            }
-            if event.severity == crate::diagnostics::Severity::Error && !event.history_only {
-                cause = Some(event.summary());
+        use crate::diagnostics::{Kind, Stage, Severity};
+        let Some(live) = self.live.get_mut(session_id) else { return false };
+        let mut changed = batch.lost > 0;
+        let mut lost = batch.lost;
+        for event in batch.events {
+            if event.epoch != live.native_epoch { continue; }
+            changed = true;
+            if event.kind == Kind::QueueLoss { lost = lost.saturating_add(event.lost.unwrap_or(0)); }
+            self.diagnostics.record(event.clone());
+            if event.kind.is_cause() && !event.history_only {
+                let terminal_recovered = !live.busy() && matches!(live.turn.last_status.as_str(), "completed" | "done" | "end_turn" | "cancelled" | "interrupted");
+                let recovered = (live.connected && matches!(event.stage, Stage::Spawn | Stage::Handshake | Stage::Catalog | Stage::Session))
+                    || (event.stage == Stage::Turn && terminal_recovered);
+                let current = event.attempt.as_deref().is_none_or(|id| live.turn.attempt_id.as_deref() == Some(id)
+                    || live.turn.pending_attempt.as_deref() == Some(id)
+                    || (!live.busy() && !terminal_recovered && live.last_attempt.as_deref() == Some(id)));
+                let preserve = live.diagnostic.as_ref().is_some_and(|old| old.severity == Severity::Error
+                    && matches!(event.kind, Kind::Eof | Kind::Exit | Kind::Unknown | Kind::Retry)
+                    && (event.attempt.is_none() || old.attempt.is_none() || event.attempt == old.attempt));
+                if current && !recovered && !preserve { live.diagnostic = Some(event); }
             }
         }
-        lost = lost.saturating_add(batch.lost);
-        if let Some(live) = self.live.get_mut(session_id) {
-            if lost > 0 {
-                live.diagnostics_lost = live.diagnostics_lost.saturating_add(lost);
-                changed = true;
-            }
-            if let Some(cause) = cause {
-                live.diagnostic = Some(cause.clone());
-                live.status = cause;
-                changed = true;
-            }
-        }
+        live.diagnostics_lost = live.diagnostics_lost.saturating_add(lost);
+        self.diagnostics.lost = self.diagnostics.lost.saturating_add(lost);
+        if changed { self.diagnostics.submit(); }
         changed
     }
 
@@ -1672,11 +1869,9 @@ impl Host {
         match event {
             NativeEvent::ConnectionEpoch(epoch) => {
                 if let Some(live) = self.live.get_mut(session_id) {
-                    if epoch >= live.connection_epoch {
-                        live.connection_epoch = epoch;
-                        live.diagnostic = None;
-                        live.status = format!("{provider}: handshake");
-                    }
+                    live.native_epoch = epoch;
+                    live.diagnostic = None;
+                    live.status = format!("{provider}: handshake");
                 }
                 true
             }
@@ -1758,7 +1953,7 @@ impl Host {
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.connected = true;
-                    live.diagnostic = None;
+                    if live.diagnostic.as_ref().is_none_or(|d| d.stage != crate::diagnostics::Stage::Turn) { live.diagnostic = None; }
                     live.status = "Соединение готово".into();
                 }
                 self.dirty = true;
@@ -1898,6 +2093,7 @@ impl Host {
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.turn.confirmed = true;
+                    if live.diagnostic.as_ref().and_then(|d| d.attempt.as_deref()) != Some(attempt_id.as_str()) { live.diagnostic = None; }
                     live.turn.attempt_id = Some(attempt_id.clone());
                     live.turn.pending_attempt = None;
                     live.status = "Ход идёт".into();
@@ -1965,6 +2161,7 @@ impl Host {
             NativeEvent::PermissionResolved { id } => {
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.permissions.retain(|p| p.id != id);
+                    live.permission_replies.remove(&id);
                     live.status = "Разрешение обработано".into();
                 }
                 true
@@ -1983,12 +2180,7 @@ impl Host {
                 true
             }
             NativeEvent::Diagnostic(diagnostic) => {
-                if let Some(live) = self.live.get_mut(session_id) {
-                    if diagnostic.severity == crate::diagnostics::Severity::Error && !diagnostic.history_only {
-                        live.diagnostic = Some(diagnostic.summary());
-                    }
-                }
-                true
+                self.apply_diagnostics(session_id, DiagBatch { events:vec![diagnostic], lost:0 })
             }
             NativeEvent::Disconnected(text) => {
                 let mut had_turn = false;
@@ -1998,6 +2190,7 @@ impl Host {
                     live.backend_started = false;
                     live.status = text.clone();
                     live.permissions.clear();
+                    live.permission_replies.clear();
                 }
                 if had_turn {
                     self.finish_direct_turn(session_id, "unknown".into(), text.clone());
@@ -2046,6 +2239,11 @@ impl Host {
             .or_else(|| live.turn.pending_attempt.clone())
             .or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone()));
         let confirmed = live.turn.confirmed;
+        let status = if !confirmed && matches!(status.as_str(), "completed" | "done" | "end_turn") { "unknown".into() } else { status };
+        live.last_attempt = attempt.clone();
+        live.turn.last_status = status.clone();
+        live.turn.last_detail = detail.clone();
+        if matches!(status.as_str(), "completed" | "done" | "end_turn" | "cancelled" | "interrupted") { live.diagnostic = None; }
         let outcome = TurnOutcome {
             status: status.clone(),
             detail: detail.clone(),
@@ -2074,6 +2272,7 @@ impl Host {
         live.turn.started_at = None;
         live.queued = None;
         live.permissions.clear();
+        live.permission_replies.clear();
         let ok = matches!(status.as_str(), "completed" | "done" | "end_turn");
         let cancelled = matches!(status.as_str(), "cancelled" | "interrupted");
         let turn_status = if ok {
@@ -2121,7 +2320,7 @@ impl Host {
 
     fn poll_bridge(&mut self) -> bool {
         let mut events = Vec::new();
-        loop {
+        for _ in 0..32 {
             match self.bridge.rx.try_recv() {
                 Ok(event) => events.push(event),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -2156,8 +2355,28 @@ impl Host {
                     }
                     changed = true;
                 }
-                BridgeEvent::IssueFailed { code, message } => {
+                BridgeEvent::IssueFailed { code, message, .. } => {
                     self.status_line = format!("control issue failed: {code}: {}", short_chars(&message, 300));
+                }
+                BridgeEvent::RunFailed { work_id, code, message } => {
+                    let mut session_id = None;
+                    if let Some(record) = self.state.work_mut(&work_id) {
+                        record.stage = "failed".into();
+                        record.stage_label = "native запуск отклонён".into();
+                        record.terminal_at_ms = Some(now_ms());
+                        record.terminal_status = code;
+                        record.last_error = short_chars(&message, 400);
+                        record.can_stop = false;
+                        record.needs_human = true;
+                        session_id = Some(record.session_id.clone());
+                    }
+                    if let Some(id) = session_id {
+                        if let Some(session) = self.state.session_mut(&id) { session.in_flight = None; }
+                    }
+                    self.work_stop = None;
+                    self.work_session = None;
+                    changed = true;
+                    self.dirty = true;
                 }
                 BridgeEvent::Fatal { message } => {
                     self.log_error("control bridge", &message);
@@ -2170,7 +2389,7 @@ impl Host {
 
     fn finish_work(&mut self, work_id: &str, outcome: fractal_control::model::RunOutcome) {
         let _ = self.refresh_work_from_control(work_id);
-        let direct = outcome.assignment_id.is_none() && outcome.result_id.is_none();
+        let direct = outcome.direct_outcome;
         let final_text = outcome.primary_final_text.clone().unwrap_or_default();
         let terminal_at = now_ms();
         let session_id;
@@ -2194,7 +2413,7 @@ impl Host {
             record.can_revoke = false;
             record.direct_outcome = direct;
             if direct {
-                record.stage = "native_accepted".into();
+                record.stage = "direct_outcome".into();
                 record.stage_label = "прямой ответ primary".into();
                 record.terminal_status = "direct_outcome".into();
                 record.result_status = "not_assessed".into();
@@ -2204,34 +2423,22 @@ impl Host {
                 record.stage_label = "права отозваны".into();
                 record.terminal_status = "revoked".into();
                 record.needs_human = false;
-            } else if outcome.continuation_state.as_deref() == Some("completed") {
+            } else if outcome.continuation_state.as_deref() == Some("completed")
+                && !matches!(outcome.result_status.as_deref(), Some("partial" | "failed" | "stale_revoked" | "stale_revision")) {
                 record.stage = "continuation_terminal".into();
                 record.stage_label = "продолжение завершено".into();
                 record.terminal_status = "continuation_terminal".into();
                 record.needs_human = false;
             } else if outcome.result_id.is_some() {
                 let delivery = record.delivery_state.clone();
-                let result_failed = matches!(record.result_status.as_str(), "failed" | "partial" | "stale_revoked" | "stale_revision");
-                record.stage = if result_failed {
-                    "failed".into()
-                } else if delivery == "continued" {
-                    "continuation_terminal".into()
-                } else if delivery == "observed" {
-                    "output_observed".into()
-                } else if delivery == "accepted" {
-                    "native_accepted".into()
-                } else if delivery == "sending" {
-                    "return_sending".into()
-                } else if delivery == "pending" {
-                    "return_deferred".into()
-                } else {
-                    "result_ready".into()
-                };
+                let result_failed = matches!(outcome.result_status.as_deref(), Some("failed" | "partial" | "stale_revoked" | "stale_revision"));
+                let continuation_ended = matches!(outcome.continuation_state.as_deref(), Some("completed" | "failed" | "cancelled" | "interrupted" | "unknown"));
+                record.stage = classified_work_stage(false, outcome.result_status.as_deref(), outcome.continuation_state.as_deref(), continuation_ended, &delivery, false)
+                    .unwrap_or("result_ready").into();
                 record.stage_label = stage_label(&record.stage).into();
                 record.terminal_status = if result_failed { "result_failed".into() } else { "result_terminal".into() };
                 record.result_status = outcome.result_status.clone().unwrap_or_else(|| "reported".into());
-                record.needs_human = result_failed
-                    || !matches!(delivery.as_str(), "continued" | "observed" | "accepted");
+                record.needs_human = result_failed || outcome.continuation_state.as_deref() != Some("completed");
             } else {
                 record.stage = "unknown".into();
                 record.stage_label = "исход неизвестен".into();
@@ -2275,27 +2482,33 @@ impl Host {
     }
 
     fn poll_work(&mut self) -> bool {
-        let Some(work) = self.state.live_work().cloned() else { return false };
-        if self.last_work_poll.elapsed() < WORK_POLL_INTERVAL {
-            return false;
-        }
-        self.last_work_poll = Instant::now();
-        match work::inspect_work(&self.home, &work.work_id) {
-            Ok(view) => self.apply_control_view(&work.work_id, &view),
-            Err(e) => {
-                if let Some(record) = self.state.work_mut(&work.work_id) {
-                    record.last_error = short_chars(&format!("control observer unavailable: {e}"), 300);
+        let mut changed = false;
+        for _ in 0..4 {
+            let Ok((id, result)) = self.observer.rx.try_recv() else { break };
+            match result {
+                Ok(view) => changed |= self.apply_control_view(&id, &view),
+                Err(error) => {
+                    if let Some(record) = self.state.work_mut(&id) {
+                        record.last_error = short_chars(&format!("control observer unavailable: {error}"), 300);
+                    }
                 }
-                false
             }
         }
+        if let Some(id) = self.pending_inspect.clone() {
+            if self.observer.request(&id) { self.pending_inspect = None; }
+        }
+        let Some(work) = self.state.live_work().cloned() else { return changed };
+        if self.last_work_poll.elapsed() < WORK_POLL_INTERVAL {
+            return changed;
+        }
+        self.last_work_poll = Instant::now();
+        self.pending_inspect = Some(work.work_id);
+        changed
     }
 
     fn refresh_work_from_control(&mut self, work_id: &str) -> bool {
-        match work::inspect_work(&self.home, work_id) {
-            Ok(view) => self.apply_control_view(work_id, &view),
-            Err(_) => false,
-        }
+        self.pending_inspect = Some(work_id.to_string());
+        false
     }
 
     fn apply_control_view(&mut self, work_id: &str, view: &fractal_control::store::InspectView) -> bool {
@@ -2462,28 +2675,15 @@ impl Host {
         let attempt_unknown = attempt
             .map(|a| a.state.starts_with("unknown"))
             .unwrap_or(false);
-        let terminal_continuation = continuation.and_then(|c| c.completed_at_ms).is_some();
+        let continuation_ended = continuation.and_then(|c| c.completed_at_ms).is_some();
+        let terminal_continuation = continuation_ended && continuation.is_some_and(|c| c.state == "completed");
         let delivery = notification.map(|n| n.state.as_str()).unwrap_or("none");
         let result_failed = matches!(
             result.map(|r| r.status.as_str()),
             Some("failed" | "partial" | "stale_revoked" | "stale_revision")
         );
-        let stage = if revoked {
-            "revoke_adopted"
-        } else if result_failed {
-            "failed"
-        } else if terminal_continuation {
-            "continuation_terminal"
-        } else if attempt_unknown {
-            "unknown"
-        } else if delivery == "observed" {
-            "output_observed"
-        } else if delivery == "accepted" {
-            "native_accepted"
-        } else if delivery == "sending" {
-            "return_sending"
-        } else if delivery == "pending" || delivery == "blocked" {
-            "return_deferred"
+        let stage = if let Some(stage) = classified_work_stage(revoked, result.map(|r| r.status.as_str()), continuation.map(|c| c.state.as_str()), continuation_ended, delivery, attempt_unknown) {
+            stage
         } else if result.is_some() {
             "result_ready"
         } else if attempt.map(|a| a.state == "running").unwrap_or(false)
@@ -2496,9 +2696,9 @@ impl Host {
             "issued"
         };
         let terminal = revoked
-            || terminal_continuation
+            || continuation_ended
             || matches!(delivery, "blocked" | "failed" | "superseded" | "unknown");
-        let needs_human = matches!(stage, "unknown" | "revoke_requested")
+        let needs_human = matches!(stage, "unknown" | "revoke_requested" | "failed" | "partial" | "stale_revoked" | "stale_revision")
             || matches!(attempt.map(|a| a.state.as_str()), Some("unknown_after_crash" | "unknown" | "timed_out" | "interrupted"))
             || matches!(result.map(|r| r.status.as_str()), Some("partial" | "failed" | "stale_revoked" | "stale_revision"))
             || matches!(delivery, "blocked" | "failed");
@@ -2515,12 +2715,17 @@ impl Host {
             record.terminal_status.clone(),
         );
         record.updated_at_ms = now_ms();
-        record.stage = stage.into();
-        record.stage_label = stage_label(stage).into();
+        let stage = if record.terminal_at_ms.is_some() && !terminal { record.stage.clone() }
+            else if record.direct_outcome && record.terminal_at_ms.is_some() { "direct_outcome".into() }
+            else if !terminal && record.revoke_requested_at_ms.is_some() { "revoke_requested".into() }
+            else if !terminal && record.stage == "stop-requested" { "stop-requested".into() }
+            else { stage.into() };
+        record.stage = stage.clone();
+        record.stage_label = stage_label(&stage).into();
         record.needs_human = needs_human;
         record.can_inspect = true;
-        record.can_revoke = !terminal && !revoked;
-        record.can_stop = !terminal && (assignment.is_some() || attempt.is_some());
+        record.can_revoke = record.terminal_at_ms.is_none() && !terminal && !revoked;
+        record.can_stop = record.terminal_at_ms.is_none() && !terminal && (assignment.is_some() || attempt.is_some());
         record.revoke_adopted_at_ms = view.work.revoked_at_ms.map(|v| v.max(0) as u64);
         if revoked && record.revoke_requested_at_ms.is_none() {
             record.revoke_requested_at_ms = record.revoke_adopted_at_ms;
@@ -2547,6 +2752,7 @@ impl Host {
             .or_else(|| notification.and_then(|n| n.continued_at_ms))
             .map(|v| v.max(0) as u64);
         record.last_error = attempt
+            .filter(|a| a.state != "exited" || a.exit_code != Some(0) || result_failed)
             .and_then(|a| a.diagnostic.clone())
             .or_else(|| notification.and_then(|n| n.last_error.clone()))
             .map(|e| short_chars(&e, 400))
@@ -2558,6 +2764,8 @@ impl Host {
                 "revoked".into()
             } else if terminal_continuation {
                 "continuation_terminal".into()
+            } else if continuation_ended {
+                format!("continuation_{}", continuation.map(|c| c.state.as_str()).unwrap_or("unknown"))
             } else {
                 delivery.into()
             };
@@ -2584,12 +2792,47 @@ impl Host {
     }
 }
 
+fn classified_work_stage(revoked: bool, result: Option<&str>, continuation: Option<&str>,
+    continuation_ended: bool, delivery: &str, attempt_unknown: bool) -> Option<&'static str> {
+    if revoked { return Some("revoke_adopted"); }
+    match result {
+        Some("partial") => return Some("partial"),
+        Some("failed") => return Some("failed"),
+        Some("stale_revoked") => return Some("stale_revoked"),
+        Some("stale_revision") => return Some("stale_revision"),
+        _ => {}
+    }
+    if continuation_ended {
+        return Some(match continuation {
+            Some("completed") => "continuation_terminal",
+            Some("failed") => "failed",
+            Some("cancelled" | "interrupted") => "stopped",
+            _ => "unknown",
+        });
+    }
+    if attempt_unknown { return Some("unknown"); }
+    match delivery {
+        "unknown" | "continued" => Some("unknown"),
+        "failed" => Some("failed"),
+        "superseded" => Some("stale_revision"),
+        "observed" => Some("output_observed"),
+        "accepted" => Some("native_accepted"),
+        "sending" => Some("return_sending"),
+        "pending" | "blocked" => Some("return_deferred"),
+        _ => None,
+    }
+}
+
 fn stage_label(stage: &str) -> &'static str {
     match stage {
         "issued" => "выдано",
         "assignment_accepted" => "поручение принято",
         "worker_running" => "dsh работает",
         "result_ready" => "результат получен",
+        "direct_outcome" => "прямой ответ primary",
+        "partial" => "частичный результат",
+        "stale_revoked" | "stale_revision" => "устаревший результат; только просмотр",
+        "stopped" => "native ход остановлен",
         "return_deferred" => "ожидает возврата",
         "return_sending" => "возврат не подтверждён",
         "native_accepted" => "native принял возврат",

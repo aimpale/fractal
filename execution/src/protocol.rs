@@ -4,7 +4,7 @@
 //! same-account sandbox. Display strings never carry authority: commands name
 //! opaque IDs and the host resolves them against its own state.
 
-use crate::model::{AppState, Choice, CommandReceipt, ModelChoice};
+use crate::model::{AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -16,6 +16,7 @@ pub const MAX_NOTIFICATIONS: usize = 64;
 pub const SNAPSHOT_MESSAGE_LIMIT: usize = 240;
 
 pub const OP_SNAPSHOT: &str = "snapshot";
+pub const OP_HISTORY: &str = "history.page";
 pub const OP_PROJECT_ENSURE: &str = "project.ensure";
 pub const OP_SESSION_CREATE: &str = "session.create";
 pub const OP_SESSION_SELECT: &str = "session.select";
@@ -65,6 +66,9 @@ pub struct CommandEnvelope {
     /// to a different work revision.
     #[serde(default)]
     pub expected_seq: Option<u64>,
+    /// Connection incarnation, not the viewer's mutable selection.
+    #[serde(default)]
+    pub expected_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,6 +118,8 @@ pub struct ContextView {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PermissionView {
     pub session_id: String,
+    #[serde(default)]
+    pub connection_epoch: u64,
     pub request: crate::backend::PermissionRequest,
 }
 
@@ -146,34 +152,204 @@ impl Snapshot {
     }
 }
 
-/// Truncate only the viewer page. The canonical state retains full messages.
-pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
-    let mut view = state.clone();
-    view.receipts.clear();
-    let mut truncated = false;
-    let mut total_chars = 0usize;
-    for project in &mut view.projects {
-        project.sessions.retain(|_| true);
-        for session in &mut project.sessions {
-            if session.messages.len() > SNAPSHOT_MESSAGE_LIMIT {
-                let drop = session.messages.len() - SNAPSHOT_MESSAGE_LIMIT;
-                session.messages.drain(0..drop);
-                truncated = true;
+/// Count encoded bytes without allocating an unbounded JSON buffer. The writer
+/// stops serialization at the budget, including escaped text and metadata.
+pub fn encoded_len(value: &impl Serialize, limit: usize) -> Result<usize, String> {
+    struct Budget { used: usize, limit: usize }
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.used) {
+                return Err(std::io::Error::other("encoded JSON exceeds byte budget"));
             }
-            // Keep the newest messages within the shared page budget. This is a
-            // display page, not a completeness claim.
-            let mut kept = Vec::new();
-            for message in session.messages.drain(..).rev() {
-                total_chars += message.body.chars().count();
-                if total_chars > PAGE_BUDGET_BYTES / 4 {
-                    truncated = true;
-                    break;
-                }
-                kept.push(message);
-            }
-            kept.reverse();
-            session.messages = kept;
+            self.used += bytes.len();
+            Ok(bytes.len())
         }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
     }
+    let mut writer = Budget { used: 0, limit };
+    serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+    Ok(writer.used)
+}
+
+/// The entire projection, including native catalogues, permissions, work facts
+/// and diagnostics, must fit. Caller surfaces an explicit fault/reset on Err;
+/// it must not drop a permission or silently send an oversized frame.
+pub fn bound_snapshot(snapshot: Snapshot) -> Result<Snapshot, String> {
+    encoded_len(&snapshot, PAGE_BUDGET_BYTES)?;
+    Ok(snapshot)
+}
+
+/// Construct a viewer page without first cloning durable histories/receipts.
+/// Selected project/session go first; other headers and recent work records
+/// consume a finite budget. Omitted data stays durable and is explicitly marked.
+/// Full message bodies, including a single oversized message, use history.page.
+pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
+    let mut view = AppState {
+        version: state.version,
+        host_epoch_last: state.host_epoch_last,
+        clean_shutdown: state.clean_shutdown,
+        active_project: state.active_project.clone(),
+        active_session: state.active_session.clone(),
+        last_provider: state.last_provider.clone(),
+        ..Default::default()
+    };
+    let mut truncated = false;
+    // A valid 120000-character draft may occupy 480000 UTF-8 bytes. Preserve
+    // that active session instead of dropping its header under a 448KiB cap.
+    // The final whole-snapshot check still includes catalogue/permission data.
+    let mut budget = PAGE_BUDGET_BYTES.saturating_sub(16 * 1024);
+    let selected_work = state.active_session().and_then(|s| s.work_id.as_deref());
+    // A valid result plus final response/facts can exceed 64KiB. Preserve the
+    // selected work's identity/facts before optional history consumes its page.
+    let reserved_work = selected_work.and_then(|id| state.work(id))
+        .and_then(|work| encoded_len(work, budget.saturating_sub(4096)).ok())
+        .map(|size| size + 2).unwrap_or(0);
+    budget = budget.saturating_sub(reserved_work);
+    let selected = state.active_project.as_deref();
+    for active in [true, false] {
+      for project in state.projects.iter().filter(|p| (Some(p.id.as_str()) == selected) == active) {
+        // Measure borrowed fields before cloning. Existing data can exceed an
+        // admission limit after an older writer or a damaged import.
+        let header = (&project.id, &project.name, &project.path, &project.active_session);
+        let Ok(size) = encoded_len(&header, budget.min(16 * 1024)) else { truncated = true; continue; };
+        budget = budget.saturating_sub(size + 128);
+        let mut p = Project { id: project.id.clone(), name: project.name.clone(), path: project.path.clone(),
+            active_session: project.active_session.clone(), sessions: Vec::new() };
+        for selected_session in [true, false] {
+          for session in project.sessions.iter().filter(|s| (Some(s.id.as_str()) == state.active_session.as_deref()) == selected_session) {
+            let header = (&session.id, &session.title, &session.provider, &session.native_session_id,
+                &session.model, &session.effort, &session.draft, session.updated_at,
+                &session.in_flight, &session.mode, &session.work_id);
+            let limit = if selected_session { budget } else { budget.min(16 * 1024) };
+            let Ok(size) = encoded_len(&header, limit) else { truncated = true; continue; };
+            budget = budget.saturating_sub(size + 256);
+            let mut s = Session { id: session.id.clone(), title: session.title.clone(), provider: session.provider.clone(),
+                native_session_id: session.native_session_id.clone(), model: session.model.clone(), effort: session.effort.clone(),
+                draft: session.draft.clone(), updated_at: session.updated_at, in_flight: session.in_flight.clone(),
+                mode: session.mode.clone(), work_id: session.work_id.clone(), messages: Vec::new() };
+            if selected_session {
+                for message in session.messages.iter().rev().take(SNAPSHOT_MESSAGE_LIMIT) {
+                    // Reserve room for other projects and work facts. A body too
+                    // large for a page is read through the fragment endpoint.
+                    let message_limit = budget.min(128 * 1024);
+                    let (projected, size) = match encoded_len(message, message_limit) {
+                        Ok(size) => (None, size),
+                        Err(_) => {
+                            // A large newest body must not make a real session
+                            // look empty. Copy only a small prefix, never the
+                            // whole durable body; clearly identify the excerpt.
+                            let header = (&message.id, &message.role, &message.author, &message.status, &message.meta);
+                            if encoded_len(&header, message_limit.min(16 * 1024)).is_err() { truncated = true; break; }
+                            let mut end = message.body.len().min(16 * 1024);
+                            while !message.body.is_char_boundary(end) { end -= 1; }
+                            let excerpt = ChatMessage { id: message.id.clone(), role: message.role.clone(),
+                                author: message.author.clone(), status: message.status.clone(), updated_at: message.updated_at,
+                                meta: format!("{} · projection_fragment", message.meta),
+                                body: format!("{}\n\n[Показан фрагмент длинного сообщения.]", &message.body[..end]) };
+                            let Ok(size) = encoded_len(&excerpt, message_limit) else { truncated = true; break; };
+                            truncated = true;
+                            (Some(excerpt), size)
+                        }
+                    };
+                    if size + 2 > budget { truncated = true; break; }
+                    budget -= size + 2;
+                    s.messages.push(projected.unwrap_or_else(|| message.clone()));
+                }
+                s.messages.reverse();
+            }
+            truncated |= selected_session && s.messages.len() != session.messages.len();
+            p.sessions.push(s);
+          }
+        }
+        view.projects.push(p);
+      }
+    }
+    budget += reserved_work;
+    for selected in [true, false] {
+      for work in state.works.iter().rev().filter(|w| (Some(w.work_id.as_str()) == selected_work) == selected) {
+        let Ok(size) = encoded_len(work, budget) else { truncated = true; continue; };
+        if size + 2 > budget { truncated = true; continue; }
+        budget -= size + 2;
+        view.works.push(work.clone());
+      }
+    }
+    view.works.reverse();
     (view, truncated)
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use crate::model::{ChatMessage, ReceiptRecord};
+
+    fn snapshot(state: AppState) -> Snapshot {
+        Snapshot { protocol: PROTOCOL, kind: "snapshot".into(), home: "fixture".into(),
+            host_epoch: 1, seq: 1, state, catalogs: BTreeMap::new(), contexts: BTreeMap::new(),
+            connected_sessions: Vec::new(), permissions: Vec::new(), status_line: String::new(),
+            process_label: String::new(), process_text: String::new(), notices: Vec::new(), history_truncated: false }
+    }
+
+    #[test]
+    fn projection_preserves_source_and_does_not_copy_oversized_histories_or_receipts() {
+        let mut state = AppState::default_for(std::path::Path::new("."));
+        let id = state.new_session("codex").unwrap();
+        let body = "🙂\"\n".repeat(100_000);
+        state.session_mut(&id).unwrap().messages.push(ChatMessage::new("assistant", "MODEL", &body));
+        state.receipts.push(ReceiptRecord { result_json: body.clone(), ..Default::default() });
+        let (view, truncated) = bounded_snapshot_state(&state);
+        assert!(truncated);
+        assert!(view.receipts.is_empty());
+        let excerpt = &view.session(&id).unwrap().messages[0];
+        assert!(excerpt.meta.contains("projection_fragment"));
+        assert!(excerpt.body.contains("Показан фрагмент"));
+        assert!(excerpt.body.len() < 17 * 1024);
+        assert!(bound_snapshot(snapshot(view)).is_ok());
+        assert_eq!(state.session(&id).unwrap().messages[0].body, body);
+        assert_eq!(state.receipts[0].result_json, body);
+    }
+
+    #[test]
+    fn complete_wire_budget_includes_catalogue_and_json_escaping() {
+        let mut value = snapshot(AppState::default_for(std::path::Path::new(".")));
+        value.catalogs.insert("native".into(), CatalogView {
+            current_model: "\\\"\n".repeat(PAGE_BUDGET_BYTES / 3), ..Default::default()
+        });
+        assert!(bound_snapshot(value).is_err());
+        assert_eq!(encoded_len(&"🙂", 6).unwrap(), 6);
+        assert!(encoded_len(&"\n\n", 5).is_err());
+    }
+
+    #[test]
+    fn maximum_valid_unicode_draft_remains_in_selected_session_projection() {
+        let mut state = AppState::default_for(std::path::Path::new("."));
+        let id = state.new_session("codex").unwrap();
+        let draft = "🙂".repeat(120_000);
+        state.session_mut(&id).unwrap().draft = draft.clone();
+        let (view, _) = bounded_snapshot_state(&state);
+        assert_eq!(view.session(&id).unwrap().draft, draft);
+        assert!(bound_snapshot(snapshot(view)).is_ok());
+    }
+
+    #[test]
+    fn selected_work_larger_than_old_arbitrary_cap_keeps_identity_and_facts() {
+        let mut state = AppState::default_for(std::path::Path::new("."));
+        let id = state.new_session("codex").unwrap();
+        state.session_mut(&id).unwrap().work_id = Some("selected-work".into());
+        state.works.push(crate::model::WorkRecord {
+            work_id: "selected-work".into(), session_id: id,
+            result_text: "Ж".repeat(20_000), primary_final_text: "🙂".repeat(12_000),
+            stage: "unknown".into(), needs_human: true,
+            facts: vec![crate::model::WorkFactRecord { label: "Проверка".into(), value: "not_assessed".into(),
+                status: "unknown".into(), source: "fixture".into(), event_ref: "owned".into(), epistemic: "host_observed".into() }],
+            ..Default::default()
+        });
+        assert!(encoded_len(&state.works[0], 64 * 1024).is_err());
+        let (view, _) = bounded_snapshot_state(&state);
+        let work = view.work("selected-work").unwrap();
+        assert_eq!(work.stage, "unknown");
+        assert!(work.needs_human);
+        assert_eq!(work.facts[0].value, "not_assessed");
+        assert_eq!(work.result_text, state.works[0].result_text);
+        assert!(bound_snapshot(snapshot(view)).is_ok());
+    }
 }

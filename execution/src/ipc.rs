@@ -22,20 +22,20 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, ERROR_IO_INCOMPLETE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetLengthSid, GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    EqualSid, GetLengthSid, GetTokenInformation, TokenUser, TokenStatistics, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TOKEN_STATISTICS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -44,7 +44,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeClientSessionId, GetNamedPipeServerSessionId, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    GetNamedPipeClientSessionId, GetNamedPipeServerSessionId, GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
@@ -60,6 +60,11 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 32;
+const MAX_IO_OPERATIONS: usize = 128;
+const CANCEL_GRACE: Duration = Duration::from_millis(250);
+static IO_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+static RETIRED_IO: OnceLock<Mutex<Vec<PendingIo>>> = OnceLock::new();
 
 pub enum ServerIncoming {
     Command {
@@ -115,7 +120,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn start_server(home: &Path, host_epoch: u64) -> std::io::Result<ServerHandle> {
     let home = canonical_home(home)?;
     let name = pipe_name(&home);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(128);
     let stop = Arc::new(AtomicBool::new(false));
     let clients = Arc::new(AtomicUsize::new(0));
     let thread_stop = stop.clone();
@@ -137,7 +142,7 @@ fn listener_loop(
     home: PathBuf,
     name: String,
     host_epoch: u64,
-    incoming: mpsc::Sender<ServerIncoming>,
+    incoming: SyncSender<ServerIncoming>,
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
 ) {
@@ -162,28 +167,50 @@ fn listener_loop(
             drop(pipe);
             continue;
         }
+        if clients.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            drop(pipe);
+            continue;
+        }
+        clients.fetch_add(1, Ordering::SeqCst);
         let client_id = format!("client-{next_client}");
         next_client += 1;
         let home = home.clone();
         let incoming = incoming.clone();
         let clients = clients.clone();
         let stop = stop.clone();
-        let _ = thread::Builder::new()
+        let count_on_failure = clients.clone();
+        if thread::Builder::new()
             .name(format!("fractal-ipc-{client_id}"))
-            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop));
+            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop)).is_err() {
+            count_on_failure.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
 struct Pipe {
-    handle: HANDLE,
+    owner: Arc<PipeOwner>,
 }
 
-unsafe impl Send for Pipe {}
+struct PipeOwner {
+    handle: HANDLE,
+    poisoned: AtomicBool,
+}
 
-impl Drop for Pipe {
+// Win32 permits concurrent handle operations; each I/O has its own stable
+// OVERLAPPED/event/buffer. The handle closes only after its last I/O owner.
+unsafe impl Send for PipeOwner {}
+unsafe impl Sync for PipeOwner {}
+
+impl Pipe {
+    fn new(handle: HANDLE) -> Self {
+        Self { owner: Arc::new(PipeOwner { handle, poisoned: AtomicBool::new(false) }) }
+    }
+    fn handle(&self) -> HANDLE { self.owner.handle }
+}
+
+impl Drop for PipeOwner {
     fn drop(&mut self) {
         unsafe {
-            CancelIoEx(self.handle, std::ptr::null());
             CloseHandle(self.handle);
         }
     }
@@ -239,31 +266,111 @@ fn create_pipe(name: &str, first_instance: bool) -> std::io::Result<Pipe> {
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(Pipe { handle })
+    Ok(Pipe::new(handle))
 }
 
 fn connect_pipe(pipe: &Pipe, timeout: Duration) -> bool {
-    let event = match create_event() {
-        Ok(e) => e,
+    let mut op = match PendingIo::new(pipe, Vec::new()) {
+        Ok(op) => op,
         Err(_) => return false,
     };
-    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
-    let ok = unsafe { ConnectNamedPipe(pipe.handle, &mut ov) };
+    let ok = unsafe { ConnectNamedPipe(pipe.handle(), &mut *op.overlapped) };
     if ok == 0 {
         let code = unsafe { GetLastError() };
         if code == ERROR_IO_PENDING {
-            if !wait_event(event, timeout) {
-                unsafe { CancelIoEx(pipe.handle, &ov) };
-                close_event(event);
-                return false;
-            }
+            return finish_io(op, timeout).is_ok();
         } else if code != ERROR_PIPE_CONNECTED {
-            close_event(event);
             return false;
         }
     }
-    close_event(event);
     true
+}
+
+/// Kernel-visible addresses must remain stable until completion, including
+/// after CancelIoEx. A timed-out operation owns its buffer, event and pipe.
+/// At most MAX_IO_OPERATIONS can exist, including retained cancellations.
+struct PendingIo {
+    pipe: Arc<PipeOwner>,
+    overlapped: Box<OVERLAPPED>,
+    buffer: Vec<u8>,
+}
+
+// Only the owning thread (or the retained-operation mutex) examines completion;
+// the buffer/OVERLAPPED allocations do not move when this owner moves.
+unsafe impl Send for PendingIo {}
+
+impl PendingIo {
+    fn new(pipe: &Pipe, buffer: Vec<u8>) -> std::io::Result<Self> {
+        reap_io();
+        if pipe.owner.poisoned.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe has an incomplete cancelled operation"));
+        }
+        IO_OPERATIONS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n|
+            (n < MAX_IO_OPERATIONS).then_some(n + 1))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "IPC I/O capacity exhausted by active or retained operations"))?;
+        let event = match create_event() {
+            Ok(event) => event,
+            Err(error) => {
+                IO_OPERATIONS.fetch_sub(1, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            pipe: pipe.owner.clone(),
+            overlapped: Box::new(OVERLAPPED { hEvent: event, ..Default::default() }),
+            buffer,
+        })
+    }
+
+    fn completion(&self) -> Option<std::io::Result<usize>> {
+        let mut bytes = 0;
+        if unsafe { GetOverlappedResult(self.pipe.handle, &*self.overlapped, &mut bytes, 0) } != 0 {
+            return Some(Ok(bytes as usize));
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_INCOMPLETE { None }
+        else { Some(Err(std::io::Error::from_raw_os_error(code as i32))) }
+    }
+}
+
+impl Drop for PendingIo {
+    fn drop(&mut self) {
+        close_event(self.overlapped.hEvent);
+        IO_OPERATIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn reap_io() {
+    if let Some(retired) = RETIRED_IO.get() {
+        retired.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|op| op.completion().is_none());
+    }
+}
+
+fn finish_io(op: PendingIo, timeout: Duration) -> std::io::Result<(PendingIo, usize)> {
+    if wait_event(op.overlapped.hEvent, timeout) {
+        if let Some(result) = op.completion() {
+            return result.map(|bytes| (op, bytes));
+        }
+    }
+    unsafe { CancelIoEx(op.pipe.handle, &*op.overlapped) };
+    // Cancellation is only a request. Poll completion for a finite grace, then
+    // quarantine the entire owned operation. Never wait on the authority loop.
+    let deadline = Instant::now() + CANCEL_GRACE;
+    loop {
+        if let Some(result) = op.completion() {
+            return match result {
+                Ok(bytes) => Ok((op, bytes)),
+                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe I/O deadline; cancellation completed")),
+            };
+        }
+        if Instant::now() >= deadline { break; }
+        wait_event(op.overlapped.hEvent, Duration::from_millis(5));
+    }
+    op.pipe.poisoned.store(true, Ordering::SeqCst);
+    RETIRED_IO.get_or_init(|| Mutex::new(Vec::new()))
+        .lock().unwrap_or_else(|e| e.into_inner()).push(op);
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe I/O deadline; incomplete cancellation retained and connection closed"))
 }
 
 fn create_event() -> std::io::Result<HANDLE> {
@@ -286,77 +393,35 @@ fn wait_event(event: HANDLE, timeout: Duration) -> bool {
 }
 
 fn pipe_read(pipe: &Pipe, buffer: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
-    let event = create_event()?;
-    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
-    let mut transferred = 0u32;
-    let len = buffer.len().min(u32::MAX as usize) as u32;
-    let ok = unsafe { ReadFile(pipe.handle, buffer.as_mut_ptr(), len, &mut transferred, &mut ov) };
-    if ok != 0 {
-        close_event(event);
-        return Ok(transferred as usize);
-    }
-    let code = unsafe { GetLastError() };
-    if code != ERROR_IO_PENDING {
-        close_event(event);
-        if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
-            return Ok(0);
-        }
-        return Err(std::io::Error::from_raw_os_error(code as i32));
-    }
-    if !wait_event(event, timeout) {
-        unsafe { CancelIoEx(pipe.handle, &ov) };
-        close_event(event);
-        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe read timed out"));
-    }
-    let result = unsafe { GetOverlappedResult(pipe.handle, &ov, &mut transferred, 0) };
-    close_event(event);
-    if result == 0 {
+    let len = buffer.len().min(MAX_FRAME_BYTES);
+    let mut op = PendingIo::new(pipe, vec![0; len])?;
+    let ok = unsafe { ReadFile(pipe.handle(), op.buffer.as_mut_ptr(), len as u32, std::ptr::null_mut(), &mut *op.overlapped) };
+    if ok == 0 {
         let code = unsafe { GetLastError() };
-        if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
-            return Ok(0);
-        }
-        return Err(std::io::Error::from_raw_os_error(code as i32));
+        if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA { return Ok(0); }
+        if code != ERROR_IO_PENDING { return Err(std::io::Error::from_raw_os_error(code as i32)); }
     }
-    Ok(transferred as usize)
+    let (op, transferred) = finish_io(op, timeout)?;
+    buffer[..transferred].copy_from_slice(&op.buffer[..transferred]);
+    Ok(transferred)
 }
 
 fn pipe_write_all(pipe: &Pipe, bytes: &[u8], timeout: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
     let mut offset = 0usize;
     while offset < bytes.len() {
-        let event = create_event()?;
-        let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
-        let mut transferred = 0u32;
-        let remaining = &bytes[offset..];
-        let len = remaining.len().min(u32::MAX as usize) as u32;
-        let ok = unsafe { WriteFile(pipe.handle, remaining.as_ptr(), len, &mut transferred, &mut ov) };
-        if ok != 0 {
-            close_event(event);
-            if transferred == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pipe wrote zero bytes"));
-            }
-            offset += transferred as usize;
-            continue;
-        }
-        let code = unsafe { GetLastError() };
-        if code != ERROR_IO_PENDING {
-            close_event(event);
-            return Err(std::io::Error::from_raw_os_error(code as i32));
-        }
-        if !wait_event(event, timeout) {
-            unsafe { CancelIoEx(pipe.handle, &ov) };
-            close_event(event);
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe write timed out"));
-        }
-        let result = unsafe { GetOverlappedResult(pipe.handle, &ov, &mut transferred, 0) };
-        close_event(event);
-        if result == 0 {
+        let end = (offset + MAX_FRAME_BYTES + 1).min(bytes.len());
+        let mut op = PendingIo::new(pipe, bytes[offset..end].to_vec())?;
+        let ok = unsafe { WriteFile(pipe.handle(), op.buffer.as_ptr(), op.buffer.len() as u32, std::ptr::null_mut(), &mut *op.overlapped) };
+        if ok == 0 {
             let code = unsafe { GetLastError() };
-            return Err(std::io::Error::from_raw_os_error(code as i32));
+            if code != ERROR_IO_PENDING { return Err(std::io::Error::from_raw_os_error(code as i32)); }
         }
+        let (_, transferred) = finish_io(op, deadline.saturating_duration_since(Instant::now()))?;
         if transferred == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pipe wrote zero bytes"));
         }
-        offset += transferred as usize;
+        offset += transferred;
     }
     Ok(())
 }
@@ -442,10 +507,15 @@ fn connection_loop(
     home: PathBuf,
     host_epoch: u64,
     client_id: String,
-    incoming: mpsc::Sender<ServerIncoming>,
+    incoming: SyncSender<ServerIncoming>,
     clients: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 ) {
+    struct ClientCount(Arc<AtomicUsize>);
+    impl Drop for ClientCount {
+        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+    }
+    let _count = ClientCount(clients);
     let mut frames = FrameReader::new();
     let hello_bytes = match frames.next(&pipe, READ_TIMEOUT) {
         Ok(Some(bytes)) => bytes,
@@ -473,7 +543,7 @@ fn connection_loop(
         let _ = write_hello(&pipe, &home, host_epoch, 0, false, "hello home mismatch");
         return;
     }
-    if !peer_is_current_user(pipe.handle) {
+    if !peer_is_current_user(pipe.handle()) || !pipe_sessions(pipe.handle()).is_some_and(|(client, server)| client == server) {
         let _ = write_hello(&pipe, &home, host_epoch, 0, false, "peer SID does not match host user");
         return;
     }
@@ -484,7 +554,6 @@ fn connection_loop(
     if write_hello(&pipe, &home, host_epoch, 0, true, "").is_err() {
         return;
     }
-    clients.fetch_add(1, Ordering::SeqCst);
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -515,7 +584,7 @@ fn connection_loop(
             break;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if incoming.send(ServerIncoming::Command { command, reply: reply_tx }).is_err() {
+        if incoming.try_send(ServerIncoming::Command { command, reply: reply_tx }).is_err() {
             break;
         }
         match reply_rx.recv_timeout(Duration::from_secs(70)) {
@@ -530,9 +599,8 @@ fn connection_loop(
             }
         }
     }
-    unsafe { DisconnectNamedPipe(pipe.handle) };
-    clients.fetch_sub(1, Ordering::SeqCst);
-    let _ = incoming.send(ServerIncoming::Disconnected { client_id });
+    unsafe { DisconnectNamedPipe(pipe.handle()) };
+    let _ = incoming.try_send(ServerIncoming::Disconnected { client_id });
 }
 
 fn open_pipe(name: &str) -> std::io::Result<Pipe> {
@@ -551,7 +619,7 @@ fn open_pipe(name: &str) -> std::io::Result<Pipe> {
             )
         };
         if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-            return Ok(Pipe { handle });
+            return Ok(Pipe::new(handle));
         }
         let code = unsafe { GetLastError() };
         if code == ERROR_PIPE_BUSY {
@@ -579,6 +647,11 @@ impl Client {
         let home = canonical_home(home)?;
         let name = pipe_name(&home);
         let pipe = open_pipe(&name)?;
+        let mut server_pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(pipe.handle(), &mut server_pid) } == 0
+            || !process_is_current_user(server_pid) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "host peer user/logon identity mismatch"));
+        }
         let hello = ClientHello {
             protocol: PROTOCOL,
             kind: "hello".into(),
@@ -602,6 +675,10 @@ impl Client {
         if server.host_epoch == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "host epoch missing"));
         }
+        let returned_home = std::fs::canonicalize(&server.home)?;
+        if !returned_home.as_os_str().to_string_lossy().eq_ignore_ascii_case(&home.as_os_str().to_string_lossy()) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "host home mismatch; attach refused"));
+        }
         Ok(Self {
             io: Mutex::new((pipe, frames)),
             home,
@@ -615,7 +692,9 @@ impl Client {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub fn call(&self, command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply> {
+    pub fn call(&self, mut command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply> {
+        if self.is_closed() { return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client is detached; reattach before issuing a new command")); }
+        if command.expected_epoch.is_none() { command.expected_epoch = Some(self.host_epoch); }
         let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = write_json(&io.0, &command) {
             self.closed.store(true, Ordering::SeqCst);
@@ -649,6 +728,10 @@ impl Client {
                     let reply: WireReply = serde_json::from_slice(&bytes)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                     if reply.receipt.request_id == command.request_id {
+                        if reply.snapshot.as_ref().is_some_and(|s| s.host_epoch != self.host_epoch) {
+                            self.closed.store(true, Ordering::SeqCst);
+                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "host epoch changed; reset required"));
+                        }
                         return Ok(reply);
                     }
                     // A late reply for another request is not applied as this
@@ -678,6 +761,7 @@ impl Client {
                 target: serde_json::Value::Null,
                 payload: serde_json::Value::Null,
                 expected_seq: None,
+                expected_epoch: Some(self.host_epoch),
             },
             Duration::from_secs(10),
         )
@@ -751,6 +835,28 @@ fn peer_is_current_user(pipe: HANDLE) -> bool {
     if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
         return false;
     }
+    process_is_current_user(pid)
+}
+
+fn token_logon(token: HANDLE) -> std::io::Result<(u32, i32)> {
+    let mut statistics = TOKEN_STATISTICS::default();
+    let mut needed = 0;
+    if unsafe { GetTokenInformation(token, TokenStatistics, (&mut statistics as *mut TOKEN_STATISTICS).cast(), std::mem::size_of::<TOKEN_STATISTICS>() as u32, &mut needed) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((statistics.AuthenticationId.LowPart, statistics.AuthenticationId.HighPart))
+}
+
+fn own_logon() -> std::io::Result<(u32, i32)> {
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 { return Err(std::io::Error::last_os_error()); }
+    let result = token_logon(token);
+    unsafe { CloseHandle(token) };
+    result
+}
+
+fn process_is_current_user(pid: u32) -> bool {
+    if pid == 0 { return false; }
     let own = match owned_token_sid() {
         Ok(s) => s,
         Err(_) => return false,
@@ -766,9 +872,10 @@ fn peer_is_current_user(pipe: HANDLE) -> bool {
         return false;
     }
     let peer = token_sid(token);
+    let same_logon = token_logon(token).ok().zip(own_logon().ok()).is_some_and(|(peer, own)| peer == own);
     unsafe { CloseHandle(token) };
     let Ok(peer) = peer else { return false };
-    if peer.len() != own.len() {
+    if !same_logon || peer.len() != own.len() {
         return false;
     }
     unsafe { EqualSid(peer.as_ptr() as PSID, own.as_ptr() as PSID) != 0 }
@@ -785,4 +892,51 @@ pub fn pipe_sessions(pipe: HANDLE) -> Option<(u32, u32)> {
         return None;
     }
     Some((client, server))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (Pipe, Pipe) {
+        let name = format!(r"\\.\pipe\fractal-io-test-{}", crate::model::new_id("pipe"));
+        let server = create_pipe(&name, true).unwrap();
+        let join = thread::spawn(move || {
+            assert!(connect_pipe(&server, Duration::from_secs(2)));
+            server
+        });
+        let client = open_pipe(&name).unwrap();
+        (join.join().unwrap(), client)
+    }
+
+    #[test]
+    fn cancelling_pending_connect_and_read_preserves_owned_lifetimes() {
+        for _ in 0..12 {
+            let name = format!(r"\\.\pipe\fractal-io-test-{}", crate::model::new_id("connect"));
+            let pipe = create_pipe(&name, true).unwrap();
+            assert!(!connect_pipe(&pipe, Duration::from_millis(1)));
+        }
+        let (server, client) = pair();
+        for _ in 0..12 {
+            let mut borrowed = [0u8; 8];
+            assert_eq!(pipe_read(&server, &mut borrowed, Duration::from_millis(1)).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert_eq!(borrowed, [0; 8]);
+        }
+        pipe_write_all(&client, b"after-cancel", Duration::from_secs(1)).unwrap();
+        let mut buffer = [0u8; 32];
+        let n = pipe_read(&server, &mut buffer, Duration::from_secs(1)).unwrap();
+        assert_eq!(&buffer[..n], b"after-cancel");
+    }
+
+    #[test]
+    fn stalled_reader_has_a_finite_write_deadline_and_safe_disconnect() {
+        let (server, client) = pair();
+        let started = Instant::now();
+        let error = pipe_write_all(&server, &vec![42; 4 * MAX_FRAME_BYTES], Duration::from_millis(5)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(client);
+        drop(server);
+        reap_io();
+    }
 }

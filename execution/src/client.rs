@@ -73,28 +73,14 @@ fn spawn_host(home: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    forward_launch_args(&mut first);
     #[cfg(windows)]
     first.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     #[cfg(windows)]
     {
         match first.spawn() {
             Ok(_) => return Ok(()),
-            Err(e) if e.raw_os_error() == Some(5) => {
-                // Some host jobs disallow breakaway. The detached process is
-                // still not a viewer-owned kill-on-close child; if the job itself
-                // forbids detach, this fallback surfaces the platform limit.
-                let mut second = Command::new(&exe);
-                second
-                    .arg("host")
-                    .arg("--home")
-                    .arg(home)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-                second.spawn().map_err(|e| format!("cannot start host {}: {e}", exe.display()))?;
-                return Ok(());
-            }
+            Err(e) if e.raw_os_error() == Some(5) => return Err("platform job forbids independent host lifetime (breakaway denied); no viewer-owned fallback started".into()),
             Err(e) => return Err(format!("cannot start host {}: {e}", exe.display())),
         }
     }
@@ -102,5 +88,17 @@ fn spawn_host(home: &Path) -> Result<(), String> {
     {
         first.spawn().map_err(|e| format!("cannot start host {}: {e}", exe.display()))?;
         Ok(())
+    }
+}
+
+fn forward_launch_args(command: &mut Command) {
+    let args = std::env::args().collect::<Vec<_>>();
+    for name in ["--codex-home", "--cwd"] {
+        let prefix = format!("{name}=");
+        let value = args.iter().enumerate().find_map(|(i, arg)| {
+            arg.strip_prefix(&prefix).map(str::to_string)
+                .or_else(|| (arg == name).then(|| args.get(i + 1).cloned()).flatten())
+        });
+        if let Some(value) = value.filter(|v| !v.is_empty()) { command.arg(name).arg(value); }
     }
 }

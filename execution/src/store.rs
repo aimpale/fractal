@@ -41,7 +41,14 @@ pub fn classify(home: &Path) -> StateClass {
     };
     let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
     if version == STATE_VERSION as u64 {
-        StateClass::Current
+        if !["projects", "works", "receipts", "host_epoch_last", "clean_shutdown", "last_provider"]
+            .iter().all(|key| value.get(*key).is_some()) {
+            return StateClass::Corrupt("state2 required identity fields are missing".into());
+        }
+        match serde_json::from_value::<AppState>(value) {
+            Ok(state) => match validate(&state) { Ok(()) => StateClass::Current, Err(e) => StateClass::Corrupt(e) },
+            Err(e) => StateClass::Corrupt(format!("invalid state2 structure: {e}")),
+        }
     } else if version == 1 {
         StateClass::Legacy(version)
     } else if version == 0 {
@@ -49,6 +56,58 @@ pub fn classify(home: &Path) -> StateClass {
     } else {
         StateClass::Future(version)
     }
+}
+
+fn validate(state: &AppState) -> Result<(), String> {
+    if state.host_epoch_last == u64::MAX { return Err("host epoch allocation is exhausted; no writer may reuse it".into()); }
+    if !crate::model::PROVIDERS.contains(&state.last_provider.as_str()) { return Err("unknown last provider; no automatic native switch".into()); }
+    use std::collections::HashSet;
+    let mut projects = HashSet::new();
+    let mut sessions = HashSet::new();
+    let mut works = HashSet::new();
+    for project in &state.projects {
+        if project.id.is_empty() || !projects.insert(project.id.as_str()) || !Path::new(&project.path).is_absolute() {
+            return Err("invalid/duplicate project identity or non-absolute project root".into());
+        }
+        for session in &project.sessions {
+            if session.id.is_empty() || !sessions.insert(session.id.as_str()) || !crate::model::PROVIDERS.contains(&session.provider.as_str()) {
+                return Err("invalid/duplicate native session owner/provider".into());
+            }
+            if !matches!(session.mode.as_str(), crate::model::MODE_CHAT | crate::model::MODE_CODEX_DSH_PRIVATE_V1) {
+                return Err("unknown logical session mode".into());
+            }
+            if session.is_work() && (session.provider != "codex" || session.work_id.is_none()) {
+                return Err("coordinated session has no exact work binding".into());
+            }
+            if !session.is_work() && session.work_id.is_some() { return Err("ordinary chat carries a work binding".into()); }
+        }
+        if project.active_session.as_ref().is_some_and(|id| !project.sessions.iter().any(|s| &s.id == id)) {
+            return Err("project selection points to a foreign session".into());
+        }
+    }
+    if state.active_project.as_ref().is_some_and(|id| !projects.contains(id.as_str())) {
+        return Err("active project is unknown".into());
+    }
+    if let Some(id) = &state.active_session {
+        if !state.active_project().is_some_and(|p| p.sessions.iter().any(|s| &s.id == id)) {
+            return Err("active session belongs to another project".into());
+        }
+    }
+    for work in &state.works {
+        if work.work_id.is_empty() || !works.insert(work.work_id.as_str()) || work.mode != crate::model::MODE_CODEX_DSH_PRIVATE_V1 {
+            return Err("invalid/duplicate work identity or mode".into());
+        }
+        let Some(project) = state.projects.iter().find(|p| p.id == work.project_id) else { return Err("work project is missing".into()); };
+        if !project.sessions.iter().any(|s| s.id == work.session_id && s.work_id.as_deref() == Some(work.work_id.as_str()) && s.is_work()) {
+            return Err("work/session ownership does not match".into());
+        }
+    }
+    if state.projects.iter().flat_map(|p| &p.sessions).any(|s| s.work_id.as_ref().is_some_and(|id| !works.contains(id.as_str()))) {
+        return Err("session references a missing work".into());
+    }
+    let mut requests = HashSet::new();
+    if state.receipts.iter().any(|r| r.request_id.is_empty() || !requests.insert(r.request_id.as_str())) { return Err("duplicate receipt identity".into()); }
+    Ok(())
 }
 
 fn refuse_class(class: &StateClass) -> std::io::Result<()> {
@@ -112,6 +171,7 @@ pub fn load_writer(home: &Path, default_cwd: &Path) -> std::io::Result<LoadedSta
             format!("state version {} changed during load", state.version),
         ));
     }
+    validate(&state).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(LoadedState { state, note: None })
 }
 
@@ -203,6 +263,7 @@ pub fn recover_interrupted(state: &mut AppState) -> usize {
             work.stage = "unknown".into();
             work.stage_label = "исход неизвестен".into();
             work.terminal_status = "unknown_after_crash".into();
+            work.terminal_at_ms = Some(now);
             work.needs_human = true;
             work.can_stop = false;
             work.last_error = "previous host exited before terminal classification; no replay".into();
@@ -278,7 +339,11 @@ mod tests {
         s.native_session_id = Some("native-1".into());
         s.draft = "draft text".into();
         s.mode = "codex-dsh-private-v1".into();
+        s.work_id = Some("work-1".into());
         s.messages.push(ChatMessage::new("you", "вы", "hi"));
+        let session_id = s.id.clone();
+        state.works.push(crate::model::WorkRecord { work_id:"work-1".into(), session_id,
+            project_id:state.active_project.clone().unwrap(), mode:crate::model::MODE_CODEX_DSH_PRIVATE_V1.into(), ..Default::default() });
         save(&dir, &state).unwrap();
         let loaded = load_writer(&dir, &dir).unwrap();
         let s = loaded.state.active_session().unwrap();

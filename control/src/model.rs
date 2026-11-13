@@ -391,6 +391,8 @@ pub struct Check {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunOutcome {
+    #[serde(default)]
+    pub direct_outcome: bool,
     pub work_id: String,
     pub binding_id: Option<String>,
     pub thread_id: Option<String>,

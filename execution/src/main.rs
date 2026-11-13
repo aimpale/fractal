@@ -4,8 +4,8 @@ use fractal_execution::client::ensure_host;
 use fractal_execution::ipc::Client;
 use fractal_execution::model::{new_id, now_ms, AppState, WorkRecord};
 use fractal_execution::protocol::{
-    CommandEnvelope, HostEvent, Snapshot, WireReply, OP_CHAT_SEND, OP_PROJECT_ENSURE,
-    OP_SESSION_CREATE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_WORK_INSPECT, OP_WORK_REVOKE,
+    CommandEnvelope, HostEvent, Snapshot, WireReply, OP_CHAT_SEND, OP_PROJECT_ENSURE, OP_HISTORY,
+    OP_SESSION_CREATE, OP_SHUTDOWN, OP_SNAPSHOT, OP_WORK_INSPECT, OP_WORK_REVOKE,
     OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
 use fractal_execution::{host, store};
@@ -76,6 +76,7 @@ fn usage() {
            status   --home DIR [--json]               live host or offline read-only state inspection\n\
            chat send --home DIR --text TEXT|--text-file FILE [--session ID|--provider codex|grok|dsh]\n\
                      [--project DIR] [--model ID] [--effort ID] [--request-id ID] [--wait-secs N]\n\
+           chat history --home DIR --session ID [--cursor-file FILE]   bounded JSON page and next cursor\n\
            work start --home DIR --project DIR (--goal TEXT|--goal-file FILE)\n\
                      [--criteria TEXT] [--model ID] [--effort ID] [--from-session ID]\n\
                      [--request-id ID] [--json] [--wait-secs N]\n\
@@ -156,6 +157,7 @@ fn request(
                 target,
                 payload,
                 expected_seq: None,
+                expected_epoch: Some(client.host_epoch),
             },
             timeout,
         )
@@ -309,6 +311,7 @@ fn command_shutdown(args: &[String]) -> Result<(), CliError> {
 }
 
 fn command_chat(args: &[String]) -> Result<(), CliError> {
+    if args.first().map(String::as_str) == Some("history") { return chat_history(&args[1..]); }
     if args.first().map(String::as_str) != Some("send") {
         return Err(CliError::new("usage: fractal chat send --home DIR ..."));
     }
@@ -316,8 +319,10 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let client = attach(&home, "cli-chat")?;
     let cwd = value(args, "--project").or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
+    let mut project_id = None;
+    let mut selected_id = value(args, "--session");
     if let Some(cwd) = &cwd {
-        let _ = request(
+        let opened = request(
             &client,
             OP_PROJECT_ENSURE,
             Value::Null,
@@ -325,24 +330,17 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
             Some(new_id("req")),
             Duration::from_secs(20),
         )?;
+        project_id = opened.receipt.result.get("project_id").and_then(Value::as_str).map(str::to_string);
+        if selected_id.is_none() {
+            selected_id = opened.receipt.result.get("session_id").and_then(Value::as_str).map(str::to_string);
+        }
     }
     let mut snapshot = get_snapshot(&client)?;
-    let selected = if let Some(id) = value(args, "--session") {
-        let reply = request(
-            &client,
-            OP_SESSION_SELECT,
-            json!({"session_id": id}),
-            Value::Null,
-            Some(new_id("req")),
-            Duration::from_secs(20),
-        )?;
-        let _ = reply;
-        get_snapshot(&client)?
-    } else {
-        snapshot.clone()
-    };
+    if selected_id.is_none() { selected_id = snapshot.state.active_session.clone(); }
+    if project_id.is_none() { project_id = selected_id.as_deref().and_then(|id| snapshot.state.project_of_session(id)).map(|p| p.id.clone()); }
+    let selected = selected_id.as_deref().and_then(|id| snapshot.state.session(id));
     let provider = value(args, "--provider");
-    let needs_session = match (&provider, active_session(&selected)) {
+    let needs_session = match (&provider, selected) {
         (Some(p), Some(s)) => &s.provider != p,
         (Some(_), None) => true,
         (None, None) => true,
@@ -350,27 +348,30 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     };
     if needs_session {
         let provider = provider.unwrap_or_else(|| "codex".into());
-        request(
+        let created = request(
             &client,
             OP_SESSION_CREATE,
-            json!({"session_id": ""}),
-            json!({"provider": provider}),
+            Value::Null,
+            json!({"provider": provider, "project_id": project_id}),
             Some(new_id("req")),
             Duration::from_secs(20),
         )?;
-        snapshot = get_snapshot(&client)?;
-    } else {
+        selected_id = created.receipt.result.get("session_id").and_then(Value::as_str).map(str::to_string);
+        if selected_id.is_none() { return Err(CliError::new("session.create returned no exact session_id; send refused")); }
         snapshot = get_snapshot(&client)?;
     }
-    let Some(session) = active_session(&snapshot).cloned() else {
-        return Err(CliError::new("no active session"));
+    let Some(session) = selected_id.as_deref().and_then(|id| snapshot.state.session(id)).cloned() else {
+        return Err(CliError::new("exact selected session missing from projection; send refused"));
     };
     let text = if let Some(path) = value(args, "--text-file") {
-        read_bounded(&path, 120_000, "chat text file")?
+        read_bounded(&path, 480_000, "chat text file")?
     } else {
         required(args, "--text")?
     };
-    let before_messages = session.messages.len();
+    let head = request(&client, OP_HISTORY, json!({"session_id":session.id}), json!({"head_only":true}),
+        None, Duration::from_secs(10))?;
+    let before_messages = head.receipt.result.get("message_count").and_then(Value::as_u64)
+        .ok_or_else(|| CliError::new("history head unavailable; send refused"))?;
     let request_id = value(args, "--request-id");
     let reply = request(
         &client,
@@ -409,23 +410,51 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     println!("MODEL {} EFFORT {}", s.model, s.effort);
     let mut failed = !ended;
     let mut printed = false;
-    for message in s.messages.iter().skip(before_messages) {
-        if message.role == "you" {
-            continue;
+    let mut cursor = Value::Null;
+    let mut complete = false;
+    for _ in 0..1024 {
+        let page = request(&client, OP_HISTORY, json!({"session_id":session.id}),
+            json!({"start_index":before_messages,"cursor":cursor}), None, Duration::from_secs(10))?;
+        let fragments = page.receipt.result["fragments"].as_array()
+            .ok_or_else(|| CliError::new("history page has no fragments"))?;
+        for fragment in fragments {
+            if fragment["role"] == "you" { continue; }
+            printed = true;
+            if fragment["body_offset"] == 0 {
+                println!("--- {} [{}] {}", fragment["role"].as_str().unwrap_or("unknown"),
+                    fragment["status"].as_str().unwrap_or("unknown"), fragment["author"].as_str().unwrap_or("unknown"));
+            }
+            print!("{}", fragment["body"].as_str().unwrap_or(""));
+            if fragment["message_complete"] == true { println!(); }
+            if matches!(fragment["status"].as_str(), Some("unknown" | "failed" | "error" | "partial" | "cancelled" | "interrupted")) {
+                failed = true;
+            }
         }
-        printed = true;
-        println!("--- {} [{}] {}", message.role, message.status, message.author);
-        println!("{}", message.body);
-        if matches!(message.status.as_str(), "unknown" | "failed" | "error" | "partial") {
-            failed = true;
-        }
+        if page.receipt.result["complete"] == true { complete = true; break; }
+        cursor = page.receipt.result["next"].clone();
+        if cursor.is_null() { return Err(CliError::new("incomplete history page has no cursor")); }
     }
+    if !complete { return Err(CliError::new("history output page budget exceeded; use chat history to continue")); }
     if !printed {
         println!("STATUS {}", final_snapshot.status_line);
     }
     if failed {
         return Err(CliError::code("chat turn not confirmed complete; inspect unknown/partial output", 2));
     }
+    Ok(())
+}
+
+fn chat_history(args: &[String]) -> Result<(), CliError> {
+    let client = attach(&home_arg(args)?, "cli-history")?;
+    let session = required(args, "--session")?;
+    let cursor: Value = match value(args, "--cursor-file") {
+        Some(path) => serde_json::from_str(&read_bounded(&path, 4096, "history cursor")?)
+            .map_err(|e| CliError::new(format!("invalid cursor JSON: {e}")))?,
+        None => Value::Null,
+    };
+    let reply = request(&client, OP_HISTORY, json!({"session_id":session}), json!({"cursor":cursor}),
+        None, Duration::from_secs(10))?;
+    println!("{}", serde_json::to_string_pretty(&reply.receipt.result).map_err(|e| CliError::new(e.to_string()))?);
     Ok(())
 }
 
@@ -459,7 +488,7 @@ fn work_start(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::new("work goal exceeds 16 KiB"));
     }
     let client = attach(&home, "cli-work")?;
-    request(
+    let opened = request(
         &client,
         OP_PROJECT_ENSURE,
         Value::Null,
@@ -467,12 +496,15 @@ fn work_start(args: &[String]) -> Result<(), CliError> {
         Some(new_id("req")),
         Duration::from_secs(20),
     )?;
+    let project_id = opened.receipt.result.get("project_id").and_then(Value::as_str)
+        .ok_or_else(|| CliError::new("project.ensure returned no exact project_id; work refused"))?;
     let from_session = value(args, "--from-session");
     let reply = request(
         &client,
         OP_WORK_START,
         Value::Null,
         json!({
+            "project_id": project_id,
             "goal": goal,
             "criteria": value(args, "--criteria").unwrap_or_default(),
             "model": value(args, "--model").unwrap_or_default(),

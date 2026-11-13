@@ -30,6 +30,7 @@ pub const DEFAULT_LOCAL_PATCH: &str =
 
 #[derive(Clone, Debug)]
 pub struct GeneralWorkRequest {
+    pub request_id: String,
     pub project_label: String,
     pub project_root: PathBuf,
     pub goal: String,
@@ -50,8 +51,9 @@ pub enum BridgeCommand {
 #[derive(Debug)]
 pub enum BridgeEvent {
     Ready,
-    Issued { work_id: String, revision: u64, grant_id: String },
-    IssueFailed { code: String, message: String },
+    Issued { request_id: String, work_id: String, revision: u64, grant_id: String },
+    IssueFailed { request_id: String, code: String, message: String },
+    RunFailed { work_id: String, code: String, message: String },
     Finished { work_id: String, outcome: RunOutcome },
     Revoked { work_id: String, adopted: bool, message: String },
     Fatal { message: String },
@@ -60,6 +62,27 @@ pub enum BridgeEvent {
 pub struct Bridge {
     pub tx: Sender<BridgeCommand>,
     pub rx: Receiver<BridgeEvent>,
+}
+
+/// Read-only control inspection runs off the serial authority/native pump.
+pub struct Observer {
+    tx: mpsc::SyncSender<String>,
+    pub rx: Receiver<(String, Result<fractal_control::store::InspectView, String>)>,
+}
+impl Observer {
+    pub fn start(home: &Path) -> Result<Self, String> {
+        let (tx, requests) = mpsc::sync_channel::<String>(1);
+        let (results, rx) = mpsc::sync_channel(1);
+        let home = home.to_path_buf();
+        thread::Builder::new().name("fractal-control-observer".into()).spawn(move || {
+            while let Ok(id) = requests.recv() {
+                let result = inspect_work(&home, &id).map_err(|e| e.to_string());
+                if results.send((id, result)).is_err() { break; }
+            }
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { tx, rx })
+    }
+    pub fn request(&self, id: &str) -> bool { self.tx.try_send(id.to_string()).is_ok() }
 }
 
 pub fn start(home: &Path) -> Result<Bridge, String> {
@@ -87,12 +110,31 @@ pub fn codex_config(home: &Path, project: &Path, model: &str, effort: &str) -> C
     let _ = home;
     CodexConfig {
         exe: env_path("FRACTAL_CODEX_EXE", DEFAULT_CODEX_EXE),
-        home: env_path("FRACTAL_CODEX_HOME", DEFAULT_CODEX_HOME),
+        home: selected_codex_home(&std::env::args().collect::<Vec<_>>(), std::env::var_os("FRACTAL_CODEX_HOME")),
         cwd: project.to_path_buf(),
         model: (!model.is_empty()).then(|| model.to_string()),
         effort: (!effort.is_empty()).then(|| effort.to_string()),
         sandbox: "read-only".into(),
         approval_policy: "on-request".into(),
+    }
+}
+
+fn selected_codex_home(args: &[String], configured: Option<std::ffi::OsString>) -> PathBuf {
+    let arg = args.iter().enumerate().find_map(|(i, arg)| {
+        arg.strip_prefix("--codex-home=").filter(|v| !v.is_empty()).map(PathBuf::from)
+            .or_else(|| (arg == "--codex-home").then(|| args.get(i + 1).filter(|v| !v.is_empty()).map(PathBuf::from)).flatten())
+    });
+    arg.or_else(|| configured.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CODEX_HOME))
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    #[test]
+    fn private_work_uses_explicit_child_only_codex_home_before_environment_default() {
+        assert_eq!(selected_codex_home(&["--codex-home".into(), "C:/owned-test-profile".into()], Some("C:/env-profile".into())), PathBuf::from("C:/owned-test-profile"));
+        assert_eq!(selected_codex_home(&[], Some("C:/env-profile".into())), PathBuf::from("C:/env-profile"));
     }
 }
 
@@ -118,7 +160,7 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
         }
     };
     let _ = tx.send(BridgeEvent::Ready);
-    let mut pending: Option<GeneralWorkRequest> = None;
+    let mut pending: Option<(String, GeneralWorkRequest)> = None;
     while let Ok(command) = rx.recv() {
         match command {
             BridgeCommand::Issue(req) => {
@@ -138,8 +180,10 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                 };
                 match owner.issue_work(&start) {
                     Ok(view) => {
-                        pending = Some(req);
+                        let request_id = req.request_id.clone();
+                        pending = Some((view.work.id.clone(), req));
                         let _ = tx.send(BridgeEvent::Issued {
+                            request_id,
                             work_id: view.work.id,
                             revision: view.revision.revision,
                             grant_id: view.grant.id,
@@ -147,6 +191,7 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                     }
                     Err(e) => {
                         let _ = tx.send(BridgeEvent::IssueFailed {
+                            request_id: req.request_id,
                             code: "work_admission_failed".into(),
                             message: e.to_string(),
                         });
@@ -154,13 +199,15 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                 }
             }
             BridgeCommand::Run { work_id, stop } => {
-                let Some(req) = pending.take() else {
-                    let _ = tx.send(BridgeEvent::IssueFailed {
+                if !pending.as_ref().is_some_and(|(id, _)| id == &work_id) {
+                    let _ = tx.send(BridgeEvent::RunFailed {
+                        work_id,
                         code: "work_not_issued".into(),
-                        message: "no issued work is waiting for a native run".into(),
+                        message: "Run identity does not match the pending issued work".into(),
                     });
                     continue;
-                };
+                }
+                let (_, req) = pending.take().unwrap();
                 let config = RuntimeConfig {
                     codex: codex_config(&home, &req.project_root, &req.requested_model, &req.requested_effort),
                     dsh: dsh_config(&req.project_root),
@@ -174,7 +221,8 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                 let runtime = match Runtime::new(&mut owner, &work_id, config) {
                     Ok(runtime) => runtime,
                     Err(e) => {
-                        let _ = tx.send(BridgeEvent::IssueFailed {
+                        let _ = tx.send(BridgeEvent::RunFailed {
+                            work_id: work_id.clone(),
                             code: "runtime_preflight_failed".into(),
                             message: e.to_string(),
                         });

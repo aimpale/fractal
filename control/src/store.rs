@@ -58,7 +58,11 @@ impl From<rusqlite::Error> for ControlError {
     }
 }
 
-type Result<T> = std::result::Result<T, ControlError>;
+impl From<std::io::Error> for ControlError {
+    fn from(error: std::io::Error) -> Self { Self::Io(format!("control I/O failed: {error}")) }
+}
+
+pub(crate) type Result<T> = std::result::Result<T, ControlError>;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct RecoveryReport {
@@ -83,7 +87,7 @@ pub struct SendPermit {
 }
 
 pub struct Store {
-    conn: Connection,
+    conn: crate::source_copy::OwnedConnection,
     home: PathBuf,
     observer: bool,
     _lease: Option<Arc<OwnerLease>>,
@@ -305,6 +309,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
 }
 
 impl Store {
+    pub fn preflight(home: &Path) -> Result<()> {
+        let mut pair = crate::source_copy::SourcePair::open(&home.join(DB_FILE), std::time::Instant::now())?;
+        if !pair.empty() { pair.inspect(false, |conn, _| verify_schema(conn))?; }
+        pair.verify()
+    }
     pub(crate) fn open_owner(home: &Path, lease: Arc<OwnerLease>) -> Result<Self> {
         let path = home.join(DB_FILE);
         let nonempty = match std::fs::metadata(&path) {
@@ -313,9 +322,7 @@ impl Store {
             Err(_) => return Err(ControlError::Io("control database metadata unavailable".into())),
         };
         if nonempty {
-            let checked = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|_| ControlError::Schema("control database identity unavailable".into()))?;
-            verify_schema(&checked)?;
+            Self::preflight(home)?;
         }
         let mut conn = Connection::open(&path)
             .map_err(|_| ControlError::Io("control database cannot be opened".into()))?;
@@ -325,12 +332,11 @@ impl Store {
             init_schema(&tx)?;
             tx.commit()?;
         }
-        Ok(Self { conn, home: home.to_path_buf(), observer: false, _lease: Some(lease) })
+        Ok(Self { conn:crate::source_copy::OwnedConnection::live(conn), home: home.to_path_buf(), observer: false, _lease: Some(lease) })
     }
 
     /// Observer open: never creates control state and never starts work.  SQLite
-    /// may create WAL shared-memory files while reading an active WAL database;
-    /// that is not authority.
+    /// reads a bounded private owned DB+WAL copy. SQLite never opens the source.
     pub fn open_observer(home: &Path) -> Result<Self> {
         let path = home.join(DB_FILE);
         if !path.exists() {
@@ -339,29 +345,10 @@ impl Store {
                 path.display()
             )));
         }
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| ControlError::Io(format!("cannot open control database: {e}")))?;
-        conn.busy_timeout(Duration::from_millis(OBSERVER_BUSY_MS))?;
-        conn.execute_batch("PRAGMA query_only=ON;")?;
-        let schema: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0))
-            .optional()?;
-        match schema.as_deref() {
-            Some(v) if v.parse::<u32>().ok() == Some(SCHEMA) => {}
-            Some(v) => {
-                return Err(ControlError::Schema(format!(
-                    "control schema {v} is not {SCHEMA}"
-                )));
-            }
-            None => {
-                return Err(ControlError::Schema(
-                    "control database has no schema marker".to_string(),
-                ));
-            }
-        }
+        let mut pair = crate::source_copy::SourcePair::open(&path, std::time::Instant::now())?;
+        let conn = pair.connection()?;
+        verify_schema(&conn)?;
+        pair.verify()?;
         Ok(Self {
             conn,
             home: home.to_path_buf(),
@@ -2504,6 +2491,24 @@ fn verify_schema(conn: &Connection) -> Result<()> {
         .map_err(|_| ControlError::Schema("foreign or unmarked control database".into()))?;
     if marker.parse::<u32>().ok() != Some(SCHEMA) {
         return Err(ControlError::Schema("unsupported control schema; database left unchanged".into()));
+    }
+    // The marker alone does not identify this authority. Validate the complete
+    // declared table/index layout on the private copy before any writer PRAGMA.
+    let reference = Connection::open_in_memory()?;
+    init_schema(&reference)?;
+    fn declarations(conn: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut statement = conn.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<String>>(2)?)))?;
+        let mut declarations = std::collections::BTreeMap::new();
+        for row in rows {
+            let (kind, name, sql) = row?;
+            let normalized = sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            declarations.insert(format!("{kind}/{name}"), normalized);
+        }
+        Ok(declarations)
+    }
+    if declarations(conn)? != declarations(&reference)? {
+        return Err(ControlError::Schema("foreign/incomplete control schema; source bytes unchanged".into()));
     }
     Ok(())
 }

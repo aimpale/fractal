@@ -5,10 +5,15 @@
 //! official dsh(workspace-write) work path. Slint stays in the window crate.
 
 pub mod backend;
+pub mod queue;
+pub mod journal;
+pub mod viewer;
 pub mod client;
 pub mod diagnostics;
 pub mod handoff;
 pub mod host;
+pub mod history;
+mod health;
 pub mod ipc;
 pub mod memory;
 pub mod model;

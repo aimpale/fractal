@@ -52,6 +52,9 @@ impl AutomaticMemory {
         }
         if let Some(host) = self.host.as_mut() {
             host.set_context(project, &ctx.session_id, &ctx.provider);
+            if !host.memory_mut().take_maintenance_notices().is_empty() {
+                self.notices.push("Обслуживание памяти не завершено; обычная работа продолжается, требуется повторная проверка памяти.".into());
+            }
         }
         true
     }
@@ -68,7 +71,7 @@ impl MemoryHooks for AutomaticMemory {
         }
         // This seam receives the real user's request from the composer, never a
         // retrieved block or model/tool payload. Core pre-recall controls run here.
-        let prepared = self.host.as_mut().unwrap().prepare(&ctx.user_text);
+        let prepared = self.host.as_mut().unwrap().prepare_with_authority(&ctx.user_text, true);
         match prepared {
             Ok(block) => {
                 self.attempt = Some(ctx.attempt_id.clone());
@@ -151,7 +154,7 @@ impl MemoryHooks for AutomaticMemory {
             _ => Outcome::Unknown,
         }};
         let fact = format!("native turn lifecycle: {}; task usefulness not inferred", outcome.status);
-        let result = host.finish(state, &fact);
+        let result = host.finish_with_authority(state, &fact, true);
         self.attempt = None;
         if let Err(error) = result {
             self.error("capture", error);

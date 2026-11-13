@@ -4,6 +4,7 @@
 #[path = "../src/model.rs"] mod model;
 #[path = "../src/diagnostics.rs"] mod diagnostics;
 #[path = "../src/backend.rs"] mod backend;
+#[path = "../src/queue.rs"] mod queue;
 #[path = "../src/handoff.rs"] mod handoff;
 #[path = "../src/memory.rs"] mod memory;
 
@@ -14,7 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> serde_json::Value {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = backend::event_channel();
     let backend = Backend::spawn(home.to_path_buf(), tx);
     backend.send(Command::Connect { provider:provider.into(), cwd:project.to_string_lossy().into(), model:String::new(), effort:String::new(), resume:None });
     let deadline = Instant::now()+Duration::from_secs(90);

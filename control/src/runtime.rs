@@ -518,7 +518,7 @@ impl<'a> Runtime<'a> {
             adapter: codex::ADAPTER.to_string(),
             adapter_version: cli_version
                 .clone()
-                .unwrap_or_else(|| codex::ADAPTER_VERSION.to_string()),
+                .unwrap_or_else(|| "unknown".to_string()),
             connection_id: connection_id.clone(),
             thread_id: native_thread.clone(),
             model_reported: model_reported.clone(),
@@ -977,9 +977,7 @@ impl<'a> Runtime<'a> {
         match self.owner.apply_revoke_markers() {
             Ok(applied) => {
                 if !applied.is_empty() {
-                    self.state.revoked = true;
                     self.diag(format!("revoke applied: {}", applied.join(", ")));
-                    self.cancel_after_revoke();
                 }
             }
             Err(e) => {
@@ -2355,12 +2353,10 @@ impl<'a> Runtime<'a> {
                 // here; a marker racing this check is still a documented race.
                 match self.owner.apply_revoke_markers() {
                     Ok(applied) if !applied.is_empty() => {
-                        self.state.revoked = true;
                         self.diag(format!(
                             "revoke applied immediately before return send: {}",
                             applied.join(", ")
                         ));
-                        return Ok(());
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -2369,7 +2365,12 @@ impl<'a> Runtime<'a> {
                         ));
                     }
                 }
-                if work_revoked {
+                // Marker reports describe all historical works in this home.
+                // Only this exact durable work may revoke this coordinator.
+                let current_work = self.owner.store().load_work(&self.work.id)
+                    .map_err(|e| format!("cannot verify current work before return: {e}"))?
+                    .ok_or("current work disappeared before return")?;
+                if work_revoked || current_work.revoked_at_ms.is_some() {
                     self.state.revoked = true;
                     return Ok(());
                 }
@@ -2886,6 +2887,7 @@ impl<'a> Runtime<'a> {
             ),
         ));
         let mut outcome = RunOutcome {
+            direct_outcome: self.direct_outcome_observed() && self.state.fatal.is_none() && !self.state.revoked,
             work_id: self.work.id.clone(),
             binding_id: binding.as_ref().map(|b| b.id.clone()),
             thread_id,
@@ -3090,6 +3092,10 @@ mod private_origin_tests {
         assert!(!private_origin_item_supported("unknown"));
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod revoke_scope_tests;
 
 #[cfg(test)]
 mod general_runtime_tests {

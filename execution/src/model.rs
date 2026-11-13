@@ -316,6 +316,7 @@ pub struct WorkFactRecord {
 #[serde(default)]
 pub struct WorkRecord {
     pub work_id: String,
+    pub revision: u64,
     pub request_id: String,
     pub session_id: String,
     pub project_id: String,

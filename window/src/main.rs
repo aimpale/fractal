@@ -7,19 +7,19 @@ mod ux_tests;
 
 use fractal_execution::backend::{PermissionOption, PermissionRequest};
 use fractal_execution::client::ensure_host;
-use fractal_execution::ipc::Client;
+use fractal_execution::viewer::Viewer;
 use fractal_execution::model::{
     new_id, now_ms, AppState, ChatMessage, ModelChoice, WorkRecord,
 };
 use fractal_execution::protocol::{
-    CommandEnvelope, PermissionView, Snapshot, WireReply,
+    CommandEnvelope, PermissionView, Snapshot,
     OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_PROJECT_ENSURE,
     OP_SESSION_CREATE, OP_SESSION_SELECT, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -172,7 +172,7 @@ struct Smoke {
 
 struct Ui {
     home: PathBuf,
-    client: Rc<Client>,
+    client: Viewer,
     snapshot: Snapshot,
     state: AppState,
     models: Vec<ModelChoice>,
@@ -189,6 +189,9 @@ struct Ui {
     expanded_work: HashSet<String>,
     last_session: Option<String>,
     draft_dirty: bool,
+    local_drafts: HashMap<String, String>,
+    pending: HashMap<String, Option<(String, String)>>,
+    pending_inputs: HashSet<String>,
     draft_save_at: Instant,
     last_snapshot_req: Instant,
     last_feed_sig: u64,
@@ -216,6 +219,7 @@ impl Ui {
                 target: Value::Null,
                 payload: serde_json::json!({"path": cwd}),
                 expected_seq: None,
+                expected_epoch: Some(client.host_epoch),
             };
             let reply = client.call(req, Duration::from_secs(20)).map_err(|e| e.to_string())?;
             if reply.receipt.outcome != "accepted" {
@@ -227,10 +231,14 @@ impl Ui {
             .map_err(|e| format!("initial snapshot: {e}"))?
             .snapshot
             .ok_or_else(|| "host returned no initial snapshot".to_string())?;
+        Ok(Self::from_snapshot(home, Viewer::start(client)?, snapshot, smoke))
+    }
+
+    fn from_snapshot(home: PathBuf, client: Viewer, snapshot: Snapshot, smoke: Option<Smoke>) -> Self {
         let state = snapshot.state.clone();
-        Ok(Self {
+        Self {
             home,
-            client: Rc::new(client),
+            client,
             snapshot,
             state,
             models: Vec::new(),
@@ -247,13 +255,16 @@ impl Ui {
             expanded_work: HashSet::new(),
             last_session: None,
             draft_dirty: false,
+            local_drafts: HashMap::new(),
+            pending: HashMap::new(),
+            pending_inputs: HashSet::new(),
             draft_save_at: Instant::now(),
             last_snapshot_req: Instant::now(),
             last_feed_sig: 0,
             suggested_page: None,
             force_help: false,
             smoke,
-        })
+        }
     }
 
     fn active(&self) -> Option<&fractal_execution::Session> {
@@ -269,15 +280,19 @@ impl Ui {
         self.state.active_session.clone()
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot) -> bool {
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot) -> bool {
         if snapshot.host_epoch != self.snapshot.host_epoch {
             self.status = "Host epoch сменился; viewer reattach без native replay".into();
-            self.expanded_work.clear();
+            self.connected = false;
+            return false;
         }
         if snapshot.seq < self.snapshot.seq {
             return false;
         }
         let previous_session = self.last_session.clone();
+        for (id, draft) in &self.local_drafts {
+            if let Some(session) = snapshot.state.session_mut(id) { session.draft = draft.clone(); }
+        }
         self.snapshot = snapshot;
         self.state = self.snapshot.state.clone();
         let active = self.active_id();
@@ -297,7 +312,7 @@ impl Ui {
         self.context_used = ctx.used;
         self.context_size = ctx.size;
         self.connected = active.as_ref().map(|id| self.snapshot.connected_sessions.contains(id)).unwrap_or(false);
-        self.busy = self.active().map(|s| s.in_flight.is_some()).unwrap_or(false);
+        self.busy = self.active().map(|s| s.in_flight.is_some()).unwrap_or(false) || !self.pending_inputs.is_empty();
         self.permissions = self
             .snapshot
             .permissions
@@ -309,21 +324,24 @@ impl Ui {
         self.process_text = self.snapshot.process_text.clone();
         if active != previous_session {
             self.last_session = active;
-            self.draft_dirty = false;
+            self.draft_dirty = !self.local_drafts.is_empty();
         }
         self.status = self.snapshot.status_line.clone();
         true
     }
 
-    fn refresh_snapshot(&mut self) -> Result<(), String> {
-        let reply = self.client.snapshot().map_err(|e| e.to_string())?;
-        if let Some(snapshot) = reply.snapshot {
-            self.apply_snapshot(snapshot);
+    fn command(&mut self, op: &str, target: Value, mut payload: Value) -> Result<(), String> {
+        let source = target.get("session_id").and_then(Value::as_str)
+            .or_else(|| payload.get("from_session").and_then(Value::as_str))
+            .or(self.state.active_session.as_deref())
+            .and_then(|id| self.state.session(id).map(|s| (s.id.clone(), s.draft.clone())));
+        if let Some((id, draft)) = &source {
+            if draft.starts_with('/') {
+                if !payload.is_object() { payload = serde_json::json!({}); }
+                payload["source_session_id"] = serde_json::json!(id);
+                payload["source_draft"] = serde_json::json!(draft);
+            }
         }
-        Ok(())
-    }
-
-    fn command(&mut self, op: &str, target: Value, payload: Value) -> Result<WireReply, String> {
         let req = CommandEnvelope {
             protocol: PROTOCOL,
             kind: "command".into(),
@@ -332,22 +350,49 @@ impl Ui {
             target,
             payload,
             expected_seq: None,
+            expected_epoch: Some(self.client.host_epoch),
         };
-        let reply = self.client.call(req, Duration::from_secs(30)).map_err(|e| e.to_string())?;
-        if reply.receipt.outcome != "accepted" {
-            return Err(format!("{}: {}", reply.receipt.code, reply.receipt.message));
-        }
-        let _ = self.refresh_snapshot();
-        Ok(reply)
+        let id = req.request_id.clone();
+        self.client.send(req)?;
+        if matches!(op, OP_CHAT_SEND | OP_WORK_START) { self.pending_inputs.insert(id.clone()); self.busy = true; }
+        self.pending.insert(id, source);
+        Ok(())
     }
 
     fn poll_host(&mut self) -> bool {
         let mut changed = false;
-        if self.last_snapshot_req.elapsed() >= Duration::from_millis(250) {
-            self.last_snapshot_req = Instant::now();
-            if self.refresh_snapshot().is_ok() {
-                changed = true;
+        for event in self.client.replies() {
+            self.pending_inputs.remove(&event.command.request_id);
+            let source = self.pending.remove(&event.command.request_id).flatten();
+            match event.result {
+                Ok(reply) => {
+                    let accepted = reply.receipt.outcome == "accepted";
+                    if accepted {
+                        if let Some((id, original)) = source {
+                            if matches!(event.command.op.as_str(), OP_CHAT_SEND | OP_WORK_START) || original.starts_with('/') {
+                                if self.local_drafts.get(&id).is_some_and(|draft| draft == &original) {
+                                    self.local_drafts.remove(&id);
+                                }
+                            } else if event.command.op == fractal_execution::protocol::OP_DRAFT_SET {
+                                let saved = event.command.payload.get("text").and_then(Value::as_str).unwrap_or("");
+                                if self.local_drafts.get(&id).is_some_and(|draft| draft == saved) { self.local_drafts.remove(&id); }
+                            }
+                        }
+                    }
+                    if let Some(snapshot) = reply.snapshot { self.apply_snapshot(snapshot); }
+                    self.status = if accepted { reply.receipt.message } else {
+                        format!("{}: {}; ввод сохранён", reply.receipt.code, reply.receipt.message)
+                    };
+                }
+                Err(error) => { self.status = format!("IPC исход неизвестен; автоматического повтора нет: {}", short_chars(&error, 260)); }
             }
+            changed = true;
+        }
+        if let Some(snapshot) = self.client.snapshot() {
+            changed |= self.apply_snapshot(snapshot);
+        }
+        if self.snapshot.history_truncated {
+            self.status = "Показана часть истории; длинные сообщения отмечены как фрагменты.".into();
         }
         if self.draft_dirty && self.draft_save_at.elapsed() >= Duration::from_millis(450) {
             self.draft_save_at = Instant::now();
@@ -361,11 +406,11 @@ impl Ui {
                     target: serde_json::json!({"session_id": id}),
                     payload: serde_json::json!({"text": text}),
                     expected_seq: None,
+                    expected_epoch: Some(self.client.host_epoch),
                 };
-                if let Ok(reply) = self.client.call(req, Duration::from_secs(5)) {
-                    if reply.receipt.outcome == "accepted" {
-                        self.draft_dirty = false;
-                    }
+                if self.client.send(req.clone()).is_ok() {
+                    self.pending.insert(req.request_id, Some((id, text)));
+                    self.draft_dirty = false;
                 }
             }
         }
@@ -382,6 +427,9 @@ impl Ui {
             if session.draft != text {
                 session.draft = text;
                 session.updated_at = now_ms();
+                let id = session.id.clone();
+                let text = session.draft.clone();
+                self.local_drafts.insert(id, text);
                 self.draft_dirty = true;
                 self.draft_save_at = Instant::now();
             }
@@ -389,10 +437,7 @@ impl Ui {
     }
 
     fn clear_local_draft(&mut self) {
-        if let Some(session) = self.active_mut() {
-            session.draft.clear();
-        }
-        self.draft_dirty = false;
+        self.draft_changed(String::new());
     }
 
     fn submit(&mut self, text: String) {
@@ -412,7 +457,6 @@ impl Ui {
                     return;
                 }
                 self.revoke_work(&work.work_id);
-                self.clear_local_draft();
             } else {
                 self.status = "Нет work для revoke".into();
             }
@@ -444,8 +488,7 @@ impl Ui {
             serde_json::json!({"text": text, "model": session.model, "effort": session.effort}),
         ) {
             Ok(_) => {
-                self.clear_local_draft();
-                self.status = "Ввод принят host".into();
+                self.status = "Ожидаю подтверждение host; ввод сохранён".into();
                 self.suggested_page = Some(1);
             }
             Err(e) => {
@@ -477,7 +520,12 @@ impl Ui {
             self.status = "Уже есть незавершённая coordinated work".into();
             return;
         }
+        if !self.pending_inputs.is_empty() {
+            self.status = "Ожидаю исход предыдущего ввода; новый work input сохранён".into();
+            return;
+        }
         let payload = serde_json::json!({
+            "project_id": self.state.project_of_session(&session.id).map(|p| p.id.clone()),
             "goal": goal,
             "criteria": "",
             "model": session.model,
@@ -485,10 +533,8 @@ impl Ui {
             "from_session": session.id,
         });
         match self.command(OP_WORK_START, Value::Null, payload) {
-            Ok(reply) => {
-                let work_id = reply.receipt.result.get("work_id").and_then(Value::as_str).unwrap_or("");
-                self.status = format!("Work {work_id} выдана в mode codex-dsh-private-v1");
-                self.clear_local_draft();
+            Ok(_) => {
+                self.status = "Ожидаю выдачу новой work в mode codex-dsh-private-v1; ввод сохранён".into();
                 self.suggested_page = Some(1);
             }
             Err(e) => {
@@ -514,7 +560,7 @@ impl Ui {
         let rest = parts.next().unwrap_or("").trim().to_string();
         match command.as_str() {
             "/help" | "/?" => { self.force_help = true; self.clear_local_draft(); self.status = "Справка открыта".into(); }
-            "/new" => { self.new_session(); self.clear_local_draft(); }
+            "/new" => self.new_session(),
             "/project" => {
                 if rest.is_empty() {
                     self.status = "Использование: /project <абсолютный путь>".into();
@@ -571,17 +617,13 @@ impl Ui {
             self.status = "Сначала завершите/остановите ход; ввод сохранён".into();
             return;
         }
-        match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": self.provider()})) {
+        match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": self.provider(), "project_id": self.state.active_project})) {
             Ok(_) => self.status = "Новая logical session создана".into(),
             Err(e) => { eprintln!("fractal-window new session: {e}"); self.status = short_chars(&e, 300); }
         }
     }
 
     fn select_session(&mut self, id: &str) {
-        if self.busy {
-            self.status = "Сначала завершите/остановите ход".into();
-            return;
-        }
         match self.command(OP_SESSION_SELECT, serde_json::json!({"session_id": id}), Value::Null) {
             Ok(_) => self.status = "Сессия выбрана; native owner не перезапускается".into(),
             Err(e) => { eprintln!("fractal-window select session: {e}"); self.status = short_chars(&e, 300); }
@@ -600,7 +642,7 @@ impl Ui {
         if let Some(id) = existing {
             self.select_session(&id);
         } else {
-            match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": provider})) {
+            match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": provider, "project_id": self.state.active_project})) {
                 Ok(_) => self.status = format!("Выбран {provider}"),
                 Err(e) => { eprintln!("fractal-window provider: {e}"); self.status = short_chars(&e, 300); }
             }
@@ -608,10 +650,6 @@ impl Ui {
     }
 
     fn open_project(&mut self, path: String) {
-        if self.busy {
-            self.status = "Сначала завершите/остановите ход".into();
-            return;
-        }
         let p = PathBuf::from(path.trim().trim_matches('"').trim_matches('\''));
         if !p.is_dir() {
             self.status = format!("Каталог не найден: {}", p.display());
@@ -665,7 +703,8 @@ impl Ui {
             return;
         };
         let session = self.active_id().unwrap_or_default();
-        let payload = serde_json::json!({"session_id": session, "permission_id": p.id, "option": option});
+        let epoch = self.permissions.first().map(|p| p.connection_epoch).unwrap_or(0);
+        let payload = serde_json::json!({"session_id": session, "connection_epoch": epoch, "permission_id": p.id, "option": option});
         match self.command(OP_CHAT_PERMISSION, Value::Null, payload) {
             Ok(_) => self.status = "Ответ на exact native permission отправлен".into(),
             Err(e) => { eprintln!("fractal-window permission: {e}"); self.status = short_chars(&e, 300); }
@@ -771,12 +810,17 @@ impl Ui {
             "issued" | "assignment_accepted" | "worker_running" => "running",
             "result_ready" => "result",
             "return_deferred" | "return_sending" => "awaiting-return",
-            "native_accepted" | "output_observed" => "delivered",
+            "native_accepted" => "native-accepted",
+            "output_observed" => "output-observed",
+            "direct_outcome" => "result",
             "continued" | "continuation_terminal" => "continued",
-            "revoke_requested" => "stopped",
+            "revoke_requested" => "revoke-requested",
             "revoke_adopted" => "revoked",
             "unknown" => "unknown",
             "failed" => "failed",
+            "partial" => "partial",
+            "stale_revoked" | "stale_revision" | "stale" => "stale",
+            "stopped" => "stopped",
             "stop-requested" => "stop-unconfirmed",
             _ => "unavailable",
         }
