@@ -95,6 +95,7 @@ ACTIVE_NONE = {"нет", "none", "—"}
 # README, and that README joins the same active link/anchor scan. The directory
 # itself is never used to activate historical reports, tasks or archives.
 MODULE_READMES = (
+    ("execution", "execution/README.md"),
     ("window", "window/README.md"),
     ("mem", "mem/README.md"),
     ("graph", "graph/README.md"),
