@@ -16,7 +16,9 @@ use crate::scheduler;
 use crate::store::ControlError;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -27,6 +29,67 @@ pub struct RuntimeConfig {
     pub primary_extra: String,
     pub expected_tokens: Vec<String>,
     pub proof_dir: PathBuf,
+    /// General non-invoice work path.  The old synthetic invoice proof path is
+    /// selected only when this is false.
+    pub general: bool,
+    /// Trusted host Stop request.  This is a native attempt stop, not a revoke:
+    /// it never revokes the work or grant and never authorizes an automatic
+    /// retry of a possibly-sent effect.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+/// Distinguishes a host Stop observation from a revocation.  The variants
+/// describe only facts already observed when the request is first seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopDisposition {
+    NotRequested,
+    BeforeAttempt,
+    AttemptNotStarted,
+    WorkerLive,
+    WorkerFinished,
+    ReturnPossiblySent,
+}
+
+fn classify_stop(
+    requested: bool,
+    attempt_present: bool,
+    worker_started: bool,
+    worker_finalized: bool,
+    possibly_sent_return: bool,
+) -> StopDisposition {
+    if !requested {
+        return StopDisposition::NotRequested;
+    }
+    if possibly_sent_return {
+        return StopDisposition::ReturnPossiblySent;
+    }
+    if !attempt_present {
+        return StopDisposition::BeforeAttempt;
+    }
+    if !worker_started {
+        return StopDisposition::AttemptNotStarted;
+    }
+    if !worker_finalized {
+        return StopDisposition::WorkerLive;
+    }
+    StopDisposition::WorkerFinished
+}
+
+/// A direct general outcome is only the completed initial primary turn with no
+/// delegation attempt and no return effect.  A model-invented or rejected tool
+/// call is not a direct outcome even when no assignment was created.
+fn is_direct_initial_outcome(
+    general: bool,
+    initial_status: Option<&str>,
+    tool_call_seen: bool,
+    assignment_present: bool,
+    other_return_effect_present: bool,
+) -> bool {
+    general
+        && initial_status == Some("completed")
+        && !tool_call_seen
+        && !assignment_present
+        && !other_return_effect_present
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +126,7 @@ struct RunState {
     initial_turn: Option<String>,
     initial_response_turn: Option<String>,
     initial_done: bool,
+    initial_status: Option<String>,
     active_turn: Option<String>,
     thread_idle: bool,
     thread_status: String,
@@ -97,6 +161,8 @@ struct RunState {
     continuation_done: bool,
     delivered_while_idle: bool,
     revoked: bool,
+    stop_requested: bool,
+    stop_disposition: Option<StopDisposition>,
     fatal: Option<String>,
     diagnostics: Vec<String>,
     denials: Vec<String>,
@@ -151,6 +217,16 @@ impl<'a> Runtime<'a> {
         }
         crate::scope::admit(owner.home(), &grant.execution_policy, &config.codex.cwd, &config.dsh.cwd)
             .map_err(RuntimeError::Preflight)?;
+        let allowed_root = crate::scope::canonical_directory(Path::new(&grant.execution_policy.project_root))
+            .map_err(RuntimeError::Preflight)?;
+        for dir in &config.dsh.additional_dirs {
+            let dir = crate::scope::canonical_directory(dir).map_err(RuntimeError::Preflight)?;
+            if dir != allowed_root && !dir.starts_with(&allowed_root) {
+                return Err(RuntimeError::Preflight(
+                    "additional writable root is outside the frozen project grant".into(),
+                ));
+            }
+        }
         if grant.destination != "dsh" || grant.execution_policy.filesystem != FilesystemRights::WorkspaceWrite {
             return Err(RuntimeError::Preflight("unsupported_native_worker_rights; no native process launched".into()));
         }
@@ -182,6 +258,7 @@ impl<'a> Runtime<'a> {
                 initial_turn: None,
                 initial_response_turn: None,
                 initial_done: false,
+                initial_status: None,
                 active_turn: None,
                 thread_idle: false,
                 thread_status: "unknown".into(),
@@ -216,6 +293,8 @@ impl<'a> Runtime<'a> {
                 continuation_done: false,
                 delivered_while_idle: false,
                 revoked: false,
+                stop_requested: false,
+                stop_disposition: None,
                 fatal: None,
                 diagnostics: Vec::new(),
                 denials: Vec::new(),
@@ -228,6 +307,13 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(mut self) -> RunOutcome {
+        // A trusted Stop already present before launch prevents every new
+        // native effect.  It is recorded in the same distinct stop shape as a
+        // stop observed inside the bounded event loop.
+        if self.host_stop_requested() {
+            self.handle_stop();
+            return self.finish();
+        }
         if let Err(e) = self.spawn_and_bind() {
             let _ = self.owner.store_mut().insert_event(EventDraft::host(
                 &self.work.id,
@@ -240,6 +326,9 @@ impl<'a> Runtime<'a> {
             self.state.fatal = Some(e);
         }
         if self.state.fatal.is_none() {
+            if self.check_stop() {
+                return self.finish();
+            }
             if let Err(e) = self.start_initial_turn() {
                 let _ = self.owner.store_mut().insert_event(EventDraft::host(
                     &self.work.id,
@@ -490,7 +579,13 @@ impl<'a> Runtime<'a> {
             .binding
             .clone()
             .ok_or("no binding before initial turn")?;
-        let spec = codex::task_spec(&self.grant.allowed_task, &self.config.primary_extra);
+        // The host-provided extra text is the only additional criteria for the
+        // general prompt; the runtime adds no synthetic expected-token oracle.
+        let spec = if self.config.general {
+            codex::general_task_spec(&self.grant.allowed_task, &self.config.primary_extra)
+        } else {
+            codex::task_spec(&self.grant.allowed_task, &self.config.primary_extra)
+        };
         let prompt_hash = sha256_hex(spec.as_bytes());
         self.owner
             .store_mut()
@@ -633,6 +728,9 @@ impl<'a> Runtime<'a> {
                 self.diag("work revoked; no new effects; native cancellation is separate");
                 break;
             }
+            if self.check_stop() {
+                break;
+            }
             if self.state.fatal.is_some() || self.state.continuation_done {
                 break;
             }
@@ -654,6 +752,15 @@ impl<'a> Runtime<'a> {
                 }
             }
             if self.state.fatal.is_some() {
+                break;
+            }
+            if self.check_stop() {
+                break;
+            }
+            if self.direct_outcome_observed() {
+                self.diag(
+                    "general primary completed directly without a delegation attempt; ending bounded run as a direct outcome (not an acceptance or usefulness claim)",
+                );
                 break;
             }
 
@@ -698,6 +805,9 @@ impl<'a> Runtime<'a> {
                 }
             }
 
+            if self.check_stop() {
+                break;
+            }
             if self.state.assignment_id.is_some()
                 && !self.state.worker_started
                 && !self.state.worker_finalized
@@ -705,7 +815,13 @@ impl<'a> Runtime<'a> {
                 self.spawn_worker_if_needed();
             }
 
+            if self.check_stop() {
+                break;
+            }
             self.maybe_probe_idle();
+            if self.check_stop() {
+                break;
+            }
             if let Err(e) = self.maybe_deliver() {
                 self.state.fatal = Some(e);
                 break;
@@ -725,9 +841,133 @@ impl<'a> Runtime<'a> {
                 std::thread::sleep(Duration::from_millis(15));
             }
         }
-        if Instant::now() >= deadline && !self.state.continuation_done {
+        if !self.state.stop_requested
+            && Instant::now() >= deadline
+            && !self.state.continuation_done
+        {
             self.timeout_finalize();
         }
+    }
+
+    /// Returns true once the run must end for a host Stop.  The flag is trusted
+    /// host intent, so it never needs a model turn, token, or native receipt to
+    /// take effect.  It is deliberately not a revoke: no work/grant marker is
+    /// written and no possibly-sent effect is retried.
+    fn host_stop_requested(&self) -> bool {
+        self.config
+            .stop
+            .as_ref()
+            .map(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    fn check_stop(&mut self) -> bool {
+        if self.state.stop_requested {
+            return true;
+        }
+        if self.host_stop_requested() {
+            self.handle_stop();
+        }
+        self.state.stop_requested
+    }
+
+    fn handle_stop(&mut self) {
+        let possibly_sent_return = self
+            .state
+            .notification_id
+            .as_ref()
+            .and_then(|id| self.owner.store().load_notification(id).ok().flatten())
+            .map(|n| n.state == notification_state::SENDING)
+            .unwrap_or(false);
+        let disposition = classify_stop(
+            true,
+            self.state.attempt_id.is_some(),
+            self.state.worker_started,
+            self.state.worker_finalized,
+            possibly_sent_return,
+        );
+        self.state.stop_requested = true;
+        self.state.stop_disposition = Some(disposition);
+        self.diag(format!(
+            "host stop requested: disposition={disposition:?}; native attempt stop, not revoke; automatic_retry=false"
+        ));
+        let version = self
+            .state
+            .binding
+            .as_ref()
+            .map(|b| b.adapter_version.clone())
+            .unwrap_or_else(|| codex::ADAPTER_VERSION.to_string());
+        let _ = self.owner.store_mut().insert_event(EventDraft::host(
+            &self.work.id,
+            "run.stop.requested",
+            "control/owner",
+            &version,
+            json!({
+                "work_id": self.work.id,
+                "revision": self.revision.revision,
+                "binding_id": self.state.binding.as_ref().map(|b| b.id.clone()),
+                "assignment_id": self.state.assignment_id,
+                "attempt_id": self.state.attempt_id,
+                "native_thread": self.state.binding.as_ref().map(|b| b.thread_id.clone()),
+                "native_turn": self.state.active_turn,
+            }),
+            json!({
+                "stop_kind": "host_requested_native_attempt_stop",
+                "disposition": format!("{disposition:?}"),
+                "work_revoked": false,
+                "grant_revoked": false,
+                "native_terminal_claimed": false,
+                "automatic_retry": false,
+            }),
+        ));
+        if let Some(attempt_id) = self.state.attempt_id.clone() {
+            // Required attempt marker.  The store helper's legacy event payload
+            // is revoke-shaped, but this stop does not revoke the work or grant.
+            let _ = self.owner.store_mut().mark_attempt_cancel_requested(
+                &attempt_id,
+                "host stop requested; native attempt cancellation requested, native terminal not claimed",
+            );
+        }
+        if let Some(worker) = self.state.worker.as_mut() {
+            worker.kill();
+            self.diag("owned dsh worker terminated on host stop; native terminal not claimed");
+        }
+        if let Some(turn) = self.state.active_turn.clone() {
+            if let (Some(session), Some(binding)) =
+                (self.codex.as_mut(), self.state.binding.as_ref())
+            {
+                let _ = session.send_request(
+                    "turn/interrupt",
+                    json!({"threadId": binding.thread_id, "turnId": turn}),
+                );
+                self.state.kill_primary_requested = true;
+                self.diag("requested native interrupt of active primary turn on host stop");
+            }
+        }
+        if let Some(notification_id) = self.state.notification_id.clone() {
+            if let Ok(Some(notification)) = self.owner.store().load_notification(&notification_id) {
+                if notification.state == notification_state::SENDING {
+                    let _ = self.owner.store_mut().mark_notification_unknown(
+                        &notification_id,
+                        "host stop requested after the possibly-sent marker; native receipt unknown; no retry",
+                    );
+                    self.returned_unknown = true;
+                }
+            }
+        }
+    }
+
+    fn direct_outcome_observed(&self) -> bool {
+        is_direct_initial_outcome(
+            self.config.general,
+            self.state.initial_status.as_deref(),
+            self.state.tool_call_seen_ms.is_some(),
+            self.state.assignment_id.is_some(),
+            self.state.return_request_id.is_some()
+                || self.state.notification_id.is_some()
+                || self.state.continuation_id.is_some()
+                || self.state.worker.is_some(),
+        )
     }
 
     fn check_revoke(&mut self) {
@@ -1563,6 +1803,7 @@ impl<'a> Runtime<'a> {
         self.state.idle_query_confirmed = false;
         if Some(turn_id) == self.state.initial_turn.as_deref() {
             self.state.initial_done = true;
+            self.state.initial_status = Some(status.to_string());
             let _ = self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "input", if matches!(status,"completed"|"failed"|"interrupted") { "completed" } else { "unknown" });
         }
         if Some(turn_id) == self.state.return_turn.as_deref()
@@ -1830,7 +2071,7 @@ impl<'a> Runtime<'a> {
                 self.state.worker_started = true;
                 self.state.worker_started_at = Some(Instant::now());
                 self.diag(format!("dsh worker started pid={pid}"));
-                let prompt = dsh::worker_prompt(&task);
+                let prompt = dsh::worker_prompt_at(&task, &self.config.dsh.cwd);
                 if let Err(e) = worker.write_prompt(&prompt) {
                     let _ = worker.kill();
                     self.diag(format!("dsh prompt write failed: {e}"));
@@ -2373,7 +2614,10 @@ impl<'a> Runtime<'a> {
     }
 
     fn finish(mut self) -> RunOutcome {
-        if self.state.fatal.is_some() {
+        // A host Stop is not a revocation, even if an unrelated fatal was
+        // observed before the bounded run ended.  The fatal remains visible in
+        // diagnostics, but this path never writes a work/grant revoke marker.
+        if self.state.fatal.is_some() && !self.state.stop_requested {
             let _ = self.owner.revoke_local(&self.work.id, "native control failed; no further effects authorized", "control-runtime-failure");
             let _ = self.owner.store_mut().primary_phase(&self.work.id, self.revision.revision, "input", "unknown");
             self.state.revoked = true;
@@ -2602,25 +2846,30 @@ impl<'a> Runtime<'a> {
                     .return_turn
                     .as_ref()
                     .and_then(|t| self.state.turn_texts.get(t).cloned())
+            })
+            .or_else(|| {
+                // A direct general outcome has no continuation.  Its truthful
+                // text is the completed initial primary turn; the absence of an
+                // assignment/result must remain an absence, not a made-up id.
+                if self.config.general
+                    && self.state.initial_status.as_deref() == Some("completed")
+                    && self.state.assignment_id.is_none()
+                    && self.state.tool_call_seen_ms.is_none()
+                {
+                    self.state
+                        .initial_turn
+                        .as_ref()
+                        .and_then(|t| self.state.turn_texts.get(t).cloned())
+                } else {
+                    None
+                }
             });
-        let expected_hits = self
-            .config
-            .expected_tokens
-            .iter()
-            .filter(|t| final_text.as_deref().unwrap_or("").contains(t.as_str()))
-            .count();
-        let useful_continuation = !self.config.expected_tokens.is_empty()
-            && expected_hits == self.config.expected_tokens.len()
-            && final_text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
+        let (useful_continuation, candidate_detail) =
+            candidate_usefulness(&self.config.expected_tokens, final_text.as_deref());
         checks.push(check(
             "candidate_useful_continuation",
             useful_continuation,
-            format!(
-                "expected_tokens={:?} hits={} final_present={} (candidate check, not Sol acceptance)",
-                self.config.expected_tokens,
-                expected_hits,
-                final_text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
-            ),
+            candidate_detail,
         ));
         checks.push(check(
             "no_automatic_retry_observed",
@@ -2657,6 +2906,12 @@ impl<'a> Runtime<'a> {
                 let mut d = self.state.diagnostics.clone();
                 if let Some(fatal) = &self.state.fatal {
                     d.push(format!("fatal: {fatal}"));
+                }
+                if let Some(disposition) = self.state.stop_disposition {
+                    d.push(format!(
+                        "stop: requested=true disposition={disposition:?} work_revoked={} automatic_retry=false",
+                        self.state.revoked
+                    ));
                 }
                 d
             },
@@ -2791,6 +3046,35 @@ fn check(name: &str, passed: bool, detail: String) -> Check {
     }
 }
 
+/// Candidate usefulness is only assessed when the host supplied an expected
+/// token oracle.  Without one the honest value is not_assessed and not passed;
+/// the general path never invents synthetic expected tokens.
+fn candidate_usefulness(
+    expected_tokens: &[String],
+    final_text: Option<&str>,
+) -> (bool, String) {
+    let final_present = final_text.map(|t| !t.trim().is_empty()).unwrap_or(false);
+    if expected_tokens.is_empty() {
+        return (
+            false,
+            format!(
+                "not_assessed: no expected-token oracle; expected_tokens=[] final_present={final_present} (candidate check, not Sol acceptance)"
+            ),
+        );
+    }
+    let expected_hits = expected_tokens
+        .iter()
+        .filter(|t| final_text.unwrap_or("").contains(t.as_str()))
+        .count();
+    let useful = expected_hits == expected_tokens.len() && final_present;
+    (
+        useful,
+        format!(
+            "expected_tokens={expected_tokens:?} hits={expected_hits} final_present={final_present} (candidate check, not Sol acceptance)"
+        ),
+    )
+}
+
 fn private_origin_item_supported(kind: &str) -> bool {
     matches!(kind, "userMessage"|"agentMessage"|"functionCallOutput"|"dynamicToolCall"|"reasoning")
 }
@@ -2804,5 +3088,109 @@ mod private_origin_tests {
         assert!(private_origin_item_supported("dynamicToolCall"));
         assert!(!private_origin_item_supported("collabAgentToolCall"));
         assert!(!private_origin_item_supported("unknown"));
+    }
+}
+
+#[cfg(test)]
+mod general_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn direct_outcome_is_completed_general_primary_without_effect() {
+        assert!(is_direct_initial_outcome(
+            true,
+            Some("completed"),
+            false,
+            false,
+            false
+        ));
+        assert!(!is_direct_initial_outcome(
+            false,
+            Some("completed"),
+            false,
+            false,
+            false
+        ));
+        assert!(!is_direct_initial_outcome(
+            true,
+            None,
+            false,
+            false,
+            false
+        ));
+        assert!(!is_direct_initial_outcome(
+            true,
+            Some("failed"),
+            false,
+            false,
+            false
+        ));
+        assert!(!is_direct_initial_outcome(
+            true,
+            Some("completed"),
+            true,
+            false,
+            false
+        ));
+        assert!(!is_direct_initial_outcome(
+            true,
+            Some("completed"),
+            false,
+            true,
+            false
+        ));
+        assert!(!is_direct_initial_outcome(
+            true,
+            Some("completed"),
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn stop_classification_distinguishes_observed_facts_without_revoke() {
+        assert_eq!(
+            classify_stop(false, true, true, true, true),
+            StopDisposition::NotRequested
+        );
+        assert_eq!(
+            classify_stop(true, false, false, false, false),
+            StopDisposition::BeforeAttempt
+        );
+        assert_eq!(
+            classify_stop(true, true, false, false, false),
+            StopDisposition::AttemptNotStarted
+        );
+        assert_eq!(
+            classify_stop(true, true, true, false, false),
+            StopDisposition::WorkerLive
+        );
+        assert_eq!(
+            classify_stop(true, true, true, true, false),
+            StopDisposition::WorkerFinished
+        );
+        assert_eq!(
+            classify_stop(true, true, true, true, true),
+            StopDisposition::ReturnPossiblySent
+        );
+    }
+
+    #[test]
+    fn candidate_usefulness_without_oracle_is_not_assessed() {
+        let (passed, detail) = candidate_usefulness(&[], Some("direct answer"));
+        assert!(!passed);
+        assert!(detail.contains("not_assessed"));
+        assert!(!detail.contains("hits="));
+    }
+
+    #[test]
+    fn candidate_usefulness_with_oracle_still_checks_tokens() {
+        let tokens = vec!["A".to_string(), "B".to_string()];
+        let (passed, detail) = candidate_usefulness(&tokens, Some("A and B"));
+        assert!(passed);
+        assert!(detail.contains("hits=2"));
+        let (passed, _) = candidate_usefulness(&tokens, Some("A only"));
+        assert!(!passed);
     }
 }

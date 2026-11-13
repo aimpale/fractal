@@ -118,6 +118,7 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         cmd: PathBuf::from(value(args, "--dsh-cmd").unwrap_or_else(|| DEFAULT_DSH_CMD.into())),
         home: PathBuf::from(value(args, "--dsh-home").unwrap_or_else(|| DEFAULT_DSH_HOME.into())),
         cwd: cwd.clone(),
+        additional_dirs: Vec::new(),
         native_patch: PathBuf::from(
             value(args, "--native-patch").unwrap_or_else(|| DEFAULT_NATIVE_PATCH.into()),
         ),
@@ -166,6 +167,8 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         primary_extra: extra,
         expected_tokens,
         proof_dir,
+        general: false,
+        stop: None,
     };
     let mut owner = Owner::open(&home).map_err(|e| format!("cannot acquire owner: {e}"))?;
     for note in owner.diagnostics() {

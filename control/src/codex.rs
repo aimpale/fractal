@@ -605,6 +605,26 @@ pub fn task_spec(allowed_task: &str, extra: &str) -> String {
     )
 }
 
+/// Prompt for the general (non-invoice) work path.  Delegation is a genuine
+/// option for the model, not a precondition: with no useful delegated work it
+/// must answer the authorized whole task directly.  The task text itself is
+/// always the exact host-authorized whole task.
+pub fn general_task_spec(goal: &str, criteria: &str) -> String {
+    let criteria_block = if criteria.trim().is_empty() {
+        "No additional success criteria were supplied by the host.".to_string()
+    } else {
+        format!("Success criteria supplied by the host:\n{criteria}")
+    };
+    format!(
+        "You are a fresh private Codex read-only primary.\n\
+         For this run, the user authorized one exact whole task. The text between BEGIN TASK and END TASK is that exact authorized task and its full scope; do not widen, replace, or split it.\n\n\
+         The only dynamic tool is `fractal_delegate`. Delegation is OPTIONAL and only if it is useful for this task. If you delegate, call `fractal_delegate` exactly once with the entire exact task copied verbatim from between BEGIN TASK and END TASK (not a model-invented subtask, summary, or replacement). A delegate call returns only an acknowledgement, so end your turn after it; the host may later deliver a `fractal_result` tool output in this same native thread. If no delegation is needed, answer directly in this turn without calling any tool.\n\n\
+         BEGIN TASK\n{goal}\nEND TASK\n\n\
+         {criteria_block}\n\
+         Do not invent IDs, keys, or other values, and do not claim permissions or effects this native session does not have."
+    )
+}
+
 pub fn pid_is_alive(pid: u32) -> bool {
     // Used only for bounded diagnostics, never to claim ownership.
     let output = Command::new("cmd.exe")
@@ -652,6 +672,42 @@ mod tests {
         assert_eq!(tools[0]["name"], "fractal_delegate");
         assert_eq!(tools[0]["inputSchema"]["properties"]["task"]["type"], "string");
         assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn general_task_spec_is_optional_and_not_invoice_shaped() {
+        let prompt = general_task_spec("EXACT_WHOLE_TASK", "HOST_CRITERIA");
+        for needle in [
+            "fresh private Codex read-only primary",
+            "one exact whole task",
+            "only dynamic tool",
+            "`fractal_delegate`",
+            "OPTIONAL",
+            "exactly once",
+            "entire exact task",
+            "verbatim",
+            "not a model-invented subtask",
+            "answer directly",
+            "EXACT_WHOLE_TASK",
+            "HOST_CRITERIA",
+        ] {
+            assert!(prompt.contains(needle), "general prompt is missing {needle:?}");
+        }
+        for forbidden in [
+            "mismatch_field",
+            "stated_total",
+            "corrected_total",
+            "worker_result_used",
+            "expected_tokens",
+            "total",
+            "invoice",
+            "Before answering, call",
+        ] {
+            assert!(
+                !prompt.contains(forbidden),
+                "general prompt must not contain {forbidden:?}"
+            );
+        }
     }
 }
 

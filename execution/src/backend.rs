@@ -60,14 +60,14 @@ pub struct ToolEvidence {
     pub source: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PermissionOption {
     pub id: String,
     pub label: String,
     pub kind: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PermissionRequest {
     pub id: String,
     pub title: String,

@@ -1,5 +1,5 @@
 import { Palette, TextButton } from "ink.slint";
-import { EventExample, ToolExample, DiffLine, PlanItem } from "event-samples.slint";
+import { EventExample, ToolExample, DiffLine, PlanItem, WorkExample, WorkFact } from "event-samples.slint";
 
 // Presentation state only. The backend owns tool lifecycles and all event data.
 export global EventState {
@@ -205,6 +205,104 @@ component CompactPlan inherits Rectangle {
     }
 }
 
+// Two lines per bounded fact: label/value on the first line, provenance on the second.
+// Status, source and epistemic are display data from the projection; absent metadata is
+// rendered as explicit unknown rather than treated as success.
+component WorkFactRow inherits Rectangle {
+    in property <WorkFact> fact;
+    private property <string> status-label: root.fact.status == "known" ? "известно" : root.fact.status == "reported" ? "сообщено" : root.fact.status == "unknown" ? "неизвестно" : root.fact.status == "unavailable" ? "недоступно" : "неизвестно";
+    private property <string> source-label: root.fact.source != "" ? root.fact.source : "не указан";
+    private property <string> epistemic-label: root.fact.epistemic == "host_observed" ? "наблюдение хоста" : root.fact.epistemic == "native_reported" ? "сообщение native" : root.fact.epistemic == "model_reported" ? "сообщение модели" : root.fact.epistemic == "inferred" ? "вывод" : "неизвестно";
+    height: fact-layout.preferred-height;
+    fact-layout := VerticalLayout {
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 14px;
+            EventText {
+                text: root.fact.label != "" ? root.fact.label : "факт";
+                font-size: 12px; color: Palette.secondary; line-height-factor: 1.3;
+                width: 128px; horizontal-stretch: 0;
+            }
+            EventText {
+                text: root.fact.value != "" ? root.fact.value : "—";
+                font-size: 13px; line-height-factor: 1.3;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 142px;
+            EventText {
+                text: "статус: " + root.status-label + " · источник: " + root.source-label + " · " + root.epistemic-label;
+                font-size: 11px; color: Palette.tertiary; line-height-factor: 1.3;
+            }
+        }
+    }
+}
+
+// Inline summary for a delegated/system work entry. Expansion is presentation only:
+// EventExample.expanded comes from the viewer model and toggling only emits the keyed
+// presentation callback, so several work rows remain open independently and a feed refresh
+// keeps its controller-owned state.
+component WorkRow inherits Rectangle {
+    in property <WorkExample> work;
+    in property <bool> expanded: false;
+    callback disclosure-changed(string, bool);
+    private property <bool> known-stage: root.work.stage == "running" || root.work.stage == "result" || root.work.stage == "awaiting-return" || root.work.stage == "continued" || root.work.stage == "unknown" || root.work.stage == "stop-unconfirmed" || root.work.stage == "blocked" || root.work.stage == "auth" || root.work.stage == "partial" || root.work.stage == "stale" || root.work.stage == "failed" || root.work.stage == "revoked" || root.work.stage == "stopped" || root.work.stage == "unavailable" || root.work.stage == "delivered";
+    private property <bool> attention: root.work.needs-human || root.work.stage == "awaiting-return" || root.work.stage == "stop-unconfirmed" || root.work.stage == "blocked" || root.work.stage == "partial" || root.work.stage == "stale" || root.work.stage == "revoked";
+    private property <bool> failed: root.work.stage == "auth" || root.work.stage == "failed";
+    private property <bool> unknown: !root.known-stage || root.work.stage == "unknown" || root.work.stage == "unavailable";
+    private property <bool> running: root.work.stage == "running";
+    private property <string> stage-label: !root.known-stage || root.work.stage == "unknown" ? "неизвестно" : root.work.stage == "unavailable" ? "недоступно" : root.work.stage-label != "" ? root.work.stage-label : root.work.stage == "running" ? "исполняется" : root.work.stage == "result" ? "результат получен" : root.work.stage == "awaiting-return" ? "ожидает возврата" : root.work.stage == "continued" ? "продолжение" : root.work.stage == "stop-unconfirmed" ? "остановка не подтверждена" : root.work.stage == "blocked" ? "заблокировано" : root.work.stage == "auth" ? "ошибка авторизации" : root.work.stage == "partial" ? "частичный результат" : root.work.stage == "stale" ? "устаревший результат" : root.work.stage == "failed" ? "ошибка" : root.work.stage == "revoked" ? "права отозваны" : root.work.stage == "stopped" ? "остановлено" : root.work.stage == "delivered" ? "доставлено" : "неизвестно";
+    private property <color> stage-ink: root.failed ? EventInk.error : root.unknown ? Palette.secondary : root.attention ? EventInk.attention : Palette.fg;
+    // Deliberately no success green and no checkmark for delivered/unknown values.
+    private property <string> glyph: root.failed ? "×" : root.unknown ? "?" : root.running ? "◌" : root.attention ? "◐" : root.work.stage == "result" || root.work.stage == "continued" ? "✓" : root.work.stage == "stopped" ? "–" : "·";
+    private property <string> quote-label: root.work.quote-title != "" ? root.work.quote-title : "Материал исполнителя";
+    private property <string> disclosure-label: root.work.executor + " · " + root.work.subject + " · " + root.stage-label + (root.work.needs-human ? " · нужно решение" : "") + (root.work.facts.length > 0 ? " · фактов: " + root.work.facts.length : "");
+    height: stack.preferred-height;
+    background: Palette.surface.transparentize(0.35);
+    border-radius: 10px;
+    stack := VerticalLayout {
+        spacing: 0px;
+        Disclosure {
+            height: 38px; label: root.disclosure-label; expanded: root.expanded;
+            activated => { root.disclosure-changed(root.work.key, !root.expanded); }
+            HorizontalLayout {
+                padding-left: 10px; padding-right: 14px; spacing: 9px;
+                QuietText { text: root.expanded ? "⌄" : "›"; width: 10px; height: 38px; horizontal-stretch: 0; vertical-alignment: center; }
+                EventText { text: root.glyph; color: root.stage-ink; font-size: 14px; width: 14px; height: 38px; horizontal-stretch: 0; vertical-alignment: center; }
+                EventText { text: root.work.executor; font-size: 13px; font-weight: 530; height: 38px; max-width: 160px; horizontal-stretch: 0; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                EventText { text: root.work.subject; font-size: 13px; height: 38px; horizontal-stretch: 1; min-width: 60px; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                if root.work.facts.length > 0: CaptionText { text: "фактов: " + root.work.facts.length; height: 38px; max-width: 110px; horizontal-stretch: 0; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                if root.work.needs-human: EventText { text: "нужно решение"; font-size: 11px; font-weight: 530; color: EventInk.attention; height: 38px; horizontal-stretch: 0; wrap: no-wrap; vertical-alignment: center; }
+                EventText { text: root.stage-label; font-size: 13px; color: root.stage-ink; height: 38px; max-width: 220px; horizontal-stretch: 0; wrap: no-wrap; overflow: elide; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+        if root.expanded: Rectangle {
+            height: details.preferred-height;
+            details := VerticalLayout {
+                padding-left: 43px; padding-right: 18px; padding-bottom: 14px; spacing: 8px;
+                if root.work.facts.length == 0: CaptionText { text: "Подробные факты не переданы"; }
+                for fact in root.work.facts: WorkFactRow { fact: fact; }
+                if root.work.quote != "": VerticalLayout {
+                    padding-top: 6px; spacing: 6px;
+                    EventText { text: root.quote-label; font-size: 12px; color: Palette.secondary; line-height-factor: 1.3; }
+                    CaptionText { text: "справочный материал · не ваше сообщение"; color: Palette.tertiary; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Rectangle { width: 2px; horizontal-stretch: 0; background: Palette.line; border-radius: 1px; }
+                        EventText { text: root.work.quote; font-size: 13px; color: Palette.secondary; line-height-factor: 1.35; }
+                    }
+                }
+                if root.work.note != "": EventText { text: root.work.note; font-size: 13px; line-height-factor: 1.35; }
+                if root.work.tech != "": HorizontalLayout {
+                    padding-top: 4px; spacing: 14px;
+                    EventText { text: "Технически"; font-size: 12px; color: Palette.secondary; width: 128px; horizontal-stretch: 0; }
+                    CodeText { text: root.work.tech; font-size: 11px; color: Palette.tertiary; line-height-factor: 1.4; }
+                }
+            }
+        }
+    }
+}
+
 // A terminal operation and its native permission are a single window.
 component PermissionView inherits Rectangle {
     in property <EventExample> data;
@@ -266,6 +364,7 @@ component EventEntry inherits Rectangle {
     in property <bool> can-allow-once;
     in property <bool> can-deny;
     callback action(string);
+    callback work-disclosure-changed(string, bool);
     height: entry.preferred-height;
     entry := VerticalLayout {
         spacing: 0px;
@@ -302,6 +401,17 @@ component EventEntry inherits Rectangle {
                         padding-left: 14px; padding-right: 14px; padding-top: 3px; padding-bottom: 5px;
                         answer-text := EventText { text: root.data.body; font-size: 16px; }
                     }
+                }
+            }
+        }
+        if root.data.kind == "work": VerticalLayout {
+            padding-bottom: 16px;
+            Rectangle {
+                height: work-row.height;
+                work-row := WorkRow {
+                    x: 0px; y: 0px; width: min(root.width, 760px);
+                    work: root.data.work; expanded: root.data.expanded;
+                    disclosure-changed(k, e) => { root.work-disclosure-changed(k, e); }
                 }
             }
         }
@@ -353,7 +463,7 @@ component EventEntry inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
             }
         }
-        if root.data.kind != "user" && root.data.kind != "text" && root.data.kind != "reasoning" && root.data.kind != "tools" && root.data.kind != "permission" && root.data.kind != "diff" && root.data.kind != "plan" && root.data.kind != "terminal" && root.data.kind != "quota" && root.data.kind != "auth" && root.data.kind != "interrupted": VerticalLayout {
+        if root.data.kind != "user" && root.data.kind != "work" && root.data.kind != "text" && root.data.kind != "reasoning" && root.data.kind != "tools" && root.data.kind != "permission" && root.data.kind != "diff" && root.data.kind != "plan" && root.data.kind != "terminal" && root.data.kind != "quota" && root.data.kind != "auth" && root.data.kind != "interrupted": VerticalLayout {
             padding-top: 5px; padding-bottom: 12px; spacing: 6px;
             QuietText { text: root.data.title; font-size: 12px; }
             if root.data.body != "": QuietText { text: root.data.body; }
@@ -372,6 +482,7 @@ export component EventFeed inherits Rectangle {
     in property <bool> can-allow-once: false;
     in property <bool> can-deny: false;
     callback action(string);
+    callback work-disclosure-changed(string, bool);
     out property <length> content-height: event-list.preferred-height;
     public function scroll-bottom() { scrolling.content-y = min(0px, scrolling.height - scrolling.content-height); }
     feed-keys := FocusScope {
@@ -393,6 +504,7 @@ export component EventFeed inherits Rectangle {
                 for card in (root.page == 1 ? root.live-page1 : root.page == 2 ? root.live-page2 : root.live-page3): EventEntry {
                     data: card; can-allow-once: root.can-allow-once; can-deny: root.can-deny;
                     action(a) => { root.action(a); }
+                    work-disclosure-changed(k, e) => { root.work-disclosure-changed(k, e); }
                 }
             }
         }

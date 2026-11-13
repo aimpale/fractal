@@ -1,0 +1,788 @@
+//! Windows-local named-pipe door for the demand host.
+//!
+//! Security is cooperating same-user scope, not a hostile-process sandbox:
+//! - explicit current-user SID DACL, no anonymous/Everyone access;
+//! - remote clients rejected; non-inheritable handles;
+//! - first host instance protected by the state-home lock plus the Win32
+//!   first-pipe-instance flag on the initial endpoint;
+//! - peer process token SID checked before commands are accepted;
+//! - versioned bounded JSON frames; oversize/non-UTF8 ends only that client.
+//!
+//! The pipe uses overlapped I/O with per-operation events. The host connection
+//! thread reads one command, waits for the serial reactor's reply and writes it.
+//! No blocking read is left pending while writing, and every wait is bounded,
+//! so a slow/stalled viewer cannot block native execution or another viewer.
+//! Viewers use request/response snapshots; the host never pushes unsolicited
+//! frames.
+
+use crate::protocol::{
+    ClientHello, CommandEnvelope, ServerHello, WireReply, MAX_FRAME_BYTES, PROTOCOL,
+};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    EqualSid, GetLengthSid, GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeClientSessionId, GetNamedPipeServerSessionId, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+};
+
+const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const ERROR_PIPE_BUSY: u32 = 231;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub enum ServerIncoming {
+    Command {
+        command: CommandEnvelope,
+        reply: SyncSender<WireReply>,
+    },
+    Disconnected {
+        client_id: String,
+    },
+}
+
+pub struct ServerHandle {
+    pub incoming: Receiver<ServerIncoming>,
+    pub home: PathBuf,
+    pub host_epoch: u64,
+    stop: Arc<AtomicBool>,
+    clients: Arc<AtomicUsize>,
+}
+
+impl ServerHandle {
+    pub fn client_count(&self) -> usize {
+        self.clients.load(Ordering::SeqCst)
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn canonical_home(home: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(home)?;
+    std::fs::canonicalize(home)
+}
+
+pub fn home_key(home: &Path) -> String {
+    let text = home.to_string_lossy().to_ascii_lowercase();
+    let digest = Sha256::digest(text.as_bytes());
+    hex(&digest[..12])
+}
+
+pub fn pipe_name(home: &Path) -> String {
+    format!(r"\\.\pipe\fractal-execution-v1-{}", home_key(home))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub fn start_server(home: &Path, host_epoch: u64) -> std::io::Result<ServerHandle> {
+    let home = canonical_home(home)?;
+    let name = pipe_name(&home);
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let clients = Arc::new(AtomicUsize::new(0));
+    let thread_stop = stop.clone();
+    let thread_clients = clients.clone();
+    let thread_home = home.clone();
+    thread::Builder::new()
+        .name("fractal-ipc-listener".into())
+        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients))?;
+    Ok(ServerHandle {
+        incoming: rx,
+        home,
+        host_epoch,
+        stop,
+        clients,
+    })
+}
+
+fn listener_loop(
+    home: PathBuf,
+    name: String,
+    host_epoch: u64,
+    incoming: mpsc::Sender<ServerIncoming>,
+    stop: Arc<AtomicBool>,
+    clients: Arc<AtomicUsize>,
+) {
+    let mut next_client = 1u64;
+    let mut first_instance = true;
+    while !stop.load(Ordering::SeqCst) {
+        let pipe = match create_pipe(&name, first_instance) {
+            Ok(pipe) => {
+                first_instance = false;
+                pipe
+            }
+            Err(e) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                eprintln!("fractal host: named pipe create failed: {e}");
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        if !connect_pipe(&pipe, CONNECT_TIMEOUT) {
+            drop(pipe);
+            continue;
+        }
+        let client_id = format!("client-{next_client}");
+        next_client += 1;
+        let home = home.clone();
+        let incoming = incoming.clone();
+        let clients = clients.clone();
+        let stop = stop.clone();
+        let _ = thread::Builder::new()
+            .name(format!("fractal-ipc-{client_id}"))
+            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop));
+    }
+}
+
+struct Pipe {
+    handle: HANDLE,
+}
+
+unsafe impl Send for Pipe {}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe {
+            CancelIoEx(self.handle, std::ptr::null());
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn create_pipe(name: &str, first_instance: bool) -> std::io::Result<Pipe> {
+    let sid = current_user_sid_string()?;
+    let sddl = format!("D:P(A;;GA;;;{sid})");
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let sddl_w = to_wide(&sddl);
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let open_mode = PIPE_ACCESS_DUPLEX
+        | FILE_FLAG_OVERLAPPED
+        | if first_instance { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    let name_w = to_wide(name);
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name_w.as_ptr(),
+            open_mode,
+            pipe_mode,
+            PIPE_UNLIMITED_INSTANCES,
+            MAX_FRAME_BYTES as u32,
+            MAX_FRAME_BYTES as u32,
+            1000,
+            &sa,
+        )
+    };
+    unsafe {
+        if !descriptor.is_null() {
+            LocalFree(descriptor as *mut core::ffi::c_void);
+        }
+    }
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Pipe { handle })
+}
+
+fn connect_pipe(pipe: &Pipe, timeout: Duration) -> bool {
+    let event = match create_event() {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let ok = unsafe { ConnectNamedPipe(pipe.handle, &mut ov) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            if !wait_event(event, timeout) {
+                unsafe { CancelIoEx(pipe.handle, &ov) };
+                close_event(event);
+                return false;
+            }
+        } else if code != ERROR_PIPE_CONNECTED {
+            close_event(event);
+            return false;
+        }
+    }
+    close_event(event);
+    true
+}
+
+fn create_event() -> std::io::Result<HANDLE> {
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(handle)
+}
+
+fn close_event(handle: HANDLE) {
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+fn wait_event(event: HANDLE, timeout: Duration) -> bool {
+    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    unsafe { WaitForSingleObject(event, ms) == WAIT_OBJECT_0 }
+}
+
+fn pipe_read(pipe: &Pipe, buffer: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+    let event = create_event()?;
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let mut transferred = 0u32;
+    let len = buffer.len().min(u32::MAX as usize) as u32;
+    let ok = unsafe { ReadFile(pipe.handle, buffer.as_mut_ptr(), len, &mut transferred, &mut ov) };
+    if ok != 0 {
+        close_event(event);
+        return Ok(transferred as usize);
+    }
+    let code = unsafe { GetLastError() };
+    if code != ERROR_IO_PENDING {
+        close_event(event);
+        if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
+            return Ok(0);
+        }
+        return Err(std::io::Error::from_raw_os_error(code as i32));
+    }
+    if !wait_event(event, timeout) {
+        unsafe { CancelIoEx(pipe.handle, &ov) };
+        close_event(event);
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe read timed out"));
+    }
+    let result = unsafe { GetOverlappedResult(pipe.handle, &ov, &mut transferred, 0) };
+    close_event(event);
+    if result == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
+            return Ok(0);
+        }
+        return Err(std::io::Error::from_raw_os_error(code as i32));
+    }
+    Ok(transferred as usize)
+}
+
+fn pipe_write_all(pipe: &Pipe, bytes: &[u8], timeout: Duration) -> std::io::Result<()> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let event = create_event()?;
+        let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+        let mut transferred = 0u32;
+        let remaining = &bytes[offset..];
+        let len = remaining.len().min(u32::MAX as usize) as u32;
+        let ok = unsafe { WriteFile(pipe.handle, remaining.as_ptr(), len, &mut transferred, &mut ov) };
+        if ok != 0 {
+            close_event(event);
+            if transferred == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pipe wrote zero bytes"));
+            }
+            offset += transferred as usize;
+            continue;
+        }
+        let code = unsafe { GetLastError() };
+        if code != ERROR_IO_PENDING {
+            close_event(event);
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        if !wait_event(event, timeout) {
+            unsafe { CancelIoEx(pipe.handle, &ov) };
+            close_event(event);
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe write timed out"));
+        }
+        let result = unsafe { GetOverlappedResult(pipe.handle, &ov, &mut transferred, 0) };
+        close_event(event);
+        if result == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        if transferred == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pipe wrote zero bytes"));
+        }
+        offset += transferred as usize;
+    }
+    Ok(())
+}
+
+fn write_json<T: serde::Serialize>(pipe: &Pipe, value: &T) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "outbound frame too large"));
+    }
+    bytes.push(b'\n');
+    pipe_write_all(pipe, &bytes, WRITE_TIMEOUT)
+}
+
+struct FrameReader {
+    buffer: Vec<u8>,
+}
+
+impl FrameReader {
+    fn new() -> Self {
+        Self { buffer: Vec::new() }
+    }
+
+    fn next(&mut self, pipe: &Pipe, timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+                if pos > MAX_FRAME_BYTES {
+                    self.buffer.clear();
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+                }
+                let frame = self.buffer[..pos].to_vec();
+                self.buffer.drain(..=pos);
+                if frame.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                return Ok(Some(frame));
+            }
+            if self.buffer.len() > MAX_FRAME_BYTES {
+                self.buffer.clear();
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+            }
+            let mut chunk = [0u8; 8192];
+            let n = pipe_read(pipe, &mut chunk, timeout)?;
+            if n == 0 {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "partial frame"));
+            }
+            self.buffer.extend_from_slice(&chunk[..n]);
+            if self.buffer.len() > MAX_FRAME_BYTES && !self.buffer.contains(&b'\n') {
+                self.buffer.clear();
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+            }
+        }
+    }
+}
+
+fn write_hello(
+    pipe: &Pipe,
+    home: &Path,
+    epoch: u64,
+    seq: u64,
+    ok: bool,
+    error: &str,
+) -> std::io::Result<()> {
+    write_json(
+        pipe,
+        &ServerHello {
+            protocol: PROTOCOL,
+            kind: "hello".into(),
+            home: home.display().to_string(),
+            host_epoch: epoch,
+            seq,
+            ok,
+            error: error.into(),
+        },
+    )
+}
+
+fn connection_loop(
+    pipe: Pipe,
+    home: PathBuf,
+    host_epoch: u64,
+    client_id: String,
+    incoming: mpsc::Sender<ServerIncoming>,
+    clients: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut frames = FrameReader::new();
+    let hello_bytes = match frames.next(&pipe, READ_TIMEOUT) {
+        Ok(Some(bytes)) => bytes,
+        _ => return,
+    };
+    let hello: ClientHello = match serde_json::from_slice(&hello_bytes) {
+        Ok(hello) => hello,
+        Err(e) => {
+            let _ = write_hello(&pipe, &home, host_epoch, 0, false, &format!("invalid hello: {e}"));
+            return;
+        }
+    };
+    if hello.protocol != PROTOCOL || hello.kind != "hello" {
+        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "protocol/hello mismatch");
+        return;
+    }
+    let requested = match std::fs::canonicalize(&hello.home) {
+        Ok(path) => path,
+        Err(_) => {
+            let _ = write_hello(&pipe, &home, host_epoch, 0, false, "hello home unavailable");
+            return;
+        }
+    };
+    if requested != home {
+        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "hello home mismatch");
+        return;
+    }
+    if !peer_is_current_user(pipe.handle) {
+        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "peer SID does not match host user");
+        return;
+    }
+    if hello.role.is_empty() {
+        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "client role missing");
+        return;
+    }
+    if write_hello(&pipe, &home, host_epoch, 0, true, "").is_err() {
+        return;
+    }
+    clients.fetch_add(1, Ordering::SeqCst);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let frame = loop {
+            match frames.next(&pipe, Duration::from_secs(2)) {
+                Ok(Some(frame)) => break Some(frame),
+                Ok(None) => break None,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    if stop.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    continue;
+                }
+                Err(_) => break None,
+            }
+        };
+        let Some(frame) = frame else { break };
+        let command: CommandEnvelope = match serde_json::from_slice(&frame) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = write_hello(&pipe, &home, host_epoch, 0, false, &format!("invalid command JSON: {e}"));
+                break;
+            }
+        };
+        if command.protocol != PROTOCOL || command.kind != "command" {
+            let _ = write_hello(&pipe, &home, host_epoch, 0, false, "command protocol mismatch");
+            break;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if incoming.send(ServerIncoming::Command { command, reply: reply_tx }).is_err() {
+            break;
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(70)) {
+            Ok(reply) => {
+                if write_json(&pipe, &reply).is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = write_hello(&pipe, &home, host_epoch, 0, false, "host reply deadline");
+                break;
+            }
+        }
+    }
+    unsafe { DisconnectNamedPipe(pipe.handle) };
+    clients.fetch_sub(1, Ordering::SeqCst);
+    let _ = incoming.send(ServerIncoming::Disconnected { client_id });
+}
+
+fn open_pipe(name: &str) -> std::io::Result<Pipe> {
+    let wide = to_wide(name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            return Ok(Pipe { handle });
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_PIPE_BUSY {
+            unsafe { WaitNamedPipeW(wide.as_ptr(), 500) };
+        } else if code == ERROR_ACCESS_DENIED {
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub struct Client {
+    io: Mutex<(Pipe, FrameReader)>,
+    pub home: PathBuf,
+    pub host_epoch: u64,
+    pub initial_seq: u64,
+    closed: AtomicBool,
+}
+
+impl Client {
+    pub fn attach(home: &Path, role: &str) -> std::io::Result<Self> {
+        let home = canonical_home(home)?;
+        let name = pipe_name(&home);
+        let pipe = open_pipe(&name)?;
+        let hello = ClientHello {
+            protocol: PROTOCOL,
+            kind: "hello".into(),
+            home: home.display().to_string(),
+            role: role.into(),
+            client_id: format!("{}-{}", role, std::process::id()),
+        };
+        write_json(&pipe, &hello)?;
+        let mut frames = FrameReader::new();
+        let bytes = frames
+            .next(&pipe, READ_TIMEOUT)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "host closed before hello"))?;
+        let server: ServerHello = serde_json::from_slice(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if server.protocol != PROTOCOL || server.kind != "hello" || !server.ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("host refused attach: {}", server.error),
+            ));
+        }
+        if server.host_epoch == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "host epoch missing"));
+        }
+        Ok(Self {
+            io: Mutex::new((pipe, frames)),
+            home,
+            host_epoch: server.host_epoch,
+            initial_seq: server.seq,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn call(&self, command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply> {
+        let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = write_json(&io.0, &command) {
+            self.closed.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.closed.store(true, Ordering::SeqCst);
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "host reply timed out"));
+            }
+            let (pipe, frames) = &mut *io;
+            let bytes = match frames.next(pipe, remaining.min(READ_TIMEOUT)) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.closed.store(true, Ordering::SeqCst);
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "host closed"));
+                }
+                Err(e) => {
+                    self.closed.store(true, Ordering::SeqCst);
+                    return Err(e);
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(value) => value,
+                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            };
+            match value.get("kind").and_then(|v| v.as_str()) {
+                Some("reply") => {
+                    let reply: WireReply = serde_json::from_slice(&bytes)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    if reply.receipt.request_id == command.request_id {
+                        return Ok(reply);
+                    }
+                    // A late reply for another request is not applied as this
+                    // request's receipt; keep waiting within the same deadline.
+                }
+                Some("hello") => {
+                    if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            value.get("error").and_then(|v| v.as_str()).unwrap_or("host refused").to_string(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> std::io::Result<WireReply> {
+        let request_id = crate::model::new_id("rpc");
+        self.call(
+            CommandEnvelope {
+                protocol: PROTOCOL,
+                kind: "command".into(),
+                request_id,
+                op: crate::protocol::OP_SNAPSHOT.into(),
+                target: serde_json::Value::Null,
+                payload: serde_json::Value::Null,
+                expected_seq: None,
+            },
+            Duration::from_secs(10),
+        )
+    }
+}
+
+fn owned_token_sid() -> std::io::Result<Vec<u8>> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = token_sid(token);
+    unsafe { CloseHandle(token) };
+    result
+}
+
+fn token_sid(token: HANDLE) -> std::io::Result<Vec<u8>> {
+    let mut needed = 0u32;
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 64 * 1024 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+    let sid = user.User.Sid;
+    if sid.is_null() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "token has no user SID"));
+    }
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    if len == 0 || len > 1024 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid SID length"));
+    }
+    let mut copy = vec![0u8; len];
+    unsafe { std::ptr::copy_nonoverlapping(sid as *const u8, copy.as_mut_ptr(), len) };
+    Ok(copy)
+}
+
+fn current_user_sid_string() -> std::io::Result<String> {
+    let sid_bytes = owned_token_sid()?;
+    let sid = sid_bytes.as_ptr() as PSID;
+    let mut text: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut len = 0usize;
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+        if len > 256 {
+            break;
+        }
+    }
+    let string = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    unsafe { LocalFree(text as *mut core::ffi::c_void) };
+    Ok(string)
+}
+
+fn peer_is_current_user(pipe: HANDLE) -> bool {
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
+        return false;
+    }
+    let own = match owned_token_sid() {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    unsafe { CloseHandle(process) };
+    if opened == 0 {
+        return false;
+    }
+    let peer = token_sid(token);
+    unsafe { CloseHandle(token) };
+    let Ok(peer) = peer else { return false };
+    if peer.len() != own.len() {
+        return false;
+    }
+    unsafe { EqualSid(peer.as_ptr() as PSID, own.as_ptr() as PSID) != 0 }
+}
+
+/// Optional safe metadata for diagnostics/tests: the server-side session SID
+/// must match the client session. Both IDs are integers, no auth bytes.
+pub fn pipe_sessions(pipe: HANDLE) -> Option<(u32, u32)> {
+    let mut client = 0u32;
+    let mut server = 0u32;
+    if unsafe { GetNamedPipeClientSessionId(pipe, &mut client) } == 0
+        || unsafe { GetNamedPipeServerSessionId(pipe, &mut server) } == 0
+    {
+        return None;
+    }
+    Some((client, server))
+}

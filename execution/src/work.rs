@@ -1,0 +1,236 @@
+//! Control authority bridge and general Codex(read-only)→dsh(workspace-write)
+//! coordinator.
+//!
+//! A single thread owns the control `OwnerLease`. It issues a trusted control
+//! work/revision/grant from a typed host WorkRequest, waits until the host has
+//! durably recorded the real work IDs, then runs the existing proven
+//! `control::Runtime` over exactly that work. Native children are host-owned by
+//! control's OwnedProcess/job primitives. Revoke intent is written through the
+//! existing marker door so it reaches a live runtime without a second writer.
+
+use fractal_control::authority::Owner;
+use fractal_control::codex::CodexConfig;
+use fractal_control::dsh::DshConfig;
+use fractal_control::model::{FilesystemRights, RunOutcome, StartRequest};
+use fractal_control::runtime::{Runtime, RuntimeConfig};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+pub const DEFAULT_CODEX_EXE: &str = r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe";
+pub const DEFAULT_CODEX_HOME: &str = r"C:\Users\admin\.codex-arch";
+pub const DEFAULT_DSH_CMD: &str = r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd";
+pub const DEFAULT_DSH_HOME: &str = r"C:\dsdev";
+pub const DEFAULT_NATIVE_PATCH: &str = r"C:\dsdev\profiles\headless\dsh-architect-20261109.patch.yml";
+pub const DEFAULT_LOCAL_PATCH: &str =
+    r"C:\Users\admin\fractal\dev\sol\control-backend-20261112\native-master.patch.yml";
+
+#[derive(Clone, Debug)]
+pub struct GeneralWorkRequest {
+    pub project_label: String,
+    pub project_root: PathBuf,
+    pub goal: String,
+    pub criteria: String,
+    pub requested_model: String,
+    pub requested_effort: String,
+    pub timeout: Duration,
+}
+
+#[derive(Debug)]
+pub enum BridgeCommand {
+    Issue(GeneralWorkRequest),
+    Run { work_id: String, stop: Arc<AtomicBool> },
+    Revoke { work_id: String, reason: String },
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum BridgeEvent {
+    Ready,
+    Issued { work_id: String, revision: u64, grant_id: String },
+    IssueFailed { code: String, message: String },
+    Finished { work_id: String, outcome: RunOutcome },
+    Revoked { work_id: String, adopted: bool, message: String },
+    Fatal { message: String },
+}
+
+pub struct Bridge {
+    pub tx: Sender<BridgeCommand>,
+    pub rx: Receiver<BridgeEvent>,
+}
+
+pub fn start(home: &Path) -> Result<Bridge, String> {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let home = home.to_path_buf();
+    thread::Builder::new()
+        .name("fractal-control-bridge".into())
+        .spawn(move || bridge_loop(home, cmd_rx, event_tx))
+        .map_err(|e| format!("cannot start control bridge: {e}"))?;
+    let bridge = Bridge { tx: cmd_tx, rx: event_rx };
+    match bridge.rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(BridgeEvent::Ready) => Ok(bridge),
+        Ok(BridgeEvent::Fatal { message }) => Err(message),
+        Ok(other) => Err(format!("unexpected control bridge startup event: {other:?}")),
+        Err(_) => Err("control bridge did not acquire OwnerLease within 20s".into()),
+    }
+}
+
+fn env_path(name: &str, default: &str) -> PathBuf {
+    std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default))
+}
+
+pub fn codex_config(home: &Path, project: &Path, model: &str, effort: &str) -> CodexConfig {
+    let _ = home;
+    CodexConfig {
+        exe: env_path("FRACTAL_CODEX_EXE", DEFAULT_CODEX_EXE),
+        home: env_path("FRACTAL_CODEX_HOME", DEFAULT_CODEX_HOME),
+        cwd: project.to_path_buf(),
+        model: (!model.is_empty()).then(|| model.to_string()),
+        effort: (!effort.is_empty()).then(|| effort.to_string()),
+        sandbox: "read-only".into(),
+        approval_policy: "on-request".into(),
+    }
+}
+
+pub fn dsh_config(project: &Path) -> DshConfig {
+    DshConfig {
+        cmd: env_path("FRACTAL_DSH_CMD", DEFAULT_DSH_CMD),
+        home: env_path("FRACTAL_DSH_HOME", DEFAULT_DSH_HOME),
+        cwd: project.to_path_buf(),
+        additional_dirs: Vec::new(),
+        native_patch: env_path("FRACTAL_DSH_NATIVE_PATCH", DEFAULT_NATIVE_PATCH),
+        local_patch: env_path("FRACTAL_DSH_LOCAL_PATCH", DEFAULT_LOCAL_PATCH),
+        permission_mode: "workspace-write".into(),
+        approval_policy: "never".into(),
+    }
+}
+
+fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEvent>) {
+    let mut owner = match Owner::open(&home) {
+        Ok(owner) => owner,
+        Err(e) => {
+            let _ = tx.send(BridgeEvent::Fatal { message: format!("control OwnerLease open failed: {e}") });
+            return;
+        }
+    };
+    let _ = tx.send(BridgeEvent::Ready);
+    let mut pending: Option<GeneralWorkRequest> = None;
+    while let Ok(command) = rx.recv() {
+        match command {
+            BridgeCommand::Issue(req) => {
+                let start = StartRequest {
+                    project: req.project_label.clone(),
+                    cwd: req.project_root.clone(),
+                    scope: "codex-dsh-private-v1: one exact whole task; no model-authored subtask authority".into(),
+                    allowed_task: req.goal.clone(),
+                    destination: "dsh".into(),
+                    primary: "codex".into(),
+                    max_assignments: 1,
+                    continuation: true,
+                    authority: "trusted-direct-user:work.start".into(),
+                    requested_model: (!req.requested_model.is_empty()).then_some(req.requested_model.clone()),
+                    requested_effort: (!req.requested_effort.is_empty()).then_some(req.requested_effort.clone()),
+                    worker_filesystem: FilesystemRights::WorkspaceWrite,
+                };
+                match owner.issue_work(&start) {
+                    Ok(view) => {
+                        pending = Some(req);
+                        let _ = tx.send(BridgeEvent::Issued {
+                            work_id: view.work.id,
+                            revision: view.revision.revision,
+                            grant_id: view.grant.id,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BridgeEvent::IssueFailed {
+                            code: "work_admission_failed".into(),
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+            BridgeCommand::Run { work_id, stop } => {
+                let Some(req) = pending.take() else {
+                    let _ = tx.send(BridgeEvent::IssueFailed {
+                        code: "work_not_issued".into(),
+                        message: "no issued work is waiting for a native run".into(),
+                    });
+                    continue;
+                };
+                let config = RuntimeConfig {
+                    codex: codex_config(&home, &req.project_root, &req.requested_model, &req.requested_effort),
+                    dsh: dsh_config(&req.project_root),
+                    timeout: req.timeout,
+                    primary_extra: req.criteria,
+                    expected_tokens: Vec::new(),
+                    proof_dir: home.join("proof"),
+                    general: true,
+                    stop: Some(stop),
+                };
+                let runtime = match Runtime::new(&mut owner, &work_id, config) {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = tx.send(BridgeEvent::IssueFailed {
+                            code: "runtime_preflight_failed".into(),
+                            message: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                let outcome = runtime.run();
+                let _ = tx.send(BridgeEvent::Finished { work_id, outcome });
+            }
+            BridgeCommand::Revoke { work_id, reason } => {
+                match owner.revoke_local(&work_id, &reason, "trusted-cli:revoke") {
+                    Ok(report) => {
+                        let _ = tx.send(BridgeEvent::Revoked {
+                            work_id,
+                            adopted: report.changed || report.revoked_at_ms > 0,
+                            message: format!(
+                                "assignments={} notifications={}",
+                                report.assignments_marked_revoked, report.notifications_blocked
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BridgeEvent::Revoked {
+                            work_id,
+                            adopted: false,
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+            BridgeCommand::Shutdown => break,
+        }
+    }
+    drop(owner);
+}
+
+/// Write a durable revoke intent through the existing marker door. The live
+/// runtime applies it before its next new effect; this function does not claim
+/// native cancellation or rollback.
+pub fn request_revoke(home: &Path, work_id: &str, reason: &str) -> Result<(), String> {
+    Owner::write_revoke_marker(home, work_id, reason, "trusted-cli:work.revoke")
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Observer poll used only for read projections. It opens no writer and starts
+/// no native work.
+pub fn inspect_work(home: &Path, work_id: &str) -> Result<fractal_control::store::InspectView, String> {
+    let store = fractal_control::Store::open_observer(home).map_err(|e| e.to_string())?;
+    store.inspect(work_id).map_err(|e| e.to_string())
+}
+
+pub fn marker_dir(home: &Path) -> PathBuf {
+    home.join("revoke")
+}
+
+pub fn stop_is_set(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::SeqCst)
+}
