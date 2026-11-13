@@ -439,12 +439,12 @@ fn private_reader(copied: &Path) -> Result<Connection, StoreError> {
         .map_err(|error| StoreError::Io(format!("cannot create private index reader: {error}")))?;
     conn.execute_batch("PRAGMA temp_store=MEMORY;")
         .map_err(|error| StoreError::Sql(error.to_string()))?;
-    let page_size: u64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))
         .map_err(|error| StoreError::Sql(error.to_string()))?;
-    if page_size == 0 || page_size > PREFLIGHT_MAX_PAIR_BYTES {
+    if page_size <= 0 || page_size as u64 > PREFLIGHT_MAX_PAIR_BYTES {
         return Err(StoreError::Io("private index page size exceeds its budget".into()));
     }
-    conn.pragma_update(None, "max_page_count", PREFLIGHT_MAX_PAIR_BYTES / page_size)
+    conn.pragma_update(None, "max_page_count", (PREFLIGHT_MAX_PAIR_BYTES / page_size as u64) as i64)
         .map_err(|error| StoreError::Sql(error.to_string()))?;
     // Reconstruct only our validated, declared tables in private memory. There
     // is no new persistent schema or writer to the original. No rusqlite hooks,
