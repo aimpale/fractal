@@ -21,7 +21,7 @@ private-copy цены. Индекс — производная SQLite-проек
 
 ```powershell
 cargo build --release --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\graph-runtime\build-cache
+  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
 ```
 
 Готовый исполняемый файл:
@@ -296,9 +296,9 @@ MIT/Apache-2.0. Context7: `/websites/rs_tree-sitter` (unversioned index,
 
 ```powershell
 cargo test --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\graph-runtime\build-cache
+  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
 cargo build --release --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\graph-runtime\build-cache
+  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
 ```
 
 Unit-тесты покрывают extractors, policy/glob/deny, scan/gitignore, store

@@ -99,9 +99,9 @@ and writer assigned by the current task; executable delivery is outside target.
 
 ```powershell
 cargo test --locked --manifest-path control\Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\control-runtime\build-cache
+  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
 cargo build --release --locked --manifest-path control\Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\control-runtime\build-cache
+  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
 fractal-control start --home CONTROL_HOME --project invoice --cwd PROJECT `
   --task-file TASK --extra-file INSTRUCTIONS `
   --dsh-permission-mode workspace-write --timeout-secs 180 `

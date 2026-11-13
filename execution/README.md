@@ -100,3 +100,5 @@ recall/capture ещё не подключены; наличие безопасн
 Назначенный архитектурный договор — dev/sol/execution-architecture-20261113/CONTRACT.md;
 точные кандидаты, версии/coverage, реальные negative/native/GUI proofs и SHA
 поставки фиксируются в dev/sol/ACCEPTANCE-common-cli-ui-20261113.md после приёмки.
+
+Будущий общий target и его жизненный цикл — [tools](../tools/README.md#общая-rust-сборка-и-окончание-хранения).

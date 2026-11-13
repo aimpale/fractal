@@ -1,4 +1,4 @@
-﻿# Fractal — окно общего исполнения
+# Fractal — окно общего исполнения
 
 Окно Slint — клиент [общего execution host](../execution/README.md), того же,
 которым пользуется fractal.exe. Native Codex/Grok/официальный dsh сохраняют свои
@@ -118,3 +118,5 @@ patch. Конечные command/manifest/native/GUI proofs — в текущей
 см. [execution](../execution/README.md#разработка-и-свидетельства). Не создавать
 новый полный target для каждого worktree. После последнего release/proof cache
 убирается; executable/source/SHA и достаточное свидетельство сохраняются отдельно.
+
+Будущий общий target и его жизненный цикл — [tools](../tools/README.md#общая-rust-сборка-и-окончание-хранения).

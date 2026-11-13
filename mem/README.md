@@ -28,8 +28,8 @@ standalone использования; в активном ходе target бе�
 
 ```powershell
 cargo build --release --locked --manifest-path mem/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\mem-runtime\build-cache
-$memCli = 'C:\Users\admin\fractal\dev\mem-runtime\build-cache\release\fractal-mem.exe'
+  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
+$memCli = 'C:\Users\admin\fractal\dev\build-cache\rust\release\fractal-mem.exe'
 & $memCli init --db C:\...\mem-runtime\store.db --json
 & $memCli remember --db ... --project C:\work\p --text "..." --json
 & $memCli recall --db ... --project C:\work\p --query "..." --json

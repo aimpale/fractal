@@ -112,7 +112,7 @@ delivery-architecture-20261112/sol/CLEANUP-INCIDENT.json. Тогда полны�
 не сохранён до усечения; отсутствие provider rationale не доказано. Затем Юрий
 сообщил исправление своего конфига и повторно разрешил проверку/удаление.
 Фактическое закрытие прежних targets — cleanup-20261113/RESULT.json; новый
-Windows cache имеет конкретного текущего MVP consumer. Private config не читался.
+Windows cache после последнего MVP consumer удалён; итог ниже. Private config не читался.
 
 ## Входы и приёмки13.11
 
@@ -134,4 +134,33 @@ merge374372a; Root75tests315 и formal0errors. Graph safety:
 6f47191c21317b936f1598b5b305cd95312488e6, merge9fdf1c3;97lockedtests/release
 и Root11fresh-fixture checks. Точные source/tree/exe/proof и границы —
 dev/sol/system-audit-20261113/ACCEPTANCE-{tools,graph}.md. Они не принимают
-ещё не сданные execution/mem/UI кандидаты.
+execution/mem/UI автоматически; отдельная итоговая приёмка ниже.
+
+## Итог общего входа и окна13.11
+
+Финальный product source9028bf20e263ba1c673236de6b52a5598e6e1482,
+tree3a55a9c296a4bc1f255c41587a6870aa11956381, интеграция1b66057b385582078489a222c4ecc54a9d35b211.
+Приёмка Root — dev/sol/ACCEPTANCE-common-cli-ui-20261113.md. Memory09d0aa
+входит без последующей mem production дельты; UI20b100d — Grok, три Slint файла.
+Graph6f47191 — production без изменений, последующая cf295d7 обновляет только
+source-manifest ожидания тестов. Закрытое поручение сохранено:
+1b66057b385582078489a222c4ecc54a9d35b211:tasks/SOL-common-cli-ui-20261113.md.
+
+Root обычные3native read/resume/Stop, два general goals и финальный9028native
+execution: dev/sol/common-cli-root-proofs-20261113/RESULT-native-finish.md,
+native-20261113-074758-8c2642df/{proof,artifact-proof}.json,
+native-exec-regression-20261113/{final-proof,operator-receipt,final-manifest}.json.
+Signed artifact не подменяет недоступный structured Python shell exit trace.
+Исторический74bscope/stdioFAIL сохранён, старый work не replay/reset.
+
+Пакет/ярлык/PE: dev/sol/PRODUCT-build-20261113.json,
+PREVIEW-shortcut-20261113.json, common-cli-root-proofs-20261113/PE-final-package.json.
+Actual GUI light/dark/compact/expanded и packaged post-retirement smoke —
+common-cli-root-proofs-20261113/gui-proof. Desktop technical description:
+Fractal-technical-system-20261113.md, 26 отдельных вердиктов и границы.
+
+Cache23341823183logicalB и восемь закрытых WT удалены с неизменными packageSHA:
+dev/sol/CACHE-retirement-result-20261113.json, CLOSED-WT-result-20261113.json.
+Внешний schema-only остаток8405711B/automatic-review rejection — отдельный
+ROOT-SCHEMA-CLEANUP-INCIDENT.md в execution-architecture-20261113/engineers/backend-sol/checks.
+Функциональная приёмка и незакрытая уборка имеют разные статусы.
