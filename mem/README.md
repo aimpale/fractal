@@ -9,14 +9,22 @@ retraction / forget, с проектным scope по умолчанию.
 ## Границы и запуск
 
 - Rust edition 2024, MSRV 1.92.
-- `rusqlite 0.40.2` с `bundled` (фактический `libsqlite3-sys 0.38.2`, SQLite 3.53.2).
-- `serde 1.0.229`, `serde_json 1.0.154`, `sha2 0.10.9`; dev: `tempfile 3.27.0`.
+- `rusqlite 0.40.2` с `bundled`/`hooks` (фактический `libsqlite3-sys 0.38.2`, SQLite 3.53.2); hooks ограничивает SQL работы private preflight по времени.
+- `serde 1.0.229`, `serde_json 1.0.154`, `sha2 0.10.9`; существующий `tempfile 3.27.0` используется и production staging, без новой установки.
 - Продуктовая запись — только в явно выбранный новый дом. По умолчанию CLI берёт
   `%LOCALAPPDATA%\Fractal\mem\store.db`; для проверок используйте `--db` и дом
   `C:\Users\admin\fractal\dev\mem-runtime`. Старые `~/.fractalmem` и реальные
   старые базы не открываются и не импортируются автоматически.
 - Отдельного daemon, шины, графа, embeddings/reranker и Python в продуктовой
   логике нет.
+
+Новый safety состав09d0aa проходит единый gate текущего [execution](../execution/README.md).
+Ancestor7d6b8:98tests/1costignored/release/5CLI smoke; Root12 independent checks
+сохранности DB/WAL/SHM, correction и forget snapshots. Последняя redaction-дельта
+не получает эти результаты автоматически; итог — текущая Root приёмка в NEXT.
+Сборки всех модулей используют один назначенный target/писателя, не отдельную
+полную копию кэша для каждого worktree. Старые команды ниже — пример отдельного
+standalone использования; в активном ходе target берётся из task/STATE.
 
 ```powershell
 cargo build --release --locked --manifest-path mem/Cargo.toml `
@@ -34,6 +42,13 @@ $memCli = 'C:\Users\admin\fractal\dev\mem-runtime\build-cache\release\fractal-me
 подтверждением. Без ACK `finish` фиксирует `unknown/unconfirmed`, сохраняет
 `delivery_items.delivered=0` и не захватывает пользовательские/модельные/tool claims.
 Явная отмена остаётся `cancelled`, без утверждения, что внешний процесс не запускался.
+
+В execution pending context разделён по logical session. Только trusted direct
+input использует prepare/finish с user authority. Для reference/delegated/system
+есть prepare_with_authority/finish_with_authority(false); подготовленный false
+не повышается при завершении или сохранении turn. Сам coordinated work path пока
+не подключён к автоматическому recall/capture; безопасность origin не равна его
+полной memory интеграции. Ordinary chats сохраняют default-auto consumer.
 
 ## Фактический engine
 
@@ -156,11 +171,14 @@ Code fences, blockquotes, tool/model payload не становятся кома�
 
 ## Snapshot / restore
 
-`snapshot` санитизирует текущие отказы, делает `VACUUM INTO` (не копирует живые
-db/wal/shm по отдельности), проверяет integrity/FK/FTS и регистрирует файл.
-Guard writer lock упорядочивает регистрацию с конкурентным forget.
+`snapshot` санитизирует текущие отказы и коммитит tainted запись до создания
+payload. Create-new handle/identity фиксируются перед `VACUUM INTO`; проверенный
+файл повышается в registered. Ошибка убирает подтверждённую собственную копию
+либо оставляет известный pending path для forget, без fake physical completion.
+Guard writer lock упорядочивает создание/регистрацию с конкурентным forget.
 
-`restore` проверяет вход read-only, создаёт приватный staging, объединяет свежий
+`restore` проверяет bounded private DB/WAL copy, сохраняя исходный DB/WAL/SHM,
+создаёт приватный staging, объединяет свежий
 source/target guard и санитизирует memory, зависимые raw events/turns и FTS.
 После checkpoint и проверки `VACUUM INTO` создаёт очищенный файл; raw staging
 удаляется **до** публикации target. В текущем NTFS-пути публикация — hard link
@@ -241,27 +259,30 @@ fixture v1, не измерение нового ledger v3 и не обещан�
 - Housekeeping ограничен: TTL events, abandoned turns, WAL checkpoint, FTS repair;
   память по одному возрасту не удаляется. Старые зарегистрированные снимки
   удаляются только при forget, а не по возрасту.
-- Snapshot-проверка FTS открывает файл writable, потому что FTS5
-  `integrity-check` — команда через INSERT; логические строки не меняются.
+- FTS verification использует writable private copy: `integrity-check` — команда
+  через INSERT. Исходный snapshot не открывается SQLite даже read-only;
+  его main/sidecars сохраняются. Inspection256MiB/10s ограничена и не аттестует
+  враждебную same-user подмену или произвольный live filesystem snapshot.
 - Импорт реального legacy-источника не реализован без назначенного источника.
 
 ## Интеграция
 
-Штатный consumer — `../window/src/memory.rs`, реализация `MemoryHooks` из
-`../window/src/handoff.rs`. Он включён в окно по умолчанию: trusted user
+Штатный consumer — `../execution/src/memory.rs`, реализация `MemoryHooks` из
+`../execution/src/handoff.rs`. Он включён ordinary chat по умолчанию: trusted user
 prepare/recall/control до отправки, подтверждённая native-доставка и capture
 после завершения. ACP stdin write доставкой не объявляется. Отдельного сервиса
 или ручного remember для обычного пути нет.
 
-Store окна — `<window-home>/mem/store.db` и соседний `guard.db`. Для операторского
-CLI явно указывается тот же `--db`. История разговора окна и native-истории
+Store хоста — `<authority-home>/mem/store.db` и соседний `guard.db`. Standalone
+CLI требует explicit --db; работа с live пользовательским домом не входит
+в нынешние права приёмки. История разговора и native-истории
 управляются отдельно; forget модуля очищает память и её подконтрольные копии.
 
 Прежний consumer patch на отвергнутом inherited UI снят с активного маршрута.
 Его точная версия сохранена в локальном Git commit
 `09fc1fc6bb011c573dd13d34bba6b318d6762f0e`.
 
-Новая native-проверка использует обычное предпочтение пользователя, автоматически
+Принятая native-проверка12.11 использовала обычное предпочтение пользователя, автоматически
 полученное в Codex-ходе, и новые Codex/Grok/dsh-сессии. Ручного seed нет.
 Результаты — `dev/sol/native-proof-20261112/run-2/result.json`, корректный другой
 проект — `boundary.json`. Проверено применение конкретного предпочтения;

@@ -6,10 +6,18 @@
 пакетные/файловые связи и явное непокрытое. Это самостоятельный Rust
 library/CLI; окно, память, model loop, авторизация и UI не меняются.
 
-Модуль — `graph/**` локального dev; принят2e8a816, сведён379b2c6. Индекс — производная SQLite-проекция;
+Модуль — `graph/**` локального dev. Safety-кандидат6f47191 принят и сведён9fdf1c3:
+97lockedtests/release и11Root checks; dev/sol/system-audit-20261113/ACCEPTANCE-graph.md.
+Предыдущий2e8a816/379b2c6 и его benchmark — датированное основание, не замер новой
+private-copy цены. Индекс — производная SQLite-проекция;
 исходники проекта и Git не переписываются.
 
 ## Сборка и запуск (Windows)
+
+В активном ходе используется один общий Cargo target/писатель из task/STATE,
+см. [execution](../execution/README.md#разработка-и-свидетельства). Пример ниже
+показывает самостоятельную сборку: не создавать её параллельно полному кэшу
+другого worktree. После последнего release/proof consumer target убирается.
 
 ```powershell
 cargo build --release --locked --manifest-path graph/Cargo.toml `

@@ -1,233 +1,120 @@
-# Fractal · рабочий Windows-прототип
+﻿# Fractal — окно общего исполнения
 
-Одно окно для официальных Codex, Grok и dsh в их родных CLI-обвязках. История, черновики,
-параметры и native-связки сохраняются; Fractal/mem автоматически получает
-разрешённые наблюдения и подаёт относящуюся память перед следующим ходом.
+Окно Slint — клиент [общего execution host](../execution/README.md), того же,
+которым пользуется fractal.exe. Native Codex/Grok/официальный dsh сохраняют свои
+циклы, инструменты, модели и авторизацию. Окно показывает факты и отправляет
+адресованные команды; state/control/native stdin принадлежат host.
 
-## Запуск
+Новый состав проходит финальную приёмку по [NEXT](../NEXT.md). Старая поставка
+Desktop **Fractal** → dev/window-prototype/Fractal-diagnostics-20261112/Fractal.exe
+и её Fractal-data сохраняются. Новый writer запускается отдельно, с fresh home;
+старые данные не мигрируются. Точные новый ярлык/exe/home/source/SHA появятся
+в текущем указателе и dev/sol/ACCEPTANCE-common-cli-ui-20261113.md после проверки.
 
-Готовое приложение: `C:\Users\admin\fractal\dev\window-prototype\Fractal-diagnostics-20261112\Fractal.exe`.
-На рабочем столе — ярлык **Fractal**. Его каталог данных —
-`C:\Users\admin\fractal\dev\window-prototype\Fractal-data`.
-Пути можно задать через `--home <каталог данных>` и `--cwd <проект>`;
-существующий `FRACTAL_WINDOW_HOME` также поддерживается.
-Обычный ярлык задаёт home: сохранённый проект и его выбранная сессия
-восстанавливаются. При первом запуске проектом служит рабочий каталог ярлыка.
-Явный `--cwd` намеренно выбирает указанный проект.
+## Запуск и работа
 
-Для Codex ярлык также задаёт `--codex-home` — путь существующего рабочего
-native-профиля. Это CODEX_HOME только дочернего Codex, отдельно от home Fractal.
-Альтернатива — FRACTAL_CODEX_HOME; аргумент имеет приоритет. Без override Codex
-наследует стандартную среду. Содержимое профилей/auth не читается и не копируется
-окном. Grok/dsh и родительская среда не меняются. Эта привязка исправляет401
-при запуске из Desktop, где окружение терминальной сессии не наследуется.
-
-Сборка из локального repo:
+Новые fractal-window.exe и fractal.exe находятся рядом вне build cache:
 
 ```powershell
-cargo build --release --locked --manifest-path window/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\dsh\work\windows-prototype-20261112\window\target
+fractal-window.exe --home AUTHORITY --cwd PROJECT
 ```
 
-Вид реализован по принятому `tabs-grain.png` и брифу событий/вкладок12.11;
-source8477a3a, приёмка `dev/sol/ACCEPTANCE-events-20261112.md`, точная поставка —
-`dev/sol/PRODUCT-build-20261112.json`. Вкладки сессий, лента и полоса процесса
-согласованы с существующим backend. Форма принятого композера сохранена.
-Прототип передан для пользовательской пробы; дальнейшая полировка учитывает её результат.
+Нужные native executable/profile paths задаются доверенным окружением запуска,
+а не model/tool payload. FRACTAL_CODEX_HOME передаётся как CODEX_HOME только
+Codex child; содержимое private profile/auth окно не читает и не копирует.
+Путь Fractal home отделён от native profile. Grok/dsh сохраняют свои настройки.
 
-Текущая поправка запуска Codex — source51b9d4d,
-`dev/sol/ACCEPTANCE-codex-launch-20261112.md`:40тестов и три реальных запуска
-GUI/controller завершились успешно; последний — без наследования терминальной
-среды Windows. Вид/память не менялись.
+- /provider codex|grok|dsh, /project PATH, /new, /sessions и /session ID выбирают
+  логическую работу. Крестик скрывает представление, сохраняя историю.
+- /model ID и /effort ID выбирают реально предложенные native значения.
+  Запрошенное, подтверждённое и неизвестное различаются; подмены нет.
+- Enter отправляет, Shift+Enter добавляет строку; следующий черновик сохраняется.
+  Переключение представления не отправляет его и не переадресует начатое.
+- /work TEXT при selected ordinary Codex создаёт новую ограниченную сессию
+  Codex read-only → official dsh workspace-write, exact whole task.
+  Обычный чат не меняет native policy. /revoke WORK_ID отзывает новые эффекты.
+- Stop адресует текущую попытку; это отдельное действие от whole-work revoke.
+  Pending native permission отвечает exact request/connection, с реальными choices.
+- /help — справка. Ctrl+L — композер, Ctrl+I — тема, Ctrl+M — движение.
 
-Диагностика и узкая защита старых RPC — source1fa8a642dfb40ee3a5f3bf237a91f20e4b9431b4,
-dev mergef51b10e. Root139tests passed,4native ignored, release fingerprint
-в PRODUCT-build-20261112.json; ACCEPTANCE-diagnostics-20261112.md. Новых реальных
-CLI/GUI-прогонов в этой стадии не выполняли, прежние native основания сохранены.
+Разрешённый фон исполняется host после закрытия viewer. Reattach к тому же
+host не равно восстановлению native binding после crash. Конкурентная отправка
+в неподдержанной ситуации получает Busy до native effect. Пределы resident actors,
+work-mode, I/O и совместимости — в execution договоре. Все CLI одновременно
+прогретыми этот MVP не объявляется; startup/handshake остаются наблюдаемыми этапами.
 
-## Работа
+## Данные и проекция
 
-- `/provider codex|grok|dsh` — исполнитель; `/project <абсолютный путь>` — проект.
-- `/new` — новая сессия; `/sessions`, `/session <номер|id>` — сессии проекта.
-- Крестик скрывает представление вкладки, сохраняя историю/native-сессию.
-  Меню `+` у композера и `/session` возвращают её. Закрытие последней idle-вкладки
-  создаёт новую через существующий callback; активная busy/permission не закрывается.
-- Возвращение в проект/сессию сохраняет её черновик. Команда перехода удаляется
-  из исходного ввода, не затрагивая ввод назначения; во время хода переход запрещён.
-- `/model <id|номер>`, `/effort <id|номер>` — точный выбор из живого каталога.
-- Enter отправляет, Shift+Enter добавляет строку; во время хода сохраняется
-  следующий черновик. Ошибка не запускает автоматический повтор.
-- Stop адресует текущую попытку; неизвестный эффект виден отдельно от подтверждения.
-- Разрешения отвечают реальным native choices. Скрытого auto-approve нет.
-- `/help` — справка; Ctrl+L — композер, Ctrl+I — тема, Ctrl+M — движение.
+Version2 state, command journal, control и memory принадлежат своим владельцам
+в выбранном home. GUI не сохраняет state.json напрямую. Будущий/чужой/повреждённый
+authority и потерянный обязательный journal отказывают до writer/native.
+Старый writer исключается window.instance.lock хоста. После owner crash
+незавершённое классифицируется Unknown, без автоматической повторной отправки.
 
-Подключения проверены на установленных Codex0.167.1 app-server,
-Grok Build1.0.77 ACP и dsh0.2.2-rc.1 ACP. Модели и усилия приходят от текущего
-подключения. Авторизацией и собственным model/tool loop управляют CLI;
-окно не копирует credentials и напрямую не читает закрытые Codex homes.
+Default automatic [память](../mem/README.md) подключена ordinary chat, с отдельным
+pending context каждой сессии. Reference/delegated/system материал не становится
+командой пользователя. Coordinated recall/capture пока не подключены. Отказ
+памяти даёт системное notice и сохраняет обычный чат; неисправность authority
+store этим не обходится. Forget памяти и удаление истории — разные границы.
 
-## Память и данные
+IPC worker не ждёт pipe на renderer thread. Очереди/страницы конечны; epoch,
+sequence, exact session/work и revision не выводятся из display labels. Большой
+ответ может показываться явным фрагментом; полная история читается через
+fractal.exe chat history. Source text при этом не переписывается ради экрана.
 
-Память включена по умолчанию. Явное «запомни», «исправь», «не используй», «забудь»
-дополняет обычный автоматический путь; неоднозначное управление не получает
-придуманную цель. Это управление памятью, а не удаление истории всего разговора.
+Work row показывает received/delivery/continuation/acceptance/usefulness
+раздельно. Unknown/unrecognized/partial/stale не превращаются в успех. Раскрытие
+details — локальное представление по stable work key; несколько сохранённых
+ключей не переезжают к новой попытке. Quote результата — reference, не user bubble.
+Отзыв не обещает отката файлов или прекращения всех native filesystem writes.
 
-В home находятся `state/state.json` и `mem/{store,guard}.db`.
-Один каталог состояния принадлежит одному работающему экземпляру окна;
-Windows lease освобождается при выходе. SQL сериализует записи памяти.
-Замена state выполняется через синхронизированный временный файл и rename,
-без предварительного удаления сохранённого состояния. Ошибка видна и оставляет
-состояние для повторного сохранения. Незавершённая попытка переживает restart
-как unknown с частичным результатом, без автоматического повтора.
-Это сохранение результата/истории, а не исполнение без окна: текущий выход из UI
-вызывает shutdown backend и остановку принадлежащих ему CLI. Цель разрешённого
-фона без viewer уже зафиксирована в [основе](../PRODUCT.md#пользовательский-результат),
-но полным свойством этого прототипа не объявляется. Выбор owner и миграция
-состояния относятся к текущему исследованию шины/рефлексов; второй писатель
-state.json и постоянный сервис автоматически не добавляются.
-Будущий формат состояния и заполненные несовместимые старые stores не
-перезаписываются молча. Текущая схема памяти — v3; импорт старых реальных БД
-не выполняется автоматически без назначенного источника.
+## Диагностика
 
-Consumer — `src/memory.rs`, seam — `src/handoff.rs`. Вход сохраняется как
-пользовательский текст, префикс памяти передаётся как reference data.
-Доставка, native-завершение, проверенный tool outcome и полезное применение
-имеют разные основания. Generic completed/thought не становятся exit0.
-Проверенный структурный Codex command exit передаётся ядру; поля, которых
-ACP не предоставил, не выдумываются. При отказе памяти обычная работа остаётся
-доступной с системным уведомлением. Глобальное распространение частного
-проектного опыта по умолчанию отключено.
+Факты процесса/протокола проходят через typed diagnostic reducer в существующую
+process/status поверхность. Provider/connection/attempt и origin сверяются;
+старый RPC/EOF не завершает новую попытку. Содержательная причина сохраняется
+при thought/служебном flood и снимается только наблюдаемым recovery.
 
-Обычный запуск не пишет сырой handoff-spool. Диагностический stderr/non-JSON
-лог включается явно через `FRACTAL_WINDOW_DEBUG_LOG=1`; он находится в `home/logs`
-и предназначен для конкретного разбора с последующей уборкой владельцем.
+Сохраняется allowlist метаданных/счётчиков. Raw stdout/stderr, RPC message/data,
+args/env/headers/credentials и prompt/tool text этим путём не дублируются.
+Известный HTTP401 означает отказ авторизации; причину выбора неверного profile
+из одного кода не выводят. Opt-in FRACTAL_WINDOW_DEBUG_LOG — отдельный сырой
+разбор с владельцем и последующей уборкой, в штатной проверке он выключен.
 
-## Диагностика native CLI
-
-Сквозной путь: факт процесса/протокола → typed diagnostic event → ограниченная
-история → существующая process/status поверхность. Схема события —
-`fractal.window.diagnostics.v1`: provider, connection epoch, stage
-(spawn/handshake/catalog/session/turn/unknown), source (spawn/stdin/stdout/
-stderr/RPC/native event/EOF/exit), kind, severity, известный числовой code,
-`retrying` из протокола, monotonic `seq`/`at_ms`, измеренная `duration_ms` и
-honest counters. Attempt прикрепляется только там, где контекст это доказывает
-(например, уведомление с совпавшим turn id). Для RPC epoch/attempt фиксируются
-в существующей pending-записи при send, до записи в stdin. Поздний ответ не
-получает current attempt нового хода. Непроверенное или уже retired
-происхождение помечается `history_only`: факт остаётся в истории, не заменяя
-текущую причину даже при пустом attempt. Session/turn IDs остаются непрозрачными.
-Позднее событие старого epoch игнорируется и не меняет нового
-владельца.
-
-Сохраняемые поля — allowlist. Сырые stdout/stderr-строки, malformed JSON,
-RPC `message`/`data`/`additionalDetails`, args, env, headers, credentials и
-prompt/tool text в диагностику не попадают. Известный структурированный
-HTTP401 означает auth error, но не доказывает неправильный профиль; обычная
-строка stderr — служебный вывод («детали исключены»), не красная ошибка.
-Сырой opt-in `FRACTAL_WINDOW_DEBUG_LOG` этим путём не включается и не
-умножается.
-
-Одна stdout-запись ограничена 16 MiB, stderr — 16 KiB. Это локальная защитная
-граница адаптера: для закреплённых native CLI выше не установлен максимальный
-размер RPC/tool frame. Валидный большой JSON тоже может её превысить. Такая
-запись дренируется, появляется отдельный `record_limit`, соединение прерывается
-через существующее завершение owned-процесса, открытый ход получает unknown.
-Поздний completion не делает потерянный результат полным; автоповтора нет.
-Обычный outcome сообщает только прерывание подключения, подробность recorder
-остаётся в diagnostics.
-
-Native JSON сохраняет прежнюю unbounded очередь. Новый блокирующий предел
-в этом месте создавал цикл ожидания при большой записи prompt в stdin и
-встречном stdout burst. Полный native protocol/event backlog здесь не объявлен
-конечным. Ограничен новый diagnostic-поток: reader-счётчики stderr/invalid stdout
-идут очередью на 16 записей, коалесцируются не чаще 250 мс; пропущенные доставки
-считаются, агрегированные счётчики могут сохраниться до следующей доставки.
-Owner применяет не больше 64 записей подряд и между пачками обслуживает
-Command/Stop. stderr EOF не закрывает соединение и не убивает процесс.
-stdout EOF через 150 мс завершает соединение даже при открытом stderr.
-
-UI-mailbox — 32 записи плюс по одному новейшему служебному событию и причине;
-служебный flood не вытесняет ещё не показанную причину. Один poll получает не
-больше 34 записей; замены и пропуски учитываются один раз. Потери mailbox —
-общий счётчик, без выдуманного provider/epoch. История — 32 события и
-8 stage-замеров. В `home/diagnostics/recent.json` один snapshot до 24 KiB.
-Worker имеет один активный commit, один новейший pending snapshot и одну
-заметку результата; mutex не удерживается во время I/O. Diagnostic-only
-обновление не ставит state на синхронное сохранение. Отказ записи — видимый
-безопасный факт «снимок диагностики не записан», без текста ОС, новой записи
-об ошибке и скрытия native-причины. Shutdown даёт worker до 200 мс; застрявшую
-в ядре запись отменить здесь нельзя, такой поток отсоединяется до её возврата
-либо завершения процесса.
-
-Во время busy/retry текущая существенная причина показывается в
-process-label/text как «Система» и не стирается последующей thought. Успешные
-session/thread handshake, новый принятый attempt и подтверждённое terminal
-завершение снимают устаревшую причину; отложенная диагностика завершённого
-этапа не возвращает alarm после recovery. Последняя failed/unknown попытка
-сохраняет доступную причину до нового хода/подключения. EOF/rc0 не делает ход
-completed. Stage durations — интервалы между реально полученными границами
-адаптера, не доказательство network/model latency; неизвестные границы не
-показываются. Diagnostic events/summary/history не входят в prompt,
-conversation text, normalized handoff или автоматическую память и не меняют
-policy retry/permission/Stop/lifecycle.
-
-Синтетические тесты используют временный home и harmless stdio peer:
-структурированный 401/retry, benign/unknown stderr, malformed/oversized/
-non-UTF8 stdout, EOF/read/write failure, flood/loss, stage-замеры, busy thought
-и secret sentinels. Реальные native CLIs эти проверки не запускают.
-
-## Проверка
-
-```powershell
-cargo test --locked --manifest-path window/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\dsh\work\windows-prototype-20261112\window\target
-```
-
-Реальная проверка трёх CLI находится в `tests/native_memory.rs` и штатно ignored.
-Она требует явного отдельного synthetic home, не открывает GUI и не является
-обычным тестом каждого изменения. Нативные проверки и итоговая приёмка —
-`dev/sol/native-proof-20261112` и `dev/sol/ACCEPTANCE-product-20261112.md`.
-Визуальные light/dark/compact previews — `dev/sol/events-preview-20261112`;
-это синтетическая проверка вида, а не выдача тестовых данных за реальную работу.
-
-Дополнительные UX-регрессии — `src/ux_tests.rs`. Explicit ignored native-проверка
-проверяет реальный read-tool, Stop и resume всех трёх CLI через сам UI-controller;
-она требует свежий отдельный `FRACTAL_UX_PROBE_HOME` в территории dev/sol.
+Native записи/очереди и stdin ограничены независимо IPC. Overflow/read/write/EOF
+дают явный fault/Unknown с частичным результатом, без automatic retry. stdout и
+stderr lifecycle различаются. Безопасный recent snapshot записывает отдельный
+bounded worker; отказ записи виден и не скрывает первичную CLI причину.
+Диагностика не входит в prompt, conversation memory или выдачу новых прав.
 
 ## Договор для следующей редакции дизайна
 
-`AppWindow` получает `available-models`, `available-efforts`, `available-projects`,
-`available-sessions`: записи `ChoiceEntry { id, title, detail }`. ID модели/усилия
-непрозрачны; ID проекта здесь полный путь, ID сессии — её логический ID.
-`selected-session` обозначает активную сессию. Точный выбор вызывается через
-`model-picked(id)`, `effort-picked(id)`, `project-open(path)`, `session-picked(id)`;
-callback сам обновляет UI и сохраняет относящееся состояние. Старые cycle/submit/
-stop/new-session/provider-picked остаются совместимы. Вёрстка этих списков не задана
-backend: нынешний циклический выбор можно заменить обычным меню без нового API.
+AppWindow получает available-models/efforts/projects/sessions как
+ChoiceEntry { id, title, detail }. Модель/effort IDs непрозрачны, project choice
+использует путь, session choice — logical ID. Callback model-picked,
+effort-picked, project-open, session-picked передаёт точный выбор controller;
+native actor/право не выводятся из подписи. Композер, окружение, вкладки, themes,
+pickers и mascot сохраняются при переносе принятого reference.
 
-`open-sessions` — видимые реальные сессии, `closed-tabs` — только состояние
-представления в AppWindow с точными project/session ID. `session-close(id)` не
-удаляет данные и использует прежние session-picked/new-session. Неизменные модели
-выбора сохраняют identity между sync, чтобы меню не теряло фокус.
-`process-label/text` подают существующие status/thought текущего хода;
-`context-known` разрешает показ процента лишь при известном context_size.
-`permission-pending/can-allow-once/can-deny` следуют реальным protocol choices.
+open-sessions/closed-tabs — представление реальных session ID. Закрытие вкладки
+не удаляет данные. Process/status/context показывают известные факты;
+context-known разрешает процент лишь при известном знаменателе.
+permission-pending/can-allow-once/can-deny следуют protocol choices:
+permanent allow не подменяет once, неизвестный вариант не угадывается.
 
-`demo-action("allow-once"|"deny")` отвечает реальному pending permission. Выбор
-основан на protocol kind; постоянное разрешение не подменяет once. Неизвестный
-вариант не угадывается по позиции. Полная операция доступна в permission detail.
-При неструктурированном detail показывается настоящий текст/JSON в тёмном блоке;
-цветной diff не выдумывается. Цветной пример preview — synthetic, не live payload.
-Переход подключения имеет epoch: уже поставленные в UI очередь старые события
-не меняют нового владельца. Stop ACP также закрывает ожидающие permission requests;
-отмена во время configuration не отправляет отложенный prompt.
+Цветной diff рисуется только из реального structured payload; настоящий
+неструктурированный detail остаётся текстом. Примеры preview не выдаются за live.
+Ручное сжатие, attachments, музыка и новые product layers не объявляются
+работающими без подключения. Native autocompaction остаётся функцией CLI.
 
-Ручное сжатие контекста, прикрепление файлов, музыка и дополнительные продуктовые
-слои сейчас не подключены. Сочетание клавиш сжатия явно сообщает об этом; очистка
-не удаляет историю, новый разговор создаётся через `/new`. Дизайн не должен
-представлять эти поверхности как работающие действия. Автосжатие собственного CLI
-остаётся ответственностью CLI.
+## Проверки и сборка
 
-Итоговый продукт и публикация main имеют отдельную приёмку. Этот локальный
-прототип развивается полезными приращениями; новые граф/шина/reflex/codebox/cache
-не включаются автоматически из названий исторических механизмов.
+UI правит Grok по принятому reference; Root проверяет состав, Windows build,
+actual light/dark/compact кадры и реальные producer states. Prototype ZIP — не
+patch. Конечные command/manifest/native/GUI proofs — в текущей Root приёмке;
+старые результаты не принимают новый host автоматически.
+
+Сборки всех Rust modules используют один назначенный target и явную lease,
+см. [execution](../execution/README.md#разработка-и-свидетельства). Не создавать
+новый полный target для каждого worktree. После последнего release/proof cache
+убирается; executable/source/SHA и достаточное свидетельство сохраняются отдельно.
