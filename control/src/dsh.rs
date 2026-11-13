@@ -134,9 +134,9 @@ impl DshWorker {
     pub fn spawn(config: &DshConfig) -> Result<Self, NativeStartFailure> {
         config.validate().map_err(|_| NativeStartFailure::preflight())?;
         let mut cmd = build_worker_command(config);
-        let temp = config.cwd.join(".fractal-worker-tmp");
-        std::fs::create_dir_all(&temp).map_err(|_| NativeStartFailure::preflight())?;
-        cmd.env("DSH_HOME", &config.home).env("TMP", &temp).env("TEMP", &temp);
+        // The native Windows ACL provider creates its own private session temp
+        // outside the workspace. Preserve its inherited TMP/TEMP contract.
+        cmd.env("DSH_HOME", &config.home);
         let command_display = format!(
             "dsh --profile headless --patch <native> --patch {} --json --permission-mode {} --approval-policy {} -",
             config.local_patch.display(),
@@ -492,6 +492,52 @@ mod tests {
         child.take_stdout().unwrap().read_to_string(&mut stdout).unwrap();
         assert!(child.wait_timeout(Duration::from_secs(2)).unwrap().unwrap().success());
         assert!(stdout.contains("FRACTAL_DSH_ROUTE_OK"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_preserves_inherited_temp_without_creating_a_project_temp_root() {
+        use std::ffi::OsString;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let home = root.path().join("native-home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cmd = root.path().join("temp peer.cmd");
+        let native = root.path().join("native.yml");
+        let local = root.path().join("local.yml");
+        // /U writes UTF-16 without interpolating the inherited values into a
+        // command. No global environment mutation or actual native CLI is used.
+        std::fs::write(&cmd, concat!(
+            "@echo off\r\n",
+            "\"%ComSpec%\" /d /u /c set TMP > inherited-tmp.txt\r\n",
+            "\"%ComSpec%\" /d /u /c set TEMP > inherited-temp.txt\r\n",
+            "exit /b 0\r\n",
+        )).unwrap();
+        std::fs::write(&native, "x").unwrap();
+        std::fs::write(&local, "x").unwrap();
+        let config = DshConfig {
+            cmd, home, cwd: project.clone(), additional_dirs: Vec::new(),
+            native_patch: native, local_patch: local,
+            permission_mode: "workspace-write".into(), approval_policy: "never".into(),
+        };
+        let expected_tmp = std::env::var_os("TMP");
+        let expected_temp = std::env::var_os("TEMP");
+        let mut worker = DshWorker::spawn(&config).unwrap();
+        drop(worker.stdin.take());
+        assert!(worker.process.wait_timeout(Duration::from_secs(2)).unwrap().unwrap().success());
+        drop(worker);
+        let recorded = |name: &str| {
+            let bytes = std::fs::read(project.join(format!("inherited-{}.txt", name.to_lowercase()))).unwrap();
+            assert_eq!(bytes.len() % 2, 0);
+            let wide: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+            let text = String::from_utf16(&wide).unwrap();
+            let prefix = format!("{name}=");
+            text.lines().find_map(|line| line.strip_prefix(&prefix).map(OsString::from))
+        };
+        assert_eq!(recorded("TMP"), expected_tmp);
+        assert_eq!(recorded("TEMP"), expected_temp);
+        assert!(!project.join(".fractal-worker-tmp").exists());
     }
 
     #[test]

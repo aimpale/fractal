@@ -31,8 +31,24 @@ are unsupported in this slice. Models/efforts remain native adapter data.
 Native permission enforcement retains its documented limits; this is a
 same-user cooperating scope, not a claim of complete OS/read isolation.
 Canonical cwd must match the frozen grant. Authority home/project overlap,
-authority hard links and project reparse points are rejected. Worker TMP/TEMP
-is inside the project. Admission is bounded to 10,000 entries/32 levels.
+authority hard links and project reparse points are rejected. Admission is
+bounded to 10,000 entries/32 levels.
+
+User-data file effects remain scoped by the frozen project grant. Native
+runtime/profile/session effects belong to the provider. Worker TMP/TEMP inherit
+the parent environment, as in ordinary native execution; Fractal creates no
+project temp root and adds no writable grant for temporary storage. The native
+Windows ACL provider requires its ambient temp parent outside the canonical
+workspace and creates a random private temp capability per session/workspace.
+An invalid inherited temp stays fail-closed in that provider; Fractal does not
+invent a replacement path or relax workspace-write/approval-policy never.
+
+The installed 0.2.2-rc.1 provider's disposal hook revokes its private temp grants
+and removes only its own private temp directories; standing workspace ACEs
+remain the native reuse cache. Cleanup errors are logged. A crash or forced
+process termination can skip that hook, so residue cleanup is not guaranteed.
+Fractal never recursively removes the global TEMP directory. These are native
+adapter/runtime effects, not an expansion of the common project grant.
 
 `turn/start` is not an atomic conditional start. Return requires a private
 owner-controlled thread, confirmed native idle/terminal state and no pending
