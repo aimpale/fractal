@@ -271,8 +271,8 @@ pub fn request_revoke(home: &Path, work_id: &str, reason: &str) -> Result<(), St
 /// Observer poll used only for read projections. It opens no writer and starts
 /// no native work.
 pub fn inspect_work(home: &Path, work_id: &str) -> Result<fractal_control::store::InspectView, String> {
-    let store = fractal_control::Store::open_observer(home).map_err(|e| e.to_string())?;
-    store.inspect(work_id).map_err(|e| e.to_string())
+    let store = fractal_control::Store::open_observer(home).map_err(|e| format!("{e:?}"))?;
+    store.inspect(work_id).map_err(|e| format!("{e:?}"))
 }
 
 pub fn marker_dir(home: &Path) -> PathBuf {

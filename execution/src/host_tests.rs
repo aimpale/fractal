@@ -403,6 +403,19 @@ fn detached_attempt_deadline_has_an_exact_finite_boundary_without_sleeping() {
 }
 
 #[test]
+fn native_terminal_summary_does_not_detach_the_still_owned_coordinator() {
+    let mut f = Fixture::new();
+    f.two_works();
+    f.host.state.work_mut("work-b").unwrap().terminal_at_ms = Some(now_ms());
+    f.host.no_clients_since = Some(Instant::now() - IDLE_GRACE - Duration::from_secs(1));
+    f.host.update_idle_grace();
+    assert!(!f.host.shutdown, "observer terminal summary ended the host before Bridge::Finished adoption");
+    let shutdown = f.command("early-shutdown", OP_SHUTDOWN, serde_json::Value::Null, serde_json::Value::Null);
+    assert_eq!(f.host.handle_command(shutdown).receipt.code, "busy");
+    f.no_effect();
+}
+
+#[test]
 fn stop_before_handshake_cancels_the_local_queue_and_cannot_later_send_prompt() {
     let mut f = Fixture::new();
     let session = f.session();

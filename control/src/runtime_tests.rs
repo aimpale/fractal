@@ -52,6 +52,14 @@ fn adopting_historical_revoke_does_not_revoke_another_runtime_but_its_own_marker
     };
     let mut runtime = Runtime::new(&mut owner, &active.work.id, config).unwrap();
     assert!(runtime.codex.is_none() && runtime.state.worker.is_none());
+    // The no-return poll has no new native effect to authorize. A live worker
+    // may replace its project entries, so this poll must not re-walk its tree.
+    let project_path = runtime.config.dsh.cwd.clone();
+    let temporarily_moved = project_path.with_extension("moving-fixture");
+    std::fs::rename(&project_path, &temporarily_moved).unwrap();
+    assert!(runtime.maybe_deliver().is_ok(), "a no-notification poll inspected a mutating worker project");
+    assert!(runtime.state.return_request_id.is_none());
+    std::fs::rename(&temporarily_moved, &project_path).unwrap();
     Owner::write_revoke_marker(&home, &historical.work.id, "revoke historical work only", "trusted-user:test").unwrap();
     runtime.check_revoke();
     assert!(runtime.owner.store().load_work(&historical.work.id).unwrap().unwrap().revoked_at_ms.is_some());

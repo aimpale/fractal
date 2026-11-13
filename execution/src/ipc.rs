@@ -57,6 +57,8 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -622,6 +624,9 @@ fn open_pipe(name: &str) -> std::io::Result<Pipe> {
             return Ok(Pipe::new(handle));
         }
         let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
         if code == ERROR_PIPE_BUSY {
             unsafe { WaitNamedPipeW(wide.as_ptr(), 500) };
         } else if code == ERROR_ACCESS_DENIED {

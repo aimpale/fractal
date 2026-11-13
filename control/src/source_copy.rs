@@ -14,7 +14,7 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(10);
 const COPY_NAME: &str = "source.db";
 
-fn refused(message: &str) -> MemError { MemError::Schema(message.into()) }
+fn refused(message: &str) -> MemError { MemError::Io(message.into()) }
 
 fn reject_alias_chain(path: &Path) -> std::io::Result<()> {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };

@@ -726,6 +726,13 @@ impl Ui {
     }
 
     fn native_note(&self) -> String {
+        if let Some(work) = self.active().and_then(|session| session.work_id.as_deref()).and_then(|id| self.state.work(id)) {
+            return if work.native_thread_id.is_empty() {
+                "Codex read-only · native binding ещё не получен".into()
+            } else {
+                format!("Codex read-only · {}", short_id(&work.native_thread_id))
+            };
+        }
         match self.active().and_then(|s| s.native_session_id.as_deref()) {
             Some(id) => format!("{} · {}", self.provider(), short_id(id)),
             None => format!("{} · native ещё не создана", self.provider()),
@@ -857,7 +864,7 @@ impl Ui {
         let tech = format!(
             "work={} rev={} bind={} thread={} assignment={} attempt={} result={} notification={} continuation={}",
             short_chars(&work.work_id, 24),
-            short_chars(&work.goal_sha256, 12),
+            work.revision,
             short_chars(&work.binding_id, 20),
             short_chars(&work.native_thread_id, 20),
             short_chars(&work.assignment_id, 20),

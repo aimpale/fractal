@@ -337,7 +337,7 @@ impl Host {
     }
 
     fn graceful_shutdown(&mut self) -> Result<(), String> {
-        let active_work = self.state.live_work().is_some();
+        let active_work = self.state.live_work().is_some() || self.work_session.is_some();
         if active_work {
             // The coordinator owns native children; host exit would make the
             // outcome unknown. Keep the shutdown honest rather than fake success.
@@ -502,7 +502,7 @@ impl Host {
                 self.drop_backend(&id);
             }
         }
-        let work_live = self.state.live_work().is_some();
+        let work_live = self.state.live_work().is_some() || self.work_session.is_some();
         let direct_live = self.live.values().any(LiveSession::busy);
         if clients == 0 && !work_live && !direct_live {
             if since.elapsed() >= IDLE_GRACE {
@@ -1069,6 +1069,19 @@ impl Host {
             return self.reject(command, "busy", "project has coordinated work authority; concurrent ordinary writes are refused");
         }
         if let Some(project) = self.state.project_of_session(&session_id) {
+            if let Some(work) = self.state.live_work().or_else(|| self.work_session.as_ref()
+                .and_then(|id| self.state.session(id)).and_then(|s| s.work_id.as_ref()).and_then(|id| self.state.work(id))) {
+                if let Some(work_project) = self.state.projects.iter().find(|p| p.id == work.project_id) {
+                    if fractal_control::scope::roots_overlap(Path::new(&project.path), Path::new(&work_project.path)).unwrap_or(true) {
+                        return self.reject(command, "busy", "ordinary writes overlap the active coordinated project scope");
+                    }
+                }
+            }
+            if let Some(admitting) = self.admitting_project.as_ref().and_then(|id| self.state.projects.iter().find(|p| &p.id == id)) {
+                if fractal_control::scope::roots_overlap(Path::new(&project.path), Path::new(&admitting.path)).unwrap_or(true) {
+                    return self.reject(command, "busy", "ordinary writes overlap a pending coordinated admission");
+                }
+            }
             if let Err(error) = fractal_control::scope::separate_home(&self.home, Path::new(&project.path)) {
                 return self.reject(command, "scope_rejected", format!("ordinary writable project overlaps authority home: {error}"));
             }
@@ -1377,6 +1390,7 @@ fn provider_display(provider: &str) -> &'static str {
 impl Host {
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         if self.admitting_project.is_some() { return self.reject(command, "busy", "another work admission is in progress"); }
+        if self.work_session.is_some() { return self.reject(command, "busy", "the previous coordinator has not finished its owned cleanup/adoption"); }
         if command.payload.get("mode").and_then(|v| v.as_str()).is_some_and(|mode| mode != MODE_CODEX_DSH_PRIVATE_V1) {
             return self.reject(command, "unsupported_mode", "unknown work mode; no primary switch or policy downgrade");
         }
@@ -1406,6 +1420,10 @@ impl Host {
         };
         if project.sessions.iter().any(|s| s.in_flight.is_some()) {
             return self.reject(command, "busy", "exact project has an ordinary turn in flight; no overlapping worker writes admitted");
+        }
+        if self.state.projects.iter().any(|other| other.sessions.iter().any(|s| !s.is_work() && s.in_flight.is_some())
+            && fractal_control::scope::roots_overlap(Path::new(&project.path), Path::new(&other.path)).unwrap_or(true)) {
+            return self.reject(command, "busy", "coordinated scope overlaps an ordinary turn already in flight");
         }
         if let Some(from) = command
             .payload
@@ -1770,7 +1788,7 @@ impl Host {
     }
 
     fn command_shutdown(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        if self.state.live_work().is_some() || self.live.values().any(LiveSession::busy) {
+        if self.state.live_work().is_some() || self.work_session.is_some() || self.live.values().any(LiveSession::busy) {
             return self.reject(command, "busy", "cannot shutdown with accepted undelivered work; Stop/revoke first");
         }
         self.shutdown = true;
@@ -2409,6 +2427,9 @@ impl Host {
             record.delivery_state = outcome.notification_state.clone().unwrap_or_else(|| "unknown".into());
             record.continuation_state = outcome.continuation_state.clone().unwrap_or_else(|| "unknown".into());
             record.proof_path = outcome.proof_path.clone().unwrap_or_default();
+            if let Some(fatal) = outcome.diagnostics.iter().rev().find(|line| line.starts_with("fatal:")) {
+                record.last_error = short_chars(fatal, 400);
+            }
             record.can_stop = false;
             record.can_revoke = false;
             record.direct_outcome = direct;
@@ -2489,7 +2510,9 @@ impl Host {
                 Ok(view) => changed |= self.apply_control_view(&id, &view),
                 Err(error) => {
                     if let Some(record) = self.state.work_mut(&id) {
-                        record.last_error = short_chars(&format!("control observer unavailable: {error}"), 300);
+                        if record.last_error.is_empty() || record.last_error.starts_with("control observer unavailable:") {
+                            record.last_error = short_chars(&format!("control observer unavailable: {error}"), 300);
+                        }
                     }
                 }
             }
@@ -2758,7 +2781,7 @@ impl Host {
             .map(|e| short_chars(&e, 400))
             .unwrap_or_default();
         record.facts = facts;
-        if terminal && record.terminal_at_ms.is_none() {
+        if terminal && record.terminal_at_ms.is_none() && self.work_session.as_deref() != Some(record.session_id.as_str()) {
             record.terminal_at_ms = Some(now_ms());
             record.terminal_status = if revoked {
                 "revoked".into()

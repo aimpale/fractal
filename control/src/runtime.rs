@@ -2297,7 +2297,6 @@ impl<'a> Runtime<'a> {
     }
 
     fn maybe_deliver(&mut self) -> Result<(), String> {
-        self.check_effect()?;
         if self.state.notification_id.is_none() || self.state.return_request_id.is_some() {
             return Ok(());
         }
@@ -2348,6 +2347,10 @@ impl<'a> Runtime<'a> {
         };
         match scheduler::decide(&snapshot) {
             DeliveryDecision::Eligible => {
+                // Validate a new effect at its admission boundary. A worker
+                // already admitted may atomically create/replace project files;
+                // a no-return poll must not kill that authorized in-flight work.
+                self.check_effect()?;
                 // Revocation must gate the new native send itself, not just the
                 // periodic tick.  A marker written since the tick is applied
                 // here; a marker racing this check is still a documented race.

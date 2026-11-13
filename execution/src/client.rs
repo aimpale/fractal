@@ -78,11 +78,12 @@ fn spawn_host(home: &Path) -> Result<(), String> {
     first.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     #[cfg(windows)]
     {
-        match first.spawn() {
-            Ok(_) => return Ok(()),
-            Err(e) if e.raw_os_error() == Some(5) => return Err("platform job forbids independent host lifetime (breakaway denied); no viewer-owned fallback started".into()),
-            Err(e) => return Err(format!("cannot start host {}: {e}", exe.display())),
-        }
+        let cwd = std::env::current_dir().map_err(|e| format!("host cwd unavailable: {e}"))?;
+        let mut spec = fractal_control::process::NativeProcessSpec::new(&exe, cwd);
+        spec.args(first.get_args());
+        fractal_control::process::spawn_detached(&spec)
+            .map_err(|e| format!("cannot start independent host {}: {e}", exe.display()))?;
+        return Ok(());
     }
     #[cfg(not(windows))]
     {
