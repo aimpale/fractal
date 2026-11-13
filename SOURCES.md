@@ -107,8 +107,31 @@ RO lifecycle consumer; итог — ACCEPTANCE-paper-delivery-hygiene-20261112.m
 Это dev tooling, не новый product CLI/native route. Native requested model/effort
 не объявлены wire-подтверждёнными, если metadata не было.
 
-Причинность/Python — dev/sol/hygiene-causality-20261112; свежий incident —
-delivery-architecture-20261112/sol/CLEANUP-INCIDENT.json. Deciding rule неизвестен.
-Полный exception до усечения не сохранён: отсутствие provider rationale не
-доказано. Denied cleanup targets не удалены; запись incident data не cleanup.
-Desktop UI/source/research готовы, получение Grok Bot ещё не подтверждено.
+Причинность/Python — dev/sol/hygiene-causality-20261112; исторический incident —
+delivery-architecture-20261112/sol/CLEANUP-INCIDENT.json. Тогда полный exception
+не сохранён до усечения; отсутствие provider rationale не доказано. Затем Юрий
+сообщил исправление своего конфига и повторно разрешил проверку/удаление.
+Фактическое закрытие прежних targets — cleanup-20261113/RESULT.json; новый
+Windows cache имеет конкретного текущего MVP consumer. Private config не читался.
+
+## Входы и приёмки13.11
+
+Полученная разведка Grok Bot: Desktop/fractal-native-recovery-delivery-recon-20261112.zip,
+SHA25689e723326c1652feeab63c646d368f8fa9bfc2b87f0aacb879a6f09e13ede0e7.
+Все три текста прочитаны; адресные первичные проверки и отвергнутые выводы —
+dev/sol/native-recon-20261113/{REPORT,DECISIONS,REVIEW-contract}.md. Отрицательная
+история не разрешает retry, generic RPC error не доказывает NotSubmitted;
+rootTurnId/new turn сам по себе не atomic no-steer proof.
+
+Промежуточно принятый UI reference: dev/sol/fractal-ui-surfaces-20261112.zip,
+SHA25613f08a28676ee9ad35f4d19de84044fd218a17813a80f7f1e87742ab170cb6cb.
+Восемь сцен/два размера, notes/source проверены; это прототип, не patch.
+Карта переноса и существенных исправлений — dev/sol/ui-reference-20261113.
+Наличие референса не приёмка новой вёрстки или runtime.
+
+Tooling read boundary: aa3fb4c9c04a155d2856d0cc37c5f63d84b53bdf,
+merge374372a; Root75tests315 и formal0errors. Graph safety:
+6f47191c21317b936f1598b5b305cd95312488e6, merge9fdf1c3;97lockedtests/release
+и Root11fresh-fixture checks. Точные source/tree/exe/proof и границы —
+dev/sol/system-audit-20261113/ACCEPTANCE-{tools,graph}.md. Они не принимают
+ещё не сданные execution/mem/UI кандидаты.

@@ -1,30 +1,26 @@
-# Текущий ход Fractal — 12.11.2026
+# Текущий ход Fractal — 13.11.2026
 
-Локальный Git — C:\Users\admin\fractal\repo, ветка dev. Единственный текущий адрес хода.
+Локальный Git — C:\Users\admin\fractal\repo, ветка dev. Единственный текущий
+адрес хода; холодная передача — dev/sol/STATE.md.
 
 | Поле | Состояние |
 |---|---|
-| Цель хода | Новый автономный этап: закрыть разрешённую уборку после user config fix, принять recon/UI reference, выполнить общий CLI/oneauthority/generalwork и реальные UI поверхности, затем системный audit и согласованное закрытие |
+| Цель | Общий CLI и окно над одним владельцем исполнения; полезная general work вместо invoice-only proof; системный аудит, исправления сохранности, согласованная бумага и уборка |
 | Активное поручение | [SOL-common-cli-ui-20261113](tasks/SOL-common-cli-ui-20261113.md) |
-| Принятое направление | Общий пользовательский и технический CLI-вход Fractal с роутингом. Агностичные функции/критерии и неизбежный native diff в адаптерах; общий ACP/MCP не назначен. Договор вошёл в PRODUCT; dev tooling нынешнего этапа не общий product runner |
-| Диагностика | Dsh182d8a5→Grok15d6d2e→Sol05b2832→Root1fa8a642dfb40ee3a5f3bf237a91f20e4b9431b4. Root139passed/4ignored/release; retired RPC error/ACK не завершает/не продвигает новую локальную попытку. ACCEPTANCE-diagnostics-20261112.md |
-| Запуск окна | Desktop Fractal.lnk→dev/window-prototype/Fractal-diagnostics-20261112/Fractal.exe, SHA494884ec61c62c2750e5463027372aed7f0b37344330cd6bb5be161317bd10d8. Прежние data home/cwd/child-only Codex home сохранены. Live окно не останавливалось, user data не читались; новая сборка при обычном следующем запуске. PRODUCT-build-20261112.json |
-| Backend MVP | Принят d7b1d1b5591ba98897a14a42e43b9acbf6e87fc5, dev merge13f761e2f9845a3b119b10f516d98fdc859915b6. Root60tests и независимая сверка native артефакта/Decimal304.30/result ID/same-thread continuation. [control](control/README.md), ACCEPTANCE-control-backend-20261112.md |
-| CLI артефакт | dev/control-runtime/bin/fractal-control.exe,3167232B,SHAe9600cad3df1b06db3ec9fcc60c4f9606ebd76ad6c0451d05171a0a3102e4d50. Вне disposable cache; CONTROL-build-20261112.json. Это отдельный backend, к действующим оконным чатам ещё не подключён |
-| Граница backend | Fresh private Codex0.167.1 origin + явный scoped workspace-write официальный dsh0.2.2-rc.1 worker, async ACK→durable return→same-thread continuation. Read-only worker/другие пары/shared/resume/daemon Unsupported. Native FS partial, atomic conditional turn/start не обещан. Нет второго model loop/универсального ACP/MCP |
-| Текущие транспорты окна | Native Codex app-server и Grok/dsh ACP сохранены в прежнем UI. Это provider-specific входы, не выбор общей архитектуры Fractal. Перепроектирование из обсуждения не выполнялось |
-| Память | REPORT+SOURCE-STATUS в dev/sol/memory-architecture-20261112 приняты Root;44источника/30выводов. Роли/труды/органы/масштабы/патенты/нейросетевая гипотеза различены; schema3 не весь замысел. Код памяти не переписывали |
-| Memory/control seam | Logical work/native IDs, causal refs, scope/revision/authority и origin различимы. Автоматический return не становится direct-user memory командой; HostSession::prepare с user_authority=true не переиспользовать вслепую. Следующая memory польза — наблюдаемое применение/условия/коррекция после выбора отдельного приращения |
-| Процессы | Предыдущие masters закрыты. Новые Sol6.1 ultra: recon review, UI reference/integration map, execution architecture. Dsh largefront запускается после coherent technical scope, старые launch IDs не resume |
-| Гигиена | User config fix проверен: fresh и previously denied probes удалены; ещё43small files и1,043,430,884B control cache закрыты. Старый Windows target имеет конкретный новый consumer SOL-common-cli-ui-20261113, singleCargoWriter, cleanup после принятого release. dev/sol/cleanup-20261113/RESULT.json; прошлые denied receipts исторические |
-| Main/GitHub | Main cf70bf4adfde6e465b5330455da9cbb9477ba251 не двигался, remote нет. GitHub mutations/accounts/remotes/PR/tags не разрешены. Узкие чтения — AGENTS; память исследована локально, новых GitHub/внешних исследований не понадобилось |
-| Следующий ход | User разрешил выполнение автономно. Выбран oneauthority host/reusednative adapters, direct3providers и explicit fresh private Codex→dsh whole-task work через commonCLI и /work. Прототип UI не patch. После MVP системный audit; Python/licenses/main остаются отдельными отложенными действиями |
+| Принятое направление | Общий пользовательский и технический вход с роутингом, агностичные функции и native diff в адаптерах. Общий ACP/MCP не выбран; собственные протоколы поставщиков сохраняются |
+| Архитектурный кандидат, ещё не принят | Rust execution / per-home demand-started host, GUI и fractal.exe как клиенты Windows named pipe. Direct Codex/Grok/official dsh; новая явная private Codex read-only→dsh workspace-write whole-task session. Viewer close не отменяет разрешённый фон; owner crash даёт unknown без replay |
+| Исполнение backend | Dsh остановился без сдачи; WIP5fb07fae7042bf4aabd356d61d4e60eb0c865686 сохранён. Backend Sol исправляет IPC/native lifecycle, admission/dedup/targeting/schema и GUI client; memory Sol — шесть дефектов сохранности. Root добавляет bounded history access и проверяет целое. Новых Dsh/backend Grok запусков нет |
+| UI | Принятый ZIP13f08a28… — референс, не patch. Fresh native Grok работает только над тремя Slint файлами; композер и окружение защищены. Итоговый UI/native/build proof ещё не получен |
+| Уже принято в этом ходе | Tooling aa3fb4c9c04a155d2856d0cc37c5f63d84b53bdf, merge374372a, Root75tests/formal0errors. Graph6f47191c21317b936f1598b5b305cd95312488e6, merge9fdf1c3,97tests/release и Root11fresh-fixture checks. Приёмки — system-audit-20261113/ACCEPTANCE-{tools,graph}.md |
+| Native evidence | Прежний control d7b1d1b принят60tests/real artifact304.30/same-thread continuation. Новые direct markers и один return milestone Dsh не заменяют приёмку нового host. Codex reported0.167.2; критическая public-source дельта сверена, local binary→upstream build attestation unknown |
+| Текущая пользовательская поставка | Desktop Fractal.lnk→dev/window-prototype/Fractal-diagnostics-20261112/Fractal.exe, source1fa8a642dfb40ee3a5f3bf237a91f20e4b9431b4, SHA494884ec61c62c2750e5463027372aed7f0b37344330cd6bb5be161317bd10d8. Живые окно/данные не читались и не останавливались; новый host к ним не подключается |
+| Новая поставка | После приёмки — fractal.exe + fractal-window.exe вне build cache, новый explicit fresh home и отдельный preview shortcut. Старые Fractal.lnk/Fractal-data сохраняются; in-place migration не разрешена |
+| Память | Автоматическая schema3 — существующий MVP, не полный замысел. Исследование44источника/30выводов принято. Сейчас исправляются readonly DB/WAL/SHM admission, correction, housekeeping notice, snapshot registration, redaction и quoted controls; source origin direct/reference/delegated/system различим на prepare/finish/store |
+| Гигиена | User config fix проверен;44historical small files иcontrol cache удалены,1216762821logicalB. cleanup-20261113/RESULT.json. Один Windows target удерживается только текущими Rust проверками, один явный Cargo writer; после release/proofs/поставки убрать |
+| Бумага и выход | Root сверяет смысл, инструкции, зависимости и фактические механизмы. Техническое описание уже проверенной системы — на рабочий стол Юрия. Факты исполнения и отложенные гипотезы не смешивать |
+| Границы | Main cf70bf4adfde6e465b5330455da9cbb9477ba251, remotes0. GitHub сохраняется без подключения/изменений; private/.codex*/live data закрыты. Python/Conda migration, лицензирование, mini-obs и новые стековые гипотезы отложены |
 
-Владелец текущего состояния — Sol. Холодная передача — dev/sol/STATE.md.
-Закрытая выдача сохранена локальным Git13f761e2:tasks/SOL-control-study-20261112.md;
-она не является текущим поручением.
-Новая закрытая выдача: Git32eecf0119881a6591148e0becf5a84436037d75:
-tasks/SOL-paper-delivery-hygiene-20261112.md. Приёмка —
-dev/sol/ACCEPTANCE-paper-delivery-hygiene-20261112.md. Новый policy остаток:
-13tiny files309940B; полный exception не сохранён до усечения,
-поэтому detailed rationale неизвестна, её отсутствие у provider не доказано.
+Итог текущего поручения появится в dev/sol/ACCEPTANCE-common-cli-ui-20261113.md
+после проверки целого. До этого host/mem/UI не объявляются готовыми по отчёту или
+одному успешному запросу. Закрытые выдачи адресуются точным Git commit/path в
+[SOURCES](SOURCES.md); они не являются командами возобновить старых исполнителей.
