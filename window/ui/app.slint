@@ -66,7 +66,9 @@ export component AppWindow inherits Window {
     title: "Fractal";
     icon: @image-url("../assets/icon.png");
     preferred-width: 1600px; preferred-height: 1000px;
-    min-width: 1100px; min-height: 740px;
+    // Accepted 900px frame. A // comment ends at the newline in Slint 1.18, so the height stays a property.
+    min-width: 880px;
+    min-height: 740px;
     no-frame: true;
     background: Palette.bg;
     default-font-family: "Inter"; default-font-size: 13px;

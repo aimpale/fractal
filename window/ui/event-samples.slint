@@ -2,8 +2,11 @@
 export struct DiffLine { text: string, added: bool }
 export struct PlanItem { text: string, state: string }
 export struct ToolExample { call-id: string, name: string, path: string, state: string, state-label: string, args: string, result: string, changes: [DiffLine] }
-// Display-only work projection. The trusted projector owns the enum strings and all values;
-// the feed renders a neutral unknown fallback rather than inferring state from labels.
+// Display-only work projection. The trusted projector owns the enum strings and values.
+// An unrecognized stage is not a success glyph, and stage-label does not grant a command.
+// event-ref stays on the fact for details; the summary row does not draw it.
+// can-inspect, can-revoke and can-stop are capabilities, not buttons.
+// The pages below are ordinary chat: none use kind "work", and an empty work value adds no card.
 export struct WorkFact { label: string, value: string, status: string, source: string, event-ref: string, epistemic: string }
 export struct WorkExample { key: string, executor: string, subject: string, stage: string, stage-label: string, needs-human: bool, facts: [WorkFact], quote-title: string, quote: string, note: string, tech: string, can-inspect: bool, can-revoke: bool, can-stop: bool }
 export struct EventExample { kind: string, title: string, body: string, detail: string, path: string, expanded: bool, tools: [ToolExample], items: [PlanItem], changes: [DiffLine], work: WorkExample }
