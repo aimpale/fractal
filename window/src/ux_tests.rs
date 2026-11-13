@@ -9,7 +9,18 @@ impl ViewerFixture {
         let home = std::env::temp_dir().join(new_id("fractal-viewer-regression"));
         std::fs::create_dir(&home).unwrap();
         let server = fractal_execution::ipc::start_server(&home, 1).unwrap();
-        let client = fractal_execution::ipc::Client::attach(&home, "owned-ui-test").unwrap();
+        // Listener publication is asynchronous; a missing endpoint now fails
+        // fast so production demand-start does not spend ten seconds probing.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let client = loop {
+            match fractal_execution::ipc::Client::attach(&home, "owned-ui-test") {
+                Ok(client) => break client,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "owned IPC listener did not publish: {error}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
         let mut state = AppState::default_for(&home);
         let session = state.new_session("codex").unwrap();
         let snapshot = Snapshot { protocol:PROTOCOL, kind:"snapshot".into(), home:home.display().to_string(),
@@ -143,6 +154,15 @@ fn permission_semantics_use_kind_not_caption_or_position() {
     p.options[0].kind.clear();
     p.options[0].id = "approve_all_future_requests".into();
     assert!(pick_permission_option(&p, "allow-once").is_none());
+}
+
+#[test]
+fn cancel_turn_is_not_presented_as_decline_and_does_not_hide_real_decline() {
+    let mut p = permission("cancel_turn", "cancel");
+    assert!(pick_permission_option(&p, "deny").is_none());
+    assert!(pick_permission_option(&p, "allow-once").is_none());
+    p.options.push(PermissionOption { id: "decline".into(), label: "Decline this operation".into(), kind: "reject_once".into() });
+    assert_eq!(pick_permission_option(&p, "deny").as_deref(), Some("decline"));
 }
 
 #[test]

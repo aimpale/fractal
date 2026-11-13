@@ -495,7 +495,7 @@ impl PendingRequest {
 }
 
 enum PermissionKind {
-    CodexCommand,
+    CodexCommand { allowed: Vec<String> },
     CodexPermission { params: Value },
     Acp,
 }
@@ -3301,18 +3301,13 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event
                         "Разрешение на изменение файлов"
                     };
                     let detail = serde_json::to_string_pretty(&params).unwrap_or_else(|_| method.clone());
-                    let options = vec![
-                        PermissionOption { id: "accept".into(), label: "Разрешить".into(), kind: "allow_once".into() },
-                        PermissionOption { id: "acceptForSession".into(), label: "Разрешить на сессию".into(), kind: "allow_always".into() },
-                        PermissionOption { id: "decline".into(), label: "Отклонить".into(), kind: "reject_once".into() },
-                        PermissionOption { id: "cancel".into(), label: "Остановить ход".into(), kind: "reject_once".into() },
-                    ];
+                    let options = codex_approval_options(&method, &params);
                     let key = id.to_string();
                     c.permissions.insert(
                         key.clone(),
                         PermissionEntry {
                             id: id.clone(),
-                            kind: PermissionKind::CodexCommand,
+                            kind: PermissionKind::CodexCommand { allowed:options.iter().map(|o| o.id.clone()).collect() },
                             method: method.clone(),
                         },
                     );
@@ -3429,7 +3424,13 @@ fn respond_codex_permission(c: &mut Codex, key: &str, option: &str, tx: &crate::
         return;
     };
     let result = match &entry.kind {
-        PermissionKind::CodexCommand => json!({"decision": option}),
+        PermissionKind::CodexCommand { allowed } => {
+            if !allowed.iter().any(|id| id == option) {
+                let _ = tx.send(Event::Error("этот вариант не был предложен native CLI; ответ не отправлен".into()));
+                return;
+            }
+            json!({"decision": option})
+        }
         PermissionKind::CodexPermission { params } => {
             if option == "grant" {
                 json!({"permissions": params.get("permissions").cloned().unwrap_or(json!({})), "scope": "turn"})
@@ -3451,6 +3452,49 @@ fn respond_codex_permission(c: &mut Codex, key: &str, option: &str, tx: &crate::
             option, method
         )));
     }
+}
+
+fn codex_approval_options(method: &str, params: &Value) -> Vec<PermissionOption> {
+    if !params.is_object() {
+        return Vec::new();
+    }
+    // Native 0.167.2 has an optional, nullable command decision list and no
+    // decision-list field on file-change requests. Missing/null therefore uses
+    // the method's documented string decisions; an explicit list stays binding.
+    let defaults: &[&str] = match method {
+        "item/commandExecution/requestApproval" => match params.get("kind") {
+            None => &["accept", "acceptForSession", "decline", "cancel"],
+            Some(Value::String(kind)) if matches!(kind.as_str(), "command" | "writeStdin") =>
+                &["accept", "acceptForSession", "decline", "cancel"],
+            Some(Value::String(kind)) if kind == "humanCommand" => &["accept", "decline", "cancel"],
+            _ => return Vec::new(),
+        },
+        "item/fileChange/requestApproval" => &["accept", "acceptForSession", "decline", "cancel"],
+        _ => return Vec::new(),
+    };
+    let decisions: Vec<&str> = match params.get("availableDecisions") {
+        None | Some(Value::Null) => defaults.to_vec(),
+        Some(Value::Array(decisions)) => decisions.iter().filter_map(Value::as_str).collect(),
+        _ => return Vec::new(),
+    };
+    let mut options = Vec::new();
+    for decision in decisions {
+        if !defaults.contains(&decision) || options.iter().any(|o: &PermissionOption| o.id == decision) {
+            continue;
+        }
+        let (label, kind) = match decision {
+            "accept" => ("Разрешить один раз", "allow_once"),
+            "acceptForSession" => ("Разрешить на сессию", "allow_always"),
+            "decline" if method == "item/fileChange/requestApproval" => ("Отклонить изменение файлов", "reject_once"),
+            "decline" => ("Отклонить команду", "reject_once"),
+            "cancel" => ("Отменить текущий ход", "cancel_turn"),
+            // Structured exec/network policy amendments require a separate
+            // native response shape; they are never an allow-always alias.
+            _ => continue,
+        };
+        options.push(PermissionOption { id:decision.into(), label:label.into(), kind:kind.into() });
+    }
+    options
 }
 
 fn respond_acp_permission(a: &mut Acp, key: &str, option: &str, tx: &crate::queue::Sender<Event>) {
@@ -3627,6 +3671,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_approval_uses_only_reported_supported_decisions_and_rejects_unoffered_reply() {
+        let params = json!({"availableDecisions":["accept", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["owned-command"]}}, "cancel"]});
+        let options = codex_approval_options("item/commandExecution/requestApproval", &params);
+        assert_eq!(options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accept", "cancel"]);
+        assert_eq!(options[0].kind, "allow_once");
+        assert_eq!(options[1].label, "Отменить текущий ход");
+        assert_eq!(options[1].kind, "cancel_turn");
+        assert!(options.iter().all(|o| o.kind != "allow_always"));
+        let (tx, rx) = event_channel();
+        let mut live = Live::Codex(test_support::test_codex(unreachable_proc()));
+        handle_server_request(&mut live, json!({"id":8,"method":"item/commandExecution/requestApproval","params":params}), &tx);
+        let Event::Permission(permission) = rx.try_recv().unwrap() else { panic!("missing approval") };
+        assert_eq!(serde_json::to_value(&permission.options).unwrap(), serde_json::to_value(&options).unwrap());
+        let Live::Codex(c) = &mut live else { unreachable!() };
+        for unoffered in ["acceptForSession", "decline", "acceptWithExecpolicyAmendment"] {
+            respond_codex_permission(c, &permission.id, unoffered, &tx);
+            assert!(c.proc.stdin.fault.get().is_none(), "an unoffered decision reached native stdin");
+            assert!(c.permissions.contains_key(&permission.id));
+            assert!(matches!(rx.try_recv().unwrap(), Event::Error(_)));
+        }
+    }
+
+    #[test]
+    fn codex_approval_optional_lists_use_method_defaults_but_explicit_lists_are_binding() {
+        let command = "item/commandExecution/requestApproval";
+        let file_change = "item/fileChange/requestApproval";
+        for method in [command, file_change] {
+            for params in [json!({}), json!({"availableDecisions":null})] {
+                let options = codex_approval_options(method, &params);
+                assert_eq!(options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                    ["accept", "acceptForSession", "decline", "cancel"]);
+                assert_eq!(options[2].kind, "reject_once");
+                assert_eq!(options[3].kind, "cancel_turn");
+            }
+            for params in [json!({"availableDecisions":[]}), json!({"availableDecisions":"accept"}),
+                json!({"availableDecisions":["future", {"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.invalid","action":"allow"}}}]})] {
+                assert!(codex_approval_options(method, &params).is_empty());
+            }
+            let cancel = codex_approval_options(method, &json!({"availableDecisions":["cancel", "cancel"]}));
+            assert_eq!(cancel.len(), 1);
+            assert_eq!(cancel[0].kind, "cancel_turn");
+        }
+        let human = codex_approval_options(command, &json!({"kind":"humanCommand"}));
+        assert_eq!(human.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accept", "decline", "cancel"]);
+        assert!(codex_approval_options(command, &Value::Null).is_empty());
+        assert!(codex_approval_options(command, &json!({"kind":"future","availableDecisions":["accept"]})).is_empty());
+        assert!(codex_approval_options("future/approval", &json!({"availableDecisions":["accept"]})).is_empty());
+    }
+
+    #[test]
     fn foreign_or_unattributable_native_updates_do_not_enter_current_turn() {
         let (tx, rx) = event_channel();
         let mut acp = test_acp();
@@ -3664,7 +3758,7 @@ mod tests {
             handle_response(&mut live, 1, json!({"id":1,"result":result}), &tx, &mut diag);
             assert!(rx.try_iter().any(|e| matches!(e, Event::TurnDone { status, .. } if status == "unknown")));
         }
-        c.permissions.insert("p".into(), PermissionEntry { id:json!(9), kind:PermissionKind::CodexCommand, method:"approval".into() });
+        c.permissions.insert("p".into(), PermissionEntry { id:json!(9), kind:PermissionKind::CodexCommand { allowed:vec!["accept".into()] }, method:"approval".into() });
         respond_codex_permission(&mut c, "p", "accept", &tx);
         assert!(c.permissions.contains_key("p"));
         assert!(!rx.try_iter().any(|e| matches!(e, Event::PermissionResolved { .. })));
