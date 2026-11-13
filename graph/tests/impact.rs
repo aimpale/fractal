@@ -113,6 +113,66 @@ fn protected_source_data_and_direct_library_scope_are_not_grants() {
     assert!(!options.data.exists());
 }
 
+#[test]
+fn explicitly_selected_denied_root_cannot_bypass_the_builtin_source_boundary() {
+    for name in ["synthetic-data", "synthetic-runtime", "target", "build"] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("canary.rs"), "pub fn must_not_be_read() {}\n").unwrap();
+        let data = parent.path().join("projection");
+        let policy = Policy::for_root(&root);
+        assert!(scan::scan(&root, &policy, &ScanOptions::default()).is_err());
+        assert!(build::build(&root, &policy, &data, false).is_err());
+        assert!(!data.exists());
+        let policy_file = parent.path().join("policy.json");
+        fs::write(&policy_file, serde_json::to_vec(&serde_json::json!({
+            "schema":"fgraph.policy.v1", "allowed_roots":[root], "deny_globs":[]
+        })).unwrap()).unwrap();
+        assert!(Policy::from_file(&policy_file, &root).is_err());
+        let (env, code) = service::execute(&CliOptions {
+            command:"index".into(), root:root.clone(), data:data.clone(),
+            ..Default::default()
+        });
+        assert_eq!(code, 2);
+        assert_eq!(env.error.unwrap().code, "DENIED");
+        assert_eq!(env.coverage.files_scanned, 0);
+        assert!(!data.exists());
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("safe-project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("allowed.rs"), "pub fn readable() {}\n").unwrap();
+    let policy = Policy::for_root(&root);
+    assert_eq!(scan::scan(&root, &policy, &ScanOptions::default()).unwrap().files.len(), 1);
+}
+
+#[test]
+fn escaping_doc_include_and_path_attribute_do_not_resolve_to_internal_files() {
+    let f = fixture();
+    fs::write(f.root.join("docs/escape.md"),
+        "[outside](../../billing/src/lib.rs)\n[inside](../billing/src/lib.rs)\n").unwrap();
+    let main = f.root.join("app/src/main.rs");
+    let mut source = fs::read_to_string(&main).unwrap();
+    source.push_str("\ninclude!(\"../../../billing/src/lib.rs\");\n#[path = \"../../../billing/src/lib.rs\"]\nmod escaped_module;\n");
+    fs::write(&main, source).unwrap();
+    build_fixture(&f);
+    let latest = index::open_latest(&f.data).unwrap();
+    let file = latest.data.facts.iter().find(|file|file.rel=="app/src/main.rs").unwrap();
+    assert!(file.includes.iter().any(|fact|fact.literal.as_deref()==Some("../../../billing/src/lib.rs")));
+    assert!(file.path_attrs.iter().any(|fact|fact.path=="../../../billing/src/lib.rs"));
+    let project = fgraph::resolve::Project::new(&latest.data);
+    assert!(!project.code_edges().iter().any(|edge|
+        edge.from.path=="app/src/main.rs"
+        && matches!(edge.kind.as_str(),"include"|"path_attr"|"mod")
+        && edge.to.path.as_deref()==Some("billing/src/lib.rs")));
+    let (env, _) = service::execute(&options(&f,"impact",Some("billing/src/lib.rs")));
+    let links: Vec<_> = env.consumers.iter().filter(|edge|
+        edge.kind=="doc_link" && edge.from.path=="docs/escape.md").collect();
+    assert_eq!(links.len(),1);
+    assert_eq!(links[0].from.line,Some(2));
+}
+
 fn build_fixture(f: &Fixture) {
     let policy = Policy::for_root(&f.root);
     build::build(&f.root, &policy, &f.data, false).unwrap();
@@ -431,6 +491,34 @@ fn direct_scan_compare_detects_a_write_between_passes() {
     let change = scan::compare_scans(&a, &b);
     assert!(!change.is_empty());
     assert!(change.modified.iter().any(|p| p == "app/src/main.rs"));
+}
+
+#[test]
+fn production_warm_build_advances_fence_without_a_new_content_generation() {
+    let f = fixture();
+    build_fixture(&f);
+    let first = index::open_latest(&f.data).unwrap();
+    let older = index::allocate_build_gen(&f.data).unwrap();
+    let main = f.root.join("app/src/main.rs");
+    let original = fs::read(&main).unwrap();
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"\n// content seen by the older pending builder\n");
+    fs::write(&main, changed).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let policy = Policy::for_root(&f.root);
+    let older_data = build::build(&f.root, &policy, scratch.path(), false).unwrap().data;
+    fs::write(&main, original).unwrap();
+
+    let warm = build::build(&f.root, &policy, &f.data, false).unwrap();
+    assert!(warm.accepted && warm.same_content);
+    assert_eq!(warm.generation, first.generation);
+    assert!(warm.build_generation > older);
+    let late = index::publish(&f.data, older, &older_data).unwrap();
+    assert!(!late.accepted && late.superseded);
+    let latest = index::open_latest(&f.data).unwrap();
+    assert_eq!(latest.generation, first.generation);
+    assert_eq!(latest.build_generation, warm.build_generation);
+    assert_eq!(latest.manifest.scope_digest, first.manifest.scope_digest);
 }
 
 #[test]

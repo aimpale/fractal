@@ -181,7 +181,10 @@ impl Policy {
     }
 
     pub fn check_root_quiet(&self, root: &Path) -> Result<(), String> {
-        if protected_namespace(root) { return Err("selected root is in a protected namespace".into()); }
+        if protected_namespace(root) || root.components().any(|part|
+            is_denied_dir_name(&part.as_os_str().to_string_lossy())) {
+            return Err("selected root is in a built-in denied source namespace".into());
+        }
         let key = crate::scan::path_key(root);
         let allowed = self.allowed_roots.iter().any(|a| {
             let ak = crate::scan::path_key(a);

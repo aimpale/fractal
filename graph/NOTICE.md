@@ -33,7 +33,7 @@ third-party application.
 | serde | 1.0.229 | MIT OR Apache-2.0 | JSON model |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 | JSON model |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | raw-byte digest |
-| tempfile (dev) | 3.27.0 | MIT OR Apache-2.0 | test scratch only |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 | owned bounded preflight staging and test scratch; existing lock pin |
 
 `Cargo.lock` is committed in `graph/`. No new global CLI/profile was installed.
 The executable is linked from these crates; their license texts are available
@@ -41,8 +41,9 @@ from the crates.io packages and the local Cargo registry.
 
 ## Data
 
-The index stores no source text, comments, string bodies or credentials. It
-stores relative paths, line numbers, symbol/import/call names, short bases,
-statuses, package names, and document/registry row locations. The project's
+The index stores no whole source files. It stores relative paths, line numbers,
+symbol/import/call names, bounded raw excerpts, document commands and registry
+cells, short bases, statuses, package names and source locations. Content secret
+detection is not provided by the path policy. The project's
 files, Git index/refs/object store and live state/memory homes are outside the
 write scope of every command.
