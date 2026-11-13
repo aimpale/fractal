@@ -826,20 +826,20 @@ mod tests {
         let text = include_str!("../../../window/Cargo.toml");
         let package = parse_package("window/Cargo.toml", text).expect("window package");
         assert_eq!(package.manifest, "window/Cargo.toml");
-        assert_eq!(package.name, "fractal-window-prototype");
+        assert_eq!(package.name, "fractal-window");
         assert_eq!(package.version.as_deref(), Some("0.1.0"));
         assert_eq!(package.edition.as_deref(), Some("2024"));
         assert_eq!(package.root_dir.as_deref(), Some("window"));
         assert_eq!(package.build_rs.as_deref(), Some("window/build.rs"));
 
-        let mem = package
+        let execution = package
             .deps
             .iter()
-            .find(|d| d.name == "fractal-mem")
-            .expect("fractal-mem dependency");
-        assert_eq!(mem.path.as_deref(), Some("../mem"));
-        assert_eq!(mem.kind, "normal");
-        assert!(!mem.workspace);
+            .find(|d| d.name == "fractal-execution")
+            .expect("fractal-execution dependency");
+        assert_eq!(execution.path.as_deref(), Some("../execution"));
+        assert_eq!(execution.kind, "normal");
+        assert!(!execution.workspace);
 
         assert!(package
             .deps
@@ -852,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_mem_manifest_lib_bin_and_dev_dep() {
+    fn parses_real_mem_manifest_lib_bin_and_production_staging_dep() {
         let text = include_str!("../../../mem/Cargo.toml");
         let package = parse_package("mem/Cargo.toml", text).expect("mem package");
         assert_eq!(package.name, "fractal-mem");
@@ -864,8 +864,8 @@ mod tests {
             .deps
             .iter()
             .find(|d| d.name == "tempfile")
-            .expect("tempfile dev dependency");
-        assert_eq!(tempfile.kind, "dev");
+            .expect("tempfile production staging dependency");
+        assert_eq!(tempfile.kind, "normal");
     }
 
     #[test]
