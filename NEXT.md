@@ -1,3 +1,8 @@
+Этот integration worktree хранит source/proof snapshot. Его локальные NEXT/AGENTS и остальные скопированные текущие сводки не назначают новую работу.
+Единственная authorable/current запись: `C:/Users/admin/fractal/repo/project.json`; читаемые текущие входы: `C:/Users/admin/fractal/repo/PROJECT.md` и `C:/Users/admin/fractal/repo/NEXT.md`.
+Перед эффектом читать эту canonical, текущий brief и actual Git/ledger. Нижний текст — frozen snapshot своего source; старый launch/owner receipt не означает нынешнюю выдачу или живость.
+Эта routing-пометка не меняет продуктовые критерии, права и runtime code.
+
 # Текущий ход Fractal — 14.11.2026
 
 Один актуальный маршрут. Рабочий Git — repo/dev; холодный вход — dev/sol/RESUME.md,
