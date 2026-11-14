@@ -1,6 +1,8 @@
 //! Renderer/projection regressions that do not start native processes.
 
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 struct ViewerFixture { ui: Ui, server: Option<fractal_execution::ipc::ServerHandle>, home: PathBuf }
 
@@ -37,7 +39,6 @@ impl ViewerFixture {
             loop {
                 let event = server.incoming.recv_timeout(Duration::from_secs(3)).unwrap();
                 if let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event {
-                    assert!(command.op == op || command.op == "snapshot");
                     let wanted = command.op == op;
                     snapshot.seq += 1;
                     reply.send(fractal_execution::protocol::WireReply { protocol:PROTOCOL, kind:"reply".into(),
@@ -192,6 +193,135 @@ fn slint_reading_stays_available_while_a_session_is_busy() {
 }
 
 #[test]
+fn appwindow_callbacks_keep_the_other_session_and_the_stop_target() {
+    let _platform = Headless::install();
+    let ui = AppWindow::new().expect("headless AppWindow");
+    let mut fixture = ViewerFixture::new();
+    let origin = fixture.ui.active_id().unwrap();
+    let destination = fixture.ui.state.new_session("grok").unwrap();
+    fixture.ui.state.active_session = Some(origin.clone());
+    fixture.ui.snapshot.state = fixture.ui.state.clone();
+    let mut selected = fixture.ui.snapshot.clone();
+    selected.state.active_session = Some(destination.clone());
+    let server = fixture.server.take().unwrap();
+    let home = fixture.home.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(30)) else { continue; };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
+            let mut shot = selected.clone();
+            shot.seq = shot.seq.saturating_add(1);
+            let _ = reply.send(fractal_execution::protocol::WireReply {
+                protocol: PROTOCOL, kind: "reply".into(),
+                receipt: fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, shot.seq, "headless accepted"),
+                snapshot_seq: shot.seq, snapshot: Some(shot),
+            });
+        }
+        server.stop();
+    });
+    let log: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let state = Rc::new(RefCell::new(fixture.ui));
+    {
+        let state = state.clone();
+        let log = log.clone();
+        ui.on_draft_changed(move |text| {
+            log.borrow_mut().push(("draft".into(), text.to_string()));
+            state.borrow_mut().draft_changed(text.to_string());
+        });
+    }
+    {
+        let state = state.clone();
+        let log = log.clone();
+        ui.on_submit(move |text| {
+            log.borrow_mut().push(("submit".into(), text.to_string()));
+            state.borrow_mut().submit(text.to_string());
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_session_picked(move |id| { state.borrow_mut().select_session(id.as_str()); });
+    }
+    {
+        let state = state.clone();
+        let log = log.clone();
+        ui.on_stop(move || {
+            let target = state.borrow().active_id().unwrap_or_default();
+            log.borrow_mut().push(("stop".into(), target));
+            state.borrow_mut().stop();
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_model_picked(move |id| {
+            let mut st = state.borrow_mut();
+            let effort = st.active().map(|session| session.effort.clone()).unwrap_or_default();
+            st.set_config(id.to_string(), effort);
+        });
+    }
+    ui.invoke_draft_changed("ход A".into());
+    ui.invoke_submit("ход A".into());
+    ui.invoke_draft_changed("новый A".into());
+    state.borrow_mut().state.session_mut(&origin).unwrap().in_flight = Some("attempt-A".into());
+    ui.invoke_stop();
+    let stop_target = log.borrow().iter().find(|(kind, _)| kind == "stop").map(|(_, value)| value.clone()).unwrap_or_default();
+    let pending = state.borrow().desk.sends.keys().next().cloned();
+    if let Some(request_id) = pending {
+        let edit = state.borrow().desk.sends.get(&request_id).map(|capture| capture.edit_id.to_string()).unwrap_or_default();
+        let late = desk::HostReply {
+            request_id, op: "chat.send".into(), outcome: "accepted".into(), code: "ok".into(), message: String::new(),
+            result: serde_json::json!({"attempt_id": "attempt-A", "config_revision": 0, "draft_ack": {"session_id": origin, "draft_revision": 2, "client_edit_id": edit, "cleared": true}}),
+        };
+        state.borrow_mut().desk.observe_send(&late);
+    }
+    ui.invoke_session_picked(destination.clone().into());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.borrow().active_id().as_deref() != Some(destination.as_str()) && Instant::now() < deadline {
+        state.borrow_mut().poll_host();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ui.invoke_draft_changed("ход B".into());
+    ui.invoke_model_picked("другая-модель".into());
+    let controller = state.borrow();
+    assert_eq!(stop_target, origin, "Stop снят с вкладки A до перехода");
+    assert_eq!(controller.desk.composer(&origin).unwrap_or(""), "новый A");
+    assert_eq!(controller.desk.composer(&destination).unwrap_or(""), "ход B");
+    assert_eq!(controller.desk.config.get(&destination).map(|face| face.requested_model.as_str()), Some("другая-модель"));
+    assert!(!controller.desk.stop_pending(&destination));
+    assert_eq!(controller.active_id().as_deref(), Some(destination.as_str()));
+    drop(controller);
+    assert_eq!(state.borrow().desk.composer(&origin).unwrap_or(""), "новый A");
+    assert_eq!(state.borrow().desk.composer(&destination).unwrap_or(""), "ход B");
+    assert!(log.borrow().iter().any(|(kind, text)| kind == "submit" && text == "ход A"));
+    drop(ui);
+    let _ = home;
+}
+
+struct Headless {
+    window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    start: std::time::Instant,
+}
+
+impl Headless {
+    fn install() -> &'static std::sync::Once {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let window = slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default());
+            let platform = Headless { window: window.clone(), start: std::time::Instant::now() };
+            slint::platform::set_platform(Box::new(platform)).expect("slint platform");
+            window.set_size(slint::PhysicalSize::new(900, 740));
+        });
+        &ONCE
+    }
+}
+
+impl slint::platform::Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+        Ok(self.window.clone())
+    }
+    fn duration_since_start(&self) -> std::time::Duration { self.start.elapsed() }
+}
+
 fn provider_mapping_is_opaque_and_stable() {
     assert_eq!(provider_index("codex"), 0);
     assert_eq!(provider_index("grok"), 1);

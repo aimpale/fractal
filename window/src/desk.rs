@@ -119,7 +119,81 @@ struct Ticket {
 struct Composer {
     text: String,
     edit_id: u64,
-    host_revision: u64,
+    /// None until a snapshot, inspect or draft ack names the revision.
+    /// Zero is sent only after that observation, never as a stand-in.
+    host_revision: Option<u64>,
+    dirty: bool,
+}
+
+fn json_edit_id(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string).or_else(|| value.as_u64().map(|id| id.to_string()))
+}
+
+#[derive(Clone, Debug)]
+struct PrepareTicket {
+    session_id: String,
+    local_id: String,
+    path: String,
+}
+
+#[derive(Clone, Debug)]
+struct RemoveTicket {
+    session_id: String,
+    local_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct ConfigTicket {
+    session_id: String,
+    generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PageTicket {
+    kind: String,
+    generation: u64,
+    append: bool,
+}
+
+#[derive(Clone, Debug)]
+struct QueryTicket {
+    kind: String,
+    session_id: String,
+    generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StopTicket {
+    session_id: String,
+    attempt_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PermissionFace {
+    pub session_id: String,
+    pub connection_epoch: u64,
+    pub permission_id: String,
+    pub title: String,
+    pub detail: String,
+    /// id, kind, label. Kind selects the meaning; position does not.
+    pub options: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FaceCap {
+    pub id: String,
+    pub label: String,
+    pub supported: bool,
+    pub enforcement: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct Landmark {
+    index: usize,
+    message_id: String,
+    sha: String,
+    offset: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +215,8 @@ pub struct ProjectRow {
 
 #[derive(Clone, Debug)]
 pub struct AttachmentChip {
+    pub local_id: String,
+    pub path: String,
     pub id: String,
     pub name: String,
     pub revision: u64,
@@ -161,8 +237,9 @@ struct Assembled {
     meta: String,
     sha: String,
     total: usize,
+    /// Byte offset of `body` inside the durable message. A trimmed window is not the whole body.
+    window_start: usize,
     body: String,
-    covered: usize,
     complete: bool,
 }
 
@@ -172,11 +249,15 @@ struct HistoryRead {
     messages: BTreeMap<usize, Assembled>,
     next: Option<Value>,
     started: bool,
+    /// Host said this page walk reached the durable end. Distinct from one body window being whole.
     complete: bool,
+    /// User opened an earlier range. Automatic forward reads and tail-follow pause.
+    pinned: bool,
     inflight: Option<String>,
     bytes: usize,
     hold: bool,
     note: String,
+    landmarks: Vec<Landmark>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -191,6 +272,9 @@ pub struct ConfigFace {
     pub known: bool,
     pub past_turn_label: String,
     pub models: Vec<String>,
+    pub revision: Option<u64>,
+    pub generation: u64,
+    pub modes: Vec<FaceCap>,
 }
 
 #[derive(Clone, Debug)]
@@ -216,7 +300,9 @@ pub struct ActivityRow {
     pub work_id: String,
     pub attempt_id: String,
     pub actor_id: String,
+    pub provider: String,
     pub phase: String,
+    pub wait_reason: String,
     pub outcome: String,
     pub source: String,
     pub observed_at: u64,
@@ -270,26 +356,53 @@ pub struct Desk {
     pub session_revision: u64,
     session_loaded: bool,
     pub session_error: String,
+    session_next: Option<String>,
+    session_generation: u64,
     pub projects: Vec<ProjectRow>,
     pub project_complete: bool,
     project_loaded: bool,
     pub project_error: String,
+    project_next: Option<String>,
+    project_revision: u64,
+    project_generation: u64,
     pub selected: Option<String>,
     pub side_session: Option<String>,
+    pub side_body: String,
+    pub side_reason: String,
+    side_generation: u64,
     pub open_tabs: Vec<String>,
+    view_ready: bool,
+    view_dirty: bool,
     history: HashMap<String, HistoryRead>,
     tickets: HashMap<String, Ticket>,
+    prepares: HashMap<String, PrepareTicket>,
+    removes: HashMap<String, RemoveTicket>,
+    config_tickets: HashMap<String, ConfigTicket>,
+    page_tickets: HashMap<String, PageTicket>,
+    query_tickets: HashMap<String, QueryTicket>,
+    stops: HashMap<String, StopTicket>,
+    chip_seq: u64,
     pub attachments: HashMap<String, Vec<AttachmentChip>>,
     pub config: HashMap<String, ConfigFace>,
     pub commands: HashMap<String, CommandFace>,
+    pub permissions: HashMap<String, Vec<PermissionFace>>,
+    pub capabilities: HashMap<String, Vec<FaceCap>>,
+    pub runtime_lines: HashMap<String, String>,
+    pub instruction_lines: HashMap<String, String>,
+    inspect_generation: HashMap<String, u64>,
     pub activity: Vec<ActivityRow>,
     pub activity_complete: bool,
     activity_loaded: bool,
     pub activity_error: String,
+    activity_next: Option<String>,
+    activity_revision: u64,
+    activity_generation: u64,
     recovery: HashMap<String, RecoveryFace>,
     pub sends: HashMap<String, SendCapture>,
     pub view_revision: u64,
     pub last_notice: String,
+    pub reading_session: Option<String>,
+    pub reading_message: Option<String>,
 }
 
 impl Default for Desk {
@@ -305,26 +418,53 @@ impl Desk {
             session_revision: 0,
             session_loaded: false,
             session_error: String::new(),
+            session_next: None,
+            session_generation: 0,
             projects: Vec::new(),
             project_complete: false,
             project_loaded: false,
             project_error: String::new(),
+            project_next: None,
+            project_revision: 0,
+            project_generation: 0,
             selected: None,
             side_session: None,
+            side_body: String::new(),
+            side_reason: String::new(),
+            side_generation: 0,
             open_tabs: Vec::new(),
+            view_ready: false,
+            view_dirty: false,
             history: HashMap::new(),
             tickets: HashMap::new(),
+            prepares: HashMap::new(),
+            removes: HashMap::new(),
+            config_tickets: HashMap::new(),
+            page_tickets: HashMap::new(),
+            query_tickets: HashMap::new(),
+            stops: HashMap::new(),
+            chip_seq: 0,
             attachments: HashMap::new(),
             config: HashMap::new(),
             commands: HashMap::new(),
+            permissions: HashMap::new(),
+            capabilities: HashMap::new(),
+            runtime_lines: HashMap::new(),
+            instruction_lines: HashMap::new(),
+            inspect_generation: HashMap::new(),
             activity: Vec::new(),
             activity_complete: false,
             activity_loaded: false,
             activity_error: String::new(),
+            activity_next: None,
+            activity_revision: 0,
+            activity_generation: 0,
             recovery: HashMap::new(),
             sends: HashMap::new(),
             view_revision: 0,
             last_notice: String::new(),
+            reading_session: None,
+            reading_message: None,
         }
     }
 
@@ -337,6 +477,22 @@ impl Desk {
         if row.text != text {
             row.text = text;
             row.edit_id = row.edit_id.saturating_add(1);
+            row.dirty = true;
+        }
+    }
+
+    pub fn dirty_sessions(&self) -> Vec<(String, String)> {
+        let mut rows: Vec<_> = self.composers.iter()
+            .filter(|(_, row)| row.dirty)
+            .map(|(id, row)| (id.clone(), row.text.clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    pub fn mark_draft_queued(&mut self, session: &str, text: &str) {
+        if let Some(row) = self.composers.get_mut(session) {
+            if row.text == text { row.dirty = false; }
         }
     }
 
@@ -349,6 +505,7 @@ impl Desk {
     }
 
     /// A snapshot may refresh a saved draft. It must not replace a newer local edit.
+    /// The revision becomes known because this view was observed, including a real zero.
     pub fn bind_host_draft(&mut self, session: &str, host_text: &str, host_revision: u64) {
         let row = self.composers.entry(session.to_string()).or_default();
         let pending_newer = self.tickets.values().any(|ticket| {
@@ -356,25 +513,33 @@ impl Desk {
         });
         if row.edit_id == 0 && !pending_newer {
             row.text = host_text.to_string();
-            row.host_revision = host_revision;
+            row.host_revision = Some(host_revision);
+            row.dirty = false;
         } else if !pending_newer && row.text == host_text {
-            row.host_revision = host_revision;
+            row.host_revision = Some(host_revision);
         }
     }
 
-    pub fn draft_intent(&self, session: &str, text: &str) -> Intent {
+    pub fn draft_revision(&self, session: &str) -> Option<u64> {
+        self.composers.get(session).and_then(|row| row.host_revision)
+    }
+
+    pub fn draft_intent(&self, session: &str, text: &str) -> Result<Intent, String> {
         let edit_id = self.edit_id(session);
-        let revision = self.composers.get(session).map(|row| row.host_revision).unwrap_or(0);
-        Intent::new(
+        let revision = self.draft_revision(session).ok_or(
+            "Ревизия черновика неизвестна. Ноль не подставляется, текст сохранён.",
+        )?;
+        Ok(Intent::new(
             "draft.set",
             json!({"session_id": session}),
             json!({
                 "text": text,
                 "expected_draft_revision": revision,
-                "client_edit_id": edit_id,
+                "client_edit_id": edit_id.to_string(),
+                "attachment_refs": self.staged_refs(session),
             }),
             1,
-        )
+        ))
     }
 
     pub fn note_draft_send(&mut self, request_id: String, session: &str, text: &str) {
@@ -394,9 +559,15 @@ impl Desk {
             self.last_notice = format!("Черновик не принят ({}); текст сохранён", reply.code);
             return false;
         }
+        let acked_session = reply.result.get("session_id").and_then(Value::as_str).unwrap_or("");
+        if !acked_session.is_empty() && acked_session != ticket.session_id {
+            self.last_notice = "Черновик ACK относится к другой сессии; текст сохранён".into();
+            return false;
+        }
         let current = self.edit_id(&ticket.session_id);
-        let acked_edit = reply.result.get("client_edit_id").and_then(Value::as_u64);
-        if acked_edit.is_some_and(|id| id != current) || ticket.edit_id != current {
+        let current_id = current.to_string();
+        let acked_edit = reply.result.get("client_edit_id").and_then(json_edit_id);
+        if acked_edit.as_ref().is_some_and(|id| id != &current_id) || ticket.edit_id != current {
             return false;
         }
         let row = self.composers.entry(ticket.session_id).or_default();
@@ -404,11 +575,12 @@ impl Desk {
             return false;
         }
         if let Some(revision) = reply.result.get("draft_revision").and_then(Value::as_u64) {
-            row.host_revision = revision;
+            row.host_revision = Some(revision);
         }
         if reply.result.get("cleared").and_then(Value::as_bool) == Some(true) {
             row.text.clear();
             row.edit_id = row.edit_id.saturating_add(1);
+            row.dirty = false;
         }
         true
     }
@@ -434,6 +606,8 @@ impl Desk {
 
     pub fn session_catalogue_loaded(&self) -> bool { self.session_loaded }
 
+    pub fn project_catalogue_loaded(&self) -> bool { self.project_loaded }
+
     pub fn session_display_count(&self) -> Option<usize> {
         if self.session_error.is_empty() && self.session_loaded && self.session_complete {
             Some(self.sessions.len())
@@ -446,7 +620,11 @@ impl Desk {
         let items = result.get("items").and_then(Value::as_array).ok_or("session.list: нет items")?;
         let complete = result.get("complete").and_then(Value::as_bool).ok_or("session.list: нет complete")?;
         let revision = result.get("revision").and_then(Value::as_u64).ok_or("session.list: нет revision")?;
-        if self.session_loaded && revision < self.session_revision {
+        if append && self.session_loaded && revision != self.session_revision {
+            self.session_error = "session.list: страница другой revision не смешивается".into();
+            return Err(self.session_error.clone());
+        }
+        if !append && self.session_loaded && revision < self.session_revision {
             self.session_error = "session.list: устаревшая revision, список не заменён".into();
             return Err(self.session_error.clone());
         }
@@ -481,6 +659,11 @@ impl Desk {
         self.session_revision = revision;
         self.session_loaded = true;
         self.session_error.clear();
+        self.session_next = if complete {
+            None
+        } else {
+            result.get("next").and_then(Value::as_str).filter(|cursor| !cursor.is_empty()).map(str::to_string)
+        };
         Ok(())
     }
 
@@ -492,6 +675,15 @@ impl Desk {
     pub fn accept_project_page(&mut self, result: &Value, append: bool) -> Result<(), String> {
         let items = result.get("items").and_then(Value::as_array).ok_or("project.list: нет items")?;
         let complete = result.get("complete").and_then(Value::as_bool).ok_or("project.list: нет complete")?;
+        let revision = result.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        if append && self.project_loaded && revision != self.project_revision {
+            self.project_error = "project.list: страница другой revision не смешивается".into();
+            return Err(self.project_error.clone());
+        }
+        if !append && self.project_loaded && revision < self.project_revision {
+            self.project_error = "project.list: устаревшая revision, список не заменён".into();
+            return Err(self.project_error.clone());
+        }
         if !append { self.projects.clear(); }
         for item in items {
             let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -504,8 +696,14 @@ impl Desk {
             });
         }
         self.project_complete = complete;
+        self.project_revision = revision;
         self.project_loaded = true;
         self.project_error.clear();
+        self.project_next = if complete {
+            None
+        } else {
+            result.get("next").and_then(Value::as_str).filter(|cursor| !cursor.is_empty()).map(str::to_string)
+        };
         Ok(())
     }
 
@@ -529,7 +727,7 @@ impl Desk {
             Some(None) => { payload["project_id"] = Value::Null; payload["all"] = Value::Bool(false); }
             Some(Some(id)) => { payload["project_id"] = json!(id); }
         }
-        if self.sessions.is_empty() && project_filter.is_none() {
+        if project_filter.is_none() {
             payload["all"] = Value::Bool(true);
         }
         if let Some(cursor) = cursor { payload["cursor"] = json!(cursor); }
@@ -568,13 +766,17 @@ impl Desk {
         Intent::new("session.create", json!({}), json!({"provider": provider, "project_id": project_id}), 1)
     }
 
-    pub fn stage_attachment(&mut self, session: &str, path: &str) -> Result<Intent, String> {
+    pub fn stage_attachment(&mut self, session: &str, path: &str) -> Result<(String, Intent), String> {
         let path = path.trim().trim_matches('"');
         if path.is_empty() || path == "." || path.ends_with(['/', '\\']) {
             return Err("Нужен путь к одному файлу. Каталог и соседние файлы не читаются.".into());
         }
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+        self.chip_seq = self.chip_seq.saturating_add(1);
+        let local_id = format!("chip-{}", self.chip_seq);
         self.attachments.entry(session.to_string()).or_default().push(AttachmentChip {
+            local_id: local_id.clone(),
+            path: path.to_string(),
             id: String::new(),
             name,
             revision: 0,
@@ -585,16 +787,29 @@ impl Desk {
             state: "chosen".into(),
             note: "Выбран. Host ещё не принял файл.".into(),
         });
-        Ok(Intent::new(OP_ATTACHMENT_PREPARE, json!({"session_id": session}), json!({"path": path}), 2))
+        Ok((local_id, Intent::new(OP_ATTACHMENT_PREPARE, json!({"session_id": session}), json!({"path": path}), 2)))
     }
 
-    pub fn observe_attachment(&mut self, session: &str, reply: &HostReply) {
-        let chips = self.attachments.entry(session.to_string()).or_default();
-        let chip = chips.iter_mut().rev().find(|chip| chip.state == "chosen" || chip.state == "failed");
-        let Some(chip) = chip else { return; };
+    pub fn bind_prepare(&mut self, request_id: String, session: &str, local_id: &str) -> Result<(), String> {
+        let path = self.attachments.get(session).and_then(|chips| {
+            chips.iter().find(|chip| chip.local_id == local_id).map(|chip| chip.path.clone())
+        }).ok_or("Чип вложения не найден для этого запроса")?;
+        self.prepares.insert(request_id, PrepareTicket {
+            session_id: session.to_string(), local_id: local_id.to_string(), path,
+        });
+        Ok(())
+    }
+
+    pub fn observe_attachment(&mut self, reply: &HostReply) {
+        let Some(ticket) = self.prepares.remove(&reply.request_id) else {
+            self.last_notice = "Ответ prepare без своего запроса не привязан к чипу".into();
+            return;
+        };
+        let chips = self.attachments.entry(ticket.session_id.clone()).or_default();
+        let Some(chip) = chips.iter_mut().find(|chip| chip.local_id == ticket.local_id) else { return; };
         if reply.outcome != "accepted" {
             chip.state = "failed".into();
-            chip.note = format!("Файл не подготовлен ({}); черновик сохранён", reply.code);
+            chip.note = format!("Файл не подготовлен ({}); черновик и исходный файл сохранены", reply.code);
             return;
         }
         let result = &reply.result;
@@ -604,23 +819,96 @@ impl Desk {
         chip.mime = result.get("mime").and_then(Value::as_str).unwrap_or("").to_string();
         chip.size_bytes = result.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
         chip.origin = result.get("origin").and_then(Value::as_str).unwrap_or("explicit_user_file").to_string();
+        if let Some(name) = result.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+            chip.name = name.to_string();
+        }
         if chip.id.is_empty() || chip.sha256.is_empty() {
             chip.state = "failed".into();
             chip.note = "Ответ prepare без id или sha256; файл не считается прикреплённым.".into();
             return;
         }
+        if self.capability_blocks(&ticket.session_id, &chip.mime) || chip.mime == "unsupported" {
+            chip.state = "unsupported".into();
+            chip.note = "Тип не поддержан этим native. Исходный файл на месте, отправка остановлена.".into();
+            return;
+        }
         chip.state = "staged".into();
-        chip.note = "Ссылка host. Это не доставка native и не чтение соседних каталогов.".into();
+        chip.note = format!("Ссылка host · {} · {} байт. Это не доставка native.", chip.origin, chip.size_bytes);
     }
 
-    pub fn detach_attachment(&mut self, session: &str, id: &str) -> Result<Intent, String> {
+    fn capability_blocks(&self, session: &str, mime: &str) -> bool {
+        let Some(caps) = self.capabilities.get(session) else { return false; };
+        if mime.starts_with("text/") {
+            return caps.iter().any(|cap| cap.id == "text" && !cap.supported);
+        }
+        if mime.is_empty() { return false; }
+        let named = caps.iter().any(|cap| cap.supported && (cap.id == mime || cap.label == mime));
+        if named { return false; }
+        caps.iter().any(|cap| cap.id == "binary" && !cap.supported)
+    }
+
+    /// Remove stays pending until the matching ACK. The chip and the source file stay on rejection.
+    pub fn detach_attachment(&mut self, session: &str, local_or_host_id: &str) -> Result<Intent, String> {
         let chips = self.attachments.entry(session.to_string()).or_default();
-        let Some(chip) = chips.iter().find(|chip| chip.id == id) else {
+        let Some(chip) = chips.iter_mut().find(|chip| chip.local_id == local_or_host_id || chip.id == local_or_host_id) else {
             return Err("Вложение не найдено.".into());
         };
+        if chip.state == "remove_pending" {
+            return Err("Удаление этой ссылки уже ждёт ответ host. Чип остаётся.".into());
+        }
+        if chip.id.is_empty() {
+            chip.state = "removed".into();
+            chip.note = "Host ссылку не выдавал. Исходный файл не удалён.".into();
+            let local_id = chip.local_id.clone();
+            chips.retain(|chip| chip.local_id != local_id || chip.state != "removed");
+            return Err("Ссылка host ещё не принята, чип снят локально. Исходный файл не удалён.".into());
+        }
+        let host_id = chip.id.clone();
         let revision = chip.revision;
-        chips.retain(|chip| chip.id != id);
-        Ok(Intent::new(OP_ATTACHMENT_REMOVE, json!({"session_id": session}), json!({"id": id, "revision": revision}), 2))
+        let local_id = chip.local_id.clone();
+        chip.state = "remove_pending".into();
+        chip.note = "Снятие ссылки ждёт ACK. Исходный файл не удаляется.".into();
+        let intent = Intent::new(OP_ATTACHMENT_REMOVE, json!({"session_id": session}), json!({"id": host_id, "revision": revision}), 2);
+        self.removes.insert(format!("pending:{local_id}"), RemoveTicket { session_id: session.to_string(), local_id });
+        Ok(intent)
+    }
+
+    pub fn bind_remove(&mut self, request_id: String, session: &str, local_or_host_id: &str) -> Result<(), String> {
+        let local_id = self.attachments.get(session).and_then(|chips| {
+            chips.iter().find(|chip| chip.local_id == local_or_host_id || chip.id == local_or_host_id).map(|chip| chip.local_id.clone())
+        }).ok_or("Чип для снятия не найден")?;
+        self.removes.remove(&format!("pending:{local_id}"));
+        self.removes.insert(request_id, RemoveTicket { session_id: session.to_string(), local_id });
+        Ok(())
+    }
+
+    pub fn observe_remove(&mut self, reply: &HostReply) {
+        let Some(ticket) = self.removes.remove(&reply.request_id) else {
+            self.last_notice = "Ответ remove без своего запроса не снимает чип".into();
+            return;
+        };
+        let Some(chips) = self.attachments.get_mut(&ticket.session_id) else { return; };
+        let Some(chip) = chips.iter_mut().find(|chip| chip.local_id == ticket.local_id) else { return; };
+        if reply.outcome != "accepted" {
+            chip.state = "staged".into();
+            chip.note = format!("Снятие не принято ({}); ссылка и исходный файл сохранены", reply.code);
+            self.last_notice = chip.note.clone();
+            return;
+        }
+        chips.retain(|chip| chip.local_id != ticket.local_id);
+        self.last_notice = "Ссылка снята. Исходный файл не удалён.".into();
+    }
+
+    fn staged_refs(&self, session: &str) -> Vec<Value> {
+        self.attachments.get(session).into_iter().flatten().filter(|chip| chip.state == "staged").map(|chip| json!({
+            "id": chip.id,
+            "revision": chip.revision,
+            "sha256": chip.sha256,
+            "name": chip.name,
+            "mime": chip.mime,
+            "size_bytes": chip.size_bytes,
+            "origin": chip.origin,
+        })).collect()
     }
 
     pub fn attachment_blocks_send(&self, session: &str) -> Option<String> {
@@ -642,22 +930,16 @@ impl Desk {
         if unsupported {
             return Err("Тип вложения не поддержан этим native. Отправка остановлена, черновик сохранён.".into());
         }
-        let refs = self.attachments.get(session).into_iter().flatten().map(|chip| json!({
-            "id": chip.id,
-            "revision": chip.revision,
-            "sha256": chip.sha256,
-            "name": chip.name,
-            "mime": chip.mime,
-            "size_bytes": chip.size_bytes,
-            "origin": chip.origin,
-        })).collect::<Vec<_>>();
+        let draft_revision = self.draft_revision(session).ok_or(
+            "Ревизия черновика неизвестна. Отправка не подставляет 0.",
+        )?;
         let capture = SendCapture {
             session_id: session.to_string(),
             text: text.to_string(),
             edit_id: self.edit_id(session),
-            draft_revision: self.composers.get(session).map(|row| row.host_revision).unwrap_or(0),
+            draft_revision,
             config_revision,
-            attachment_refs: refs,
+            attachment_refs: self.staged_refs(session),
         };
         Ok(capture)
     }
@@ -676,7 +958,7 @@ impl Desk {
         self.sends.get(request_id).map(|capture| capture.session_id.as_str())
     }
 
-    /// Acceptance clears only the captured session when its composer is still that edit.
+    /// Host admission is not a clear. Only the nested draft_ack for the same edit clears.
     pub fn observe_send(&mut self, reply: &HostReply) -> Option<String> {
         let capture = self.sends.remove(&reply.request_id)?;
         let _ = self.tickets.remove(&reply.request_id);
@@ -689,37 +971,103 @@ impl Desk {
             self.sends.insert(reply.request_id.clone(), capture);
             return None;
         }
-        let row = self.composers.entry(capture.session_id.clone()).or_default();
-        if row.edit_id == capture.edit_id && row.text == capture.text {
-            row.text.clear();
-            row.edit_id = row.edit_id.saturating_add(1);
-            self.attachments.remove(&capture.session_id);
+        let Some(ack) = reply.result.get("draft_ack") else {
+            self.last_notice = "Отправка принята host без draft_ack; ввод сохранён".into();
+            return Some(capture.session_id);
+        };
+        let ack_session = ack.get("session_id").and_then(Value::as_str).unwrap_or("");
+        if ack_session != capture.session_id {
+            self.last_notice = "draft_ack другой сессии; ввод сохранён".into();
+            return Some(capture.session_id);
+        }
+        let ack_edit = ack.get("client_edit_id").and_then(json_edit_id).unwrap_or_default();
+        if let Some(revision) = ack.get("draft_revision").and_then(Value::as_u64) {
+            if let Some(row) = self.composers.get_mut(&capture.session_id) {
+                if row.edit_id == capture.edit_id && ack_edit == capture.edit_id.to_string() {
+                    row.host_revision = Some(revision);
+                }
+            }
+        }
+        let cleared = ack.get("cleared").and_then(Value::as_bool).unwrap_or(false);
+        if cleared && ack_edit == capture.edit_id.to_string() {
+            let row = self.composers.entry(capture.session_id.clone()).or_default();
+            if row.edit_id == capture.edit_id && row.text == capture.text {
+                row.text.clear();
+                row.edit_id = row.edit_id.saturating_add(1);
+                row.dirty = false;
+                row.host_revision = ack.get("draft_revision").and_then(Value::as_u64).or(row.host_revision);
+                let sent: Vec<String> = capture.attachment_refs.iter()
+                    .filter_map(|reference| reference.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                if let Some(chips) = self.attachments.get_mut(&capture.session_id) {
+                    chips.retain(|chip| !sent.contains(&chip.id));
+                }
+            }
+        } else {
+            self.last_notice = "Поздний ACK не стирает более новый черновик".into();
         }
         Some(capture.session_id)
     }
 
+    pub fn known_config_revision(&self, session: &str) -> Option<u64> {
+        self.config.get(session).and_then(|face| face.revision)
+    }
+
+    /// Records an observed revision. A pending local change keeps its requested fields.
+    pub fn note_observed_config(&mut self, session: &str, revision: u64, model: &str, effort: &str) {
+        let face = self.config.entry(session.to_string()).or_default();
+        if face.pending { return; }
+        face.revision = Some(revision);
+        if !face.known {
+            face.requested_model = model.to_string();
+            face.requested_effort = effort.to_string();
+        }
+    }
+
     pub fn request_model(&mut self, session: &str, model: &str, effort: &str) -> Result<Intent, String> {
         let face = self.config.entry(session.to_string()).or_default();
-        if face.known && !face.models.iter().any(|id| id == model) {
+        let revision = face.revision.ok_or(
+            "Ревизия параметров неизвестна. Ноль не отправляется как известная ревизия.",
+        )?;
+        if face.known && !face.models.is_empty() && !face.models.iter().any(|id| id == model) {
             return Err("Модели нет в выданном каталоге. Прошлая подпись хода не меняется.".into());
         }
+        face.generation = face.generation.saturating_add(1);
         face.requested_model = model.to_string();
         face.requested_effort = effort.to_string();
         face.pending = true;
+        let generation = face.generation;
+        self.config_tickets.insert(format!("local-{session}-{generation}"), ConfigTicket {
+            session_id: session.to_string(), generation,
+        });
         Ok(Intent::new(
             "chat.config",
             json!({"session_id": session}),
-            json!({"model": model, "effort": effort, "expected_config_revision": 0}),
+            json!({"model": model, "effort": effort, "expected_config_revision": revision}),
             1,
         ))
     }
 
+    pub fn note_config(&mut self, request_id: String, session: &str) {
+        let generation = self.config.get(session).map(|face| face.generation).unwrap_or(0);
+        self.config_tickets.retain(|id, ticket| !(id.starts_with("local-") && ticket.session_id == session && ticket.generation == generation));
+        self.config_tickets.insert(request_id, ConfigTicket { session_id: session.to_string(), generation });
+    }
+
     pub fn observe_config(&mut self, session: &str, reply: &HostReply) {
-        let face = self.config.entry(session.to_string()).or_default();
+        let ticket = self.config_tickets.remove(&reply.request_id);
+        let session = ticket.as_ref().map(|ticket| ticket.session_id.clone()).unwrap_or_else(|| session.to_string());
+        let newer = ticket.as_ref().is_some_and(|ticket| {
+            self.config.get(&ticket.session_id).is_some_and(|face| face.generation > ticket.generation)
+        });
+        let face = self.config.entry(session).or_default();
         if reply.outcome != "accepted" {
-            face.pending = false;
+            if !newer { face.pending = false; }
             self.last_notice = format!("Параметры не приняты ({}); прежние effective сохранены", reply.code);
             return;
+        }
+        if let Some(revision) = reply.result.get("revision").and_then(Value::as_u64) {
+            face.revision = Some(revision);
         }
         if let Some(value) = reply.result.get("effective_model").and_then(Value::as_str) {
             face.effective_model = value.to_string();
@@ -730,11 +1078,32 @@ impl Desk {
         if let Some(value) = reply.result.get("effective_mode").and_then(Value::as_str) {
             face.effective_mode = value.to_string();
         }
-        face.pending = reply.result.get("pending").and_then(Value::as_bool).unwrap_or(false);
+        if !newer {
+            face.pending = reply.result.get("pending").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(value) = reply.result.get("requested_model").and_then(Value::as_str) {
+                face.requested_model = value.to_string();
+            }
+            if let Some(value) = reply.result.get("requested_effort").and_then(Value::as_str) {
+                face.requested_effort = value.to_string();
+            }
+            if let Some(value) = reply.result.get("requested_mode").and_then(Value::as_str) {
+                face.requested_mode = value.to_string();
+            }
+        }
         face.known = true;
         if let Some(models) = reply.result.get("models").and_then(Value::as_array) {
             face.models = models.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect();
         }
+        if let Some(modes) = reply.result.get("modes").and_then(Value::as_array) {
+            face.modes = parse_caps(modes);
+        }
+        self.last_notice = if face.pending {
+            "Параметры запрошены и ждут ход. Effective не подменён.".into()
+        } else if newer {
+            "Поздний ACK не затирает более новый запрос параметров.".into()
+        } else {
+            "Host принял параметры следующего хода. Это не подпись прошлого хода.".into()
+        };
     }
 
     pub fn set_commands(&mut self, session: &str, status: &str, commands: Vec<NativeCommandRow>) {
@@ -771,17 +1140,21 @@ impl Desk {
                 if row.reason.is_empty() { String::new() } else { format!(": {}", row.reason) }
             ));
         }
+        let revision = self.known_config_revision(session).ok_or(
+            "Ревизия параметров неизвестна. Native-команда не подставляет 0.",
+        )?;
+        let command_id = row.id.clone();
         Ok(Some(Intent::new(
             OP_NATIVE_COMMAND,
             json!({"session_id": session}),
-            json!({"command_id": row.id, "arguments": arguments, "expected_config_revision": 0}),
+            json!({"command_id": command_id, "arguments": arguments, "expected_config_revision": revision}),
             2,
         )))
     }
 
     pub fn next_history(&mut self, session: &str) -> Option<Intent> {
         let read = self.history.entry(session.to_string()).or_default();
-        if read.inflight.is_some() || read.complete || read.hold || read.bytes >= HISTORY_BYTE_CAP {
+        if read.inflight.is_some() || read.complete || read.hold || read.pinned {
             return None;
         }
         let cursor = read.next.clone();
@@ -827,7 +1200,8 @@ impl Desk {
         let Some(ticket) = self.tickets.remove(&reply.request_id) else {
             return Err("history reply without a live read ticket".into());
         };
-        let read = self.history.entry(ticket.session_id.clone()).or_default();
+        let session_id = ticket.session_id.clone();
+        let read = self.history.entry(session_id.clone()).or_default();
         if read.inflight.as_deref() == Some(reply.request_id.as_str()) {
             read.inflight = None;
         }
@@ -860,40 +1234,57 @@ impl Desk {
             let total = fragment.get("body_total_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
             let piece = fragment.get("body").and_then(Value::as_str).unwrap_or("");
             let message_complete = fragment.get("message_complete").and_then(Value::as_bool).unwrap_or(false);
-            let entry = read.messages.entry(index).or_default();
-            if !entry.sha.is_empty() && entry.sha != sha {
-                *entry = Assembled::default();
+            let message_id = fragment.get("message_id").and_then(Value::as_str).unwrap_or("").to_string();
+            remember_landmark(read, index, &message_id, &sha, offset);
+            let mut gap = false;
+            let mut replaced = false;
+            {
+                let entry = read.messages.entry(index).or_default();
+                if !entry.sha.is_empty() && entry.sha != sha {
+                    *entry = Assembled::default();
+                    replaced = true;
+                }
+                let end = entry.window_start.saturating_add(entry.body.len());
+                if entry.body.is_empty() {
+                    entry.window_start = offset;
+                    entry.body = piece.to_string();
+                } else if offset == end {
+                    entry.body.push_str(piece);
+                } else if offset.saturating_add(piece.len()) == entry.window_start {
+                    let mut joined = piece.to_string();
+                    joined.push_str(&entry.body);
+                    entry.window_start = offset;
+                    entry.body = joined;
+                } else {
+                    entry.window_start = offset;
+                    entry.body = piece.to_string();
+                    entry.complete = false;
+                    gap = true;
+                }
+                entry.message_id = message_id;
+                entry.role = fragment.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+                entry.author = fragment.get("author").and_then(Value::as_str).unwrap_or("").to_string();
+                entry.status = fragment.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+                entry.meta = fragment.get("meta").and_then(Value::as_str).unwrap_or("").to_string();
+                entry.sha = sha;
+                entry.total = total;
+                entry.complete = message_complete && entry.window_start == 0 && entry.body.len() == total;
+            }
+            if replaced {
                 read.note = "Тело сообщения сменилось. Старые и новые фрагменты не склеиваются.".into();
+            } else if gap {
+                read.note = "Открыт другой диапазон того же сообщения. Несовпадающие куски не склеены.".into();
             }
-            if entry.body.len() != offset && !entry.body.is_empty() {
-                entry.body.clear();
-                entry.covered = 0;
-            }
-            if entry.body.len() == offset {
-                entry.body.push_str(piece);
-                entry.covered = entry.body.len();
-            }
-            entry.message_id = fragment.get("message_id").and_then(Value::as_str).unwrap_or("").to_string();
-            entry.role = fragment.get("role").and_then(Value::as_str).unwrap_or("").to_string();
-            entry.author = fragment.get("author").and_then(Value::as_str).unwrap_or("").to_string();
-            entry.status = fragment.get("status").and_then(Value::as_str).unwrap_or("").to_string();
-            entry.meta = fragment.get("meta").and_then(Value::as_str).unwrap_or("").to_string();
-            entry.sha = sha;
-            entry.total = total;
-            entry.complete = message_complete && entry.covered == total;
-            read.bytes = read.bytes.saturating_add(piece.len());
         }
-        read.next = if reply.result.get("next").is_some_and(|v| !v.is_null()) {
+        read.next = if reply.result.get("next").is_some_and(|value| !value.is_null()) {
             Some(reply.result.get("next").cloned().unwrap_or(Value::Null))
         } else {
             None
         };
-        read.complete = complete && read.bytes < HISTORY_BYTE_CAP;
-        if read.bytes >= HISTORY_BYTE_CAP {
-            read.complete = false;
-            read.next = None;
-            read.note = "Чтение остановлено на пределе окна. Уже полученный текст сохранён.".into();
-        }
+        read.complete = complete;
+        drop(read);
+        self.enforce_history_cache(&session_id);
+        self.refresh_history_note(&session_id);
         Ok(())
     }
 
@@ -927,6 +1318,15 @@ impl Desk {
     pub fn accept_activity_page(&mut self, result: &Value, append: bool) -> Result<(), String> {
         let items = result.get("items").and_then(Value::as_array).ok_or("activity.page: нет items")?;
         let complete = result.get("complete").and_then(Value::as_bool).ok_or("activity.page: нет complete")?;
+        let revision = result.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        if append && self.activity_loaded && revision != self.activity_revision {
+            self.activity_error = "activity.page: страница другой revision не смешивается".into();
+            return Err(self.activity_error.clone());
+        }
+        if !append && self.activity_loaded && revision < self.activity_revision && self.activity_revision != 0 {
+            self.activity_error = "activity.page: устаревшая revision, список не заменён".into();
+            return Err(self.activity_error.clone());
+        }
         if !append { self.activity.clear(); }
         for item in items {
             let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -939,7 +1339,9 @@ impl Desk {
                 work_id: item.get("work_id").and_then(Value::as_str).unwrap_or("").to_string(),
                 attempt_id: item.get("attempt_id").and_then(Value::as_str).unwrap_or("").to_string(),
                 actor_id: item.get("actor_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                provider: item.get("provider").and_then(Value::as_str).unwrap_or("").to_string(),
                 phase: item.get("phase").and_then(Value::as_str).unwrap_or("").to_string(),
+                wait_reason: item.get("wait_reason").and_then(Value::as_str).unwrap_or("").to_string(),
                 outcome: item.get("outcome").and_then(Value::as_str).unwrap_or("").to_string(),
                 source: item.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
                 observed_at: item.get("observed_at").and_then(Value::as_u64).unwrap_or(0),
@@ -947,8 +1349,14 @@ impl Desk {
             });
         }
         self.activity_complete = complete;
+        self.activity_revision = revision;
         self.activity_loaded = true;
         self.activity_error.clear();
+        self.activity_next = if complete {
+            None
+        } else {
+            result.get("next").and_then(Value::as_str).filter(|cursor| !cursor.is_empty()).map(str::to_string)
+        };
         Ok(())
     }
 
@@ -1018,6 +1426,15 @@ impl Desk {
         if summary.get("id").and_then(Value::as_str) != Some(session) && summary.get("id").is_some() {
             return Err("session.inspect относится к другой сессии".into());
         }
+        if let Some(ticket) = self.query_tickets.get(&reply.request_id) {
+            let current = self.inspect_generation.get(&ticket.session_id).copied().unwrap_or(0);
+            let stale = (ticket.kind == "inspect" && ticket.generation != current)
+                || (ticket.kind == "side" && ticket.generation != self.side_generation);
+            if stale {
+                self.query_tickets.remove(&reply.request_id);
+                return Ok(());
+            }
+        }
         if let Some(text) = reply.result.get("draft").and_then(Value::as_str) {
             let revision = reply.result.get("draft_revision").and_then(Value::as_u64).unwrap_or(0);
             self.bind_host_draft(session, text, revision);
@@ -1062,7 +1479,72 @@ impl Desk {
                 known: true,
             });
         }
+        if let Some(revision) = reply.result.get("config").and_then(|config| config.get("revision")).and_then(Value::as_u64) {
+            self.config.entry(session.to_string()).or_default().revision = Some(revision);
+        }
+        if let Some(modes) = reply.result.get("config").and_then(|config| config.get("modes")).and_then(Value::as_array) {
+            self.config.entry(session.to_string()).or_default().modes = parse_caps(modes);
+        }
+        if let Some(caps) = reply.result.get("attachment_capabilities").and_then(Value::as_array) {
+            self.capabilities.insert(session.to_string(), parse_caps(caps));
+        }
+        if let Some(runtime) = reply.result.get("runtime") {
+            self.runtime_lines.insert(session.to_string(), runtime_line(runtime));
+        }
+        if let Some(rows) = reply.result.get("instructions").and_then(Value::as_array) {
+            self.instruction_lines.insert(session.to_string(), instruction_line(rows));
+        }
+        if let Some(rows) = reply.result.get("permissions").and_then(Value::as_array) {
+            self.permissions.insert(session.to_string(), rows.iter().filter_map(permission_face).collect());
+        }
+        self.restore_attachment_refs(session, reply.result.get("attachment_refs"));
+        if let Some(ticket) = self.query_tickets.remove(&reply.request_id) {
+            if ticket.kind == "side" && ticket.generation == self.side_generation {
+                self.side_body = self.side_detail_from_session(&ticket.session_id);
+                self.side_reason.clear();
+            }
+        }
         Ok(())
+    }
+
+    fn restore_attachment_refs(&mut self, session: &str, refs: Option<&Value>) {
+        let Some(rows) = refs.and_then(Value::as_array) else { return; };
+        let chips = self.attachments.entry(session.to_string()).or_default();
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() { continue; }
+            let sha = row.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(chip) = chips.iter_mut().find(|chip| chip.id == id) {
+                if !chip.sha256.is_empty() && chip.sha256 != sha {
+                    chip.state = "source_changed".into();
+                    chip.note = "Источник или ревизия ссылки изменились. Прежняя и новая не склеены.".into();
+                    chip.sha256 = sha;
+                }
+                continue;
+            }
+            self.chip_seq = self.chip_seq.saturating_add(1);
+            chips.push(AttachmentChip {
+                local_id: format!("chip-{}", self.chip_seq),
+                path: String::new(),
+                id: id.to_string(),
+                name: row.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
+                revision: row.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                sha256: sha,
+                mime: row.get("mime").and_then(Value::as_str).unwrap_or("").to_string(),
+                size_bytes: row.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                origin: row.get("origin").and_then(Value::as_str).unwrap_or("explicit_user_file").to_string(),
+                state: "staged".into(),
+                note: "Ссылка восстановлена из session.inspect. Это не новая доставка.".into(),
+            });
+        }
+    }
+
+    fn side_detail_from_session(&self, session: &str) -> String {
+        let runtime = self.runtime_lines.get(session).map(String::as_str).unwrap_or("runtime не получен");
+        let recovery = self.recovery.get(session).map(|face| {
+            format!("recovery {} · continue {} · basis {}", face.state, face.can_continue, face.basis_revision)
+        }).unwrap_or_else(|| "recovery не получен".into());
+        format!("{runtime}\n{recovery}")
     }
 
     pub fn viewer_save_intent(&self, project_id: Option<&str>) -> Intent {
@@ -1074,10 +1556,376 @@ impl Desk {
         }), 2)
     }
 
+    pub fn view_is_ready(&self) -> bool { self.view_ready }
+
+    pub fn adopt_view(&mut self, revision: u64, open: &[String], selected: Option<String>) {
+        if self.view_dirty { return; }
+        if self.view_ready && revision <= self.view_revision { return; }
+        self.view_revision = revision;
+        self.open_tabs = open.to_vec();
+        self.selected = selected;
+        self.view_ready = true;
+        self.view_dirty = false;
+    }
+
+    pub fn mark_view_dirty(&mut self) { self.view_dirty = true; }
+
+    pub fn observe_viewer_save(&mut self, reply: &HostReply) {
+        if reply.outcome != "accepted" {
+            self.last_notice = format!("Вид не записан ({}); локальные вкладки сохранены до сверки", reply.code);
+            return;
+        }
+        if let Some(revision) = reply.result.get("revision").and_then(Value::as_u64) {
+            self.view_revision = revision;
+            self.view_dirty = false;
+            self.view_ready = true;
+        }
+    }
+
+    pub fn continue_sessions(&self) -> Result<Intent, String> {
+        let cursor = self.session_next.clone().ok_or("Следующей страницы сессий нет")?;
+        Ok(self.list_sessions_intent(None, Some(&cursor)))
+    }
+
+    pub fn continue_projects(&self) -> Result<Intent, String> {
+        let cursor = self.project_next.clone().ok_or("Следующей страницы проектов нет")?;
+        Ok(self.list_projects_intent(Some(&cursor)))
+    }
+
+    pub fn continue_activity(&self) -> Result<Intent, String> {
+        let cursor = self.activity_next.clone().ok_or("Следующей страницы фона нет")?;
+        Ok(Intent::new(OP_ACTIVITY_PAGE, json!({}), json!({"cursor": cursor}), 2))
+    }
+
+    pub fn sessions_can_continue(&self) -> bool { self.session_next.is_some() }
+    pub fn projects_can_continue(&self) -> bool { self.project_next.is_some() }
+    pub fn activity_can_continue(&self) -> bool { self.activity_next.is_some() }
+
+    pub fn begin_page(&mut self, kind: &str) -> u64 {
+        let generation = match kind {
+            "sessions" => { self.session_generation = self.session_generation.saturating_add(1); self.session_generation }
+            "projects" => { self.project_generation = self.project_generation.saturating_add(1); self.project_generation }
+            _ => { self.activity_generation = self.activity_generation.saturating_add(1); self.activity_generation }
+        };
+        generation
+    }
+
+    pub fn note_page(&mut self, request_id: String, kind: &str, generation: u64, append: bool) {
+        self.page_tickets.insert(request_id, PageTicket { kind: kind.into(), generation, append });
+    }
+
+    pub fn take_page(&mut self, request_id: &str, kind: &str) -> Option<bool> {
+        let ticket = self.page_tickets.remove(request_id)?;
+        if ticket.kind != kind { return None; }
+        let current = match kind {
+            "sessions" => self.session_generation,
+            "projects" => self.project_generation,
+            _ => self.activity_generation,
+        };
+        if ticket.generation != current { return None; }
+        Some(ticket.append)
+    }
+
+    pub fn inspect_intent(&mut self, session: &str) -> Intent {
+        let generation = self.inspect_generation.entry(session.to_string()).or_insert(0);
+        *generation = generation.saturating_add(1);
+        Intent::new(OP_SESSION_INSPECT, json!({"session_id": session}), json!({}), 2)
+    }
+
+    pub fn note_inspect(&mut self, request_id: String, session: &str, side: bool) {
+        let generation = if side {
+            self.side_generation
+        } else {
+            self.inspect_generation.get(session).copied().unwrap_or(0)
+        };
+        self.query_tickets.insert(request_id, QueryTicket {
+            kind: if side { "side" } else { "inspect" }.into(),
+            session_id: session.to_string(),
+            generation,
+        });
+    }
+
+    pub fn prepare_intent(session: &str, prewarm_others: bool) -> Intent {
+        Intent::new(OP_SESSION_PREPARE, json!({"session_id": session}), json!({"prewarm_others": prewarm_others}), 2)
+    }
+
+    pub fn activity_intent(cursor: Option<&str>) -> Intent {
+        let mut payload = json!({});
+        if let Some(cursor) = cursor { payload["cursor"] = json!(cursor); }
+        Intent::new(OP_ACTIVITY_PAGE, json!({}), payload, 2)
+    }
+
+    /// Side detail does not move the primary tab, focus, or grants.
+    pub fn open_activity_row(&mut self, row_id: &str) -> Option<Intent> {
+        let row = self.activity.iter().find(|row| row.id == row_id)?.clone();
+        let primary = self.selected.clone();
+        self.side_generation = self.side_generation.saturating_add(1);
+        self.side_session = if row.session_id.is_empty() { None } else { Some(row.session_id.clone()) };
+        self.side_body = format!(
+            "id {}\nphase {} · wait {} · outcome {}\nsource {} · provider {}\nwork {} · attempt {} · actor {}\nparent {} · observed {}\nprimary {}",
+            row.id,
+            empty_cell(&row.phase), empty_cell(&row.wait_reason), empty_cell(&row.outcome),
+            empty_cell(&row.source), empty_cell(&row.provider),
+            empty_cell(&row.work_id), empty_cell(&row.attempt_id), empty_cell(&row.actor_id),
+            empty_cell(&row.parent_id), row.observed_at,
+            primary.unwrap_or_else(|| "—".into()),
+        );
+        if row.session_id.is_empty() {
+            self.side_reason = "У записи нет session id. Дополнительный текст не выдуман, основная вкладка не меняется.".into();
+            return None;
+        }
+        if !row.details_available {
+            self.side_reason = "details_available=false. Показаны только поля страницы activity.".into();
+            return None;
+        }
+        self.side_reason = "Запрошен session.inspect этой записи. Ответ другого поколения не попадёт сюда.".into();
+        Some(Intent::new(OP_SESSION_INSPECT, json!({"session_id": row.session_id}), json!({}), 2))
+    }
+
+    pub fn note_stop(&mut self, request_id: String, session: &str, attempt: &str) {
+        self.stops.insert(request_id, StopTicket { session_id: session.to_string(), attempt_id: attempt.to_string() });
+    }
+
+    pub fn stop_pending(&self, session: &str) -> bool {
+        self.stops.values().any(|stop| stop.session_id == session)
+    }
+
+    pub fn stop_attempt(&self, session: &str) -> Option<&str> {
+        self.stops.values().find(|stop| stop.session_id == session).map(|stop| stop.attempt_id.as_str())
+    }
+
+    pub fn observe_stop(&mut self, reply: &HostReply) -> Option<String> {
+        let stop = self.stops.remove(&reply.request_id)?;
+        if reply.outcome != "accepted" {
+            self.last_notice = format!("Stop {} не принят ({}); цель не перенесена на другую вкладку", stop.attempt_id, reply.code);
+        }
+        Some(stop.session_id)
+    }
+
+    pub fn history_pinned(&self, session: &str) -> bool {
+        self.history.get(session).is_some_and(|read| read.pinned)
+    }
+
+    pub fn cache_bytes(&self) -> usize {
+        self.history.values().map(|read| read.messages.values().map(|msg| msg.body.len()).sum::<usize>()).sum()
+    }
+
+    pub fn history_can_read_earlier(&self, session: &str) -> bool {
+        let Some(read) = self.history.get(session) else { return false; };
+        read.messages.values().any(|msg| msg.window_start > 0)
+            || read.landmarks.iter().any(|mark| read.messages.get(&mark.index).is_none())
+    }
+
+    pub fn history_can_read_later(&self, session: &str) -> bool {
+        let Some(read) = self.history.get(session) else { return false; };
+        read.next.is_some() || read.messages.values().any(|msg| msg.window_start.saturating_add(msg.body.len()) < msg.total)
+    }
+
+    pub fn read_earlier(&mut self, session: &str) -> Option<Intent> {
+        let read = self.history.get_mut(session)?;
+        let mark = earlier_landmark(read)?;
+        read.pinned = true;
+        read.complete = false;
+        read.hold = false;
+        read.generation = read.generation.saturating_add(1);
+        read.inflight = None;
+        let payload = json!({
+            "cursor": {"index": mark.index, "offset": mark.offset, "message_id": mark.message_id, "body_sha256": mark.sha}
+        });
+        Some(Intent::new("history.page", json!({"session_id": session}), payload, 1))
+    }
+
+    pub fn read_later(&mut self, session: &str) -> Option<Intent> {
+        let read = self.history.get_mut(session)?;
+        read.pinned = false;
+        read.hold = false;
+        if let Some(cursor) = read.next.clone() {
+            read.inflight = None;
+            return Some(Intent::new("history.page", json!({"session_id": session}), json!({"cursor": cursor}), 1));
+        }
+        let msg = read.messages.values().find(|msg| msg.window_start.saturating_add(msg.body.len()) < msg.total)?;
+        let index = read.messages.iter().find(|(_, row)| row.message_id == msg.message_id).map(|(index, _)| *index)?;
+        let offset = msg.window_start.saturating_add(msg.body.len());
+        let payload = json!({
+            "cursor": {"index": index, "offset": offset, "message_id": msg.message_id, "body_sha256": msg.sha}
+        });
+        Some(Intent::new("history.page", json!({"session_id": session}), payload, 1))
+    }
+
+    pub fn focus_reading(&mut self, session: &str, message_id: &str) {
+        self.reading_session = Some(session.to_string());
+        self.reading_message = Some(message_id.to_string());
+    }
+
+    pub fn reading_text(&self, session: &str) -> String {
+        let message = self.reading_message.as_deref().or_else(|| {
+            self.history.get(session).and_then(|read| read.messages.values().next_back()).map(|msg| msg.message_id.as_str())
+        });
+        let Some(message) = message else { return String::new(); };
+        let Some(read) = self.history.get(session) else { return String::new(); };
+        let Some(msg) = read.messages.values().find(|msg| msg.message_id == message) else { return String::new(); };
+        format!(
+            "Диапазон {}–{} из {} байт · {}\n{}",
+            msg.window_start,
+            msg.window_start.saturating_add(msg.body.len()),
+            msg.total,
+            if msg.complete { "тело целиком" } else { "окно, не весь разговор" },
+            msg.body
+        )
+    }
+
+    fn enforce_history_cache(&mut self, protect_session: &str) {
+        loop {
+            let used = self.cache_bytes();
+            if used <= HISTORY_BYTE_CAP { break; }
+            let victim = self.history.iter().find_map(|(session, read)| {
+                if session == protect_session && read.messages.len() <= 1 { return None; }
+                read.messages.keys().next().copied().map(|index| (session.clone(), index))
+            });
+            if let Some((session, index)) = victim {
+                if let Some(read) = self.history.get_mut(&session) {
+                    if let Some(msg) = read.messages.remove(&index) {
+                        let message_id = msg.message_id.clone();
+                        let sha = msg.sha.clone();
+                        let offset = msg.window_start;
+                        remember_landmark(read, index, &message_id, &sha, offset);
+                    }
+                }
+                continue;
+            }
+            let overflow = used.saturating_sub(HISTORY_BYTE_CAP).max(1);
+            let trimmed = {
+                let Some(read) = self.history.get_mut(protect_session) else { break; };
+                let Some(index) = read.messages.keys().next().copied() else { break; };
+                let Some(msg) = read.messages.get_mut(&index) else { break; };
+                let mut drop_n = overflow.min(msg.body.len().saturating_sub(1));
+                if drop_n == 0 { break; }
+                while drop_n < msg.body.len() && !msg.body.is_char_boundary(drop_n) { drop_n += 1; }
+                if drop_n >= msg.body.len() { break; }
+                msg.body.drain(..drop_n);
+                msg.window_start = msg.window_start.saturating_add(drop_n);
+                msg.complete = false;
+                (index, msg.message_id.clone(), msg.sha.clone())
+            };
+            if let Some(read) = self.history.get_mut(protect_session) {
+                remember_landmark(read, trimmed.0, &trimmed.1, &trimmed.2, 0);
+            }
+            break;
+        }
+        for read in self.history.values_mut() {
+            read.bytes = read.messages.values().map(|msg| msg.body.len()).sum();
+        }
+    }
+
+    fn refresh_history_note(&mut self, session: &str) {
+        let Some(read) = self.history.get_mut(session) else { return; };
+        if read.note.contains("устарел") || read.note.contains("сменилось") || read.note.contains("не склеены") {
+            return;
+        }
+        let done = read.complete;
+        let Some((start, end, total, id, whole)) = read.messages.values().next_back().map(|msg| {
+            (msg.window_start, msg.window_start.saturating_add(msg.body.len()), msg.total, msg.message_id.clone(), msg.complete)
+        }) else { return; };
+        let conversation = if done { "разговор дочитан" } else { "разговор ещё читается" };
+        let body = if whole { "тело целиком в окне" } else { "открыто окно тела" };
+        read.note = format!("{body}: {start}–{end} из {total} байт, сообщение {id}. {conversation}. Ход модели не запрашивается.");
+    }
+
     pub fn permission_choice(options: &[(String, String)], picked: &str) -> Result<String, String> {
         options.iter().find(|(id, _)| id == picked).map(|(id, _)| id.clone())
             .ok_or_else(|| "Такого варианта разрешения host не предлагал. Первый пункт и подпись не подставляются.".into())
     }
+}
+
+fn empty_cell(text: &str) -> &str { if text.is_empty() { "—" } else { text } }
+
+fn parse_caps(rows: &[Value]) -> Vec<FaceCap> {
+    rows.iter().filter_map(|row| {
+        let id = row.get("id").and_then(Value::as_str)?.to_string();
+        Some(FaceCap {
+            id,
+            label: row.get("label").and_then(Value::as_str).unwrap_or("").to_string(),
+            supported: row.get("supported").and_then(Value::as_bool).unwrap_or(false),
+            enforcement: row.get("enforcement").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+            reason: row.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
+    }).collect()
+}
+
+fn runtime_line(runtime: &Value) -> String {
+    let cause = runtime.get("cause");
+    let cause_text = cause.map(|cause| {
+        format!(
+            "{} · {} · {}",
+            cause.get("code").and_then(Value::as_str).unwrap_or("—"),
+            cause.get("message").and_then(Value::as_str).unwrap_or(""),
+            cause.get("next_action").and_then(Value::as_str).unwrap_or("нет next action")
+        )
+    }).unwrap_or_else(|| "cause не передан".into());
+    format!(
+        "phase {} · busy {} · ready {} · epoch {} · actor {} · attempt {} · {cause_text}",
+        runtime.get("phase").and_then(Value::as_str).unwrap_or("—"),
+        runtime.get("busy").and_then(Value::as_bool).unwrap_or(false),
+        runtime.get("ready").and_then(Value::as_bool).unwrap_or(false),
+        runtime.get("connection_epoch").and_then(Value::as_u64).map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+        runtime.get("actor_id").and_then(Value::as_str).unwrap_or("—"),
+        runtime.get("attempt_id").and_then(Value::as_str).unwrap_or("—"),
+    )
+}
+
+fn instruction_line(rows: &[Value]) -> String {
+    if rows.is_empty() { return "Инструкции не переданы".into(); }
+    rows.iter().map(|row| format!(
+        "{} · {} · rev {} · {}",
+        row.get("origin").and_then(Value::as_str).unwrap_or("—"),
+        row.get("scope").and_then(Value::as_str).unwrap_or("—"),
+        row.get("revision").and_then(Value::as_str).unwrap_or("—"),
+        row.get("status").and_then(Value::as_str).unwrap_or("unknown"),
+    )).collect::<Vec<_>>().join(" · ")
+}
+
+fn permission_face(row: &Value) -> Option<PermissionFace> {
+    let request = row.get("request")?;
+    let permission_id = request.get("id").and_then(Value::as_str)?.to_string();
+    let options = request.get("options").and_then(Value::as_array).map(|options| {
+        options.iter().filter_map(|option| {
+            let id = option.get("id").and_then(Value::as_str)?.to_string();
+            let kind = option.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+            let label = option.get("label").and_then(Value::as_str).unwrap_or("").to_string();
+            Some((id, kind, label))
+        }).collect()
+    }).unwrap_or_default();
+    Some(PermissionFace {
+        session_id: row.get("session_id").and_then(Value::as_str).unwrap_or("").to_string(),
+        connection_epoch: row.get("connection_epoch").and_then(Value::as_u64).unwrap_or(0),
+        permission_id,
+        title: request.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+        detail: request.get("detail").and_then(Value::as_str).unwrap_or("").to_string(),
+        options,
+    })
+}
+
+fn remember_landmark(read: &mut HistoryRead, index: usize, message_id: &str, sha: &str, offset: usize) {
+    if message_id.is_empty() || sha.is_empty() { return; }
+    if read.landmarks.iter().any(|mark| mark.index == index && mark.offset == offset && mark.sha == sha) { return; }
+    read.landmarks.push(Landmark { index, message_id: message_id.to_string(), sha: sha.to_string(), offset });
+    if read.landmarks.len() > 96 {
+        read.landmarks.drain(32..64);
+    }
+}
+
+fn earlier_landmark(read: &HistoryRead) -> Option<Landmark> {
+    let mut best: Option<Landmark> = None;
+    for msg in read.messages.values() {
+        for mark in &read.landmarks {
+            if mark.message_id == msg.message_id && mark.sha == msg.sha && mark.offset < msg.window_start {
+                let replace = best.as_ref().is_none_or(|have| mark.offset > have.offset);
+                if replace { best = Some(mark.clone()); }
+            }
+        }
+    }
+    if best.is_some() { return best; }
+    read.landmarks.iter().find(|mark| !read.messages.contains_key(&mark.index)).cloned()
 }
 
 fn fractal_command(command: &str) -> bool {
@@ -1214,10 +2062,13 @@ mod tests {
     #[test]
     fn send_keeps_the_session_captured_at_the_gesture() {
         let mut desk = Desk::new();
+        desk.bind_host_draft("A", "", 1);
         desk.set_composer("A", "ход A".into());
+        let edit = desk.edit_id("A");
         let capture = desk.capture_send("A", "ход A", 7).unwrap();
         desk.remember_send("send-a".into(), capture);
         desk.select_local("B");
+        desk.bind_host_draft("B", "", 1);
         desk.set_composer("B", "ход B".into());
         assert_eq!(desk.send_target("send-a"), Some("A"));
         let rejected = reply("send-a", "chat.send", "rejected", "busy", Value::Null);
@@ -1227,6 +2078,14 @@ mod tests {
         let capture = desk.capture_send("A", "ход A", 7).unwrap();
         desk.remember_send("send-a2".into(), capture);
         desk.observe_send(&reply("send-a2", "chat.send", "accepted", "ok", json!({"attempt_id": "t1"}))).unwrap();
+        assert_eq!(desk.composer("A"), Some("ход A"), "accepted без draft_ack не чистит ввод");
+        let capture = desk.capture_send("A", "ход A", 7).unwrap();
+        desk.remember_send("send-a3".into(), capture);
+        desk.observe_send(&reply("send-a3", "chat.send", "accepted", "ok", json!({
+            "attempt_id": "t1",
+            "config_revision": 7,
+            "draft_ack": {"session_id": "A", "draft_revision": 2, "client_edit_id": edit.to_string(), "cleared": true}
+        }))).unwrap();
         assert_eq!(desk.composer("A"), Some(""));
         assert_eq!(desk.composer("B"), Some("ход B"));
     }
@@ -1268,18 +2127,21 @@ mod tests {
     #[test]
     fn attachment_chip_is_not_delivery_and_failure_keeps_the_draft() {
         let mut desk = Desk::new();
+        desk.bind_host_draft("A", "", 1);
         desk.set_composer("A", "смотри файл".into());
-        let intent = desk.stage_attachment("A", r"C:\work\заметка.txt").unwrap();
+        let (local, intent) = desk.stage_attachment("A", r"C:\work\заметка.txt").unwrap();
         assert!(admit(&intent, 1).is_err());
         assert_eq!(desk.attachments["A"][0].state, "chosen");
         assert!(desk.capture_send("A", "смотри файл", 1).is_err());
         assert_eq!(desk.composer("A"), Some("смотри файл"));
-        desk.observe_attachment("A", &reply("prep", OP_ATTACHMENT_PREPARE, "rejected", "missing", Value::Null));
+        desk.bind_prepare("prep".into(), "A", &local).unwrap();
+        desk.observe_attachment(&reply("prep", OP_ATTACHMENT_PREPARE, "rejected", "missing", Value::Null));
         assert_eq!(desk.attachments["A"][0].state, "failed");
         assert!(desk.capture_send("A", "смотри файл", 1).is_err());
         desk.attachments.get_mut("A").unwrap().clear();
-        desk.stage_attachment("A", r"C:\work\заметка.txt").unwrap();
-        desk.observe_attachment("A", &reply("prep2", OP_ATTACHMENT_PREPARE, "accepted", "ok", json!({
+        let (local, _) = desk.stage_attachment("A", r"C:\work\заметка.txt").unwrap();
+        desk.bind_prepare("prep2".into(), "A", &local).unwrap();
+        desk.observe_attachment(&reply("prep2", OP_ATTACHMENT_PREPARE, "accepted", "ok", json!({
             "id": "att-1", "revision": 2, "sha256": "abc", "name": "заметка.txt",
             "mime": "text/plain", "size_bytes": 12, "origin": "explicit_user_file"
         })));
@@ -1304,8 +2166,10 @@ mod tests {
         face.effective_model = "старая".into();
         face.past_turn_label = "ход: старая".into();
         face.known = true;
+        face.revision = Some(4);
         face.models = vec!["старая".into(), "новая".into()];
-        desk.request_model("A", "новая", "xhigh").unwrap();
+        let intent = desk.request_model("A", "новая", "xhigh").unwrap();
+        assert_eq!(intent.payload["expected_config_revision"], json!(4));
         assert_eq!(desk.config["A"].past_turn_label, "ход: старая");
         assert!(desk.config["A"].pending);
         assert_eq!(desk.config["A"].effective_model, "старая");
@@ -1332,7 +2196,9 @@ mod tests {
         }]);
         assert_eq!(desk.completion_insert("A", "cmd-compact").as_deref(), Some("/compact "));
         assert!(desk.sends.is_empty());
+        desk.config.entry("A".into()).or_default().revision = Some(2);
         let intent = desk.native_submit("A", "/compact now").unwrap().unwrap();
+        assert_eq!(intent.payload["expected_config_revision"], json!(2));
         assert_eq!(intent.op, OP_NATIVE_COMMAND);
         assert_eq!(intent.payload["command_id"], "cmd-compact");
         assert!(admit(&intent, 1).is_err());
@@ -1429,5 +2295,217 @@ mod tests {
         let shown = bounded_tool_text(&"я".repeat(TOOL_PREVIEW_CHARS + 5));
         assert!(shown.contains("превью"));
         assert!(shown.contains("history"));
+    }
+
+    #[test]
+    fn catalogue_pages_keep_the_cursor_and_do_not_mix_revisions() {
+        let mut desk = Desk::new();
+        let mut items = Vec::new();
+        for index in 0..128 {
+            items.push(json!({"id": format!("s{index}"), "title": format!("сессия {index}"), "provider": "grok", "recovery_state": "idle", "message_count": 1}));
+        }
+        desk.accept_session_page(&json!({"items": items, "next": "opaque-next", "complete": false, "revision": 3}), false).unwrap();
+        assert!(desk.session_display_count().is_none());
+        assert!(desk.sessions_can_continue());
+        let more = desk.continue_sessions().unwrap();
+        assert_eq!(more.payload["cursor"], json!("opaque-next"));
+        assert_eq!(more.payload["all"], json!(true));
+        let stale = json!({"items": [{"id": "foreign", "title": "чужая", "provider": "grok", "recovery_state": "idle"}], "next": "other", "complete": false, "revision": 9});
+        assert!(desk.accept_session_page(&stale, true).is_err());
+        assert_eq!(desk.sessions.len(), 128);
+        assert!(!desk.sessions.iter().any(|row| row.id == "foreign"));
+        desk.accept_session_page(&json!({
+            "items": [{"id": "s128", "title": "последняя", "provider": "grok", "recovery_state": "idle", "message_count": 1}],
+            "next": null, "complete": true, "revision": 3
+        }), true).unwrap();
+        assert_eq!(desk.session_display_count(), Some(129));
+        assert_eq!(desk.sessions.last().unwrap().id, "s128");
+        assert!(!desk.sessions_can_continue());
+    }
+
+    #[test]
+    fn history_window_reaches_past_the_cache_without_gluing_revisions() {
+        let mut desk = Desk::new();
+        let chunk = "я".repeat(200_000);
+        let pages = 6;
+        let mut offset = 0usize;
+        let total = chunk.len() * pages;
+        for page in 0..pages {
+            let intent = desk.next_history("sess-big").unwrap();
+            assert_eq!(intent.op, "history.page");
+            let request = format!("read-{page}");
+            desk.arm_history(&request, "sess-big");
+            let body = if page == 0 { format!("HEAD{chunk}") } else if page + 1 == pages { format!("{chunk}TAIL") } else { chunk.clone() };
+            let start = offset;
+            offset += body.len();
+            let next = if page + 1 == pages {
+                Value::Null
+            } else {
+                json!({"index": 0, "offset": offset, "message_id": "huge", "body_sha256": "same"})
+            };
+            let payload = json!({
+                "session_id": "sess-big",
+                "fragments": [{
+                    "index": 0, "message_id": "huge", "role": "tool", "author": "tool",
+                    "status": "complete", "meta": "", "updated_at": 1,
+                    "body_sha256": "same", "body_offset": start, "body_total_bytes": total,
+                    "body": body, "message_complete": page + 1 == pages
+                }],
+                "next": next,
+                "complete": page + 1 == pages
+            });
+            desk.observe_history(&reply(&request, "history.page", "accepted", "ok", payload)).unwrap();
+        }
+        assert!(desk.cache_bytes() <= 2_000_000);
+        let shown = desk.reading_text("sess-big");
+        assert!(shown.contains("TAIL"), "хвост тела достижим в окне чтения");
+        assert!(desk.history_can_read_earlier("sess-big"));
+        assert!(!shown.contains("HEAD"), "обрезанное окно не притворяется началом");
+        let earlier = desk.read_earlier("sess-big").unwrap();
+        assert!(earlier.payload.get("cursor").is_some());
+        desk.arm_history("read-head", "sess-big");
+        let head = json!({
+            "session_id": "sess-big",
+            "fragments": [{
+                "index": 0, "message_id": "huge", "role": "tool", "author": "tool",
+                "status": "complete", "meta": "", "body_sha256": "same", "body_offset": 0,
+                "body_total_bytes": total, "body": "HEAD", "message_complete": false
+            }],
+            "next": {"index": 0, "offset": 4, "message_id": "huge", "body_sha256": "same"},
+            "complete": false
+        });
+        desk.observe_history(&reply("read-head", "history.page", "accepted", "ok", head)).unwrap();
+        let head_view = desk.history_body("sess-big", "huge").unwrap_or("");
+        assert!(head_view.starts_with("HEAD"));
+        assert!(!head_view.contains("TAIL"), "другой диапазон не склеен с хвостом");
+        desk.arm_history("read-changed", "sess-big");
+        let changed = json!({
+            "session_id": "sess-big",
+            "fragments": [{
+                "index": 0, "message_id": "huge", "role": "tool", "author": "tool",
+                "status": "complete", "meta": "", "body_sha256": "other", "body_offset": 0,
+                "body_total_bytes": 3, "body": "NEW", "message_complete": true
+            }],
+            "next": null, "complete": true
+        });
+        desk.observe_history(&reply("read-changed", "history.page", "accepted", "ok", changed)).unwrap();
+        assert_eq!(desk.history_body("sess-big", "huge"), Some("NEW"));
+        assert!(!desk.history_note("sess-big").contains("отправ"));
+    }
+
+    #[test]
+    fn reverse_attachment_replies_follow_the_request_not_the_basename() {
+        let mut desk = Desk::new();
+        desk.bind_host_draft("A", "", 1);
+        let (left, _) = desk.stage_attachment("A", r"C:\one\заметка.txt").unwrap();
+        let (right, _) = desk.stage_attachment("A", r"C:\two\заметка.txt").unwrap();
+        desk.bind_prepare("right-req".into(), "A", &right).unwrap();
+        desk.bind_prepare("left-req".into(), "A", &left).unwrap();
+        desk.observe_attachment(&reply("right-req", OP_ATTACHMENT_PREPARE, "accepted", "ok", json!({
+            "id": "att-right", "revision": 1, "sha256": "bbb", "name": "заметка.txt",
+            "mime": "text/plain", "size_bytes": 2, "origin": "explicit_user_file"
+        })));
+        desk.observe_attachment(&reply("left-req", OP_ATTACHMENT_PREPARE, "accepted", "ok", json!({
+            "id": "att-left", "revision": 1, "sha256": "aaa", "name": "заметка.txt",
+            "mime": "text/plain", "size_bytes": 2, "origin": "explicit_user_file"
+        })));
+        let chips = &desk.attachments["A"];
+        assert_eq!(chips.iter().find(|chip| chip.local_id == left).unwrap().id, "att-left");
+        assert_eq!(chips.iter().find(|chip| chip.local_id == right).unwrap().id, "att-right");
+        assert_eq!(chips.iter().find(|chip| chip.local_id == left).unwrap().path, r"C:\one\заметка.txt");
+        let intent = desk.detach_attachment("A", &left).unwrap();
+        assert_eq!(intent.payload["id"], json!("att-left"));
+        desk.bind_remove("rm".into(), "A", &left).unwrap();
+        desk.observe_remove(&reply("rm", OP_ATTACHMENT_REMOVE, "rejected", "busy", Value::Null));
+        assert!(desk.attachments["A"].iter().any(|chip| chip.local_id == left && chip.state == "staged"));
+        let capture = desk.capture_send("A", "", 1).unwrap();
+        assert_eq!(capture.attachment_refs.len(), 2);
+    }
+
+    #[test]
+    fn late_side_reply_does_not_replace_the_primary_or_the_newer_row() {
+        let mut desk = Desk::new();
+        desk.select_local("primary");
+        desk.accept_activity_page(&json!({
+            "items": [
+                {"id": "a", "session_id": "side-a", "phase": "running", "source": "host", "attempt_id": "t-a", "actor_id": "actor-a", "work_id": "w-a", "details_available": true, "observed_at": 1},
+                {"id": "b", "session_id": "side-b", "phase": "wait", "wait_reason": "permission", "source": "host", "attempt_id": "t-b", "outcome": "unknown", "details_available": true, "observed_at": 2}
+            ],
+            "next": null, "complete": true, "revision": 2
+        }), false).unwrap();
+        let first = desk.open_activity_row("a").unwrap();
+        desk.note_inspect("side-1".into(), "side-a", true);
+        let second = desk.open_activity_row("b").unwrap();
+        assert_eq!(second.op, OP_SESSION_INSPECT);
+        assert_eq!(desk.selected.as_deref(), Some("primary"));
+        desk.note_inspect("side-2".into(), "side-b", true);
+        desk.observe_inspect("side-a", &reply("side-1", OP_SESSION_INSPECT, "accepted", "ok", json!({
+            "summary": {"id": "side-a"},
+            "runtime": {"phase": "running", "busy": true, "ready": true, "attempt_id": "t-a", "cause": {"code": "old", "message": "старое"}}
+        }))).unwrap();
+        assert!(!desk.side_body.contains("старое"));
+        assert!(desk.side_body.contains("side-b") || desk.side_body.contains("t-b"));
+        desk.observe_inspect("side-b", &reply("side-2", OP_SESSION_INSPECT, "accepted", "ok", json!({
+            "summary": {"id": "side-b"},
+            "runtime": {"phase": "wait", "busy": false, "ready": true, "attempt_id": "t-b", "cause": {"code": "perm", "message": "ждёт разрешение", "next_action": "ответить"}},
+            "permissions": [{"session_id": "side-b", "connection_epoch": 9, "request": {"id": "perm-1", "title": "tool", "options": [{"id": "opt-9", "kind": "allow_once", "label": "once"}]}}]
+        }))).unwrap();
+        assert!(desk.side_body.contains("ждёт разрешение"));
+        assert_eq!(desk.selected.as_deref(), Some("primary"));
+        assert_eq!(desk.permissions["side-b"][0].connection_epoch, 9);
+        assert_eq!(desk.permissions["side-b"][0].options[0].0, "opt-9");
+        assert!(first.op == OP_SESSION_INSPECT);
+        assert!(desk.sends.is_empty());
+    }
+
+    #[test]
+    fn config_revision_is_not_invented_and_a_late_ack_keeps_the_newer_request() {
+        let mut desk = Desk::new();
+        assert!(desk.request_model("A", "m", "e").unwrap_err().contains("неизвестна"));
+        desk.note_observed_config("A", 5, "old", "low");
+        let first = desk.request_model("A", "one", "mid").unwrap();
+        desk.note_config("cfg-1".into(), "A");
+        let second = desk.request_model("A", "two", "high").unwrap();
+        assert_eq!(first.payload["expected_config_revision"], json!(5));
+        assert_eq!(second.payload["expected_config_revision"], json!(5));
+        desk.note_config("cfg-2".into(), "A");
+        desk.observe_config("A", &reply("cfg-1", "chat.config", "accepted", "ok", json!({
+            "revision": 6, "effective_model": "one", "effective_effort": "mid", "pending": false,
+            "requested_model": "one", "models": [{"id": "one"}, {"id": "two"}]
+        })));
+        assert_eq!(desk.config["A"].requested_model, "two");
+        assert!(desk.config["A"].pending);
+        assert_eq!(desk.config["A"].effective_model, "one");
+        desk.observe_config("A", &reply("cfg-2", "chat.config", "rejected", "stale_revision", Value::Null));
+        assert_eq!(desk.config["A"].effective_model, "one");
+        assert!(!desk.config["A"].pending);
+        assert!(!desk.last_notice.contains("приняты реальным"));
+    }
+
+    #[test]
+    fn empty_close_keeps_history_and_inspect_restores_refs() {
+        let mut desk = Desk::new();
+        desk.accept_session_page(&json!({
+            "items": [{"id": "solo", "project_id": null, "title": "без проекта", "provider": "grok", "recovery_state": "interrupted"}],
+            "next": null, "complete": true, "revision": 1
+        }), false).unwrap();
+        desk.select_local("solo");
+        desk.close_local("solo");
+        assert!(desk.selected.is_none());
+        assert!(desk.open_tabs.is_empty());
+        assert!(desk.sessions.iter().any(|row| row.id == "solo"));
+        desk.observe_inspect("solo", &reply("look", OP_SESSION_INSPECT, "accepted", "ok", json!({
+            "summary": {"id": "solo"},
+            "draft": "черновик",
+            "draft_revision": 4,
+            "attachment_refs": [{"id": "att-9", "revision": 3, "sha256": "abc", "name": "a.txt", "mime": "text/plain", "size_bytes": 4, "origin": "explicit_user_file"}],
+            "config": {"revision": 8, "requested_model": "m", "requested_effort": "e", "modes": [{"id": "workspace-write", "label": "write", "supported": true, "enforcement": "cooperative", "reason": "не sandbox"}]},
+            "recovery": {"state": "interrupted", "can_continue": true, "continuation_kind": "continue", "basis_revision": 4}
+        }))).unwrap();
+        assert_eq!(desk.composer("solo"), Some("черновик"));
+        assert_eq!(desk.attachments["solo"][0].id, "att-9");
+        assert_eq!(desk.known_config_revision("solo"), Some(8));
+        assert_eq!(desk.config["solo"].modes[0].enforcement, "cooperative");
+        assert_eq!(desk.recovery_offer("solo", false, false), RecoveryOffer::Continue);
     }
 }

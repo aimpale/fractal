@@ -203,8 +203,10 @@ struct Ui {
     expanded_work: HashSet<String>,
     last_session: Option<String>,
     draft_dirty: bool,
-    local_drafts: HashMap<String, String>,
     pending: HashMap<String, Option<(String, String)>>,
+    prepared: HashSet<String>,
+    inspect_inflight: HashSet<String>,
+    activity_inflight: bool,
     pending_inputs: HashSet<String>,
     draft_save_at: Instant,
     last_snapshot_req: Instant,
@@ -273,8 +275,10 @@ impl Ui {
             expanded_work: HashSet::new(),
             last_session: None,
             draft_dirty: false,
-            local_drafts: HashMap::new(),
             pending: HashMap::new(),
+            prepared: HashSet::new(),
+            inspect_inflight: HashSet::new(),
+            activity_inflight: false,
             pending_inputs: HashSet::new(),
             draft_save_at: Instant::now(),
             last_snapshot_req: Instant::now(),
@@ -290,10 +294,12 @@ impl Ui {
     }
 
     fn active(&self) -> Option<&fractal_execution::Session> {
-        self.state.active_session()
+        let id = self.state.active_session.as_deref()?;
+        self.state.session(id)
     }
     fn active_mut(&mut self) -> Option<&mut fractal_execution::Session> {
-        self.state.active_session_mut()
+        let id = self.state.active_session.clone()?;
+        self.state.session_mut(&id)
     }
     fn provider(&self) -> String {
         self.active().map(|s| s.provider.clone()).unwrap_or_else(|| "codex".into())
@@ -320,14 +326,12 @@ impl Ui {
             return false;
         }
         let previous_session = self.last_session.clone();
-        for (id, draft) in &self.local_drafts {
-            if let Some(session) = snapshot.state.session_mut(id) { session.draft = draft.clone(); }
-        }
-        for project in &snapshot.state.projects {
-            for session in &project.sessions {
-                self.desk.bind_host_draft(&session.id, &session.draft, 0);
-            }
-        }
+        self.overlay_observed_sessions(&mut snapshot);
+        self.desk.adopt_view(
+            snapshot.state.presentation.revision,
+            &snapshot.state.presentation.open_sessions,
+            snapshot.state.presentation.selected_session.clone(),
+        );
         self.snapshot = snapshot;
         self.state = self.snapshot.state.clone();
         let active = self.active_id();
@@ -360,10 +364,35 @@ impl Ui {
         self.process_text = self.snapshot.process_text.clone();
         if active != previous_session {
             self.last_session = active;
-            self.draft_dirty = !self.local_drafts.is_empty();
+            self.draft_dirty = !self.desk.dirty_sessions().is_empty();
         }
-        self.status = self.snapshot.status_line.clone();
+        self.stopping = self.active_id().is_some_and(|id| self.desk.stop_pending(&id));
+        if self.snapshot.status_line.is_empty() {
+            // Keep a consumer notice already shown in the window.
+        } else if self.status.is_empty() {
+            self.status = self.snapshot.status_line.clone();
+        }
         true
+    }
+
+    fn overlay_observed_sessions(&mut self, snapshot: &mut Snapshot) {
+        let ids: Vec<String> = snapshot.state.projects.iter()
+            .flat_map(|project| project.sessions.iter().map(|session| session.id.clone()))
+            .chain(snapshot.state.unbound_sessions.iter().map(|session| session.id.clone()))
+            .collect();
+        for id in ids {
+            let Some(session) = snapshot.state.session_mut(&id) else { continue; };
+            let draft_revision = session.draft_revision;
+            let host_draft = session.draft.clone();
+            let config_revision = session.config_revision;
+            let model = session.model.clone();
+            let effort = session.effort.clone();
+            self.desk.bind_host_draft(&id, &host_draft, draft_revision);
+            self.desk.note_observed_config(&id, config_revision, &model, &effort);
+            if let Some(local) = self.desk.composer(&id) {
+                if local != session.draft { session.draft = local.to_string(); }
+            }
+        }
     }
 
     fn command(&mut self, op: &str, target: Value, mut payload: Value) -> Result<String, String> {
@@ -418,22 +447,16 @@ impl Ui {
                     if reply.receipt.outcome == "unknown" {
                         self.status = format!("Исход неизвестен ({}); повтора нет", reply.receipt.code);
                     }
-                    if accepted {
-                        if let Some((id, original)) = source {
-                            if matches!(event.command.op.as_str(), OP_CHAT_SEND | OP_WORK_START) || original.starts_with('/') {
-                                if self.local_drafts.get(&id).is_some_and(|draft| draft == &original) {
-                                    self.local_drafts.remove(&id);
-                                }
-                            } else if event.command.op == fractal_execution::protocol::OP_DRAFT_SET {
-                                let saved = event.command.payload.get("text").and_then(Value::as_str).unwrap_or("");
-                                if self.local_drafts.get(&id).is_some_and(|draft| draft == saved) { self.local_drafts.remove(&id); }
-                            }
-                        }
-                    }
+                    let _ = source;
                     if let Some(snapshot) = reply.snapshot { self.apply_snapshot(snapshot); }
-                    self.status = if accepted { reply.receipt.message } else {
-                        format!("{}: {}; ввод сохранён", reply.receipt.code, reply.receipt.message)
-                    };
+                    if !self.desk.last_notice.is_empty() {
+                        self.status = self.desk.last_notice.clone();
+                        self.desk.last_notice.clear();
+                    } else if !accepted {
+                        self.status = format!("{}: {}; ввод сохранён", reply.receipt.code, reply.receipt.message);
+                    } else if self.status.is_empty() {
+                        self.status = reply.receipt.message.clone();
+                    }
                 }
                 Err(error) => { self.status = format!("IPC исход неизвестен; автоматического повтора нет: {}", short_chars(&error, 260)); }
             }
@@ -444,39 +467,76 @@ impl Ui {
         }
         if self.draft_dirty && self.draft_save_at.elapsed() >= Duration::from_millis(450) {
             self.draft_save_at = Instant::now();
-            if let Some(id) = self.active_id() {
-                let text = self.active().map(|s| s.draft.clone()).unwrap_or_default();
-                let intent = self.desk.draft_intent(&id, &text);
-                let req = CommandEnvelope {
-                    protocol: PROTOCOL,
-                    kind: "command".into(),
-                    request_id: new_id("draft"),
-                    op: intent.op,
-                    target: intent.target,
-                    payload: intent.payload,
-                    expected_seq: None,
-                    expected_epoch: Some(self.client.host_epoch),
-                };
-                self.desk.note_draft_send(req.request_id.clone(), &id, &text);
-                if self.client.send(req.clone()).is_ok() {
-                    self.pending.insert(req.request_id, Some((id, text)));
-                    self.draft_dirty = false;
-                }
+            let dirty = self.desk.dirty_sessions();
+            for (id, text) in dirty {
+                self.flush_draft(&id, &text);
             }
+            self.draft_dirty = !self.desk.dirty_sessions().is_empty();
         }
         if self.client.is_closed() {
             self.connected = false;
             self.status = "Host endpoint закрыт; viewer больше не attached. Перезапустите окно для reattach.".into();
             changed = true;
         }
-        if self.read_history && !self.stopping {
+        if self.read_history {
             self.pump_history();
             if !self.catalogue_asked {
                 self.catalogue_asked = true;
                 self.refresh_catalogue();
             }
+            self.reconcile_selected();
         }
         changed
+    }
+
+    fn flush_draft(&mut self, id: &str, text: &str) {
+        let intent = match self.desk.draft_intent(id, text) {
+            Ok(intent) => intent,
+            Err(error) => { self.status = error; return; }
+        };
+        let req = CommandEnvelope {
+            protocol: PROTOCOL,
+            kind: "command".into(),
+            request_id: new_id("draft"),
+            op: intent.op,
+            target: intent.target,
+            payload: intent.payload,
+            expected_seq: None,
+            expected_epoch: Some(self.client.host_epoch),
+        };
+        self.desk.note_draft_send(req.request_id.clone(), id, text);
+        if self.client.send(req.clone()).is_ok() {
+            self.pending.insert(req.request_id, Some((id.to_string(), text.to_string())));
+            self.desk.mark_draft_queued(id, text);
+        }
+    }
+
+    fn shift_history(&mut self, earlier: bool) {
+        let Some(session_id) = self.active_id() else { return; };
+        let intent = if earlier { self.desk.read_earlier(&session_id) } else { self.desk.read_later(&session_id) };
+        let Some(intent) = intent else {
+            self.status = "Для этого диапазона продолжения нет. Ход модели не запрашивается.".into();
+            return;
+        };
+        let request_id = new_id("hist");
+        let req = CommandEnvelope {
+            protocol: PROTOCOL,
+            kind: "command".into(),
+            request_id: request_id.clone(),
+            op: intent.op,
+            target: intent.target,
+            payload: intent.payload,
+            expected_seq: None,
+            expected_epoch: Some(self.client.host_epoch),
+        };
+        match self.client.send(req) {
+            Ok(()) => {
+                self.desk.arm_history(&request_id, &session_id);
+                self.force_scroll = false;
+                self.status = "Читаю соседний диапазон истории. Это не Prompt.".into();
+            }
+            Err(error) => self.status = format!("Чтение диапазона не поставлено: {}", short_chars(&error, 180)),
+        }
     }
 
     fn pump_history(&mut self) {
@@ -503,19 +563,37 @@ impl Ui {
     }
 
     fn refresh_catalogue(&mut self) {
-        let session_list = self.desk.list_sessions_intent(None, None);
-        match desk::admit(&session_list, PROTOCOL) {
-            Ok(intent) => { let _ = self.command(&intent.op, intent.target.clone(), intent.payload.clone()); }
+        self.ask_page("sessions", self.desk.list_sessions_intent(None, None), false);
+        self.ask_page("projects", self.desk.list_projects_intent(None), false);
+        self.ask_page("activity", desk::Desk::activity_intent(None), false);
+    }
+
+    fn ask_page(&mut self, kind: &str, intent: desk::Intent, append: bool) {
+        let generation = self.desk.begin_page(kind);
+        match desk::admit(&intent, PROTOCOL) {
+            Ok(intent) => match self.command(&intent.op, intent.target.clone(), intent.payload.clone()) {
+                Ok(request_id) => {
+                    self.desk.note_page(request_id, kind, generation, append);
+                    if kind == "activity" { self.activity_inflight = true; }
+                }
+                Err(error) => self.status = error,
+            },
             Err(reason) => {
-                self.desk.fail_session_page("withheld", &reason);
+                match kind {
+                    "sessions" => self.desk.fail_session_page("withheld", &reason),
+                    "projects" => self.desk.fail_project_page("withheld", &reason),
+                    _ => self.desk.fail_activity("withheld", &reason),
+                }
                 self.status = reason;
             }
         }
-        let project_list = self.desk.list_projects_intent(None);
-        match desk::admit(&project_list, PROTOCOL) {
-            Ok(intent) => { let _ = self.command(&intent.op, intent.target.clone(), intent.payload.clone()); }
-            Err(reason) => self.desk.fail_project_page("withheld", &reason),
-        }
+    }
+
+    fn continue_catalogue(&mut self) {
+        if let Ok(intent) = self.desk.continue_sessions() { self.ask_page("sessions", intent, true); }
+        if let Ok(intent) = self.desk.continue_projects() { self.ask_page("projects", intent, true); }
+        if let Ok(intent) = self.desk.continue_activity() { self.ask_page("activity", intent, true); }
+        self.status = "Запрошено продолжение каталога с сохранённым cursor.".into();
     }
 
     fn route_contract(&mut self, command: &CommandEnvelope, reply: &fractal_execution::protocol::WireReply) {
@@ -524,30 +602,67 @@ impl Ui {
             .or_else(|| command.payload.get("session_id").and_then(Value::as_str))
             .unwrap_or("");
         match command.op.as_str() {
-            desk::OP_SESSION_LIST => {
-                if host.outcome == "accepted" { let _ = self.desk.accept_session_page(&host.result, false); }
-                else { self.desk.fail_session_page(&host.code, &host.message); }
-            }
-            desk::OP_PROJECT_LIST => {
-                if host.outcome == "accepted" { let _ = self.desk.accept_project_page(&host.result, false); }
-                else { self.desk.fail_project_page(&host.code, &host.message); }
-            }
+            desk::OP_SESSION_LIST => self.take_list("sessions", &command.request_id, &host),
+            desk::OP_PROJECT_LIST => self.take_list("projects", &command.request_id, &host),
             desk::OP_ACTIVITY_PAGE => {
-                if host.outcome == "accepted" { let _ = self.desk.accept_activity_page(&host.result, false); }
-                else { self.desk.fail_activity(&host.code, &host.message); }
+                self.activity_inflight = false;
+                self.take_list("activity", &command.request_id, &host);
             }
-            desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(session, &host),
-            desk::OP_SESSION_INSPECT => { let _ = self.desk.observe_inspect(session, &host); }
+            desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(&host),
+            desk::OP_ATTACHMENT_REMOVE => self.desk.observe_remove(&host),
+            desk::OP_SESSION_INSPECT => {
+                self.inspect_inflight.remove(session);
+                let _ = self.desk.observe_inspect(session, &host);
+            }
+            desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
             OP_CHAT_SEND => { let _ = self.desk.observe_send(&host); }
+            OP_CHAT_CONFIG => self.desk.observe_config(session, &host),
+            OP_CHAT_STOP => { let _ = self.desk.observe_stop(&host); }
+            desk::OP_SESSION_CONTINUE => {
+                self.desk.last_notice = if host.outcome == "accepted" {
+                    "Продолжение принято host как новый выбор. Это не завершение native и не повтор старого хода.".into()
+                } else if host.outcome == "unknown" {
+                    format!("Исход продолжения неизвестен ({}); повтор не отправлен", host.code)
+                } else {
+                    format!("Продолжение отклонено ({}); автоматического повтора нет", host.code)
+                };
+            }
+            "session.create" => {
+                if host.outcome == "accepted" {
+                    if let Some(id) = host.result.get("session_id").and_then(|value| value.as_str()) {
+                        self.desk.select_local(id);
+                        self.desk.mark_view_dirty();
+                        self.save_view();
+                    }
+                }
+            }
             _ => {}
         }
         self.last_feed_sig = 0;
     }
 
-    fn dispatch_intent(&mut self, intent: desk::Intent) -> Result<(), String> {
+    fn take_list(&mut self, kind: &str, request_id: &str, host: &desk::HostReply) {
+        let Some(append) = self.desk.take_page(request_id, kind) else { return; };
+        if host.outcome != "accepted" {
+            match kind {
+                "sessions" => self.desk.fail_session_page(&host.code, &host.message),
+                "projects" => self.desk.fail_project_page(&host.code, &host.message),
+                _ => self.desk.fail_activity(&host.code, &host.message),
+            }
+            return;
+        }
+        let result = match kind {
+            "sessions" => self.desk.accept_session_page(&host.result, append),
+            "projects" => self.desk.accept_project_page(&host.result, append),
+            _ => self.desk.accept_activity_page(&host.result, append),
+        };
+        if let Err(error) = result { self.status = error; }
+    }
+
+    fn dispatch_intent(&mut self, intent: desk::Intent) -> Result<String, String> {
         match desk::admit(&intent, PROTOCOL) {
-            Ok(intent) => self.command(&intent.op, intent.target.clone(), intent.payload.clone()).map(|_| ()),
+            Ok(intent) => self.command(&intent.op, intent.target.clone(), intent.payload.clone()),
             Err(reason) => {
                 self.status = reason.clone();
                 Err(reason)
@@ -555,19 +670,39 @@ impl Ui {
         }
     }
 
-    fn draft_changed(&mut self, text: String) {
-        if let Some(session) = self.active_mut() {
-            if session.draft != text {
-                session.draft = text;
-                session.updated_at = now_ms();
-                let id = session.id.clone();
-                let text = session.draft.clone();
-                self.desk.set_composer(&id, text.clone());
-                self.local_drafts.insert(id, text);
-                self.draft_dirty = true;
-                self.draft_save_at = Instant::now();
+    fn reconcile_selected(&mut self) {
+        let Some(id) = self.active_id() else { return; };
+        if !self.inspect_inflight.contains(&id) && self.desk.runtime_lines.get(&id).is_none() {
+            let intent = self.desk.inspect_intent(&id);
+            if let Ok(request_id) = self.dispatch_intent(intent) {
+                self.desk.note_inspect(request_id, &id, false);
+                self.inspect_inflight.insert(id.clone());
             }
         }
+        if self.prepared.insert(id.clone()) {
+            let intent = desk::Desk::prepare_intent(&id, true);
+            let _ = self.dispatch_intent(intent);
+        }
+    }
+
+    fn save_view(&mut self) {
+        let project = self.state.active_project().map(|project| project.id.clone());
+        let intent = self.desk.viewer_save_intent(project.as_deref());
+        let _ = self.dispatch_intent(intent);
+    }
+
+    fn draft_changed(&mut self, text: String) {
+        let Some(id) = self.active_id() else { return; };
+        if self.desk.composer(&id) == Some(text.as_str()) && self.active().is_some_and(|session| session.draft == text) {
+            return;
+        }
+        if let Some(session) = self.active_mut() {
+            session.draft = text.clone();
+            session.updated_at = now_ms();
+        }
+        self.desk.set_composer(&id, text);
+        self.draft_dirty = true;
+        self.draft_save_at = Instant::now();
     }
 
     fn clear_local_draft(&mut self) {
@@ -630,7 +765,19 @@ impl Ui {
             self.status = "Coordinated session не принимает обычный второй input".into();
             return;
         }
-        let capture = match self.desk.capture_send(&session.id, &text, 0) {
+        let config_revision = match self.desk.known_config_revision(&session.id) {
+            Some(revision) => revision,
+            None => {
+                self.status = "Ревизия параметров неизвестна. Отправка не подставляет 0.".into();
+                let intent = self.desk.inspect_intent(&session.id);
+                if let Ok(request_id) = self.dispatch_intent(intent) {
+                    self.desk.note_inspect(request_id, &session.id, false);
+                    self.inspect_inflight.insert(session.id.clone());
+                }
+                return;
+            }
+        };
+        let capture = match self.desk.capture_send(&session.id, &text, config_revision) {
             Ok(capture) => capture,
             Err(error) => { self.status = error; return; }
         };
@@ -641,7 +788,7 @@ impl Ui {
             "effort": session.effort,
             "expected_draft_revision": capture.draft_revision,
             "expected_config_revision": capture.config_revision,
-            "client_edit_id": capture.edit_id,
+            "client_edit_id": capture.edit_id.to_string(),
             "attachment_refs": capture.attachment_refs,
         });
         match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id}), payload) {
@@ -799,11 +946,16 @@ impl Ui {
         };
         match self.desk.stage_attachment(&session_id, &path) {
             Err(error) => self.status = error,
-            Ok(intent) => {
-                if let Err(error) = self.dispatch_intent(intent) {
-                    self.status = error;
+            Ok((local_id, intent)) => match self.dispatch_intent(intent) {
+                Ok(request_id) => {
+                    if let Err(error) = self.desk.bind_prepare(request_id, &session_id, &local_id) {
+                        self.status = error;
+                    } else {
+                        self.status = "Файл выбран. Жду prepare. Исходный файл не читается соседним каталогом.".into();
+                    }
                 }
-            }
+                Err(error) => self.status = error,
+            },
         }
     }
 
@@ -830,21 +982,23 @@ impl Ui {
     }
 
     fn answer_permission_id(&mut self, option_id: String) {
-        let Some(permission) = self.current_permission().cloned() else {
+        let Some(face) = self.current_permission_face() else {
             self.status = "Нет активного запроса разрешения".into();
             return;
         };
         if desk::Desk::permission_choice(
-            &permission.options.iter().map(|option| (option.id.clone(), option.kind.clone())).collect::<Vec<_>>(),
+            &face.options.iter().map(|(id, kind, _)| (id.clone(), kind.clone())).collect::<Vec<_>>(),
             &option_id,
         ).is_err() {
             self.status = "Вариант не предлагался этим запросом. Подпись и порядок не выбирают ответ.".into();
             return;
         }
-        let session = self.active_id().unwrap_or_default();
-        let epoch = self.permissions.iter().find(|view| view.session_id == session).map(|view| view.connection_epoch)
-            .or_else(|| self.permissions.first().map(|view| view.connection_epoch)).unwrap_or(0);
-        let payload = serde_json::json!({"session_id": session, "connection_epoch": epoch, "permission_id": permission.id, "option": option_id});
+        let payload = serde_json::json!({
+            "session_id": face.session_id,
+            "connection_epoch": face.connection_epoch,
+            "permission_id": face.permission_id,
+            "option": option_id,
+        });
         match self.command(OP_CHAT_PERMISSION, Value::Null, payload) {
             Ok(_) => self.status = "Ответ на exact native permission отправлен".into(),
             Err(error) => self.status = short_chars(&error, 300),
@@ -852,33 +1006,61 @@ impl Ui {
     }
 
     fn open_activity(&mut self, row_id: String) {
-        let session_id = self.desk.activity.iter().find(|row| row.id == row_id).map(|row| row.session_id.clone())
-            .or_else(|| self.state.works.iter().find(|work| work.work_id == row_id).map(|work| work.session_id.clone()));
-        let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
-            self.status = "У этой записи нет session id. Основная вкладка не меняется.".into();
-            return;
-        };
         let primary = self.active_id();
-        self.desk.open_side(&session_id);
+        if let Some(intent) = self.desk.open_activity_row(&row_id) {
+            let session = self.desk.side_session.clone().unwrap_or_default();
+            match self.dispatch_intent(intent) {
+                Ok(request_id) => {
+                    self.desk.note_inspect(request_id, &session, true);
+                    self.inspect_inflight.insert(session);
+                }
+                Err(error) => self.desk.side_reason = error,
+            }
+        } else if self.desk.activity.iter().any(|row| row.id == row_id) || self.desk.side_body.is_empty() {
+            if self.desk.side_reason.is_empty() {
+                self.desk.open_side(&row_id);
+                self.desk.side_reason = "У этой записи нет отдельного session id. Основная вкладка не меняется.".into();
+            }
+        }
         self.status = format!(
-            "Фоновая сессия открыта справа. Основная вкладка {} не сменена и новых прав нет.",
-            primary.unwrap_or_else(|| "—".into())
+            "Фон справа. Основная вкладка {} не сменена и новых прав нет. {}",
+            primary.unwrap_or_else(|| "—".into()),
+            self.desk.side_reason
         );
     }
 
     fn new_session(&mut self) {
-        match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": self.provider(), "project_id": self.state.active_project})) {
+        if self.state.active_project().is_none() {
+            self.start_unbound();
+            return;
+        }
+        let project = self.state.active_project.clone();
+        match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": self.provider(), "project_id": project})) {
             Ok(_) => self.status = "Новая logical session создана".into(),
             Err(e) => { eprintln!("fractal-window new session: {e}"); self.status = short_chars(&e, 300); }
         }
     }
 
     fn select_session(&mut self, id: &str) {
+        if let Some(previous) = self.active_id() {
+            if previous != id {
+                if let Some(text) = self.desk.composer(&previous).map(str::to_string) {
+                    if self.desk.dirty_sessions().iter().any(|(session, _)| session == &previous) {
+                        self.flush_draft(&previous, &text);
+                    }
+                }
+            }
+        }
         self.desk.select_local(id);
+        self.desk.mark_view_dirty();
+        self.inspect_inflight.remove(id);
+        self.desk.runtime_lines.remove(id);
         match self.command(OP_SESSION_SELECT, serde_json::json!({"session_id": id}), Value::Null) {
-            Ok(_) => self.status = "Сессия выбрана; native owner не перезапускается".into(),
+            Ok(_) => self.status = "Сессия выбрана. Это не Prompt и не Stop.".into(),
             Err(e) => { eprintln!("fractal-window select session: {e}"); self.status = short_chars(&e, 300); }
         }
+        self.save_view();
+        self.reconcile_selected();
     }
 
     fn switch_provider(&mut self, provider: String) {
@@ -913,22 +1095,30 @@ impl Ui {
     }
 
     fn set_config(&mut self, model: String, effort: String) {
-        let Some(session) = self.active().cloned() else { return };
-        match self.command(
-            OP_CHAT_CONFIG,
-            serde_json::json!({"session_id": session.id}),
-            serde_json::json!({"model": model, "effort": effort}),
-        ) {
-            Ok(_) => self.status = "Следующий ход: параметры приняты реальным каталогом".into(),
-            Err(e) => { eprintln!("fractal-window config: {e}"); self.status = short_chars(&e, 300); }
+        let Some(session_id) = self.active_id() else { return; };
+        if self.session_is_busy(&session_id) {
+            self.status = "Эта сессия занята. Параметры другого окна можно менять; этот ход сохраняет свои.".into();
+        }
+        match self.desk.request_model(&session_id, &model, &effort) {
+            Err(error) => self.status = error,
+            Ok(intent) => match self.dispatch_intent(intent) {
+                Ok(request_id) => {
+                    self.desk.note_config(request_id, &session_id);
+                    self.status = "Параметры отправлены. Жду подтверждение host; прошлый ход не переписан.".into();
+                }
+                Err(error) => self.status = short_chars(&error, 300),
+            },
         }
     }
 
     fn stop(&mut self) {
-        let Some(session) = self.active().cloned() else { return };
+        let Some(session) = self.active().cloned() else { return; };
         if session.is_work() {
             match self.command(OP_CHAT_STOP, serde_json::json!({"session_id": session.id}), Value::Null) {
-                Ok(_) => self.status = "Stop coordinated native attempt запрошен; revoke отдельно".into(),
+                Ok(request_id) => {
+                    self.desk.note_stop(request_id, &session.id, "");
+                    self.status = "Stop coordinated native attempt запрошен; revoke отдельно".into();
+                }
                 Err(e) => self.status = short_chars(&e, 300),
             }
             return;
@@ -937,15 +1127,18 @@ impl Ui {
             self.status = "Нет активного хода".into();
             return;
         };
-        self.stopping = true;
         match self.command(OP_CHAT_STOP, serde_json::json!({"session_id": session.id}), serde_json::json!({"attempt_id": attempt})) {
-            Ok(_) => self.status = "Останавливаю точный native attempt…".into(),
-            Err(e) => { self.stopping = false; self.status = short_chars(&e, 300); }
+            Ok(request_id) => {
+                self.desk.note_stop(request_id, &session.id, &attempt);
+                self.stopping = true;
+                self.status = format!("Останавливаю attempt {attempt} сессии {}. Смена вкладки цель не переносит.", session.id);
+            }
+            Err(e) => self.status = short_chars(&e, 300),
         }
     }
 
     fn answer_permission(&mut self, action: String) {
-        let Some(p) = self.current_permission().cloned() else {
+        let Some(p) = self.current_permission() else {
             self.status = "Нет активного запроса разрешения".into();
             return;
         };
@@ -953,17 +1146,22 @@ impl Ui {
             self.status = "У CLI нет подходящего варианта разрешения".into();
             return;
         };
-        let session = self.active_id().unwrap_or_default();
-        let epoch = self.permissions.first().map(|p| p.connection_epoch).unwrap_or(0);
-        let payload = serde_json::json!({"session_id": session, "connection_epoch": epoch, "permission_id": p.id, "option": option});
+        let Some(face) = self.current_permission_face() else { return; };
+        let payload = serde_json::json!({"session_id": face.session_id, "connection_epoch": face.connection_epoch, "permission_id": face.permission_id, "option": option});
         match self.command(OP_CHAT_PERMISSION, Value::Null, payload) {
             Ok(_) => self.status = "Ответ на exact native permission отправлен".into(),
             Err(e) => { eprintln!("fractal-window permission: {e}"); self.status = short_chars(&e, 300); }
         }
     }
 
-    fn current_permission(&self) -> Option<&PermissionRequest> {
-        self.permissions.first().map(|p| &p.request)
+    fn current_permission(&self) -> Option<PermissionRequest> {
+        let face = self.current_permission_face()?;
+        Some(PermissionRequest {
+            id: face.permission_id,
+            title: face.title,
+            detail: face.detail,
+            options: face.options.into_iter().map(|(id, kind, label)| PermissionOption { id, kind, label }).collect(),
+        })
     }
 
     fn context_text(&self) -> String {
@@ -977,17 +1175,33 @@ impl Ui {
     }
 
     fn native_note(&self) -> String {
-        if let Some(work) = self.active().and_then(|session| session.work_id.as_deref()).and_then(|id| self.state.work(id)) {
-            return if work.native_thread_id.is_empty() {
-                "Codex read-only · native binding ещё не получен".into()
-            } else {
-                format!("Codex read-only · {}", short_id(&work.native_thread_id))
-            };
+        let Some(id) = self.active_id() else { return "Нет выбранной сессии".into(); };
+        if let Some(line) = self.desk.runtime_lines.get(&id) {
+            return line.clone();
         }
-        match self.active().and_then(|s| s.native_session_id.as_deref()) {
-            Some(id) => format!("{} · {}", self.provider(), short_id(id)),
-            None => format!("{} · native ещё не создана", self.provider()),
+        let mode = self.desk.config.get(&id).and_then(|face| face.modes.first()).map(|mode| {
+            format!("{} · {} · {}", mode.id, mode.enforcement, if mode.reason.is_empty() { "причина не передана" } else { mode.reason.as_str() })
+        });
+        match self.active().and_then(|session| session.native_session_id.as_deref()) {
+            Some(native) => format!("{} · {}{}", self.provider(), short_id(native), mode.map(|text| format!(" · {text}")).unwrap_or_default()),
+            None => format!("{} · native ещё не создана{}", self.provider(), mode.map(|text| format!(" · {text}")).unwrap_or_default()),
         }
+    }
+
+    fn current_permission_face(&self) -> Option<desk::PermissionFace> {
+        let id = self.active_id()?;
+        if let Some(face) = self.desk.permissions.get(&id).and_then(|rows| rows.first()) {
+            return Some(face.clone());
+        }
+        let view = self.permissions.iter().find(|view| view.session_id == id)?;
+        Some(desk::PermissionFace {
+            session_id: view.session_id.clone(),
+            connection_epoch: view.connection_epoch,
+            permission_id: view.request.id.clone(),
+            title: view.request.title.clone(),
+            detail: view.request.detail.clone(),
+            options: view.request.options.iter().map(|option| (option.id.clone(), option.kind.clone(), option.label.clone())).collect(),
+        })
     }
 
     fn set_status(&mut self, text: String) {
@@ -1235,27 +1449,52 @@ impl Ui {
         ui.set_available_efforts(ui_choices(ui.get_available_efforts(), self.efforts.iter().map(|e| ChoiceEntry {
             id: e.id.clone().into(), title: e.label.clone().into(), detail: e.detail.clone().into(),
         }).collect()));
-        ui.set_available_projects(ui_choices(ui.get_available_projects(), self.state.projects.iter().map(|p| ChoiceEntry {
-            id: p.path.clone().into(), title: p.name.clone().into(), detail: p.path.clone().into(),
-        }).collect()));
-        let sessions = if self.desk.session_catalogue_loaded() {
+        let projects = if self.desk.project_catalogue_loaded() {
+            self.desk.projects.iter().map(|project| ChoiceEntry {
+                id: project.path.clone().into(),
+                title: if project.name.is_empty() { project.path.clone().into() } else { project.name.clone().into() },
+                detail: project.path.clone().into(),
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        ui.set_available_projects(ui_choices(ui.get_available_projects(), projects));
+        let sessions: Vec<ChoiceEntry> = if self.desk.session_catalogue_loaded() {
             self.desk.sessions.iter().map(|row| ChoiceEntry {
                 id: row.id.clone().into(),
                 title: if row.title.is_empty() { row.id.clone().into() } else { row.title.clone().into() },
                 detail: row.provider.clone().into(),
             }).collect()
         } else {
-            self.state.active_project().map(|p| p.sessions.iter().map(|s| ChoiceEntry {
-                id: s.id.clone().into(), title: s.display_title().into(), detail: s.provider.clone().into(),
-            }).collect::<Vec<_>>()).unwrap_or_default()
+            self.state.iter_sessions().map(|session| ChoiceEntry {
+                id: session.id.clone().into(),
+                title: session.display_title().into(),
+                detail: session.provider.clone().into(),
+            }).collect()
         };
-        let project_key = self.state.active_project().map(|p| p.path.as_str()).unwrap_or("");
-        let (open, closed) = session_tabs::visible_tabs(&sessions, &ui.get_closed_tabs().iter().collect::<Vec<_>>(), project_key, self.state.active_session.as_deref().unwrap_or(""));
-        ui.set_closed_tabs(ui_choices(ui.get_closed_tabs(), closed));
+        let open_ids = if self.desk.view_is_ready() {
+            self.desk.open_tabs.clone()
+        } else {
+            self.state.presentation.open_sessions.clone()
+        };
+        let open = open_ids.iter().filter_map(|id| {
+            sessions.iter().find(|row| row.id.as_str() == id).cloned().or_else(|| {
+                self.state.session(id).map(|session| ChoiceEntry {
+                    id: id.clone().into(),
+                    title: session.display_title().into(),
+                    detail: session.provider.clone().into(),
+                })
+            })
+        }).collect();
+        ui.set_closed_tabs(ui_choices(ui.get_closed_tabs(), Vec::new()));
         ui.set_open_sessions(ui_choices(ui.get_open_sessions(), open));
         ui.set_available_sessions(ui_choices(ui.get_available_sessions(), sessions));
-        ui.set_selected_session(self.state.active_session.clone().unwrap_or_default().into());
-        let Some(session) = self.active().cloned() else { return; };
+        let selected = self.state.active_session.clone().or(self.desk.selected.clone()).unwrap_or_default();
+        ui.set_selected_session(selected.into());
+        let Some(session) = self.active().cloned() else {
+            self.paint_empty(ui);
+            return;
+        };
         let provider = self.provider();
         ui.set_provider(provider.clone().into());
         ui.set_active_tab(provider_index(&provider));
@@ -1289,7 +1528,11 @@ impl Ui {
         if let Some(project) = self.state.active_project() {
             ui.set_project_name(project.name.clone().into());
             ui.set_project_name_short(short_chars(&project.name, 24).into());
-            ui.set_project_path(short_path(&project.path, 48).into());
+            ui.set_project_path(project.path.clone().into());
+        } else {
+            ui.set_project_name("".into());
+            ui.set_project_name_short("".into());
+            ui.set_project_path("".into());
         }
         let context = if self.context_size > 0 { (self.context_used as f32 / self.context_size as f32 * 100.0).clamp(0.0, 100.0) } else { 0.0 };
         ui.set_context(context);
@@ -1300,7 +1543,7 @@ impl Ui {
         if self.force_help { ui.set_help_open(true); self.force_help = false; }
         ui.set_event_demo(true);
         ui.set_live(true);
-        let composer = desk::Desk::composer_text(&self.local_drafts, &session.id, &session.draft);
+        let composer = self.desk.composer(&session.id).unwrap_or(session.draft.as_str());
         if ui.get_draft().as_str() != composer {
             ui.set_draft(composer.into());
         }
@@ -1312,7 +1555,7 @@ impl Ui {
             ui.set_live_page2(ModelRc::from(Rc::new(VecModel::from(p2))));
             ui.set_live_page3(ModelRc::from(Rc::new(VecModel::from(p3))));
             self.last_feed_sig = sig;
-            if ui.invoke_tail_following() || self.force_scroll {
+            if !self.desk.history_pinned(&session.id) && (ui.invoke_tail_following() || self.force_scroll) {
                 self.force_scroll = false;
                 let weak = ui.as_weak();
                 slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -1322,8 +1565,51 @@ impl Ui {
         }
     }
 
-    fn paint_contract(&mut self, ui: &AppWindow, session: &fractal_execution::Session) {
-        let catalogue = if !self.desk.session_error.is_empty() {
+    fn paint_empty(&mut self, ui: &AppWindow) {
+        ui.set_draft("".into());
+        ui.set_busy(false);
+        ui.set_session_busy(false);
+        ui.set_stopping(false);
+        ui.set_connected(false);
+        ui.set_permission_pending(false);
+        ui.set_can_allow_once(false);
+        ui.set_can_deny(false);
+        ui.set_permission_options(ui_choices(ui.get_permission_options(), Vec::new()));
+        ui.set_session_title("".into());
+        ui.set_session_title_short("".into());
+        ui.set_project_name("".into());
+        ui.set_project_name_short("".into());
+        ui.set_project_path("".into());
+        ui.set_selected_model("".into());
+        ui.set_selected_effort("".into());
+        ui.set_native_note("Нет выбранной сессии".into());
+        ui.set_recovery_note("".into());
+        ui.set_recovery_can_continue(false);
+        ui.set_effective_line("".into());
+        ui.set_modes_line("".into());
+        ui.set_capability_line("".into());
+        ui.set_runtime_line("".into());
+        ui.set_instruction_line("".into());
+        ui.set_attachments(ui_choices(ui.get_attachments(), Vec::new()));
+        ui.set_status(self.status.clone().into());
+        ui.set_note(self.status.clone().into());
+        ui.set_navigation_open(true);
+        ui.set_live(true);
+        let (activity_rows, activity_note) = self.activity_rows();
+        ui.set_activity(ui_choices(ui.get_activity(), activity_rows));
+        ui.set_activity_note(activity_note.into());
+        ui.set_side_title(self.desk.side_session.as_deref().unwrap_or("").into());
+        ui.set_side_body(self.desk.side_body.clone().into());
+        ui.set_catalogue_note(self.catalogue_note().into());
+        ui.set_catalogue_can_more(self.desk.sessions_can_continue() || self.desk.projects_can_continue() || self.desk.activity_can_continue());
+        ui.set_history_note("".into());
+        ui.set_history_can_earlier(false);
+        ui.set_history_can_later(false);
+        ui.set_reading_body("".into());
+    }
+
+    fn catalogue_note(&self) -> String {
+        if !self.desk.session_error.is_empty() {
             self.desk.session_error.clone()
         } else if self.desk.session_display_count().is_some() {
             format!("Каталог сессий полный: {}.", self.desk.sessions.len())
@@ -1333,8 +1619,12 @@ impl Ui {
             "Снимок усечён и не является списком всех сессий.".into()
         } else {
             "Заголовки снимка не заменяют полный session.list.".into()
-        };
-        ui.set_catalogue_note(catalogue.into());
+        }
+    }
+
+    fn paint_contract(&mut self, ui: &AppWindow, session: &fractal_execution::Session) {
+        ui.set_catalogue_note(self.catalogue_note().into());
+        ui.set_catalogue_can_more(self.desk.sessions_can_continue() || self.desk.projects_can_continue() || self.desk.activity_can_continue());
         let config = self.desk.config.get(&session.id);
         let effective = if let Some(config) = config {
             if config.known {
@@ -1351,6 +1641,33 @@ impl Ui {
             format!("в сессии {} / {} · effective native ещё не получен", empty_dash(&session.model), empty_dash(&session.effort))
         };
         ui.set_effective_line(effective.into());
+        let modes = self.desk.config.get(&session.id).map(|face| {
+            if face.modes.is_empty() { "Режимы ещё не получены.".into() }
+            else {
+                face.modes.iter().map(|mode| format!(
+                    "{} · {} · {}",
+                    mode.label, mode.enforcement,
+                    if mode.reason.is_empty() { if mode.supported { "поддержан" } else { "не поддержан" } } else { mode.reason.as_str() }
+                )).collect::<Vec<_>>().join(" · ")
+            }
+        }).unwrap_or_else(|| "Режимы ещё не получены.".into());
+        ui.set_modes_line(modes.into());
+        let caps = self.desk.capabilities.get(&session.id).map(|rows| {
+            if rows.is_empty() { "Возможности вложений не получены.".into() }
+            else { rows.iter().map(|cap| format!("{} · {} · {}", cap.id, cap.enforcement, if cap.supported { "можно" } else { "нельзя" })).collect::<Vec<_>>().join(" · ") }
+        }).unwrap_or_else(|| "Возможности вложений не получены.".into());
+        ui.set_capability_line(caps.into());
+        ui.set_runtime_line(self.desk.runtime_lines.get(&session.id).cloned().unwrap_or_else(|| "Runtime выбранной сессии ещё не получен.".into()).into());
+        ui.set_instruction_line(self.desk.instruction_lines.get(&session.id).cloned().unwrap_or_else(|| "Доставка инструкций ещё не получена.".into()).into());
+        ui.set_history_note(self.desk.history_note(&session.id).into());
+        ui.set_history_can_earlier(self.desk.history_can_read_earlier(&session.id));
+        ui.set_history_can_later(self.desk.history_can_read_later(&session.id));
+        let reading = self.desk.reading_text(&session.id);
+        ui.set_reading_body(if reading.chars().count() > 12_000 {
+            let mut text: String = reading.chars().rev().take(12_000).collect();
+            text = text.chars().rev().collect();
+            text.into()
+        } else { reading.into() });
         let commands = self.desk.commands.get(&session.id);
         let (command_note, command_rows) = if let Some(face) = commands {
             let note = match face.status.as_str() {
@@ -1370,10 +1687,10 @@ impl Ui {
         ui.set_commands_note(command_note.into());
         ui.set_native_commands(ui_choices(ui.get_native_commands(), command_rows));
         let chips = self.desk.attachments.get(&session.id).cloned().unwrap_or_default();
-        ui.set_attachments(ui_choices(ui.get_attachments(), chips.iter().map(|chip| ChoiceEntry {
-            id: if chip.id.is_empty() { chip.name.clone().into() } else { chip.id.clone().into() },
+        ui.set_attachments(ui_choices(ui.get_attachments(), chips.iter().filter(|chip| chip.state != "removed").map(|chip| ChoiceEntry {
+            id: chip.local_id.clone().into(),
             title: format!("{} · {}", chip.name, chip.note).into(),
-            detail: chip.state.clone().into(),
+            detail: if chip.path.is_empty() { chip.state.clone().into() } else { format!("{} · {}", chip.state, chip.path).into() },
         }).collect()));
         let unknown_message = session.messages.iter().any(|message| message.status == "unknown");
         let recovery = match self.desk.recovery_offer(&session.id, session.in_flight.is_some(), unknown_message) {
@@ -1389,7 +1706,10 @@ impl Ui {
         ui.set_activity_note(activity_note.into());
         if let Some(side) = &self.desk.side_session {
             ui.set_side_title(format!("Просмотр {side}. Основная вкладка не меняется, новых прав нет.").into());
+        } else {
+            ui.set_side_title("".into());
         }
+        ui.set_side_body(self.desk.side_body.clone().into());
     }
 
     fn activity_rows(&self) -> (Vec<ChoiceEntry>, String) {
@@ -1539,11 +1859,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_session_close(move |id| { if let Some(ui) = weak.upgrade() {
             let plan = {
                 let st = state.borrow();
-                let Some(project) = st.state.active_project() else { return; };
+                let project = st.state.active_project().map(|project| project.path.clone()).unwrap_or_default();
                 session_tabs::plan_close(&ui.get_open_sessions().iter().collect::<Vec<_>>(),
-                    &ui.get_closed_tabs().iter().collect::<Vec<_>>(), &project.path,
+                    &ui.get_closed_tabs().iter().collect::<Vec<_>>(), &project,
                     st.state.active_session.as_deref().unwrap_or(""), id.as_str(),
-                    st.busy, st.current_permission().is_some())
+                    st.session_is_busy(id.as_str()), st.current_permission().is_some())
             };
             let Some(plan) = plan else { return; };
             ui.set_closed_tabs(ModelRc::new(VecModel::from(plan.closed)));
@@ -1552,18 +1872,27 @@ fn main() -> Result<(), slint::PlatformError> {
                     let mut st = state.borrow_mut();
                     let _ = st.command(OP_SESSION_CLOSE, serde_json::json!({"session_id": id.as_str()}), Value::Null);
                     st.desk.close_local(id.as_str());
+                    st.desk.mark_view_dirty();
+                    st.save_view();
                     drop(st);
                     ui.invoke_session_picked(next.into());
                 }
-                session_tabs::CloseAction::Keep => {
+                session_tabs::CloseAction::Empty => {
                     let mut st = state.borrow_mut();
-                    st.status = "Последняя вкладка остаётся. История не удаляется и новая сессия не создаётся.".into();
+                    let _ = st.command(OP_SESSION_CLOSE, serde_json::json!({"session_id": id.as_str()}), Value::Null);
+                    st.desk.close_local(id.as_str());
+                    st.desk.mark_view_dirty();
+                    if st.desk.selected.is_none() { st.state.active_session = None; }
+                    st.save_view();
+                    st.status = "Вкладка закрыта. Фокус пуст. История на месте, новая сессия не создана.".into();
                     st.sync(&ui);
                 }
                 session_tabs::CloseAction::Hide => {
                     let mut st = state.borrow_mut();
                     let _ = st.command(OP_SESSION_CLOSE, serde_json::json!({"session_id": id.as_str()}), Value::Null);
                     st.desk.close_local(id.as_str());
+                    st.desk.mark_view_dirty();
+                    st.save_view();
                     st.sync(&ui);
                 }
             }
@@ -1605,11 +1934,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             if let Some(session_id) = st.active_id() {
                 match st.desk.detach_attachment(&session_id, id.as_str()) {
-                    Ok(intent) => { let _ = st.dispatch_intent(intent); }
-                    Err(error) => {
-                        st.desk.attachments.entry(session_id).or_default().retain(|chip| chip.name != id.as_str() && chip.id != id.as_str());
-                        st.status = error;
-                    }
+                    Ok(intent) => match st.dispatch_intent(intent) {
+                        Ok(request_id) => {
+                            if let Err(error) = st.desk.bind_remove(request_id, &session_id, id.as_str()) {
+                                st.status = error;
+                            }
+                        }
+                        Err(error) => st.status = error,
+                    },
+                    Err(error) => st.status = error,
                 }
             }
             st.sync(&ui);
@@ -1655,6 +1988,30 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_refresh_catalogue(move || { if let Some(ui) = weak.upgrade() {
             state.borrow_mut().refresh_catalogue(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_catalogue_more(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().continue_catalogue(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_history_earlier(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().shift_history(true); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_history_later(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().shift_history(false); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_open_existing(move |path| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_project(path.to_string()); state.borrow_mut().sync(&ui);
         }});
     }
     {

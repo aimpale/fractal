@@ -34,6 +34,8 @@ export component QuietButton inherits Rectangle {
     in property <bool> tab: false;
     in property <bool> strong: false;
     callback activated();
+    accessible-role: button;
+    accessible-label: root.label;
     height: 32px; width: 100px;
     border-radius: tab ? 9px : 7px;
     background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : selected ? Palette.surface : transparent;
@@ -68,7 +70,9 @@ export component TextButton inherits Rectangle {
     in property <bool> filled: false;
     callback activated();
     height: 32px;
-    preferred-width: measure.preferred-width + 32px;
+    min-width: 32px;
+    max-width: 180px;
+    preferred-width: min(180px, measure.preferred-width + 32px);
     horizontal-stretch: 0;
     border-radius: 8px;
     border-width: root.filled && !root.selected ? 1px : 0px;
