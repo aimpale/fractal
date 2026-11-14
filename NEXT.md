@@ -1,24 +1,20 @@
-# Текущий ход Fractal — 13.11.2026
+# Текущий ход Fractal — 14.11.2026
 
-Локальный Git — C:\Users\admin\fractal\repo, ветка dev. Холодная передача —
-dev/sol/STATE.md. Текущий функциональный объём принят; новых исполнителей нет.
+Один актуальный маршрут. Рабочий Git — repo/dev; холодная передача — dev/sol/STATE.md.
 
 | Поле | Состояние |
 |---|---|
 | Активное поручение | нет |
-| Принято и сведено | Общий CLI и окно над одним Rust execution host; native Codex/Grok/официальный dsh; ограниченная general work пара private Codex→dsh с возвратом в ту же логическую работу. Финальный product source9028bf20e263ba1c673236de6b52a5598e6e1482 |
-| Проверка целого | Реальные read/resume/active Stop у трёх CLI; два разных general goals; дополнительный native Python execution с независимым подписанным artifact. Control73, execution91lib+58integration/3nativeignored, window13, mem100/1optionalignored, graph97, tools75. Это пересекающиеся наборы, не сумма независимых native сценариев |
-| Поставка | Desktop Fractal Preview → dev/window-prototype/Fractal-common-20261113/fractal-window.exe. Четыре release binaries вне cache, новый отдельный Fractal-common-data, cwd repo, явный child-only Codex profile. Старый Fractal.lnk и прежние данные сохранены |
-| Сдача | dev/sol/ACCEPTANCE-common-cli-ui-20261113.md; Desktop/Fractal-technical-system-20261113.md — устройство, ограничения и 26 вердиктов по исходному плану |
-| Бумага и гигиена | Основа агностична; зависимости owner/IPC/journal/origin/history зарегистрированы. Закрытый Rust target23,34GB и восемь рабочих копий убраны, package SHA сохранены; после уборки packaged GUI/native catalogue smoke прошёл |
-| Единственный текущий технический остаток | 8405711B в двух generated schema каталогах: проверенное удаление automatic review отклонил до запуска с blocked by policy. Подробная причина неизвестна; обход не выполнялся. Пути/incident — OBLIGATIONS и dev/sol/execution-architecture-20261113/engineers/backend-sol/checks/ROOT-SCHEMA-CLEANUP-INCIDENT.md |
-| Следующее событие | Пользовательская проба Fractal Preview. Затем обсуждение следующего полезного приращения; новые работы не запущены. Ограничения MVP и условия возврата — OBLIGATIONS |
-| Границы | Main cf70bf4adfde6e465b5330455da9cbb9477ba251 не двигался, remotes0. GitHub сохраняется без подключения/изменений; .codex/.codex-arch и живые пользовательские данные закрыты. Python/Conda migration, лицензия и mini-obs не исполнялись |
+| Текущий результат | Архитектурный план составлен после первичного исследования и ответов пользователя; реализация этапов не начата |
+| План | dev/sol/PLAN-architecture-20261114.md; Desktop/Fractal-архитектурный-план-20261114.docx; карта39обязанностей+10гипотез/методики — PLAN-architecture-coverage-20261114.json |
+| Первые рубежи | P0 минимальная правдивая бумага/гигиена и отдельная Python-миграция; P1/P2 ежедневное окно; затем P3/P4 делегация/применение памяти. Независимые работы не ждут всех ветвейP0 |
+| Принятые уточнения | Session trust; running→reattach, interrupted→предложить продолжение, unknown→сверить исход. Без автостарта после входаWindows. Ассистент — поддержкаПК/системы, не разработка; свою нейросеть сейчас не делаем |
+| Продуктовая база | Source9028bf20e263ba1c673236de6b52a5598e6e1482 принят в ограниченном объёме; отдельный Fractal Preview/Fractal-common-data. Пользовательская проба не подтверждена, прежние ярлык/данные сохранены |
+| Существенный остаток | GUI history/busy-tabs/attachments/project-create/slash/warm CLI, общая оркестрация, полезный цикл памяти, product instruction reader и остальные поверхности имеют этапы. Прежние8,4MBschemas — отдельная незакрытая уборкаP0, не весь долг |
+| Основания | Desktop/План.docx; PLAN-reply-decisions-20261114.md; plan-foundation-review-20261114/ROOT.md и поимённое покрытие. Исходники не стали каноном по факту наличия |
+| Исполнение | Новых Grok/dsh/native masters нет. Составление плана уже разрешено; повторное «да» для него не требуется. Следующее техническое поручение получает цельный фронт/границы/критерии, не бриф на каждый шаг |
+| Границы | Maincf70bf4adfde6e465b5330455da9cbb9477ba251 без изменения, remotes0. GitHub только чтение, публикация/очистка позже по конкретному составу. Desktop/не удалять и native auth/history/live data сохранны |
 
-Приёмка относится к точному коду и проверенному охвату. Полная coordinated
-memory, полные GUI history pages, все постоянно тёплые ordinary CLI и новый
-authentication-failure E2E не объявлены готовыми. Shared coordinated resume,
-автоматический crash replay и универсальный broker не реализованы.
-
-Закрытое поручение адресуется точным Git commit/path в [SOURCES](SOURCES.md);
-старые launch/receipt и исторические статусы не запускают его повторно.
+План не подтверждает внедрение. При следующем исполнении назначить владельца
+изменяемого ресурса и достаточные проверки; результат связать с реальной поставкой
+и пользовательским сценарием. Условия последующих этапов — [OBLIGATIONS](OBLIGATIONS.md).
