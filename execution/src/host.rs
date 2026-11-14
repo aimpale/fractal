@@ -2538,7 +2538,7 @@ impl Host {
         let Some(project) = self.state.projects.iter().find(|p| p.id == project_id).cloned() else {
             return self.reject(command, "no_project", "exact work project not found");
         };
-        let from_session = command.payload.get("from_session").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let from_session = command.payload.get("from_session").and_then(|v| v.as_str()).map(str::to_string);
         if let Some(from) = &from_session {
             if self.state.session(from).is_none() {
                 return self.reject(command, "not_found", "selected source session not found");

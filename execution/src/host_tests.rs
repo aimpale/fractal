@@ -1063,6 +1063,20 @@ fn p3_rework_non_object_work_payloads_cannot_reach_authority() {
 }
 
 #[test]
+fn p3_rework_unknown_or_empty_source_cannot_select_a_fresh_legacy_primary() {
+    for source in ["","unknown-session"] {
+        let mut f=Fixture::new();
+        let project=f.host.state.active_project.clone().unwrap();
+        f._bridge_events.send(BridgeEvent::Issued {request_id:"unknown-source".into(),work_id:"must-not-exist".into(),revision:1,grant_id:"must-not-exist".into()}).unwrap();
+        let command=f.command("unknown-source",OP_WORK_START,serde_json::Value::Null,
+            serde_json::json!({"project_id":project,"goal":"bounded task","from_session":source}));
+        assert_eq!(f.host.handle_command(command).receipt.code,"not_found");
+        assert!(f.host.state.works.is_empty()); assert_eq!(f.host.state.iter_sessions().count(),1);
+        assert!(f.spawned.lock().unwrap().is_empty()); f.no_effect();
+    }
+}
+
+#[test]
 fn p3_rework_legacy_omitted_and_nullable_source_preserve_the_explicit_legacy_route() {
     for source in [None,Some(serde_json::Value::Null)] {
         let mut f = Fixture::new();
