@@ -7,12 +7,12 @@
 | Поле | Состояние |
 |---|---|
 | Активное поручение | [Первое ежедневное окно P1/P2](tasks/SOL-P1P2-20261114.md); пользователь разрешил запуск из текущей сессии |
-| Текущий результат | Первые кандидаты backendf39ee201/frontendfdd9a617 сданы, оба masters exited0. Общий ABI f39 допущен только к isolated integration после Root --lib108/0; полноценная приёмка удержана, идёт совместная compile-проверка и сводный corrective pass |
+| Текущий результат | Первые кандидаты f39/e68 требуют доработки; ABI interface-only, Rootlib108/0, window compile остановилась на Slint. Две новые Grok correction1 реально работают с12:31UTC под отдельными ultra Sol владельцами; приёмка/сведение ещё впереди |
 | План | dev/sol/PLAN-architecture-20261114.md; Desktop/Fractal-архитектурный-план-20261114.docx; карта39обязанностей+10гипотез/методики — PLAN-architecture-coverage-20261114.json |
 | Первые рубежи | P0 минимальная правдивая бумага/гигиена и отдельная Python-миграция; P1/P2 ежедневное окно; затем P3/P4 делегация/применение памяти. Независимые работы не ждут всех ветвейP0 |
 | Принятые уточнения | Session trust; running→reattach, interrupted→предложить продолжение, unknown→сверить исход. Без автостарта после входаWindows. Ассистент — поддержкаПК/системы, не разработка; свою нейросеть сейчас не делаем |
 | Продуктовая база | Source9028bf20e263ba1c673236de6b52a5598e6e1482 принят в ограниченном объёме; отдельный Fractal Preview/Fractal-common-data. Пользовательская проба не подтверждена, прежние ярлык/данные сохранены |
-| Существенный остаток | GUI history/busy-tabs/attachments/project-create/slash/warm CLI, общая оркестрация, полезный цикл памяти, product instruction reader и остальные поверхности имеют этапы. Прежние8,4MBschemas — отдельная незакрытая уборкаP0, не весь долг |
+| Существенный остаток | P1/P2 закрывает whole correction1, далее общий router/полезная память и остальные этапы. Прежние8,4MBschemas удалены14.11 (P0-HYGIENE); Python-миграция ещё не выполнена. P7 browser study (Servo/Blitz/Taffy+Vello+media) отложен до внедрения браузера |
 | Основания | Desktop/План.docx; PLAN-reply-decisions-20261114.md; plan-foundation-review-20261114/ROOT.md и поимённое покрытие. Исходники не стали каноном по факту наличия |
 | Исполнение | Sol backend и Sol frontend ведут отдельные Grok CLI masters; Root — общий контракт/приёмка/сведение, P0 — отдельная гигиена. Истина о launch — dev/sol/p1p2-20261114/COORDINATION.json и свежие receipts. Пока нет receipt+живого PID — master не объявляется запущенным |
 | Границы | Maincf70bf4adfde6e465b5330455da9cbb9477ba251 без изменения, remotes0. GitHub только чтение, публикация/очистка позже по конкретному составу. Desktop/не удалять и native auth/history/live data сохранны |
