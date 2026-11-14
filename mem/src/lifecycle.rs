@@ -534,7 +534,7 @@ impl super::Memory {
                 schema::validate_main(c)?;
                 c.execute("ATTACH DATABASE ?1 AS current_guard", [self.guard_path.to_string_lossy().to_string()])?;
                 let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-                if version != SCHEMA_VERSION { return Err(MemError::Incompatible(format!("snapshot schema {version}; cannot attest provenance"))); }
+                if version != 3 && version != SCHEMA_VERSION { return Err(MemError::Incompatible(format!("snapshot schema {version}; cannot attest provenance"))); }
                 let lost = crate::provenance::guard_lost_condition().replace("guard.","current_guard.");
                 Ok(c.query_row(&format!("SELECT \
                     EXISTS(SELECT 1 FROM memories m WHERE (title!='' OR body!='' OR conditions!='' OR tags!='' OR search_text!='') AND ({lost})) \
@@ -633,6 +633,7 @@ pub(crate) fn scrub_source_text_tx(tx: &rusqlite::Transaction<'_>, source_uid: &
             [&turn_id],
         )?;
         tx.execute("UPDATE turns SET prompt='',outcome_evidence='',context_hash=NULL,capture_suppressed=1 WHERE id=?1", [&turn_id])?;
+        tx.execute("UPDATE delivery_items SET applied=0,application_evidence='',useful=NULL WHERE turn_id=?1", [&turn_id])?;
     }
     tx.execute(
         "UPDATE events SET content='', status='forgotten' WHERE uid=?1",

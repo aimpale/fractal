@@ -1,5 +1,5 @@
 use crate::error::{MemError, Result};
-use crate::model::{ENGINE_MIN_VERSION_NUMBER, EngineInfo, SCHEMA_VERSION};
+use crate::model::{ENGINE_MIN_VERSION_NUMBER, EngineInfo, SCHEMA_VERSION, GUARD_SCHEMA_VERSION};
 use rusqlite::{Connection, OptionalExtension};
 use crate::source_copy::SourcePair;
 use std::path::Path;
@@ -254,7 +254,7 @@ pub(crate) fn validate_main(conn: &Connection) -> Result<()> {
             supported: SCHEMA_VERSION,
         });
     }
-    if !matches!(version, 0 | 1 | 2 | 3) {
+    if !matches!(version, 0 | 1 | 2 | 3 | 4) {
         return Err(MemError::Incompatible("unsupported negative memory schema version".into()));
     }
     let tables: Vec<String> = {
@@ -268,7 +268,7 @@ pub(crate) fn validate_main(conn: &Connection) -> Result<()> {
     if version == 0 && !tables.is_empty() {
         return Err(MemError::Incompatible("unrecognized schema at user_version 0".into()));
     }
-    if version == 1 || version == 2 || version == SCHEMA_VERSION {
+    if (1..=SCHEMA_VERSION).contains(&version) {
         for required in CORE_TABLES {
             if !tables.iter().any(|t| t == required) {
                 return Err(MemError::Incompatible(format!(
@@ -292,7 +292,7 @@ pub(crate) fn validate_main(conn: &Connection) -> Result<()> {
                 "projects table has no stable project_key column".into(),
             ));
         }
-        if version < SCHEMA_VERSION && !legacy_is_empty(&conn)? {
+        if version < 3 && !legacy_is_empty(&conn)? {
             return Err(MemError::Incompatible(format!("populated schema v{version} has legacy provenance/content-derived identifiers; explicit re-ingestion is required, no automatic migration was attempted")));
         }
         if version >= 2 {
@@ -306,7 +306,7 @@ pub(crate) fn validate_main(conn: &Connection) -> Result<()> {
                 if !found { return Err(MemError::Incompatible(format!("turns has no {name} column"))); }
             }
         }
-        if version == SCHEMA_VERSION {
+        if version >= 3 {
             let found: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name='dedup_text')", [], |r| r.get(0))?;
             if !found { return Err(MemError::Incompatible("memories has no erasable dedup_text column".into())); }
         }
@@ -419,20 +419,24 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    if version != 0 && version != 1 && version != 2 {
+    if !matches!(version, 0 | 1 | 2 | 3) {
         return Err(MemError::Incompatible(format!(
             "unsupported schema version {version}"
         )));
     }
-    if version > 0 && !legacy_is_empty(conn)? {
+    if version > 0 && version < 3 && !legacy_is_empty(conn)? {
         return Err(MemError::Incompatible(format!("populated v{version} provenance/content-derived identifiers cannot be rewritten; no DDL attempted")));
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let result = (|| -> Result<()> {
-        if version > 0 && !legacy_is_empty(&tx)? {
+        if version > 0 && version < 3 && !legacy_is_empty(&tx)? {
             return Err(MemError::Incompatible("legacy store became populated before migration; no DDL attempted".into()));
         }
-        if version == 0 {
+        if version == 3 {
+            // Known v3 already has the exact same physical layout and opaque
+            // IDs/bases. This atomic version change makes older readers refuse
+            // procedure data before writes; no populated data is re-ingested.
+        } else if version == 0 {
             tx.execute_batch(SCHEMA_SQL)?;
         } else if version == 1 {
             tx.execute_batch("ALTER TABLE turns ADD COLUMN user_event_uid TEXT NOT NULL DEFAULT '';\
@@ -441,8 +445,8 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
                 ALTER TABLE turns ADD COLUMN capture_suppressed INTEGER NOT NULL DEFAULT 0;\
                 ALTER TABLE turns ADD COLUMN control_json TEXT;")?;
         }
-        if version != 2 { tx.execute_batch(PROVENANCE_SQL)?; }
-        if version > 0 {
+        if version != 2 && version != 3 { tx.execute_batch(PROVENANCE_SQL)?; }
+        if version > 0 && version < 3 {
             tx.execute_batch("ALTER TABLE memories ADD COLUMN dedup_text TEXT NOT NULL DEFAULT '';\
                 CREATE INDEX idx_memories_dedup ON memories(scope,project_id,kind,dedup_text,status);")?;
         }
@@ -485,10 +489,10 @@ fn checked_guard(path: &Path, started: Instant) -> Result<SourcePair> {
 
 fn validate_guard(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(MemError::FutureSchema {found:version,supported:SCHEMA_VERSION});
+    if version > GUARD_SCHEMA_VERSION {
+        return Err(MemError::FutureSchema {found:version,supported:GUARD_SCHEMA_VERSION});
     }
-    if version != 0 && version != SCHEMA_VERSION {
+    if version != 0 && version != GUARD_SCHEMA_VERSION {
         return Err(MemError::Incompatible(format!("legacy guard schema {version} requires an explicitly new guard")));
     }
     let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
@@ -498,7 +502,7 @@ fn validate_guard(conn: &Connection) -> Result<()> {
         return Err(MemError::Incompatible("unrecognized legacy guard; no DDL attempted".into()));
     }
     validate_columns(conn, true, version)?;
-    if version == SCHEMA_VERSION {
+    if version == GUARD_SCHEMA_VERSION {
         let epoch: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='epoch'", [], |row| row.get(0)).optional()?;
         if epoch.and_then(|value| value.parse::<i64>().ok()).is_none_or(|value| value < 0) {
             return Err(MemError::Incompatible("guard has no valid epoch".into()));
@@ -535,7 +539,7 @@ pub(crate) fn init_guard_validated(path: &Path) -> Result<()> {
     // between the read-only preflight and the versioned guard initialization.
     validate_guard(&tx)?;
     tx.execute_batch(GUARD_SQL)?;
-    tx.pragma_update(None,"user_version",SCHEMA_VERSION)?;
+    tx.pragma_update(None,"user_version",GUARD_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
 }

@@ -32,7 +32,7 @@
 //!   keys is ignored. A nonzero wrapper exit cannot be promoted by nested JSON.
 //!   Missing exit code is unknown. No other provider field is read.
 
-use crate::{MemoryItem, ToolObservation, sha256_hex};
+use crate::{MemoryItem, ToolObservation};
 
 const NO_VALUE_FLAGS: &[&str] = &[
     "-B", "-E", "-I", "-O", "-OO", "-P", "-b", "-d", "-q", "-s", "-S", "-u", "-v", "-x",
@@ -75,7 +75,7 @@ enum Arg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Atom {
-    Remedy { name: String, value: Option<String> },
+    Remedy { name: String, value: Option<String>, before: Option<Option<String>> },
     Fixed { name: String, value: Option<String> },
     Word(String),
     Slot,
@@ -90,7 +90,7 @@ struct Invocation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Procedure {
+pub(crate) struct Procedure {
     program: String,
     operation: String,
     error: String,
@@ -203,26 +203,16 @@ pub(crate) fn deliver_item(item: &MemoryItem, query: &str) -> bool {
     applicable(&procedure, query)
 }
 
+
 pub(crate) fn render_procedure(item: &MemoryItem) -> Option<String> {
-    if !deliver_item(item, &procedure_probe(item)) {
+    if item.evidence != "verified_tool" || item.source_kind != "tool_result" || item.scope != "project" {
         return None;
     }
     let procedure = parse_procedure(&item.conditions)?;
-    let body = procedure_text(&procedure);
-    if !body.contains(NOT_CAUSAL) || !body.contains(NOT_PROOF) || !body.contains(CONTRAINDICATIONS) {
-        return None;
-    }
     Some(format!(
-        "\n[{} v{} | {} | {} | evidence={}]\n{body}",
-        item.id, item.revision, item.scope, item.kind, item.evidence
+        "\n[{} v{} | {} | {} | evidence={}]\n{}",
+        item.id, item.revision, item.scope, item.kind, item.evidence, procedure_text(&procedure)
     ))
-}
-
-fn procedure_probe(item: &MemoryItem) -> String {
-    let Some(procedure) = parse_procedure(&item.conditions) else {
-        return String::new();
-    };
-    format!("{}\n{}\n{}", procedure.program, procedure.operation, procedure.error)
 }
 
 pub(crate) fn command_applies(conditions: &str, command: &str) -> bool {
@@ -238,83 +228,43 @@ pub(crate) fn command_applies(conditions: &str, command: &str) -> bool {
         && args_match(&procedure.atoms, &invocation.args)
 }
 
-pub(crate) fn application_evidence(tool: &ToolObservation) -> Option<String> {
-    let command = tool.command.trim();
+
+pub(crate) fn application_evidence(tool: &ToolObservation, memory: &str, revision: i64) -> Option<String> {
     let event = tool.source_event_id.trim();
-    if command.is_empty() || event.is_empty() || event.chars().count() > 200 {
+    if event.is_empty() || event.chars().count() > 200 {
         return None;
     }
-    let digest = sha256_hex(command.as_bytes());
-    let full = evidence_json(event, tool.exit_code, &digest, Some(command));
-    if evidence_stable(&full) {
-        return Some(full);
-    }
-    let prefix: String = command.chars().take(80).collect();
-    let shortened = evidence_json(event, tool.exit_code, &digest, Some(&prefix));
-    if evidence_stable(&shortened) {
-        return Some(shortened);
-    }
-    let bare = evidence_json(event, tool.exit_code, &digest, None);
-    evidence_stable(&bare).then_some(bare)
-}
-
-fn evidence_json(event: &str, exit_code: Option<i32>, digest: &str, command: Option<&str>) -> String {
-    let mut value = serde_json::json!({
-        "v": 1,
-        "event": event,
-        "exit": exit_code,
-        "terminal": "success",
-        "commandSha256": digest,
-        "useful": null,
-    });
-    if let Some(command) = command {
-        value["command"] = serde_json::Value::String(command.to_string());
-    }
-    value.to_string()
-}
-
-fn evidence_stable(text: &str) -> bool {
-    text.chars().count() <= 400 && super::safe_text(text, 400) == text
+    // The action payload lives in lifecycle-controlled events. No duplicate
+    // command or content-derived digest survives forgetting that action.
+    let evidence = serde_json::json!({
+        "v": 1, "memory": memory, "revision": revision, "event": event,
+        "exit": tool.exit_code, "terminal": "success", "useful": null,
+    }).to_string();
+    (evidence.chars().count() <= 400 && super::safe_text(&evidence, 400) == evidence).then_some(evidence)
 }
 
 fn applicable(procedure: &Procedure, query: &str) -> bool {
-    has_program(query, &procedure.program)
-        && has_token(query, &procedure.operation, false)
-        && has_exact_phrase(query, &procedure.error)
-}
-
-fn has_program(query: &str, identity: &str) -> bool {
-    if identity.contains('/') || identity.contains('\\') {
-        return has_token(query, identity, true);
-    }
-    query.split_whitespace().any(|raw| {
-        let token = trim_token(raw).to_ascii_lowercase();
-        let bare = token.strip_suffix(".exe").unwrap_or(&token);
-        bare == identity
+    has_exact_phrase(query, &procedure.error) && query.lines().any(|line| {
+        let Some(invocation) = parse_invocation(line.trim().trim_matches('`')) else { return false; };
+        invocation.identity == procedure.program && invocation.script == procedure.operation
+            && invocation.interpreter == procedure.interpreter
+            && baseline_matches(&procedure.atoms, &invocation.args)
     })
 }
 
-fn has_token(query: &str, expected: &str, ignore_case: bool) -> bool {
-    query.split_whitespace().any(|raw| {
-        let token = trim_token(raw);
-        if ignore_case { token.eq_ignore_ascii_case(expected) } else { token == expected }
-    })
+fn baseline_matches(atoms: &[Atom], args: &[Arg]) -> bool {
+    let baseline: Vec<Atom> = atoms.iter().filter_map(|atom| match atom {
+        Atom::Remedy { name, before: Some(value), .. } => Some(Atom::Fixed { name: name.clone(), value: value.clone() }),
+        Atom::Remedy { before: None, .. } => None,
+        other => Some(other.clone()),
+    }).collect();
+    args_match(&baseline, args)
 }
 
-fn trim_token(raw: &str) -> &str {
-    raw.trim_matches(|ch: char| {
-        matches!(ch, '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
-    })
-}
 
 fn has_exact_phrase(query: &str, phrase: &str) -> bool {
-    if phrase.is_empty() || phrase.chars().any(|ch| ch.is_control()) {
-        return false;
-    }
-    query.lines().any(|line| line.trim() == phrase)
-        || query.split_whitespace().collect::<Vec<_>>().windows(phrase.split_whitespace().count()).any(|window| {
-            window.join(" ") == phrase
-        })
+    !phrase.is_empty() && !phrase.chars().any(char::is_control)
+        && query.lines().any(|line| line.trim() == phrase)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,43 +275,41 @@ enum Nested {
     Unknown,
 }
 
+
 fn nested_outcome(output: &str) -> Option<Nested> {
+    let text = output.trim();
     let mut found = Vec::new();
-    collect_outcomes(output.trim(), &mut found);
-    for line in output.lines() {
-        collect_outcomes(line.trim(), &mut found);
-    }
-    if found.is_empty() {
-        return None;
-    }
-    let first = found[0];
-    if found.iter().any(|item| *item != first) {
-        Some(Nested::Unknown)
+    let mut budget = 256usize;
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        push_outcome(&value, &mut found, 0, &mut budget);
     } else {
-        Some(first)
+        for line in text.lines().map(str::trim) {
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(value) => push_outcome(&value, &mut found, 0, &mut budget),
+                Err(_) if line.starts_with('{') || line.starts_with('[') => found.push(Nested::Unknown),
+                Err(_) => {},
+            }
+        }
     }
+    let first = *found.first()?;
+    Some(if found.iter().all(|item| *item == first) { first } else { Nested::Unknown })
 }
 
-fn collect_outcomes(text: &str, found: &mut Vec<Nested>) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+fn push_outcome(value: &serde_json::Value, found: &mut Vec<Nested>, depth: usize, budget: &mut usize) {
+    if depth > 16 || *budget == 0 {
+        found.push(Nested::Unknown);
         return;
-    };
-    push_outcome(&value, found);
-}
-
-fn push_outcome(value: &serde_json::Value, found: &mut Vec<Nested>) {
+    }
+    *budget -= 1;
     match value {
         serde_json::Value::Array(items) => {
-            for item in items {
-                push_outcome(item, found);
-            }
+            for item in items { push_outcome(item, found, depth + 1, budget); }
         }
         serde_json::Value::Object(object) => {
-            if let Some(outcome) = classify_object(object) {
-                found.push(outcome);
-            }
+            if let Some(outcome) = classify_object(object) { found.push(outcome); }
+            for child in object.values() { push_outcome(child, found, depth + 1, budget); }
         }
-        _ => {}
+        _ => {},
     }
 }
 
@@ -395,7 +343,8 @@ fn classify_object(object: &serde_json::Map<String, serde_json::Value>) -> Optio
         }
     }
     let status = if let Some(value) = object.get("status") {
-        Some(value.as_str()?.to_ascii_lowercase())
+        let Some(status) = value.as_str() else { return Some(Nested::Unknown); };
+        Some(status.to_ascii_lowercase())
     } else {
         None
     };
@@ -463,26 +412,55 @@ fn is_explicit_error(line: &str) -> bool {
         && !matches!(lower.as_str(), "error:" | "error" | "failed" | "failure" | "exception:" | "ошибка" | "ошибка:")
 }
 
+
 fn route_is_python(command: &str) -> bool {
-    if let Some(argv) = command_argv(command) {
-        return argv.first().and_then(|token| program_identity(token)).is_some();
+    command_argv(command).and_then(|argv| argv.first().and_then(|token| program_identity(token))).is_some()
+        || command.split_whitespace().any(|token| program_identity(token.trim_matches(['\'', '"'])).is_some())
+}
+
+// Codex commandExecution can report the native PowerShell launch envelope.
+// Only one literal -Command body with known non-semantic startup flags is
+// unwrapped; its contents still pass the same strict invocation parser.
+fn shell_body(command: &str) -> Option<&str> {
+    let command = command.trim();
+    let (program, mut rest) = if command.starts_with(['\'', '"']) {
+        let quote = command.chars().next()?;
+        let end = command[1..].find(quote)? + 1;
+        (&command[1..end], command[end + 1..].trim_start())
+    } else {
+        let end = command.find(char::is_whitespace).unwrap_or(command.len());
+        (&command[..end], command[end..].trim_start())
+    };
+    if !matches!(basename(program).to_ascii_lowercase().as_str(), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
+        return Some(command);
     }
-    let mut parts = command.trim().split_whitespace();
-    let first = parts.next().unwrap_or("");
-    if program_identity(first).is_some() {
-        return true;
+    loop {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let flag = &rest[..end];
+        rest = rest[end..].trim_start();
+        if flag.eq_ignore_ascii_case("-Command") || flag.eq_ignore_ascii_case("-c") {
+            if rest.is_empty() { return None; }
+            if rest.starts_with(['\'', '"']) {
+                let quote = rest.chars().next()?;
+                if !rest.ends_with(quote) || rest.len() < 2 { return None; }
+                let body = &rest[1..rest.len()-1];
+                // Embedded matching shell quote would require interpreting a
+                // second layer of escaping/concatenation, outside this route.
+                if body.contains(quote) { return None; }
+                return Some(body);
+            }
+            return Some(rest);
+        }
+        if !["-NoLogo", "-NoProfile", "-NonInteractive"].iter().any(|known| flag.eq_ignore_ascii_case(known)) {
+            return None;
+        }
     }
-    let flag = parts.next().unwrap_or("");
-    let next = parts.next().unwrap_or("");
-    is_cmd(first) && flag.eq_ignore_ascii_case("/c") && program_identity(next).is_some()
 }
 
 fn command_argv(command: &str) -> Option<Vec<String>> {
-    let tokens = tokenize(command)?;
+    let tokens = tokenize(shell_body(command)?)?;
     if tokens.len() >= 3 && is_cmd(&tokens[0]) && tokens[1].eq_ignore_ascii_case("/c") {
-        if tokens.len() == 3 && tokens[2].contains(char::is_whitespace) {
-            return tokenize(&tokens[2]);
-        }
+        if tokens.len() == 3 && tokens[2].contains(char::is_whitespace) { return tokenize(&tokens[2]); }
         return Some(tokens.into_iter().skip(2).collect());
     }
     Some(tokens)
@@ -502,7 +480,7 @@ fn tokenize(input: &str) -> Option<Vec<String>> {
                 quoted = None;
                 continue;
             }
-            if ch == '\\' || ch == '\n' || ch == '\r' {
+            if ch == '\\' || ch.is_control() || "&|;<>`$*?(){}!^%".contains(ch) {
                 return None;
             }
             current.push(ch);
@@ -652,7 +630,7 @@ fn diff_args(failure: &[Arg], remedy: &[Arg]) -> Option<Vec<Atom>> {
         if failure_index < failure.len() && remedy_index < remedy.len() {
             match (&failure[failure_index], &remedy[remedy_index]) {
                 (Arg::Positional(before), Arg::Positional(after)) => {
-                    if path_like(before) && path_like(after) {
+                    if before == after && path_like(before) {
                         atoms.push(Atom::Slot);
                         failure_index += 1;
                         remedy_index += 1;
@@ -687,7 +665,7 @@ fn diff_args(failure: &[Arg], remedy: &[Arg]) -> Option<Vec<Atom>> {
                     if changes > 1 {
                         return None;
                     }
-                    atoms.push(Atom::Remedy { name: after.clone(), value: after_value.clone() });
+                    atoms.push(Atom::Remedy { name: after.clone(), value: after_value.clone(), before: Some(before_value.clone()) });
                     failure_index += 1;
                     remedy_index += 1;
                     continue;
@@ -703,7 +681,7 @@ fn diff_args(failure: &[Arg], remedy: &[Arg]) -> Option<Vec<Atom>> {
             if changes > 1 {
                 return None;
             }
-            atoms.push(Atom::Remedy { name: name.clone(), value: value.clone() });
+            atoms.push(Atom::Remedy { name: name.clone(), value: value.clone(), before: None });
             remedy_index += 1;
             continue;
         }
@@ -715,58 +693,23 @@ fn diff_args(failure: &[Arg], remedy: &[Arg]) -> Option<Vec<Atom>> {
     Some(atoms)
 }
 
+
 fn args_match(atoms: &[Atom], args: &[Arg]) -> bool {
-    // Flags may move. Positional words and slots keep their relative order.
-    // Every recorded flag is required, and an extra flag does not match.
-    let mut positionals = Vec::new();
-    let mut flags = Vec::new();
-    for arg in args {
-        match arg {
-            Arg::Positional(value) => positionals.push(value.clone()),
-            Arg::Flag { name, value } => flags.push((name.clone(), value.clone())),
-        }
-    }
-    let mut words = Vec::new();
-    let mut required = Vec::new();
-    for atom in atoms {
-        match atom {
-            Atom::Slot => words.push(None),
-            Atom::Word(word) => words.push(Some(word.clone())),
-            Atom::Fixed { name, value } | Atom::Remedy { name, value } => required.push((name.clone(), value.clone())),
-        }
-    }
-    if words.len() != positionals.len() || required.len() != flags.len() {
-        return false;
-    }
-    let mut used = vec![false; flags.len()];
-    for (name, value) in &required {
-        let Some(index) = flags.iter().enumerate().position(|(index, (actual, actual_value))| {
-            !used[index] && actual == name && actual_value == value
-        }) else {
-            return false;
-        };
-        used[index] = true;
-    }
-    words.iter().zip(positionals).all(|(word, value)| {
-        !value.is_empty()
-            && !value.starts_with('-')
-            && word.as_ref().is_none_or(|expected| expected == &value)
+    atoms.len() == args.len() && atoms.iter().zip(args).all(|(atom, arg)| match (atom, arg) {
+        (Atom::Slot, Arg::Positional(value)) => path_like(value),
+        (Atom::Word(word), Arg::Positional(value)) => word == value,
+        (Atom::Fixed { name, value }, Arg::Flag { name: actual, value: actual_value })
+        | (Atom::Remedy { name, value, .. }, Arg::Flag { name: actual, value: actual_value }) => name == actual && value == actual_value,
+        _ => false,
     })
 }
 
+// An unknown dotted word may be a version/mode, never assume it is a file.
+// Only explicit relative path syntax is abstracted, with no parent traversal.
 fn path_like(value: &str) -> bool {
-    if value.contains('/') || value.contains('\\') || value.starts_with('.') {
-        return true;
-    }
-    match value.rsplit_once('.') {
-        Some((stem, extension)) => {
-            !stem.is_empty()
-                && !extension.is_empty()
-                && extension.len() <= 8
-                && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
-        }
-        None => false,
-    }
+    (value.contains('/') || value.contains('\\')) && !value.starts_with(['/', '\\'])
+        && !value.contains(':') && value.split(['/', '\\']).enumerate().all(|(index, part)|
+            !part.is_empty() && part != ".." && (part != "." || index == 0))
 }
 
 fn path_like_opt(value: &Option<String>) -> bool {
@@ -865,7 +808,10 @@ fn encode_atoms(atoms: &[Atom]) -> String {
     atoms
         .iter()
         .map(|atom| match atom {
-            Atom::Remedy { name, value } => format!("R\t{name}\t{}", value.as_deref().unwrap_or("")),
+            Atom::Remedy { name, value, before } => {
+                let previous = match before { None => "-".to_string(), Some(None) => "+".to_string(), Some(Some(value)) => format!("={value}") };
+                format!("R\t{name}\t{}\t{previous}", value.as_deref().unwrap_or(""))
+            },
             Atom::Fixed { name, value } => format!("F\t{name}\t{}", value.as_deref().unwrap_or("")),
             Atom::Word(word) => format!("W\t{word}"),
             Atom::Slot => "S".into(),
@@ -912,49 +858,35 @@ fn field(part: &str, name: &str) -> Option<String> {
     dec(part.strip_prefix(&format!("{name}="))?)
 }
 
+
 fn decode_atoms(text: &str) -> Option<Vec<Atom>> {
-    if text.is_empty() {
-        return None;
-    }
+    if text.is_empty() { return None; }
     let mut atoms = Vec::new();
     for line in text.split('\n') {
-        if line == "S" {
-            atoms.push(Atom::Slot);
-            continue;
-        }
-        let mut parts = line.split('\t');
-        let kind = parts.next()?;
-        match kind {
-            "W" => {
-                let word = parts.next()?;
-                if word.is_empty() || parts.next().is_some() {
-                    return None;
-                }
-                atoms.push(Atom::Word(word.to_string()));
-            }
-            "R" | "F" => {
-                let name = parts.next()?;
-                let value = parts.next()?;
-                if parts.next().is_some() || !name.starts_with('-') || name.contains(char::is_whitespace) {
-                    return None;
-                }
-                let value = if value.is_empty() { None } else { Some(value.to_string()) };
-                if path_like_opt(&value) {
-                    return None;
-                }
-                if kind == "R" {
-                    atoms.push(Atom::Remedy { name: name.to_string(), value });
-                } else {
-                    atoms.push(Atom::Fixed { name: name.to_string(), value });
-                }
+        let parts: Vec<_> = line.split('\t').collect();
+        match parts.as_slice() {
+            ["S"] => atoms.push(Atom::Slot),
+            ["W", word] if !word.is_empty() => atoms.push(Atom::Word((*word).to_string())),
+            [kind @ ("R" | "F"), name, value, rest @ ..] => {
+                if !name.starts_with('-') || name.contains(char::is_whitespace) { return None; }
+                let value = (!value.is_empty()).then(|| (*value).to_string());
+                if path_like_opt(&value) { return None; }
+                if *kind == "F" && rest.is_empty() {
+                    atoms.push(Atom::Fixed { name: (*name).to_string(), value });
+                } else if *kind == "R" && rest.len() == 1 {
+                    let before = match rest[0] {
+                        "-" => None, "+" => Some(None),
+                        encoded if encoded.starts_with('=') && encoded.len() > 1 => Some(Some(encoded[1..].to_string())),
+                        _ => return None,
+                    };
+                    if before.as_ref().is_some_and(path_like_opt) { return None; }
+                    atoms.push(Atom::Remedy { name: (*name).to_string(), value, before });
+                } else { return None; }
             }
             _ => return None,
         }
     }
-    if atoms.len() > 24 || atoms.iter().filter(|atom| matches!(atom, Atom::Remedy { .. })).count() != 1 {
-        return None;
-    }
-    Some(atoms)
+    (atoms.len() <= 24 && atoms.iter().filter(|atom| matches!(atom, Atom::Remedy { .. })).count() == 1).then_some(atoms)
 }
 
 fn enc(text: &str) -> String {
@@ -1003,7 +935,7 @@ fn procedure_text(procedure: &Procedure) -> String {
             Atom::Fixed { name, value } => fixed.push(flag_text(name, value)),
             Atom::Word(word) => fixed.push(word.clone()),
             Atom::Slot => slots += 1,
-            Atom::Remedy { name, value } => remedy = flag_text(name, value),
+            Atom::Remedy { name, value, .. } => remedy = flag_text(name, value),
         }
     }
     let interpreter = if procedure.interpreter.is_empty() {
@@ -1012,6 +944,11 @@ fn procedure_text(procedure: &Procedure) -> String {
         procedure.interpreter.join(" ")
     };
     let fixed_text = if fixed.is_empty() { "none".to_string() } else { fixed.join(" ") };
+    let ordered = procedure.atoms.iter().map(|atom| match atom {
+        Atom::Slot => "<current-relative-path>".to_string(), Atom::Word(word) => word.clone(),
+        Atom::Fixed { name, value } | Atom::Remedy { name, value, .. } => flag_text(name, value),
+    }).collect::<Vec<_>>().join(" ");
+    let command_interpreter = procedure.interpreter.join(" ");
     let examples = if procedure.examples.is_empty() {
         "none".to_string()
     } else {
@@ -1029,7 +966,8 @@ fn procedure_text(procedure: &Procedure) -> String {
          Operand slots: {slots}. Supply the current task operands as single arguments. Observed paths are examples, not required values.\n\
          Observed operand examples: {examples}\n\
          Remedy option: {remedy}\n\
-         Limitations: deliver this only when the program, the operation, the explicit error, the unchanged arguments, and the operand count all match. Exactly one observed option change is included.\n\
+         Observed argv order: {program} {command_interpreter} {operation} {ordered}\n\
+         Limitations: deliver this only when the complete baseline invocation, interpreter arguments, fixed argv order, operand count, and explicit error all match. Exactly one observed option change is included.\n\
          {NOT_PROOF}\n\
          {CONTRAINDICATIONS}",
         program = procedure.program,
@@ -1042,6 +980,63 @@ fn flag_text(name: &str, value: &Option<String>) -> String {
     match value {
         Some(value) => format!("{name}={value}"),
         None => name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod acceptance_guards {
+    use super::*;
+    const ERROR: &str = "Error: this explicit operation cannot decode the supplied header";
+    fn pair(left: &str, right: &str) -> PairCapture {
+        pair_capture(&ToolObservation {command:left.into(),exit_code:Some(1),success:false,output:ERROR.into(),..Default::default()},
+            &ToolObservation {command:right.into(),exit_code:Some(0),success:true,..Default::default()})
+    }
+    fn procedure(left: &str, right: &str) -> Procedure {
+        let PairCapture::Procedure(record) = pair(left,right) else { panic!("expected supported recovery"); };
+        parse_procedure(&record.conditions).unwrap()
+    }
+    #[test]
+    fn recall_requires_complete_baseline_and_prior_option_value() {
+        let p = procedure("python -I s.py convert ./a.csv ./b.json --mode=exact --encoding=utf-8",
+            "python -I s.py convert ./a.csv ./b.json --mode=exact --encoding=sig");
+        assert!(applicable(&p,&format!("python -I s.py convert ./new.csv ./new.json --mode=exact --encoding=utf-8\n{ERROR}")));
+        for command in ["python s.py convert ./new.csv ./new.json --mode=exact --encoding=utf-8",
+            "python -I s.py convert ./new.csv ./new.json --mode=other --encoding=utf-8",
+            "python -I s.py convert ./new.csv ./new.json --mode=exact --encoding=latin1",
+            "python -I s.py convert ./new.csv --mode=exact --encoding=utf-8",
+            "python -I s.py"] {
+            assert!(!applicable(&p,&format!("{command}\n{ERROR}")),"{command}");
+        }
+    }
+    #[test]
+    fn operand_identity_and_argv_order_are_not_guessed() {
+        assert!(matches!(pair("python s.py ./a.csv ./a.json", "python s.py --encoding=sig ./b.csv ./b.json"), PairCapture::Reject));
+        let p = procedure("python s.py version1.2 ./a.csv ./b.json --mode=a --mode=b",
+            "python s.py version1.2 ./a.csv ./b.json --mode=a --mode=b --encoding=sig");
+        assert!(!args_match(&p.atoms,&parse_invocation("python s.py version2.0 ./x.csv ./y.json --mode=a --mode=b --encoding=sig").unwrap().args));
+        assert!(!args_match(&p.atoms,&parse_invocation("python s.py version1.2 ./x.csv ./y.json --mode=b --mode=a --encoding=sig").unwrap().args));
+        assert!(!path_like("version1.2"));
+        assert!(!path_like("../outside.csv"));
+        assert!(path_like("data/current.csv"));
+    }
+    #[test]
+    fn nested_objects_malformed_and_truncated_results_cannot_promote_success() {
+        for output in [r#"{"result":{"rc":1}}"#,r#"{"result":{"isError":true}}"#,
+            r#"{"status":false}"#,r#"{"status":"completed","result":{"rc":2}}"#,r#"{"rc":0"#] {
+            assert_ne!(observed_terminal(&ToolObservation {success:true,exit_code:Some(0),output:output.into(),..Default::default()}),ObservedTerminal::Success,"{output}");
+        }
+        let deep = format!("{}{{\"rc\":0}}{}", "[".repeat(25), "]".repeat(25));
+        assert_eq!(nested_outcome(&deep),Some(Nested::Unknown));
+    }
+    #[test]
+    fn literal_powershell_envelope_is_supported_but_substitution_is_not() {
+        let left = r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "python s.py ./a.csv ./b.json""#;
+        let right = r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "python s.py --encoding=sig ./a.csv ./b.json""#;
+        assert!(matches!(pair(left,right),PairCapture::Procedure(_)));
+        for command in [r#"python s.py "$(outside)" ./b.json"#,r#"python s.py "`outside`" ./b.json"#,
+            r#"python s.py "%OUTSIDE%" ./b.json"#,r#"python s.py "./a.csv;outside" ./b.json"#] {
+            assert!(parse_invocation(command).is_none(),"{command}");
+        }
     }
 }
 
@@ -1081,26 +1076,26 @@ mod tests {
 
     #[test]
     fn nested_partial_and_unknown_do_not_count_as_success() {
-        assert_eq!(observed_terminal(&observation("python s.py a.csv", true, Some(0), "")), ObservedTerminal::Success);
+        assert_eq!(observed_terminal(&observation("python s.py ./a.csv", true, Some(0), "")), ObservedTerminal::Success);
         assert_eq!(
-            observed_terminal(&observation("python s.py a.csv", true, Some(0), "{\"rc\":1,\"isError\":true}")),
+            observed_terminal(&observation("python s.py ./a.csv", true, Some(0), "{\"rc\":1,\"isError\":true}")),
             ObservedTerminal::Failure
         );
         assert_eq!(
-            observed_terminal(&observation("python s.py a.csv", true, Some(0), "{\"status\":\"partial\"}")),
+            observed_terminal(&observation("python s.py ./a.csv", true, Some(0), "{\"status\":\"partial\"}")),
             ObservedTerminal::Partial
         );
         assert_eq!(
-            observed_terminal(&observation("python s.py a.csv", true, Some(0), "{\"status\":\"unknown\"}")),
+            observed_terminal(&observation("python s.py ./a.csv", true, Some(0), "{\"status\":\"unknown\"}")),
             ObservedTerminal::Unknown
         );
-        assert_eq!(observed_terminal(&observation("python s.py a.csv", true, None, "")), ObservedTerminal::Unknown);
+        assert_eq!(observed_terminal(&observation("python s.py ./a.csv", true, None, "")), ObservedTerminal::Unknown);
         assert_eq!(
-            observed_terminal(&observation("python s.py a.csv", true, Some(7), "{\"rc\":0,\"status\":\"completed\"}")),
+            observed_terminal(&observation("python s.py ./a.csv", true, Some(7), "{\"rc\":0,\"status\":\"completed\"}")),
             ObservedTerminal::Failure
         );
         assert_eq!(
-            observed_terminal(&observation("python s.py a.csv", true, Some(0), "[{\"name\":\"A\"}]")),
+            observed_terminal(&observation("python s.py ./a.csv", true, Some(0), "[{\"name\":\"A\"}]")),
             ObservedTerminal::Success
         );
     }
@@ -1108,17 +1103,17 @@ mod tests {
     #[test]
     fn one_option_change_keeps_flags_and_rejects_shell_syntax() {
         let conditions = conditions_of(pair(
-            "python -I convert_rows.py convert in.csv out.json --safe",
-            "python -I convert_rows.py convert --encoding=utf-8-sig in.csv out.json --safe",
+            "python -I convert_rows.py convert ./in.csv ./out.json --safe",
+            "python -I convert_rows.py convert --encoding=utf-8-sig ./in.csv ./out.json --safe",
         ));
-        assert!(command_applies(&conditions, "python -I convert_rows.py convert --encoding utf-8-sig other.csv other.json --safe"));
-        assert!(command_applies(&conditions, "python -I convert_rows.py convert other.csv other.json --encoding=utf-8-sig --safe"));
-        assert!(!command_applies(&conditions, "python convert_rows.py convert --encoding=utf-8-sig other.csv other.json --safe"));
-        assert!(!command_applies(&conditions, "python -I convert_rows.py convert --encoding=utf-8-sig other.csv other.json"));
-        assert!(!command_applies(&conditions, "python -I convert_rows.py export --encoding=utf-8-sig other.csv other.json --safe"));
-        assert!(matches!(pair("python convert_rows.py in.csv out.json | more", "python convert_rows.py --encoding=utf-8-sig in.csv out.json"), PairCapture::Reject));
-        assert!(matches!(pair("python -I convert_rows.py in.csv out.json", "python convert_rows.py --encoding=utf-8-sig in.csv out.json"), PairCapture::Reject));
-        assert!(matches!(pair("python convert_rows.py in.csv out.json --safe", "python convert_rows.py --encoding=utf-8-sig in.csv out.json"), PairCapture::Reject));
+        assert!(command_applies(&conditions, "python -I convert_rows.py convert --encoding utf-8-sig ./other.csv ./other.json --safe"));
+        assert!(!command_applies(&conditions, "python -I convert_rows.py convert ./other.csv ./other.json --encoding=utf-8-sig --safe"));
+        assert!(!command_applies(&conditions, "python convert_rows.py convert --encoding=utf-8-sig ./other.csv ./other.json --safe"));
+        assert!(!command_applies(&conditions, "python -I convert_rows.py convert --encoding=utf-8-sig ./other.csv ./other.json"));
+        assert!(!command_applies(&conditions, "python -I convert_rows.py export --encoding=utf-8-sig ./other.csv ./other.json --safe"));
+        assert!(matches!(pair("python convert_rows.py ./in.csv ./out.json | more", "python convert_rows.py --encoding=utf-8-sig ./in.csv ./out.json"), PairCapture::Reject));
+        assert!(matches!(pair("python -I convert_rows.py ./in.csv ./out.json", "python convert_rows.py --encoding=utf-8-sig ./in.csv ./out.json"), PairCapture::Reject));
+        assert!(matches!(pair("python convert_rows.py ./in.csv ./out.json --safe", "python convert_rows.py --encoding=utf-8-sig ./in.csv ./out.json"), PairCapture::Reject));
         assert!(matches!(pair("cmd /c type marker.txt", "cmd /c echo ok>marker.txt"), PairCapture::Loose));
     }
 

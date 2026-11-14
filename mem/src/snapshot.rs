@@ -6,6 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestorePoint { Staged, Cutoff, Published }
+
 impl super::Memory {
     /// SQLite-consistent snapshot via `VACUUM INTO`, then integrity/schema/FTS
     /// checks and registration. It never copies a live db/wal/shm separately.
@@ -114,6 +117,18 @@ impl super::Memory {
         target: impl AsRef<Path>,
         _overwrite: bool,
     ) -> Result<RestoreReport> {
+        self.restore_inner(snapshot.as_ref(), target.as_ref(), _overwrite, |_| {})
+    }
+
+    // The private checkpoint makes the actual staging/cutoff boundary testable
+    // with another Memory connection, without a new public execution API.
+    fn restore_inner(
+        &mut self,
+        snapshot: &Path,
+        target: &Path,
+        _overwrite: bool,
+        mut checkpoint: impl FnMut(RestorePoint),
+    ) -> Result<RestoreReport> {
         let snapshot = absolute(snapshot.as_ref())?;
         let target = absolute(target.as_ref())?;
         if same_path(&target, &self.db_path) || same_path(&target, &snapshot) {
@@ -134,8 +149,8 @@ impl super::Memory {
             source.inspect(false, |src, _| {
                 schema::validate_main(src)?;
                 let version = schema::schema_version(src)?;
-                if version != SCHEMA_VERSION {
-                    return Err(MemError::Incompatible("restore requires the current snapshot schema".into()));
+                if version != 3 && version != SCHEMA_VERSION {
+                    return Err(MemError::Incompatible("restore requires a known v3 or current snapshot schema".into()));
                 }
                 let integrity: String = src.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
                 if integrity != "ok" { return Err(MemError::Verify("snapshot integrity check failed".into())); }
@@ -145,6 +160,7 @@ impl super::Memory {
             schema::init_guard(&target_guard)?;
             if !same_guard { self.copy_guard_to(&target_guard)?; }
             let mut staged = super::Memory::open_with_guard(&stage, &target_guard)?;
+            checkpoint(RestorePoint::Staged);
             // Seal archive-only duplicate copies into the fresh guard. Hold the
             // guard writer lock(s) from the final check through publication, so a
             // concurrent revocation cannot land between sanitization and publish.
@@ -166,17 +182,39 @@ impl super::Memory {
                 locks.clear();
             }
             if locks.is_empty() { return Err(MemError::Busy("guard changed during restore; target unpublished".into())); }
+            checkpoint(RestorePoint::Cutoff);
+            // All public knowledge writers use BEGIN IMMEDIATE with this guard
+            // attached. Its held writer lock fences their main-only writes too.
+            // Read controls only after cutoff, then keep the fence through
+            // publication. A guard alone cannot recover knowledge status; this
+            // restore requires the retained current authoritative main store.
+            let controls: Vec<(String, i64, String, i64, Option<String>)> = self.conn
+                .prepare("SELECT id,revision,status,updated_at,retracted_reason FROM memories WHERE status!='active'")?
+                .query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             let tombstones = staged.connection().query_row("SELECT count(*) FROM guard.tombstones", [], |r| r.get::<_, i64>(0))? as u64;
             let removed = staged.connection().query_row("SELECT count(*) FROM memories WHERE id IN (SELECT memory_id FROM guard.tombstones)", [], |r| r.get::<_, i64>(0))? as u64;
-            let affected = {
+            let (affected, knowledge_controls_replayed, knowledge_dependents_stale) = {
                 // The separate guard writer lock is already held. DEFERRED
                 // obtains a writer only on main; BEGIN IMMEDIATE would also try
                 // to lock the attached guard and wait on our own cutoff lock.
                 let tx = staged.conn.transaction()?;
+                let mut replayed = 0u64;
+                let mut dependents = 0u64;
+                for (id, revision, status, updated_at, reason) in &controls {
+                    let changed = tx.execute("UPDATE memories SET status=?2,revision=MAX(revision,?3),updated_at=MAX(updated_at,?4),retracted_reason=?5 \
+                        WHERE id=?1 AND (status!=?2 OR revision<?3)", params![id,status,revision,updated_at,reason])?;
+                    if changed != 0 {
+                        replayed += 1;
+                        dependents += crate::stale_dependents_tx(&tx, id, now_ms())? as u64;
+                        tx.execute("UPDATE turns SET state='unknown',revision=revision+1 WHERE state IN ('prepared','delivered') \
+                            AND id IN (SELECT turn_id FROM delivery_items WHERE memory_id=?1)", [id])?;
+                    }
+                }
                 let ids = crate::provenance::sanitize(&tx)?;
                 tx.execute("DELETE FROM snapshots", [])?;
                 tx.commit()?;
-                ids
+                (ids, replayed, dependents)
             };
             self.failpoint("restore_after_sanitize")?;
             let checkpoint = staged.checkpoint()?;
@@ -193,12 +231,14 @@ impl super::Memory {
             // created concurrently. The ready file already contains sanitized data.
             std::fs::hard_link(&ready, &target)?;
             std::fs::remove_file(&ready)?;
+            checkpoint(RestorePoint::Published);
             Ok(RestoreReport {
                 from: snapshot.to_string_lossy().to_string(),
                 to: target.to_string_lossy().to_string(),
                 schema_version: SCHEMA_VERSION, integrity: checked.integrity,
                 tombstones_replayed: tombstones, forgotten_rows_removed: removed,
                 dependents_stale: (affected.len() as u64).saturating_sub(removed), ok: true,
+                knowledge_controls_replayed, knowledge_dependents_stale,
             })
         })();
         if result.is_err() {
@@ -416,4 +456,89 @@ fn cleanup_private_stage(stage: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod restore_controls_tests {
+    use super::*;
+    use crate::{Memory, ProjectRef, RememberRequest, load_memory};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    use std::time::Duration;
+
+    fn record(memory: &mut Memory, project: &ProjectRef, text: &str, event: &str) -> MemoryRecord {
+        memory.remember(&RememberRequest {project:project.clone(),text:text.into(),source_event_id:event.into(),..Default::default()}).unwrap()
+    }
+
+    #[test]
+    fn correction_and_retraction_committed_after_staging_survive_known_v3_restore() {
+        for correction in [false, true] {
+            let dir=tempfile::tempdir().unwrap(); let db=dir.path().join("store.db");
+            let mut current=Memory::open(&db).unwrap();
+            let project=ProjectRef::for_path(dir.path().join("project"));
+            let root=record(&mut current,&project,"Root operation observation","root");
+            let dependent=current.remember_derived(&root.id,&RememberRequest {project:project.clone(),text:"Dependent operation note".into(),source_event_id:"dependent".into(),..Default::default()}).unwrap();
+            let alternative=current.remember_derived(&root.id,&RememberRequest {project:project.clone(),text:"Alternative independently confirmed note".into(),source_event_id:"alternative-derived".into(),..Default::default()}).unwrap();
+            let independent=current.remember_independent(&RememberRequest {project:project.clone(),text:alternative.body.clone(),source_event_id:"independent-observation".into(),..Default::default()}).unwrap();
+            assert_eq!(alternative.id,independent.id);
+            let unrelated=record(&mut current,&project,"Unrelated preserved note","unrelated");
+            let snapshot=dir.path().join("snapshot.db"); current.snapshot(&snapshot).unwrap();
+            let archive=dir.path().join("known-v3.db"); std::fs::copy(&snapshot,&archive).unwrap();
+            let old=Connection::open(&archive).unwrap(); old.pragma_update(None,"user_version",3).unwrap(); drop(old);
+            let old_hash=sha256_file(&archive).unwrap();
+            let mut peer=Memory::open(&db).unwrap();
+            let mut replacement=None;
+            let target=dir.path().join("restored/store.db");
+            let report=current.restore_inner(&archive,&target,false,|point| {
+                if point==RestorePoint::Staged {
+                    if correction { replacement=Some(peer.correct(&root.id,root.revision,"Corrected current observation","correction").unwrap()); }
+                    else { peer.retract(&root.id,root.revision,"withdraw current observation").unwrap(); }
+                }
+            }).unwrap();
+            assert!(report.knowledge_controls_replayed>=1,"{report:?}");
+            assert!(report.knowledge_dependents_stale>=1,"{report:?}");
+            assert_eq!(sha256_file(&archive).unwrap(),old_hash,"input archive was migrated in place");
+            let restored=Memory::open(&target).unwrap();
+            assert_eq!(restored.status().unwrap().schema_version,4);
+            assert_eq!(load_memory(restored.connection(),&root.id).unwrap().status,if correction{"superseded"}else{"retracted"});
+            assert_eq!(load_memory(restored.connection(),&dependent.id).unwrap().status,"stale");
+            let eligible=restored.eligible(&project.key,false).unwrap();
+            assert!(eligible.iter().any(|row|row.id==alternative.id));
+            assert!(eligible.iter().any(|row|row.id==unrelated.id));
+            if let Some(replacement)=replacement { assert!(load_memory(restored.connection(),&replacement).is_err(),"new correction absent from old snapshot was silently imported"); }
+        }
+    }
+
+    #[test]
+    fn second_memory_main_only_control_is_fenced_until_restore_publication() {
+        for correction in [false,true] {
+            let dir=tempfile::tempdir().unwrap(); let db=dir.path().join("store.db");
+            let mut current=Memory::open(&db).unwrap(); let project=ProjectRef::for_path(dir.path().join("project"));
+            let root=record(&mut current,&project,"Cutoff root observation","root");
+            let snapshot=dir.path().join("snapshot.db"); current.snapshot(&snapshot).unwrap();
+            let mut peer=Memory::open(&db).unwrap(); peer.set_busy_timeout(250).unwrap();
+            let (start_tx,start_rx)=mpsc::channel(); let (attempt_tx,attempt_rx)=mpsc::channel(); let (done_tx,done_rx)=mpsc::channel();
+            let published=Arc::new(AtomicBool::new(false)); let peer_published=published.clone(); let id=root.id.clone();
+            let worker=std::thread::spawn(move || {
+                start_rx.recv().unwrap(); attempt_tx.send(()).unwrap();
+                let result=if correction { peer.correct(&id,1,"Later corrected observation","late-correction").map(|_|()) }
+                    else { peer.retract(&id,1,"later current withdrawal").map(|_|()) };
+                done_tx.send((result,peer_published.load(Ordering::SeqCst))).unwrap();
+            });
+            let target=dir.path().join("restored/store.db");
+            current.restore_inner(&snapshot,&target,false,|point| match point {
+                RestorePoint::Cutoff=>{
+                    start_tx.send(()).unwrap(); attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(matches!(done_rx.recv_timeout(Duration::from_millis(80)),Err(mpsc::RecvTimeoutError::Timeout)),"main-only control crossed held cutoff");
+                }
+                RestorePoint::Published=>published.store(true,Ordering::SeqCst),
+                RestorePoint::Staged=>{},
+            }).unwrap();
+            let (result,after_publication)=done_rx.recv_timeout(Duration::from_secs(4)).unwrap(); result.unwrap();
+            assert!(after_publication,"control committed before publication"); worker.join().unwrap();
+            // The copy represents the cutoff, not a promise to synchronize all
+            // future controls after its publication.
+            assert_eq!(load_memory(Memory::open(&target).unwrap().connection(),&root.id).unwrap().status,"active");
+            assert_ne!(load_memory(current.connection(),&root.id).unwrap().status,"active");
+        }
+    }
 }

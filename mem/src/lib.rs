@@ -866,10 +866,10 @@ fn apply_delivery_tx(
     let valid: Option<i64> = tx
         .query_row(
             &format!(
-                "SELECT 1 FROM memories m WHERE m.id=?1 AND m.status='active' AND m.revision=?2 AND {}",
+                "SELECT 1 FROM memories m WHERE m.id=?1 AND m.status='active' AND m.revision=?2 AND (m.valid_until IS NULL OR m.valid_until>?3) AND {}",
                 provenance::valid_memory("m")
             ),
-            params![memory_id, rev],
+            params![memory_id, rev, now],
             |r| r.get(0),
         )
         .optional()?;
@@ -933,10 +933,10 @@ fn record_procedure_applications(
         let valid: Option<i64> = tx
             .query_row(
                 &format!(
-                    "SELECT 1 FROM memories m WHERE m.id=?1 AND m.status='active' AND m.revision=?2 AND {}",
+                    "SELECT 1 FROM memories m WHERE m.id=?1 AND m.status='active' AND m.revision=?2 AND (m.valid_until IS NULL OR m.valid_until>?3) AND {}",
                     provenance::valid_memory("m")
                 ),
-                params![memory_id, delivered_revision],
+                params![memory_id, delivered_revision, now],
                 |r| r.get(0),
             )
             .optional()?;
@@ -946,7 +946,7 @@ fn record_procedure_applications(
         let Some(tool) = tools.iter().find(|tool| {
             procedure::command_applies(&conditions, &tool.command)
                 && observed_terminal(tool) == ObservedTerminal::Success
-                && procedure::application_evidence(tool).is_some()
+                && procedure::application_evidence(tool, &memory_id, delivered_revision).is_some()
         }) else {
             continue;
         };
@@ -954,7 +954,7 @@ fn record_procedure_applications(
         if event_id.is_empty() || event_cancelled(tx, &hash_event_uid(project_id, &event_id))? {
             continue;
         }
-        let Some(evidence) = procedure::application_evidence(tool) else {
+        let Some(evidence) = procedure::application_evidence(tool, &memory_id, delivered_revision) else {
             continue;
         };
         tx.execute(
@@ -1702,7 +1702,7 @@ fn tool_event_text(t: &ToolObservation) -> String {
     format!(
         "tool={} command={} success={} exit={:?} terminal={} output={}",
         clean_text(&t.tool, 100),
-        clean_text(&t.command, 600),
+        clean_text(&t.command, 2000),
         t.success,
         t.exit_code,
         observed_terminal(t).as_str(),

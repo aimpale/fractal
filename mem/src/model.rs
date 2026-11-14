@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: i64 = 3;
+// v4 adds a reader fence for strict procedural conditions; the physical main
+// layout and opaque provenance identities are unchanged from known v3.
+pub const SCHEMA_VERSION: i64 = 4;
+pub const GUARD_SCHEMA_VERSION: i64 = 3;
 pub const ENGINE_MIN_VERSION_NUMBER: i64 = 3_051_003; // 3.51.3: WAL-reset fix
 pub const DEFAULT_MAX_ITEMS: usize = 5;
 pub const DEFAULT_MAX_CHARS: usize = 2200;
@@ -584,6 +587,11 @@ pub struct RestoreReport {
     pub tombstones_replayed: u64,
     pub forgotten_rows_removed: u64,
     pub dependents_stale: u64,
+    /// Current-authority knowledge exclusions overlaid on an older snapshot.
+    #[serde(default)]
+    pub knowledge_controls_replayed: u64,
+    #[serde(default)]
+    pub knowledge_dependents_stale: u64,
     pub ok: bool,
 }
 

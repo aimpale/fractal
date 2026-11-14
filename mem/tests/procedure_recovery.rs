@@ -32,11 +32,11 @@ fn observation(id: &str, command: &str, success: bool, exit_code: Option<i32>, o
 }
 
 fn fail_command() -> String {
-    format!("python {SCRIPT} in.csv out.json")
+    format!("python {SCRIPT} ./in.csv ./out.json")
 }
 
 fn remedy_command() -> String {
-    format!("python {SCRIPT} --encoding=utf-8-sig in.csv out.json")
+    format!("python {SCRIPT} --encoding=utf-8-sig ./in.csv ./out.json")
 }
 
 fn pair(prefix: &str) -> Vec<ToolObservation> {
@@ -74,7 +74,7 @@ fn procedure_from(done: &CompletionResult, memory: &Memory) -> String {
 }
 
 fn full_prompt(script: &str, error: &str) -> String {
-    format!("python {script}\n{error}\nConvert the current table with the observed program.")
+    format!("python {script} ./in.csv ./out.json\n{error}\nConvert the current table with the observed program.")
 }
 
 fn recall_text(memory: &Memory, project: &ProjectRef, prompt: &str) -> String {
@@ -130,14 +130,14 @@ fn real_python_failure_becomes_a_conditional_procedure_and_a_later_command_is_th
     let case = dir.path().join("case");
     std::fs::create_dir_all(&case).unwrap();
     std::fs::write(case.join(SCRIPT), converter()).unwrap();
-    std::fs::write(case.join("in.csv"), b"\xef\xbb\xbfname,qty\nA,1\n").unwrap();
-    let failed = run_python(&case, &[SCRIPT, "in.csv", "out.json"]);
+    std::fs::write(case.join("./in.csv"), b"\xef\xbb\xbfname,qty\nA,1\n").unwrap();
+    let failed = run_python(&case, &[SCRIPT, "./in.csv", "./out.json"]);
     assert!(!failed.0, "{failed:?}");
     assert!(failed.2.lines().any(|line| line.trim() == ERROR), "{}", failed.2);
-    assert!(!case.join("out.json").exists() || !std::fs::read_to_string(case.join("out.json")).unwrap_or_default().contains("\"name\""));
-    let recovered = run_python(&case, &[SCRIPT, "--encoding=utf-8-sig", "in.csv", "out.json"]);
+    assert!(!case.join("./out.json").exists() || !std::fs::read_to_string(case.join("./out.json")).unwrap_or_default().contains("\"name\""));
+    let recovered = run_python(&case, &[SCRIPT, "--encoding=utf-8-sig", "./in.csv", "./out.json"]);
     assert!(recovered.0, "{recovered:?}");
-    let produced = std::fs::read_to_string(case.join("out.json")).unwrap();
+    let produced = std::fs::read_to_string(case.join("./out.json")).unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&produced).unwrap(), serde_json::json!([{"name": "A", "qty": "1"}]));
 
     let mut memory = mem(&dir);
@@ -146,7 +146,7 @@ fn real_python_failure_becomes_a_conditional_procedure_and_a_later_command_is_th
         observation("real-fail", &fail_command(), false, failed.1, &failed.2),
         observation("real-fix", &remedy_command(), true, recovered.1, &recovered.2),
     ];
-    let (_, done) = finish(&mut memory, &project, "Convert in.csv with python convert_rows.py.", tools);
+    let (_, done) = finish(&mut memory, &project, "Convert ./in.csv with python convert_rows.py.", tools);
     let id = procedure_from(&done, &memory);
     let record = load_memory(memory.connection(), &id).unwrap();
     assert_eq!(record.evidence, "verified_tool");
@@ -163,7 +163,7 @@ fn real_python_failure_becomes_a_conditional_procedure_and_a_later_command_is_th
     assert!(text.contains(id.as_str()), "{text}");
 
     let (prepared, done) = finish(&mut memory, &project, &prompt, vec![
-        observation("later-fix", "python convert_rows.py --encoding utf-8-sig next.csv next.json", true, Some(0), ""),
+        observation("later-fix", "python convert_rows.py --encoding utf-8-sig ./next.csv ./next.json", true, Some(0), ""),
     ]);
     assert!(done.created_ids.iter().all(|created| created != &id));
     let (applied, useful, evidence) = application(&memory, &prepared.turn_id, &id);
@@ -173,8 +173,9 @@ fn real_python_failure_becomes_a_conditional_procedure_and_a_later_command_is_th
     assert_eq!(parsed["terminal"], "success");
     assert_eq!(parsed["event"], "later-fix");
     assert_eq!(parsed["useful"], serde_json::Value::Null);
-    assert!(parsed["commandSha256"].as_str().unwrap().len() == 64);
-    assert!(parsed["command"].as_str().unwrap().contains("--encoding"));
+    assert!(parsed.get("commandSha256").is_none());
+    assert!(parsed.get("command").is_none());
+    assert_eq!(parsed["revision"], 1);
 }
 
 #[test]
@@ -231,7 +232,7 @@ fn nested_partial_and_unknown_results_are_not_learned_or_applied() {
     let prompt = full_prompt(SCRIPT, ERROR);
     let (prepared, _) = finish(&mut memory, &project, &prompt, vec![
         observation("wrapped", &remedy_command(), true, Some(0), "{\"status\":\"unknown\"}"),
-        observation("other-ok", "python shape_rows.py other.csv other.json", true, Some(0), "ok"),
+        observation("other-ok", "python shape_rows.py ./other.csv ./other.json", true, Some(0), "ok"),
     ]);
     let (applied, _, evidence) = application(&memory, &prepared.turn_id, &id);
     assert_eq!(applied, 0, "{evidence}");
@@ -244,31 +245,32 @@ fn dropped_flags_and_shell_syntax_do_not_become_a_procedure() {
     let mut memory = mem(&dir);
     let project = project(dir.path());
     let dropped = vec![
-        observation("iso-fail", &format!("python -I {SCRIPT} in.csv out.json"), false, Some(1), ERROR),
+        observation("iso-fail", &format!("python -I {SCRIPT} ./in.csv ./out.json"), false, Some(1), ERROR),
         observation("iso-fix", &remedy_command(), true, Some(0), ""),
     ];
     let (_, dropped_done) = finish(&mut memory, &project, "Convert a table.", dropped);
     assert!(dropped_done.created_ids.is_empty(), "{dropped_done:?}");
     let piped = vec![
-        observation("pipe-fail", &format!("python {SCRIPT} in.csv out.json | more"), false, Some(1), ERROR),
+        observation("pipe-fail", &format!("python {SCRIPT} ./in.csv ./out.json | more"), false, Some(1), ERROR),
         observation("pipe-fix", &remedy_command(), true, Some(0), ""),
     ];
     let (_, piped_done) = finish(&mut memory, &project, "Convert a table.", piped);
     assert!(piped_done.created_ids.is_empty(), "{piped_done:?}");
 
     let kept = vec![
-        observation("kept-fail", &format!("python -I {SCRIPT} in.csv out.json"), false, Some(1), ERROR),
-        observation("kept-fix", &format!("python -I {SCRIPT} --encoding=utf-8-sig in.csv out.json"), true, Some(0), ""),
+        observation("kept-fail", &format!("python -I {SCRIPT} ./in.csv ./out.json"), false, Some(1), ERROR),
+        observation("kept-fix", &format!("python -I {SCRIPT} --encoding=utf-8-sig ./in.csv ./out.json"), true, Some(0), ""),
     ];
     let (_, kept_done) = finish(&mut memory, &project, "Convert a table.", kept);
     let id = procedure_from(&kept_done, &memory);
     let prompt = full_prompt(SCRIPT, ERROR);
     let (without, _) = finish(&mut memory, &project, &prompt, vec![
-        observation("no-iso", &format!("python {SCRIPT} --encoding=utf-8-sig next.csv next.json"), true, Some(0), ""),
+        observation("no-iso", &format!("python {SCRIPT} --encoding=utf-8-sig ./next.csv ./next.json"), true, Some(0), ""),
     ]);
-    assert_eq!(application(&memory, &without.turn_id, &id).0, 0);
-    let (with, _) = finish(&mut memory, &project, &prompt, vec![
-        observation("with-iso", &format!("python -I {SCRIPT} next.csv next.json --encoding utf-8-sig"), true, Some(0), ""),
+    assert!(!without.memory_ids.contains(&id), "unknown interpreter condition was delivered");
+    let iso_prompt = format!("python -I {SCRIPT} ./next.csv ./next.json\n{ERROR}");
+    let (with, _) = finish(&mut memory, &project, &iso_prompt, vec![
+        observation("with-iso", &format!("python -I {SCRIPT} --encoding utf-8-sig ./next.csv ./next.json"), true, Some(0), ""),
     ]);
     let (applied, useful, _) = application(&memory, &with.turn_id, &id);
     assert_eq!(applied, 1);
@@ -301,10 +303,11 @@ fn stale_delivery_and_unrelated_success_cannot_be_applied() {
     assert_eq!(application(&memory, &prepared.turn_id, &id).0, 0);
     assert!(memory.mark_applied(&prepared.turn_id, &id, "model said it was used", Some(true)).is_err());
 
-    let (_, fresh) = finish(&mut memory, &project, "Convert a table.", pair("fresh"));
+    let fresh_project = ProjectRef::for_path(dir.path().join("new-independent-project"));
+    let (_, fresh) = finish(&mut memory, &fresh_project, "Convert a table.", pair("fresh"));
     let fresh_id = procedure_from(&fresh, &memory);
-    let (unrelated, _) = finish(&mut memory, &project, &prompt, vec![
-        observation("unrelated", "python shape_rows.py a.csv b.json", true, Some(0), "ok"),
+    let (unrelated, _) = finish(&mut memory, &fresh_project, &prompt, vec![
+        observation("unrelated", "python shape_rows.py ./a.csv ./b.json", true, Some(0), "ok"),
     ]);
     assert_eq!(application(&memory, &unrelated.turn_id, &fresh_id).0, 0);
 }
@@ -437,4 +440,37 @@ fn a_prompt_cannot_store_a_verified_procedure() {
         |row| row.get(0),
     ).unwrap();
     assert_eq!(procedures, 0);
+}
+
+#[test]
+fn expiry_after_delivery_prevents_automatic_and_manual_application() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = mem(&dir); let project = project(dir.path());
+    let (_, learned) = finish(&mut memory,&project,"Convert table.",pair("expiry-source"));
+    let id = procedure_from(&learned,&memory);
+    let prepared = memory.begin_turn(&BeginTurn {project:project.clone(),prompt:full_prompt(SCRIPT,ERROR),..Default::default()}).unwrap();
+    assert!(prepared.memory_ids.contains(&id));
+    let revision = memory.mark_delivered(&prepared.turn_id,prepared.revision).unwrap();
+    memory.connection().execute("UPDATE memories SET valid_until=1 WHERE id=?1",[&id]).unwrap();
+    memory.complete_turn(&TurnCompletion {turn_id:prepared.turn_id.clone(),expected_revision:revision,outcome:Outcome::Success,
+        tool_results:vec![observation("expired-action",&remedy_command(),true,Some(0),"")],..Default::default()}).unwrap();
+    assert_eq!(application(&memory,&prepared.turn_id,&id).0,0);
+    assert!(memory.mark_applied(&prepared.turn_id,&id,"late external result",None).is_err());
+}
+
+#[test]
+fn withdrawing_later_action_scrubs_its_receipt_without_revoking_independent_procedure() {
+    let dir = tempfile::tempdir().unwrap(); let mut memory=mem(&dir); let project=project(dir.path());
+    let (_,learned)=finish(&mut memory,&project,"Convert table.",pair("independent-source"));
+    let id=procedure_from(&learned,&memory);
+    let (used,_)=finish(&mut memory,&project,&full_prompt(SCRIPT,ERROR),vec![observation("withdrawn-action",
+        "python convert_rows.py --encoding=utf-8-sig ./PRIVATE_ACTION_CANARY.csv ./later.json",true,Some(0),"")]);
+    assert_eq!(application(&memory,&used.turn_id,&id).0,1);
+    let action_uid=memory.event_uid_for(&project.key,"withdrawn-action").unwrap();
+    memory.forget_event(&action_uid,"withdraw actual action observation").unwrap();
+    let receipt=application(&memory,&used.turn_id,&id);
+    assert_eq!(receipt.0,0); assert!(receipt.2.is_empty());
+    assert!(recall_text(&memory,&project,&full_prompt(SCRIPT,ERROR)).contains(&id));
+    let payload:String=memory.connection().query_row("SELECT content FROM events WHERE uid=?1",[action_uid],|r|r.get(0)).unwrap();
+    assert!(payload.is_empty());
 }
