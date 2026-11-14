@@ -1570,11 +1570,13 @@ impl Desk {
         let current = self.runtime_faces.get(session).filter(|runtime| runtime.session_id == session);
         let terminal = current.and_then(|runtime|runtime.outcome.as_ref().filter(|outcome|
             outcome.source == OutcomeSource::NativeTerminal && !outcome.attempt_id.is_empty()
-            && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted")
+            && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted"|"refused"|"max_tokens"|"unknown")
             && runtime.connection_epoch.is_some() && outcome.connection_epoch == runtime.connection_epoch
             && outcome.observed_at <= runtime.observed_at));
         let actual_new_attempt = [in_flight,current.and_then(|runtime|runtime.attempt_id.as_deref())]
-            .into_iter().flatten().any(|attempt|terminal.is_none_or(|outcome|outcome.attempt_id != attempt));
+            // A same-attempt unknown observation is not evidence of a live
+            // turn. A genuinely different attempt remains independently live.
+            .into_iter().flatten().any(|attempt|current.and_then(|runtime|runtime.outcome.as_ref()).is_none_or(|outcome|outcome.attempt_id != attempt));
         if actual_new_attempt {
             return RecoveryOffer::Reattach;
         }
@@ -1682,7 +1684,7 @@ impl Desk {
                 if known.host_epoch != incoming.host_epoch || known.observed_at > incoming.observed_at { return false; }
                 if let Some(terminal) = known.outcome.as_ref().filter(|outcome|
                     !known.busy && outcome.source == OutcomeSource::NativeTerminal
-                    && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted")
+                    && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted"|"refused"|"max_tokens"|"unknown")
                     && known.connection_epoch.is_some() && outcome.connection_epoch == known.connection_epoch
                     && outcome.observed_at <= known.observed_at) {
                     if incoming.connection_epoch == terminal.connection_epoch {
@@ -2694,12 +2696,15 @@ mod tests {
         let mut unknown=runtime(30,None,Some("unknown"));unknown.outcome.as_mut().unwrap().source=OutcomeSource::Recovery;
         desk.observe_runtime("A",unknown);
         assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"Unknown is never idle/success");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"stale same-attempt header does not turn Unknown into alive");
         let mut wrong_connection=runtime(40,None,Some("complete"));wrong_connection.connection_epoch=Some(8);
         desk.observe_runtime("A",wrong_connection);
         assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"a previous connection's terminal is not accepted as this one's success");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"foreign outcome plus stale same-attempt header remains unresolved");
         let completed=runtime(45,None,Some("completed"));
         desk.observe_runtime("A",completed.clone());
         assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Idle,"the actual host vocabulary is completed");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Idle,"a stale header cannot revive canonical completion");
         let mut background=completed;background.observed_at=46;background.native_background_pending=true;
         desk.observe_runtime("A",background);
         assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"a completed typed turn does not resolve observed background tasks");
@@ -2715,6 +2720,19 @@ mod tests {
         assert_eq!(continuation.payload["basis_revision"],12);assert_eq!(continuation.payload["kind"],"native_resume");
         desk.observe_runtime("A",runtime(60,Some("attempt-B"),Some("failed")));
         assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reattach,"an actual newer turn remains running");
+        for state in ["refused","max_tokens","unknown"] {
+            let mut negative=Desk::new();let observed=runtime(20,None,Some(state));
+            negative.observe_runtime("A",observed);
+            assert_eq!(negative.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"known non-success terminal {state} does not revive the old attempt");
+            let old=runtime(20,Some("attempt-A"),None);
+            negative.inspect_intent("A");negative.note_inspect("late-negative".into(),"A",false);
+            assert!(!negative.observe_inspect("A",&inspect("late-negative",&old,"running",false)).unwrap(),"same-tick stale running cannot replace {state}");
+            assert_eq!(negative.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile);
+        }
+        let mut cleanup=runtime(30,Some("attempt-A"),Some("unknown"));
+        cleanup.phase="cleanup_pending".into();cleanup.outcome.as_mut().unwrap().source=OutcomeSource::TransportFailure;
+        let mut negative=Desk::new();negative.observe_runtime("A",cleanup);
+        assert_eq!(negative.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"transport-unknown resource cleanup is not a live native turn");
     }
 
     #[test]
