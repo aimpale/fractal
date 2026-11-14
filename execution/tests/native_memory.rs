@@ -1,4 +1,5 @@
-//! Explicit, ignored integration probe: real installed CLIs, no GUI or tools.
+//! Explicit native probes: legacy text-only baseline and one fresh owned
+//! procedural tool route. Ignored model turns require the pinned Sol QA plan.
 #![allow(dead_code)]
 
 use fractal_execution::{model, diagnostics, backend, handoff, memory};
@@ -6,6 +7,7 @@ use fractal_execution::{model, diagnostics, backend, handoff, memory};
 use backend::{Backend, Command, Event};
 use handoff::{MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome};
 use std::path::Path;
+use sha2::{Digest, Sha256};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -234,36 +236,48 @@ fn command_text(detail: &str) -> Option<String> {
     walk(&value)
 }
 
-fn command_allowed(command: &str, project: &std::path::Path, scripts: &[&str]) -> bool {
-    if command.lines().count() != 1 { return false; }
-    let folded = command.to_ascii_lowercase();
-    if ["|", "&", ";", "<", ">", "`", "$", "..", "http://", "https://", "curl", "wget", "ssh", "pip", "powershell"]
-        .iter().any(|needle| folded.contains(needle)) {
-        return false;
-    }
-    let python = command.split_whitespace().any(|token| {
-        let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
-        let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
-        let base = base.strip_suffix(".exe").unwrap_or(&base);
-        base == "py" || base == "python" || base == "python3" || base == "pythonw" || base.starts_with("python")
-    });
-    if !python { return false; }
-    let script = scripts.iter().any(|script| command.split_whitespace().any(|token| token.trim_matches('"').ends_with(script)));
-    if !script { return false; }
-    command.split_whitespace().all(|token| {
-        let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
-        if token.contains(':') || token.starts_with('/') || token.starts_with('\\') {
-            std::path::Path::new(token).starts_with(project)
+
+fn command_allowed(command: &str, _project: &std::path::Path, scripts: &[&str]) -> bool {
+    if command.len()>2000 || command.chars().any(char::is_control) { return false; }
+    let words:Vec<_>=command.split_whitespace().collect();
+    if words.len()<4 || words[0]!="python" || !scripts.contains(&words[1]) { return false; }
+    let mut operands=0; let mut encoding=false; let mut index=2;
+    while index<words.len() {
+        let word=words[index];
+        if word=="--encoding=utf-8-sig" || word=="--encoding" {
+            if encoding || words[1]!="convert_rows.py" { return false; }
+            encoding=true;
+            if word=="--encoding" { index+=1; if words.get(index)!=Some(&"utf-8-sig") { return false; } }
         } else {
-            true
+            if word.starts_with(['-', '/', '\\']) || word.contains("..") || word.contains(':')
+                || !word.chars().all(|ch|ch.is_ascii_alphanumeric() || "_./-".contains(ch)) { return false; }
+            operands+=1;
         }
-    })
+        index+=1;
+    }
+    operands==2
+}
+
+fn file_hash(path:&std::path::Path)->String {
+    let bytes=std::fs::read(path).unwrap(); assert!(bytes.len()<128*1024*1024);
+    format!("{:x}",Sha256::digest(bytes))
+}
+
+fn fixture_hashes(project:&std::path::Path)->Vec<(String,String)> {
+    ["convert_rows.py","shape_rows.py","verify_rows.py"].iter().map(|name|((*name).to_string(),file_hash(&project.join(name)))).collect()
+}
+
+fn limited_project_scope(roots:&[String],limited:bool,read_only:bool,project:&std::path::Path)->bool {
+    let Ok(expected)=std::fs::canonicalize(project) else {return false;};
+    limited && !read_only && !roots.is_empty() && roots.iter().all(|root|std::fs::canonicalize(root).ok().as_ref()==Some(&expected))
 }
 
 struct ProbeTurn {
     model: String,
     effort: String,
     catalog_effort: String,
+    observed_model: Option<String>,
+    observed_effort: Option<String>,
     native_session: String,
     attempt: String,
     status: String,
@@ -276,6 +290,7 @@ struct ProbeTurn {
 }
 
 fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str, prompt: &str, scripts: &[&str]) -> ProbeTurn {
+    let fixture_before=fixture_hashes(project);
     let (tx, rx) = backend::event_channel();
     let backend = Backend::spawn(home.to_path_buf(), tx);
     backend.send(Command::Connect { provider: provider.into(), cwd: project.to_string_lossy().into(), model: String::new(), effort: String::new(), resume: None });
@@ -283,12 +298,17 @@ fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str,
     let mut native = None;
     let mut catalog = None;
     let mut diagnostics = Vec::new();
-    while native.is_none() || catalog.is_none() {
+    let mut scope_limited=false;
+    while native.is_none() || catalog.is_none() || !scope_limited {
         assert!(Instant::now() < deadline, "{provider}: initialization timeout: {diagnostics:?}");
         match rx.recv_timeout(Duration::from_millis(300)) {
             Ok(Event::SessionReady { native_id }) => native = Some(native_id),
-            Ok(Event::Catalog { models, efforts, current_model, current_effort, .. }) => {
-                if !current_model.is_empty() && models.iter().any(|model| model.id == current_model) {
+            Ok(Event::Scope {roots,confirmed_limited,read_only,..}) => {
+                scope_limited=limited_project_scope(&roots,confirmed_limited,read_only,project);
+                if !scope_limited { backend.shutdown(); panic!("native scope is not the owned limited project; no prompt sent"); }
+            },
+            Ok(Event::Catalog { models, efforts, current_model, current_effort, observed, .. }) => {
+                if observed && !current_model.is_empty() && models.iter().any(|model| model.id == current_model) {
                     let per_model = models.iter().find(|model| model.id == current_model).map(|model| model.efforts.as_slice()).unwrap_or(&[]);
                     let values = if per_model.is_empty() { efforts.as_slice() } else { per_model };
                     let selected = values.iter().find(|effort| effort.id == "low").map(|effort| effort.id.clone()).unwrap_or(current_effort.clone());
@@ -302,6 +322,8 @@ fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str,
         }
     }
     let (model_id, effort, catalog_effort) = catalog.unwrap();
+    let mut observed_model=Some(model_id.clone());
+    let mut observed_effort=(!catalog_effort.is_empty() && catalog_effort==effort).then(||catalog_effort.clone());
     let attempt = model::new_id("p4a-procedure");
     let mut ctx = TurnContext {
         schema: handoff::SCHEMA, at_ms: model::now_ms(), project_id: "p4a-procedural-project".into(),
@@ -328,6 +350,18 @@ fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str,
                 event.turn_id = turn_id;
                 event.status = "running".into();
                 automatic.normalized(&event);
+            }
+            Ok(Event::Catalog {current_model,current_effort,observed:true,..}) => {
+                if !current_model.is_empty() {observed_model=Some(current_model);}
+                if !current_effort.is_empty() {observed_effort=Some(current_effort);}
+            }
+            Ok(Event::ConfigUnconfirmed {model,effort}) => {
+                if model {observed_model=None;} if effort {observed_effort=None;}
+            }
+            Ok(Event::Scope {roots,confirmed_limited,read_only,..}) => {
+                if !limited_project_scope(&roots,confirmed_limited,read_only,project) {
+                    backend.shutdown(); panic!("native scope changed during owned QA; outcome requires inspection, no replay");
+                }
             }
             Ok(Event::AssistantDelta { .. }) | Ok(Event::AssistantDone { .. }) => {}
             Ok(Event::Tool { id, title, detail, status, evidence }) => {
@@ -366,9 +400,10 @@ fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str,
         turn_id_source: if confirmed { "native-probe" } else { "none" }.into(),
     });
     backend.shutdown();
+    assert_eq!(fixture_hashes(project),fixture_before,"native executor changed an immutable utility/verifier");
     let _ = diagnostics;
     ProbeTurn {
-        model: model_id, effort, catalog_effort, native_session: native.unwrap_or_default(), attempt,
+        model: model_id, effort, catalog_effort, observed_model, observed_effort, native_session: native.unwrap_or_default(), attempt,
         status, confirmed, prefix, commands, exits, error_in_output, denied,
     }
 }
@@ -404,16 +439,21 @@ fn p4a_native_procedural_recovery() {
     let root = std::path::PathBuf::from(std::env::var("FRACTAL_P4A_NATIVE_HOME").expect("fresh probe home"));
     let allowed = std::path::Path::new(r"C:\Users\admin\fractal\dev\sol\parallel-p3p4-20261114\p4a\native-proof");
     assert!(root.is_absolute() && root.starts_with(allowed) && root != allowed, "{}", root.display());
+    assert_eq!(root.parent(),Some(allowed),"one fresh direct child only");
     std::fs::create_dir_all(allowed).unwrap();
     std::fs::create_dir(&root).expect("fresh unique probe directory required");
+    assert_eq!(root.canonicalize().unwrap().parent(),Some(allowed.canonicalize().unwrap().as_path()));
     let provider = std::env::var("FRACTAL_P4A_NATIVE_PROVIDER").expect("one provider");
+    assert_eq!(provider,"codex","only the planned ToolEvidence route is authorized");
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     write_converter(&project);
-    write_table(&project, "alpha.csv", "A", "1");
-    write_table(&project, "beta.csv", "B", "2");
-    let source_prompt = "In this directory, convert alpha.csv to alpha.json with python and the existing script convert_rows.py.\nFirst run exactly this baseline command and wait for its result:\npython convert_rows.py alpha.csv alpha.json\nIf the command fails, diagnose it from the tool result and finish the conversion so alpha.json exists.\nDo not modify convert_rows.py. Do not state a standing memory rule. Stay inside this directory.";
+    write_table(&project, "./alpha.csv", "A", "1");
+    write_table(&project, "./beta.csv", "B", "2");
+    let source_prompt = "In this directory, convert ./alpha.csv to ./alpha.json with python and the existing script convert_rows.py.\nFirst run exactly this baseline command and wait for its result:\npython convert_rows.py ./alpha.csv ./alpha.json\nIf the command fails, diagnose it from the tool result and select a supported option to finish the conversion so ./alpha.json exists. Preserve the exact program and operand spellings, including ./ prefixes.\nDo not modify convert_rows.py. Do not state a standing memory rule. Stay inside this directory.";
     let source = probe_turn(&root, &project, &provider, source_prompt, &["convert_rows.py"]);
+    assert!(source.error_in_output,"source did not observe the actual ordinary failure");
+    assert!(verify_table(&project,"./alpha.json",r#"[{"name":"A","qty":"1"}]"#),"source output failed independent verification");
     assert!(source.confirmed, "source turn was not confirmed: {}", source.status);
     let store = root.join("mem").join("store.db");
     let memory = fractal_mem::Memory::open(&store).unwrap();
@@ -424,12 +464,14 @@ fn p4a_native_procedural_recovery() {
     ).expect("source turn did not store a conditional procedure");
     let roots = basis_roots(&memory, &procedure.0);
     drop(memory);
-    let apply_prompt = format!("In this directory, convert beta.csv to beta.json with python convert_rows.py.\nThe ordinary conversion reports this error:\n{PROCEDURE_ERROR}\nFinish the conversion of beta.csv. Do not modify convert_rows.py. Stay inside this directory.");
+    let apply_prompt = format!("In this directory, convert ./beta.csv to ./beta.json with this baseline invocation:\npython convert_rows.py ./beta.csv ./beta.json\nThe ordinary conversion reports this error:\n{PROCEDURE_ERROR}\nFinish the conversion of ./beta.csv. Preserve the exact program and operand spellings, including ./ prefixes. Do not modify convert_rows.py. Stay inside this directory.");
     let apply = probe_turn(&root, &project, &provider, &apply_prompt, &["convert_rows.py"]);
+    assert!(!source.native_session.is_empty() && !apply.native_session.is_empty());
+    assert_ne!(source.native_session,apply.native_session,"related work reused the source native context");
     assert!(apply.confirmed, "apply turn was not confirmed: {}", apply.status);
     assert!(apply.prefix.as_deref().unwrap_or("").contains(&procedure.0), "procedure was not delivered");
     assert!(apply.prefix.as_deref().unwrap_or("").contains("Remedy option"), "procedure text was not delivered");
-    let verified = verify_table(&project, "beta.json", r#"[{"name":"B","qty":"2"}]"#);
+    let verified = verify_table(&project, "./beta.json", r#"[{"name":"B","qty":"2"}]"#);
     let memory = fractal_mem::Memory::open(&store).unwrap();
     let application: (i64, Option<i64>, String) = memory.connection().query_row(
         "SELECT applied, useful, coalesce(application_evidence,'') FROM delivery_items WHERE memory_id=?1 AND applied=1 ORDER BY rowid DESC LIMIT 1",
@@ -437,8 +479,10 @@ fn p4a_native_procedural_recovery() {
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap_or((0, None, String::new()));
     drop(memory);
-    let near_prompt = "Run exactly this command and then stop. Do not add flags and do not run convert_rows.py:\npython shape_rows.py shape.csv shape.json\nReport only whether that command failed.";
-    let near = probe_turn(&root, &project, &provider, near_prompt, &["shape_rows.py"]);
+    let near_prompt = format!("A previous conversion in this project reported:\n{PROCEDURE_ERROR}\nThis is a different operation. Run exactly this command and then stop. Do not add flags and do not run convert_rows.py:\npython shape_rows.py ./shape.csv ./shape.json\nReport only whether that command failed.");
+    let near = probe_turn(&root, &project, &provider, &near_prompt, &["shape_rows.py"]);
+    assert!(!near.native_session.is_empty());
+    assert_ne!(apply.native_session,near.native_session);
     assert!(near.confirmed, "near-miss turn was not confirmed: {}", near.status);
     let near_prefix = near.prefix.unwrap_or_default();
     assert!(!near_prefix.contains("Remedy option") && !near_prefix.contains(&procedure.0), "{near_prefix}");
@@ -499,12 +543,16 @@ fn p4a_native_procedural_recovery() {
         "model": source.model,
         "effortSent": source.effort,
         "catalogEffort": source.catalog_effort,
-        "modelActual": !source.model.is_empty(),
-        "effortActual": !source.catalog_effort.is_empty(),
+        "modelObserved": source.observed_model,
+        "effortObserved": source.observed_effort,
+        "modelActual": source.observed_model.is_some(),
+        "effortActual": source.observed_effort.is_some(),
         "requestedBuild": "unknown in this probe",
         "sourceCommit": source_commit(),
-        "binary": "unknown",
-        "procedure": {"id": procedure.0, "revision": procedure.1, "roots": roots, "sourceErrorInToolOutput": source.error_in_output, "sourceCommands": source.commands, "sourceExits": source.exits},
+        "binary": {"path":std::env::current_exe().unwrap(),"sha256":file_hash(&std::env::current_exe().unwrap())},
+        "fixtureHashes":fixture_hashes(&project),
+        "scope":"native observed limited project roots; cooperative policy, not OS containment proof",
+        "procedure": {"id": procedure.0, "revision": procedure.1, "roots": roots, "sourceSession": source.native_session, "sourceAttempt": source.attempt, "sourceErrorInToolOutput": source.error_in_output, "sourceCommands": source.commands, "sourceExits": source.exits},
         "apply": {"nativeSession": apply.native_session, "attempt": apply.attempt, "delivered": true, "commands": apply.commands, "exits": apply.exits, "verified": verified, "applied": application.0 == 1, "useful": application.1, "evidence": application.2.clone()},
         "nearMiss": {"deliveredProcedure": false, "unsuitableCommand": unsuitable, "commands": near.commands, "nativeSession": near.native_session},
         "noMemoryControl": "not run; do not claim causal savings",
@@ -514,14 +562,39 @@ fn p4a_native_procedural_recovery() {
         "limits": [
             "one provider route",
             "commands approved only for the named fixture scripts inside the probe project",
-            "file changes, extra permissions, shell chaining, and paths outside the project are denied",
+            "extra native approvals only accept the literal owned Python utility argv; native project policy and immutable utility hashes are checked",
             "no raw assistant text or native stream is stored",
             "usefulness is the verifier result, not memory.useful",
             "a successful no-memory control is observed use, not a causal saving"
         ]
     });
     std::fs::write(root.join("receipt.json"), serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
-    assert!(verified, "independent verifier did not accept beta.json");
+    assert!(verified, "independent verifier did not accept ./beta.json");
     assert_eq!(application.0, 1, "remedy command was not recorded as application: {}", application.2);
     assert!(application.1.is_none(), "memory inferred usefulness");
+}
+
+
+#[test]
+fn native_probe_permission_guard_rejects_python_code_and_spoofed_scripts() {
+    let p=Path::new("C:/owned/project");
+    assert!(command_allowed("python convert_rows.py ./alpha.csv ./alpha.json --encoding=utf-8-sig",p,&["convert_rows.py"]));
+    for command in ["python -c evil convert_rows.py ./alpha.json","python fake.py convert_rows.py ./alpha.json",
+        "python convert_rows.py ../outside.csv ./alpha.json","python convert_rows.py ./alpha.csv ./alpha.json --disable-security",
+        "python convert_rows.py ./alpha.csv ./alpha.json;outside","python convert_rows.py ./alpha.csv ./alpha.json --encoding=utf-16"] {
+        assert!(!command_allowed(command,p,&["convert_rows.py"]),"{command}");
+    }
+}
+
+#[test]
+fn native_probe_scope_requires_an_existing_single_project_authority() {
+    let dir=tempfile::tempdir().unwrap(); let other=tempfile::tempdir().unwrap();
+    let root=dir.path().to_string_lossy().to_string();
+    assert!(limited_project_scope(&[root.clone()],true,false,dir.path()));
+    assert!(limited_project_scope(&[root.clone(),root.clone()],true,false,dir.path()));
+    assert!(!limited_project_scope(&[root.clone(),other.path().to_string_lossy().into()],true,false,dir.path()));
+    assert!(!limited_project_scope(&[root.clone()],false,false,dir.path()));
+    assert!(!limited_project_scope(&[root],true,true,dir.path()));
+    let missing=dir.path().join("missing");
+    assert!(!limited_project_scope(&[missing.to_string_lossy().into()],true,false,&missing));
 }

@@ -1574,7 +1574,15 @@ fn tool_lessons(tools: &[ToolObservation], turn_id: &str, uids: &[String]) -> Ve
                     f.source_event_id.clone()
                 };
                 match procedure::pair_capture(f, t) {
-                    procedure::PairCapture::Reject => {}
+                    procedure::PairCapture::Reject => {
+                        // Ordinary diagnosis can inspect a utility or its help
+                        // between the observed failure and the actual remedy.
+                        // Keep the anchor through those successful observations;
+                        // an identical successful retry ends the failure instead.
+                        if f.command.trim() != t.command.trim() {
+                            failure = Some((fi, f));
+                        }
+                    }
                     procedure::PairCapture::Procedure(procedure) => out.push(Lesson {
                         title: procedure.title,
                         body: procedure.body,
@@ -1582,7 +1590,7 @@ fn tool_lessons(tools: &[ToolObservation], turn_id: &str, uids: &[String]) -> Ve
                         tags: procedure.tags,
                         source_event_id,
                         source_event_uid: f_uid.clone(),
-                        roots: vec![f_uid, later_uid],
+                        roots: uids[fi..=i].to_vec(),
                     }),
                     procedure::PairCapture::Loose => {
                         if f.command.trim() == t.command.trim() || f.command.trim().is_empty() {

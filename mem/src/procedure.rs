@@ -253,12 +253,15 @@ fn applicable(procedure: &Procedure, query: &str) -> bool {
 }
 
 fn baseline_matches(atoms: &[Atom], args: &[Arg]) -> bool {
-    let baseline: Vec<Atom> = atoms.iter().filter_map(|atom| match atom {
+    args_match(&baseline_atoms(atoms), args)
+}
+
+fn baseline_atoms(atoms: &[Atom]) -> Vec<Atom> {
+    atoms.iter().filter_map(|atom| match atom {
         Atom::Remedy { name, before: Some(value), .. } => Some(Atom::Fixed { name: name.clone(), value: value.clone() }),
         Atom::Remedy { before: None, .. } => None,
         other => Some(other.clone()),
-    }).collect();
-    args_match(&baseline, args)
+    }).collect()
 }
 
 
@@ -949,6 +952,10 @@ fn procedure_text(procedure: &Procedure) -> String {
         Atom::Fixed { name, value } | Atom::Remedy { name, value, .. } => flag_text(name, value),
     }).collect::<Vec<_>>().join(" ");
     let command_interpreter = procedure.interpreter.join(" ");
+    let baseline_order = baseline_atoms(&procedure.atoms).iter().map(|atom| match atom {
+        Atom::Slot => "<current-relative-path>".to_string(), Atom::Word(word) => word.clone(),
+        Atom::Fixed { name, value } | Atom::Remedy { name, value, .. } => flag_text(name, value),
+    }).collect::<Vec<_>>().join(" ");
     let examples = if procedure.examples.is_empty() {
         "none".to_string()
     } else {
@@ -966,6 +973,7 @@ fn procedure_text(procedure: &Procedure) -> String {
          Operand slots: {slots}. Supply the current task operands as single arguments. Observed paths are examples, not required values.\n\
          Observed operand examples: {examples}\n\
          Remedy option: {remedy}\n\
+         Required baseline argv: {program} {command_interpreter} {operation} {baseline_order}\n\
          Observed argv order: {program} {command_interpreter} {operation} {ordered}\n\
          Limitations: deliver this only when the complete baseline invocation, interpreter arguments, fixed argv order, operand count, and explicit error all match. Exactly one observed option change is included.\n\
          {NOT_PROOF}\n\

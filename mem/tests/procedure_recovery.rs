@@ -379,7 +379,9 @@ fn a_procedure_is_omitted_whole_when_the_budget_is_short_and_ordinary_text_still
         text: "Project notes stay short and local.".into(),
         ..Default::default()
     }).unwrap();
-    let prompt = format!("{}\nProject notes", full_prompt(SCRIPT, ERROR));
+    // Keep the independent note's lookup terms inside the bounded FTS query;
+    // this test exercises render budget, not long-query term truncation.
+    let prompt = format!("Project notes\n{}", full_prompt(SCRIPT, ERROR));
     let tight = memory.recall(&RecallRequest {
         project: project.clone(), query: prompt.clone(), max_chars: 700, ..Default::default()
     }).unwrap();
@@ -473,4 +475,19 @@ fn withdrawing_later_action_scrubs_its_receipt_without_revoking_independent_proc
     assert!(recall_text(&memory,&project,&full_prompt(SCRIPT,ERROR)).contains(&id));
     let payload:String=memory.connection().query_row("SELECT content FROM events WHERE uid=?1",[action_uid],|r|r.get(0)).unwrap();
     assert!(payload.is_empty());
+}
+
+#[test]
+fn ordinary_diagnosis_between_failure_and_remedy_preserves_all_observed_roots() {
+    let dir=tempfile::tempdir().unwrap(); let mut memory=mem(&dir); let project=project(dir.path());
+    let (_,learned)=finish(&mut memory,&project,"Convert table.",vec![
+        observation("diagnose-fail",&fail_command(),false,Some(1),ERROR),
+        observation("diagnose-help","python convert_rows.py --help",true,Some(0),"usage: src dst --encoding ENCODING"),
+        observation("diagnose-recover",&remedy_command(),true,Some(0),""),
+    ]);
+    let id=procedure_from(&learned,&memory);
+    assert_eq!(memory.connection().query_row("SELECT count(*) FROM basis_events WHERE memory_id=?1",[&id],|r|r.get::<_,i64>(0)).unwrap(),3);
+    let help=memory.event_uid_for(&project.key,"diagnose-help").unwrap();
+    memory.forget_event(&help,"withdraw intermediary diagnostic observation").unwrap();
+    assert!(!recall_text(&memory,&project,&full_prompt(SCRIPT,ERROR)).contains(&id));
 }
