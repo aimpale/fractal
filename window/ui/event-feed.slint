@@ -324,8 +324,9 @@ component PermissionView inherits Rectangle {
     in property <bool> can-allow-once;
     in property <bool> can-deny;
     callback action(string);
+    private property <bool> expanded: false;
     preferred-width: max(operation.preferred-width, decision.preferred-width);
-    height: operation.preferred-height + decision.preferred-height;
+    height: operation.preferred-height + decision.preferred-height + (root.expanded ? raw-details.preferred-height : 0px);
     background: #EEF1F6.mix(#263041, 1 - Palette.phase);
     border-radius: 11px; clip: true;
     operation := VerticalLayout {
@@ -362,15 +363,20 @@ component PermissionView inherits Rectangle {
     decision := HorizontalLayout {
         x: 0px; y: operation.preferred-height; width: root.width; height: self.preferred-height;
         padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 10px; spacing: 0px;
-        QuietText {
+        if root.data.detail == "": QuietText {
             text: root.data.changes.length > 0 ? root.data.title : "Разрешить действие?";
             height: 32px; font-size: 13px; horizontal-stretch: 0;
             vertical-alignment: center; wrap: no-wrap;
         }
-        Rectangle { width: 16px; }
-        TextButton { label: "Разрешить один раз"; filled: true; selected: true; available: root.can-allow-once; activated => { root.action("allow-once"); } }
-        Rectangle { width: 8px; }
-        TextButton { label: "Отказать"; filled: true; available: root.can-deny; activated => { root.action("deny"); } }
+        if root.data.detail == "": Rectangle { width: 16px; }
+        if root.data.detail == "": TextButton { label: "Разрешить один раз"; filled: true; selected: true; available: root.can-allow-once; activated => { root.action("allow-once"); } }
+        if root.data.detail == "": Rectangle { width: 8px; }
+        if root.data.detail == "": TextButton { label: "Отказать"; filled: true; available: root.can-deny; activated => { root.action("deny"); } }
+        if root.data.detail != "": TextButton { label: root.expanded ? "Скрыть подробности" : "Подробности запроса"; activated => { root.expanded = !root.expanded; } }
+    }
+    raw-details := VerticalLayout {
+        visible: root.expanded; x: 0px; y: operation.preferred-height + decision.preferred-height; width: root.width; height: self.preferred-height;
+        padding: 16px; CodeText { text: root.data.detail; }
     }
 }
 

@@ -8,6 +8,7 @@
 //! before rejecting it, so those operations are withheld until protocol >= 2.
 
 use serde_json::{json, Value};
+use fractal_execution::model::OutcomeSource;
 use fractal_execution::presentation::{AttachmentRef, DraftSetRequest, ChatConfigRequest, NativeCommandRequest, ContinueRequest, RuntimeView};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -255,6 +256,7 @@ struct HistoryRead {
     started: bool,
     /// Host said this page walk reached the durable end. Distinct from one body window being whole.
     complete: bool,
+    refresh_requested: bool,
     /// User opened an earlier range. Automatic forward reads and tail-follow pause.
     pinned: bool,
     inflight: Option<String>,
@@ -324,6 +326,8 @@ struct RecoveryFace {
     continuation_kind: String,
     basis_revision: u64,
     known: bool,
+    /// Runtime from the same inspect response, not a display-label inference.
+    runtime_basis: Option<RuntimeView>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +357,8 @@ pub enum RecoveryOffer {
     Continue,
     Reconcile,
     Idle,
+    Failed,
+    Stopped,
 }
 
 pub struct Desk {
@@ -1313,12 +1319,19 @@ impl Desk {
 
     pub fn next_history(&mut self, session: &str) -> Option<Intent> {
         let read = self.history.entry(session.to_string()).or_default();
+        let tail_start = if read.complete && read.refresh_requested && !read.pinned && !read.hold && read.inflight.is_none() {
+            read.complete = false;
+            read.refresh_requested = false;
+            read.next = None;
+            Some(read.messages.keys().next_back().copied().unwrap_or(0))
+        } else { None };
         if read.inflight.is_some() || read.complete || read.hold || read.pinned {
             return None;
         }
         let cursor = read.next.clone();
         let generation = read.generation;
         let mut payload = json!({});
+        if let Some(index) = tail_start { payload["start_index"] = json!(index); }
         if let Some(cursor) = cursor {
             payload["cursor"] = cursor;
         }
@@ -1326,6 +1339,14 @@ impl Desk {
         read.started = true;
         read.inflight = Some(request_hint);
         Some(Intent::new("history.page", json!({"session_id": session}), payload, 1))
+    }
+
+    /// A completed walk is a point-in-time observation, not a permanent end.
+    /// Re-read only the last known message and any appended messages. Never
+    /// move an explicitly pinned reader or overwrite an independent read error.
+    pub fn refresh_history_tail(&mut self, session: &str) {
+        let read = self.history.entry(session.to_string()).or_default();
+        if !read.pinned && !read.hold { read.refresh_requested = true; }
     }
 
     pub fn clear_history_inflight(&mut self, session: &str) {
@@ -1545,10 +1566,66 @@ impl Desk {
         self.recovery.insert(session.to_string(), face);
     }
 
-    pub fn recovery_offer(&self, session: &str, in_flight: bool, saw_unknown_message: bool) -> RecoveryOffer {
-        if in_flight {
+    pub fn recovery_offer(&self, session: &str, in_flight: Option<&str>, saw_unknown_message: bool) -> RecoveryOffer {
+        let current = self.runtime_faces.get(session).filter(|runtime| runtime.session_id == session);
+        let terminal = current.and_then(|runtime|runtime.outcome.as_ref().filter(|outcome|
+            outcome.source == OutcomeSource::NativeTerminal && !outcome.attempt_id.is_empty()
+            && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted"|"refused"|"max_tokens"|"unknown")
+            && runtime.connection_epoch.is_some() && outcome.connection_epoch == runtime.connection_epoch
+            && outcome.observed_at <= runtime.observed_at));
+        let actual_new_attempt = [in_flight,current.and_then(|runtime|runtime.attempt_id.as_deref())]
+            // A same-attempt unknown observation is not evidence of a live
+            // turn. A genuinely different attempt remains independently live.
+            .into_iter().flatten().any(|attempt|current.and_then(|runtime|runtime.outcome.as_ref()).is_none_or(|outcome|outcome.attempt_id != attempt));
+        if actual_new_attempt {
             return RecoveryOffer::Reattach;
         }
+        if current.is_some_and(|runtime|runtime.busy) && terminal.is_none() { return RecoveryOffer::Reconcile; }
+        let recovery = self.recovery.get(session);
+        // An explicitly offered continuation from an equally fresh inspection
+        // keeps its revision/kind semantics. A terminal outcome is not itself
+        // permission to continue or replay anything.
+        if recovery.is_some_and(|face| face.known && face.state == "interrupted"
+            && face.can_continue && !face.continuation_kind.is_empty()
+            && current.is_none_or(|runtime| face.runtime_basis.as_ref().is_some_and(|basis|
+                basis.session_id == session && basis.host_epoch == runtime.host_epoch
+                    && basis.observed_at >= runtime.observed_at))) {
+            return RecoveryOffer::Continue;
+        }
+        if let Some(runtime) = current {
+            if let Some(basis) = recovery.and_then(|face| face.runtime_basis.as_ref()) {
+                if basis.host_epoch != runtime.host_epoch { return RecoveryOffer::Reconcile; }
+                if basis.observed_at > runtime.observed_at {
+                    // The cached runtime is older; use the inspection below.
+                    return self.inspected_recovery_offer(session, saw_unknown_message);
+                }
+            }
+            if let Some(outcome) = &runtime.outcome {
+                if outcome.attempt_id.is_empty()
+                    || runtime.connection_epoch.is_none()
+                    || outcome.connection_epoch != runtime.connection_epoch
+                    || outcome.observed_at > runtime.observed_at {
+                    return RecoveryOffer::Reconcile;
+                }
+                if outcome.source == OutcomeSource::NativeTerminal {
+                    return match outcome.state.as_str() {
+                        "completed" | "complete" => if runtime.native_background_pending {RecoveryOffer::Reconcile}else{RecoveryOffer::Idle},
+                        "failed" => RecoveryOffer::Failed,
+                        "cancelled" | "interrupted" => RecoveryOffer::Stopped,
+                        _ => RecoveryOffer::Reconcile,
+                    };
+                }
+                return RecoveryOffer::Reconcile;
+            }
+            if recovery.is_some_and(|face|face.runtime_basis.as_ref().is_some_and(|basis|
+                basis.observed_at < runtime.observed_at && (face.state == "running" || face.can_reattach))) {
+                return RecoveryOffer::Reconcile;
+            }
+        }
+        self.inspected_recovery_offer(session, saw_unknown_message)
+    }
+
+    fn inspected_recovery_offer(&self, session: &str, saw_unknown_message: bool) -> RecoveryOffer {
         if let Some(face) = self.recovery.get(session) {
             if face.known && (face.state == "running" || face.can_reattach) && face.state != "interrupted" {
                 return RecoveryOffer::Reattach;
@@ -1559,12 +1636,13 @@ impl Desk {
             if face.known && (face.state == "unknown" || face.state.is_empty()) {
                 return RecoveryOffer::Reconcile;
             }
+            if face.known && face.state != "idle" { return RecoveryOffer::Reconcile; }
         }
         if saw_unknown_message { RecoveryOffer::Reconcile } else { RecoveryOffer::Idle }
     }
 
     pub fn confirm_continue(&self, session: &str) -> Result<Intent, String> {
-        if self.recovery_offer(session, false, false) != RecoveryOffer::Continue {
+        if self.recovery_offer(session,None, false) != RecoveryOffer::Continue {
             return Err("Продолжение не предлагается. Unknown и живой ход не отправляются заново.".into());
         }
         let face = self.recovery.get(session).ok_or("Нет recovery view")?;
@@ -1598,6 +1676,32 @@ impl Desk {
                 return Ok(false);
             }
         }
+        let inspection_runtime = reply.result.get("runtime").cloned()
+            .and_then(|value| serde_json::from_value::<RuntimeView>(value).ok())
+            .filter(|runtime| runtime.session_id == session);
+        let runtime_current = inspection_runtime.as_ref().map(|incoming| {
+            self.runtime_faces.get(session).is_none_or(|known| {
+                if known.host_epoch != incoming.host_epoch || known.observed_at > incoming.observed_at { return false; }
+                if let Some(terminal) = known.outcome.as_ref().filter(|outcome|
+                    !known.busy && outcome.source == OutcomeSource::NativeTerminal
+                    && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted"|"refused"|"max_tokens"|"unknown")
+                    && known.connection_epoch.is_some() && outcome.connection_epoch == known.connection_epoch
+                    && outcome.observed_at <= known.observed_at) {
+                    if incoming.connection_epoch == terminal.connection_epoch {
+                        // Attempt identity breaks same-millisecond ties: an
+                        // already terminal A cannot become running A again.
+                        if incoming.attempt_id.as_deref() == Some(terminal.attempt_id.as_str()) { return false; }
+                        if incoming.attempt_id.is_none() && incoming.outcome.as_ref().is_none_or(|outcome|
+                            outcome.attempt_id == terminal.attempt_id && outcome.observed_at < terminal.observed_at) { return false; }
+                    }
+                }
+                true
+            })
+        }).unwrap_or_else(||!self.runtime_faces.contains_key(session)
+            && reply.result.get("runtime").and_then(|runtime|runtime.get("session_id")).and_then(Value::as_str).is_none_or(|id|id==session));
+        // The caller also consumes the session header. Reject the whole stale
+        // inspection before it can recreate an old in_flight in that consumer.
+        if !runtime_current { return Ok(false); }
         if let Some(text) = reply.result.get("draft").and_then(Value::as_str) {
             let revision = reply.result.get("draft_revision").and_then(Value::as_u64).unwrap_or(0);
             self.bind_host_draft(session, text, revision);
@@ -1650,7 +1754,7 @@ impl Desk {
             }).unwrap_or_default();
             self.set_commands(session, status, commands);
         }
-        if let Some(recovery) = reply.result.get("recovery") {
+        if let Some(recovery) = reply.result.get("recovery").filter(|_| runtime_current) {
             self.recovery.insert(session.to_string(), RecoveryFace {
                 state: recovery.get("state").and_then(Value::as_str).unwrap_or("").to_string(),
                 reason: recovery.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -1659,6 +1763,7 @@ impl Desk {
                 continuation_kind: recovery.get("continuation_kind").and_then(Value::as_str).unwrap_or("").to_string(),
                 basis_revision: recovery.get("basis_revision").and_then(Value::as_u64).unwrap_or(0),
                 known: true,
+                runtime_basis: inspection_runtime.clone(),
             });
         }
         if let Some(modes) = reply.result.get("config").and_then(|config| config.get("modes")).and_then(Value::as_array) {
@@ -1667,8 +1772,8 @@ impl Desk {
         if let Some(caps) = reply.result.get("attachment_capabilities").and_then(Value::as_array) {
             self.capabilities.insert(session.to_string(), parse_caps(caps));
         }
-        if let Some(runtime) = reply.result.get("runtime") {
-            if let Ok(face) = serde_json::from_value::<RuntimeView>(runtime.clone()) {
+        if let Some(runtime) = reply.result.get("runtime").filter(|_| runtime_current) {
+            if let Some(face) = inspection_runtime {
                 self.observe_runtime(session, face);
             } else {
                 self.runtime_lines.insert(session.to_string(), runtime_line(runtime));
@@ -2533,22 +2638,101 @@ mod tests {
     #[test]
     fn reopen_reattaches_offers_continue_or_reconciles_without_a_blind_resend() {
         let mut desk = Desk::new();
-        assert_eq!(desk.recovery_offer("A", true, false), RecoveryOffer::Reattach);
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"), false), RecoveryOffer::Reattach);
         assert!(desk.confirm_continue("A").is_err());
         desk.set_recovery("A", RecoveryFace {
             state: "interrupted".into(), can_continue: true, continuation_kind: "fresh_linked".into(),
             basis_revision: 9, known: true, ..RecoveryFace::default()
         });
-        assert_eq!(desk.recovery_offer("A", false, false), RecoveryOffer::Continue);
+        assert_eq!(desk.recovery_offer("A",None, false), RecoveryOffer::Continue);
         let intent = desk.confirm_continue("A").unwrap();
         assert_eq!(intent.op, OP_SESSION_CONTINUE);
         assert_eq!(intent.payload["basis_revision"], 9);
         assert_eq!(intent.payload["kind"], "fresh_linked");
         assert!(admit(&intent, 1).is_err());
         desk.set_recovery("A", RecoveryFace { state: "unknown".into(), known: true, ..RecoveryFace::default() });
-        assert_eq!(desk.recovery_offer("A", false, false), RecoveryOffer::Reconcile);
+        assert_eq!(desk.recovery_offer("A",None, false), RecoveryOffer::Reconcile);
         assert!(desk.confirm_continue("A").unwrap_err().contains("не отправляются"));
-        assert_eq!(desk.recovery_offer("B", false, true), RecoveryOffer::Reconcile);
+        assert_eq!(desk.recovery_offer("B",None, true), RecoveryOffer::Reconcile);
+    }
+
+    #[test]
+    fn native_terminal_defeats_cached_and_late_running_inspect_without_losing_continue() {
+        fn runtime(at:u64, attempt:Option<&str>, state:Option<&str>) -> RuntimeView {
+            serde_json::from_value(json!({"session_id":"A","actor_id":"actor-A","attempt_id":attempt,
+                "connection_epoch":7,"host_epoch":1,"phase":if attempt.is_some(){"running"}else{"idle"},
+                "busy":attempt.is_some(),"ready":true,"observed_at":at,"cause":null,"timings":[],
+                "outcome":state.map(|state|json!({"attempt_id":"attempt-A","state":state,"source":"native_terminal",
+                    "observed_at":at,"connection_epoch":7,"native_session_id":null,"native_turn_id":null,"cause":null}))})).unwrap()
+        }
+        fn inspect(id:&str, view:&RuntimeView, state:&str, continuation:bool) -> HostReply {
+            HostReply{request_id:id.into(),op:OP_SESSION_INSPECT.into(),outcome:"accepted".into(),code:"ok".into(),message:String::new(),
+                result:json!({"summary":{"id":"A"},"runtime":view,"recovery":{"state":state,
+                    "can_reattach":state=="running","can_continue":continuation,
+                    "continuation_kind":if continuation{Some("native_resume")}else{None},"basis_revision":12}})}
+        }
+        let mut desk=Desk::new();
+        let running=runtime(10,Some("attempt-A"),None);
+        desk.inspect_intent("A");desk.note_inspect("running".into(),"A",false);
+        desk.observe_inspect("A",&inspect("running",&running,"running",false)).unwrap();
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reattach);
+        desk.inspect_intent("A");desk.note_inspect("late".into(),"A",false);
+        let failed=runtime(20,None,Some("failed"));
+        desk.observe_runtime("A",failed.clone());
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Failed,"broadcast native failure supersedes the earlier running inspection");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Failed,"stale same-attempt in_flight cannot revive its terminal");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-B"),false),RecoveryOffer::Reattach,"a genuinely newer session attempt is not retired by A's terminal");
+        desk.observe_inspect("A",&inspect("late",&running,"running",false)).unwrap();
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Failed,"late running inspect cannot revive a terminal attempt");
+        let mut same_tick=running.clone();same_tick.observed_at=20;
+        desk.inspect_intent("A");desk.note_inspect("same-tick".into(),"A",false);
+        desk.observe_inspect("A",&inspect("same-tick",&same_tick,"running",false)).unwrap();
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Failed,"same-millisecond running A cannot revive terminal A");
+        let mut foreign=runtime(25,None,Some("complete"));foreign.host_epoch=2;
+        desk.inspect_intent("A");desk.note_inspect("foreign".into(),"A",false);
+        desk.observe_inspect("A",&inspect("foreign",&foreign,"idle",false)).unwrap();
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Failed,"another host incarnation cannot replace the current failure");
+        assert!(desk.confirm_continue("A").is_err());
+        let mut unknown=runtime(30,None,Some("unknown"));unknown.outcome.as_mut().unwrap().source=OutcomeSource::Recovery;
+        desk.observe_runtime("A",unknown);
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"Unknown is never idle/success");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"stale same-attempt header does not turn Unknown into alive");
+        let mut wrong_connection=runtime(40,None,Some("complete"));wrong_connection.connection_epoch=Some(8);
+        desk.observe_runtime("A",wrong_connection);
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"a previous connection's terminal is not accepted as this one's success");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"foreign outcome plus stale same-attempt header remains unresolved");
+        let completed=runtime(45,None,Some("completed"));
+        desk.observe_runtime("A",completed.clone());
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Idle,"the actual host vocabulary is completed");
+        assert_eq!(desk.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Idle,"a stale header cannot revive canonical completion");
+        let mut background=completed;background.observed_at=46;background.native_background_pending=true;
+        desk.observe_runtime("A",background);
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"a completed typed turn does not resolve observed background tasks");
+        desk.observe_runtime("A",runtime(47,None,Some("complete")));
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Idle,"legacy complete remains readable");
+        desk.observe_runtime("A",runtime(48,None,Some("completion")));
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"unrecognized vocabulary never invents completion");
+        let cancelled=runtime(50,None,Some("cancelled"));
+        desk.inspect_intent("A");desk.note_inspect("fresh".into(),"A",false);
+        desk.observe_inspect("A",&inspect("fresh",&cancelled,"interrupted",true)).unwrap();
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Continue);
+        let continuation=desk.confirm_continue("A").unwrap();
+        assert_eq!(continuation.payload["basis_revision"],12);assert_eq!(continuation.payload["kind"],"native_resume");
+        desk.observe_runtime("A",runtime(60,Some("attempt-B"),Some("failed")));
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reattach,"an actual newer turn remains running");
+        for state in ["refused","max_tokens","unknown"] {
+            let mut negative=Desk::new();let observed=runtime(20,None,Some(state));
+            negative.observe_runtime("A",observed);
+            assert_eq!(negative.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"known non-success terminal {state} does not revive the old attempt");
+            let old=runtime(20,Some("attempt-A"),None);
+            negative.inspect_intent("A");negative.note_inspect("late-negative".into(),"A",false);
+            assert!(!negative.observe_inspect("A",&inspect("late-negative",&old,"running",false)).unwrap(),"same-tick stale running cannot replace {state}");
+            assert_eq!(negative.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile);
+        }
+        let mut cleanup=runtime(30,Some("attempt-A"),Some("unknown"));
+        cleanup.phase="cleanup_pending".into();cleanup.outcome.as_mut().unwrap().source=OutcomeSource::TransportFailure;
+        let mut negative=Desk::new();negative.observe_runtime("A",cleanup);
+        assert_eq!(negative.recovery_offer("A",Some("attempt-A"),false),RecoveryOffer::Reconcile,"transport-unknown resource cleanup is not a live native turn");
     }
 
     #[test]
@@ -2789,6 +2973,6 @@ mod tests {
         assert_eq!(desk.attachments["solo"][0].id, "att-9");
         assert_eq!(desk.known_config_revision("solo"), Some(8));
         assert_eq!(desk.config["solo"].modes[0].enforcement, "cooperative");
-        assert_eq!(desk.recovery_offer("solo", false, false), RecoveryOffer::Continue);
+        assert_eq!(desk.recovery_offer("solo",None, false), RecoveryOffer::Continue);
     }
 }

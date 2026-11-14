@@ -32,6 +32,8 @@ pub struct RuntimeConfig {
     /// General non-invoice work path.  The old synthetic invoice proof path is
     /// selected only when this is false.
     pub general: bool,
+    /// Selected logical primary. None keeps the private Codex harness.
+    pub addressed: Option<AddressedPrimary>,
     /// Trusted host Stop request.  This is a native attempt stop, not a revoke:
     /// it never revokes the work or grant and never authorizes an automatic
     /// retry of a possibly-sent effect.
@@ -230,7 +232,40 @@ impl<'a> Runtime<'a> {
         if grant.destination != "dsh" || grant.execution_policy.filesystem != FilesystemRights::WorkspaceWrite {
             return Err(RuntimeError::Preflight("unsupported_native_worker_rights; no native process launched".into()));
         }
-        if config.dsh.permission_mode != "workspace-write" || config.dsh.approval_policy != "never" || config.codex.sandbox != "read-only" {
+        let frozen_route = owner.store().events_for_work(work_id, 256)
+            .map_err(|error| RuntimeError::Preflight(error.to_string()))?
+            .into_iter().find_map(|event| {
+                if event.kind != "config.route" || event.producer != "control/cli" || !event.observed { return None; }
+                let refs: Value = serde_json::from_str(&event.refs_json).ok()?;
+                if refs.get("grant_id").and_then(Value::as_str) != Some(grant.id.as_str()) { return None; }
+                serde_json::from_str::<Value>(&event.payload_json).ok()
+            });
+        let frozen_addressed = frozen_route.as_ref().and_then(|route| route.get("logical_session_id")).and_then(Value::as_str).is_some_and(|value| !value.is_empty());
+        match (&config.addressed, frozen_route.as_ref()) {
+            (Some(primary), Some(route)) if frozen_addressed => {
+                if route.get("logical_session_id").and_then(Value::as_str) != Some(primary.logical_session_id.as_str())
+                    || route.get("native_thread_id").and_then(Value::as_str) != Some(primary.native_thread_id.as_str())
+                    || route.get("primary").and_then(Value::as_str) != Some(primary.provider.as_str())
+                    || route.get("producer").and_then(Value::as_str) != Some(primary.producer.as_str())
+                    || !(route.get("session_trust").and_then(Value::as_bool) == Some(true)
+                        || route.get("explicit_authorization").and_then(Value::as_bool) == Some(true)) {
+                    return Err(RuntimeError::Preflight("addressed runtime does not match the frozen authorized primary; no process".into()));
+                }
+            }
+            (Some(_), _) => return Err(RuntimeError::Preflight("addressed runtime has no frozen authorized primary; no process".into())),
+            (None, _) if frozen_addressed || grant.scope.starts_with("addressed-return-v1:") =>
+                return Err(RuntimeError::Preflight("addressed grant cannot be routed into a fresh private primary; no process".into())),
+            _ => {}
+        }
+        if config.addressed.is_some() {
+            let addressed = config.addressed.as_ref().unwrap();
+            if config.dsh.permission_mode != "workspace-write" || config.dsh.approval_policy != "never" {
+                return Err(RuntimeError::Preflight("native_policy_does_not_match_scoped_grant".into()));
+            }
+            if addressed.provider != "codex" || addressed.logical_session_id.trim().is_empty() || addressed.native_thread_id.trim().is_empty() {
+                return Err(RuntimeError::Preflight("addressed return requires the selected Codex thread; no fresh thread and no process".into()));
+            }
+        } else if config.dsh.permission_mode != "workspace-write" || config.dsh.approval_policy != "never" || config.codex.sandbox != "read-only" {
             return Err(RuntimeError::Preflight("native_policy_does_not_match_scoped_grant".into()));
         }
         if config.timeout.is_zero() || Instant::now().checked_add(config.timeout).is_none() || config.primary_extra.len() > 16 * 1024 {
@@ -239,10 +274,9 @@ impl<'a> Runtime<'a> {
         if owner.store().has_primary_intent(work_id, revision.revision).map_err(|e| RuntimeError::Preflight(e.to_string()))? {
             return Err(RuntimeError::Preflight("existing_primary_intent; inspect or explicit new revision required".into()));
         }
-        config
-            .codex
-            .validate()
-            .map_err(RuntimeError::Preflight)?;
+        if config.addressed.is_none() {
+            config.codex.validate().map_err(RuntimeError::Preflight)?;
+        }
         config.dsh.validate().map_err(RuntimeError::Preflight)?;
         Ok(Self {
             owner,
@@ -307,6 +341,9 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(mut self) -> RunOutcome {
+        if self.config.addressed.is_some() {
+            return self.run_addressed();
+        }
         // A trusted Stop already present before launch prevents every new
         // native effect.  It is recorded in the same distinct stop shape as a
         // stop observed inside the bounded event loop.
@@ -345,6 +382,151 @@ impl<'a> Runtime<'a> {
             self.event_loop();
         }
         self.finish()
+    }
+
+    /// Worker-only run. The selected Codex thread is recorded as the return
+    /// target and is not started here. The host sends the later turn.
+    fn run_addressed(mut self) -> RunOutcome {
+        if self.host_stop_requested() {
+            self.handle_stop();
+            return self.finish();
+        }
+        let addressed = match self.config.addressed.clone() {
+            Some(value) => value,
+            None => {
+                self.state.fatal = Some("addressed run has no primary".into());
+                return self.finish();
+            }
+        };
+        if let Err(error) = self.bind_existing_primary(&addressed) {
+            self.state.fatal = Some(error);
+            return self.finish();
+        }
+        if let Err(error) = self.accept_host_delegation() {
+            self.state.fatal = Some(error);
+            return self.finish();
+        }
+        if self.state.assignment_id.is_some() && !self.state.worker_finalized {
+            self.spawn_worker_if_needed();
+        }
+        let deadline = self.started + self.config.timeout;
+        while Instant::now() < deadline {
+            if self.check_stop() || self.state.fatal.is_some() { break; }
+            self.check_revoke();
+            if self.state.revoked || self.state.fatal.is_some() { break; }
+            self.poll_addressed_worker();
+            if self.state.worker_finalized { break; }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if Instant::now() >= deadline && !self.state.worker_finalized {
+            self.timeout_finalize();
+        }
+        self.finish()
+    }
+
+    fn bind_existing_primary(&mut self, addressed: &AddressedPrimary) -> Result<(), String> {
+        self.owner.apply_revoke_markers().map_err(|e| format!("revoke marker read failed before binding; no process: {e}"))?;
+        let binding = NativeBinding {
+            id: new_id("bind"),
+            work_id: self.work.id.clone(),
+            revision: self.revision.revision,
+            adapter: codex::ADAPTER.into(),
+            adapter_version: codex::ADAPTER_VERSION.into(),
+            connection_id: format!("logical:{}", addressed.logical_session_id),
+            thread_id: addressed.native_thread_id.clone(),
+            model_reported: None,
+            effort_reported: None,
+            cwd: self.config.dsh.cwd.display().to_string(),
+            created_at_ms: now_ms(),
+        };
+        self.owner.store_mut().insert_binding(&binding).map_err(|e| format!("cannot record the existing primary thread: {e}"))?;
+        self.state.binding = Some(binding);
+        self.diag("recorded the selected Codex thread as the return target; no second Codex process");
+        Ok(())
+    }
+
+    fn accept_host_delegation(&mut self) -> Result<(), String> {
+        let binding = self.state.binding.clone().ok_or("missing primary binding")?;
+        let task = self.grant.allowed_task.clone();
+        let bound = crate::ids::BoundTask { task: task.clone() };
+        let call = ToolCall {
+            connection_id: binding.connection_id.clone(),
+            thread_id: binding.thread_id.clone(),
+            turn_id: "host-delegation".into(),
+            call_id: format!("host-delegate-{}", self.work.id),
+            tool: "fractal_delegate".into(),
+            payload: bound.value(),
+            payload_hash: bound.hash(),
+            task,
+        };
+        let route = json!({
+            "kind": "addressed-return-v1",
+            "worker": "dsh",
+            "logical_session": binding.connection_id,
+            "native_thread": binding.thread_id,
+            "fresh_thread": false,
+        });
+        let epoch = self.owner.epoch();
+        match self.owner.store_mut().accept_assignment(&call, &binding, epoch, &route, dsh::ADAPTER_VERSION) {
+            Ok(AcceptOutcome::Accepted { assignment, attempt, .. }) => {
+                self.state.assignment_id = Some(assignment.id);
+                self.state.attempt_id = Some(attempt.id);
+                self.state.task = Some(self.grant.allowed_task.clone());
+                self.state.assignment_ack_ms = Some(self.started.elapsed().as_millis().min(2_000) as i64);
+                Ok(())
+            }
+            Ok(AcceptOutcome::Existing { assignment, .. }) => {
+                self.state.assignment_id = Some(assignment.id.clone());
+                if let Ok(Some(attempt)) = self.owner.store().attempt_for_assignment(&assignment.id) {
+                    self.state.attempt_id = Some(attempt.id.clone());
+                    if attempt.state != attempt_state::PRESEND {
+                        self.state.worker_finalized = true;
+                        self.diag("existing assignment reused; no second worker effect");
+                    }
+                }
+                self.state.task = Some(self.grant.allowed_task.clone());
+                Ok(())
+            }
+            Ok(AcceptOutcome::Rejected { code, message, .. }) => Err(format!("{code}: {message}")),
+            Ok(AcceptOutcome::Conflict { message }) => Err(message),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn poll_addressed_worker(&mut self) {
+        let mut end = None;
+        if let Some(worker) = self.state.worker.as_mut() {
+            for _ in 0..16 {
+                let Some(event) = worker.next_event(Duration::from_millis(2)) else { break; };
+                let eof = matches!(event, DshEvent::Eof);
+                let fault = matches!(event, DshEvent::TransportFault(_));
+                self.state.worker_collected.observe(event);
+                if eof || fault {
+                    end = Some(if fault { WorkerEnd::OwnerStop } else { WorkerEnd::Natural });
+                    break;
+                }
+            }
+        }
+        if let (Some(attempt_id), Some(session_id)) = (
+            self.state.attempt_id.clone(),
+            self.state.worker_collected.session_id.clone(),
+        ) {
+            let _ = self.owner.store_mut().set_attempt_session(&attempt_id, &session_id);
+        }
+        if let Some(end) = end {
+            self.finalize_worker(end);
+            return;
+        }
+        let exited = self.state.worker.as_mut().and_then(|worker| worker.try_wait()).is_some();
+        if exited && self.state.worker_exit_seen.is_none() {
+            self.state.worker_exit_seen = Some(Instant::now());
+        }
+        if self.state.worker_exit_seen.is_some()
+            && self.state.worker.is_some()
+            && self.state.worker_exit_seen.map(|at| at.elapsed() > Duration::from_secs(2)).unwrap_or(false)
+        {
+            self.finalize_worker(WorkerEnd::Natural);
+        }
     }
 
     fn check_effect(&mut self) -> Result<(), String> {
@@ -2069,7 +2251,10 @@ impl<'a> Runtime<'a> {
                 self.state.worker_started = true;
                 self.state.worker_started_at = Some(Instant::now());
                 self.diag(format!("dsh worker started pid={pid}"));
-                let prompt = dsh::worker_prompt_at(&task, &self.config.dsh.cwd);
+                let mut prompt = dsh::worker_prompt_at(&task, &self.config.dsh.cwd);
+                if self.config.addressed.is_some() && !self.config.primary_extra.trim().is_empty() {
+                    prompt.push_str(&format!("\nSuccess criteria supplied with the same authorized task (no additional permissions):\n{}\n", self.config.primary_extra));
+                }
                 if let Err(e) = worker.write_prompt(&prompt) {
                     let _ = worker.kill();
                     self.diag(format!("dsh prompt write failed: {e}"));

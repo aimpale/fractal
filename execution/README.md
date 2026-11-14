@@ -37,12 +37,17 @@ fractal-window.exe --home AUTHORITY --cwd PROJECT
 capabilities. Каталог/effort/permissions не придумываются по имени провайдера;
 запрошенное и подтверждённое различимы. Подача в stdin не remote ACK.
 
-`work start` и `/work <text>` при selected ordinary Codex создают **новую** сессию
-`codex-dsh-private-v1`: fresh private read-only Codex и официальный scoped
-workspace-write dsh, exact whole goal, max1assignment. Модель может закончить
-напрямую; forced delegate каждого чата нет. Существующий чат/policy не меняются
-молча. Shared/resumed coordinated origins, другие пары, произвольные модельные
-подзадачи и native reconnect/replay после owner crash пока unsupported.
+`work start` без selected session остаётся legacy `codex-dsh-private-v1`:
+fresh private read-only Codex и official scoped workspace-write dsh, exact
+whole goal, max 1 assignment, возврат `fractal_result` в тот private thread.
+`from_session` адресует выбранную ordinary Codex session: official dsh
+выполняет цель, результат возвращается в ту же logical session одним
+`turn/start` уже присоединённого thread. Новый thread не открывается.
+Grok и dsh как primary, а также worker кроме dsh, отказываются до grant.
+Session trust разрешает делегацию в потолке сессии; без trust нужен
+`--authorize`. Новая session trust не наследует. Обычный чат планом не
+становится. Shared/resumed coordinated origins и reconnect/replay
+possibly-sent после crash остаются unsupported.
 
 ## Власть, исход и продолжение
 
@@ -64,7 +69,7 @@ children принадлежат host/private Jobs. Stop exact attempt, revoke н
 
 ## Данные и пределы
 
-Новый writer — state.version2; fresh explicit home, никакой in-place migration
+Новый writer — state.version4; fresh explicit home, никакой in-place migration
 старого Fractal-data. Legacy inspection offline/read-only; future/foreign/corrupt
 authority или потерянный обязательный journal отказывают до writes/native.
 State и control не объявляются общей SQL транзакцией; crash gaps консервативны.

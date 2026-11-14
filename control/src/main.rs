@@ -159,6 +159,12 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
             "read-only" => FilesystemRights::ReadOnly,
             _ => return Err("unsupported worker rights; unconfined writes cannot protect control authority".into()),
         },
+        logical_session_id: String::new(),
+        native_thread_id: String::new(),
+        producer: String::new(),
+        zones: Vec::new(),
+        session_trust: false,
+        explicit_authorization: false,
     };
     let runtime_config = RuntimeConfig {
         codex,
@@ -168,6 +174,7 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         expected_tokens,
         proof_dir,
         general: false,
+        addressed: None,
         stop: None,
     };
     let mut owner = Owner::open(&home).map_err(|e| format!("cannot acquire owner: {e}"))?;

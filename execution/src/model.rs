@@ -7,6 +7,9 @@ pub const PROVIDERS: [&str; 3] = ["codex", "grok", "dsh"];
 pub const STATE_VERSION: u32 = 4;
 pub const MODE_CHAT: &str = "chat";
 pub const MODE_CODEX_DSH_PRIVATE_V1: &str = "codex-dsh-private-v1";
+/// Selected logical primary returns on its existing native thread.
+/// Must stay equal to `fractal_control::route::MODE_ADDRESSED`.
+pub const MODE_ADDRESSED_RETURN_V1: &str = "addressed-return-v1";
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -156,6 +159,9 @@ pub struct Session {
     pub continuation_attempt: String,
     #[serde(default)]
     pub continuation_linked: String,
+    /// Direct-user trust for this logical session only. New sessions start false.
+    #[serde(default)]
+    pub session_trust: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -416,6 +422,7 @@ impl Session {
             continuation_outcome: String::new(),
             continuation_attempt: String::new(),
             continuation_linked: String::new(),
+            session_trust: false,
         }
     }
 
@@ -545,6 +552,16 @@ pub struct WorkRecord {
     pub facts: Vec<WorkFactRecord>,
     pub last_error: String,
     pub proof_path: String,
+    /// Provider of the logical primary. Empty on legacy private rows.
+    pub primary_provider: String,
+    /// Worker chosen for this grant. Empty on legacy private rows.
+    pub worker_provider: String,
+    pub producer: String,
+    pub zones: Vec<String>,
+    /// `existing_thread` or `private_thread`.
+    pub return_kind: String,
+    /// Host attempt id of a return turn already handed to the adapter.
+    pub return_attempt: String,
 }
 
 impl WorkRecord {

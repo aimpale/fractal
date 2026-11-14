@@ -48,6 +48,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug)]
 struct CliError {
     message: String,
     code: u8,
@@ -320,7 +321,7 @@ fn command_doctor(args: &[String]) -> Result<(), CliError> {
 fn command_shutdown(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let client = Client::attach(&home, "cli-shutdown").map_err(|e| CliError::new(e.to_string()))?;
-    let reply = request(
+    let mut reply = request(
         &client,
         OP_SHUTDOWN,
         Value::Null,
@@ -328,8 +329,29 @@ fn command_shutdown(args: &[String]) -> Result<(), CliError> {
         value(args, "--request-id"),
         Duration::from_secs(10),
     )?;
+    reply.receipt.result = wait_shutdown_postcondition(&home, client.host_epoch, Duration::from_secs(5))?;
     println!("{}", serde_json::to_string_pretty(&reply.receipt).unwrap_or_default());
     Ok(())
+}
+
+fn wait_shutdown_postcondition(home: &Path, epoch: u64, timeout: Duration) -> Result<Value, CliError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(state) = store::inspect_offline(home) {
+            if state.get("host_epoch_last").and_then(Value::as_u64) != Some(epoch) {
+                return Err(CliError::code("shutdown admitted but owner epoch changed; completion unknown, no replay", 3));
+            }
+            if state.get("clean_shutdown").and_then(Value::as_bool) != Some(true) {
+                return Err(CliError::code("shutdown admitted but clean saved state was not observed; completion unknown, no replay", 3));
+            }
+            return Ok(json!({"observation_source":"cli_offline_state_and_released_owner_lease",
+                "host_epoch":epoch,"owner_released":true,"clean_shutdown":true,"observed_at_ms":now_ms()}));
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::code("shutdown admitted; owner release and clean saved state unconfirmed at deadline; no replay", 3));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn command_chat(args: &[String]) -> Result<(), CliError> {
@@ -531,18 +553,22 @@ fn work_start(args: &[String]) -> Result<(), CliError> {
     let project_id = opened.receipt.result.get("project_id").and_then(Value::as_str)
         .ok_or_else(|| CliError::new("project.ensure returned no exact project_id; work refused"))?;
     let from_session = value(args, "--from-session");
+    let mut payload = json!({
+        "project_id": project_id,
+        "goal": goal,
+        "criteria": value(args, "--criteria").unwrap_or_default(),
+        "model": value(args, "--model").unwrap_or_default(),
+        "effort": value(args, "--effort").unwrap_or_default(),
+        "from_session": from_session,
+    });
+    if let Some(executor) = value(args, "--executor") { payload["executor"] = json!(executor); }
+    if let Some(mode) = value(args, "--mode") { payload["mode"] = json!(mode); }
+    if has(args, "--authorize") { payload["authorize"] = json!(true); }
     let reply = request(
         &client,
         OP_WORK_START,
         Value::Null,
-        json!({
-            "project_id": project_id,
-            "goal": goal,
-            "criteria": value(args, "--criteria").unwrap_or_default(),
-            "model": value(args, "--model").unwrap_or_default(),
-            "effort": value(args, "--effort").unwrap_or_default(),
-            "from_session": from_session,
-        }),
+        payload,
         value(args, "--request-id"),
         Duration::from_secs(60),
     )?;
@@ -742,6 +768,20 @@ fn _unused(_: &AppState, _: HostEvent) {
 #[cfg(all(test,windows))]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn shutdown_completion_requires_released_owner_clean_state_and_same_epoch() {
+        let dir=tempfile::tempdir().unwrap();let home=dir.path();
+        let lease=store::claim_home(home).unwrap();
+        let mut state=AppState::fresh();state.host_epoch_last=7;state.clean_shutdown=true;
+        store::save(home,&state).unwrap();
+        assert_eq!(wait_shutdown_postcondition(home,7,Duration::ZERO).unwrap_err().code,3);
+        drop(lease);
+        assert_eq!(wait_shutdown_postcondition(home,7,Duration::ZERO).unwrap()["owner_released"],json!(true));
+        assert!(wait_shutdown_postcondition(home,8,Duration::ZERO).unwrap_err().message.contains("epoch changed"));
+        state.clean_shutdown=false;store::save(home,&state).unwrap();
+        assert!(wait_shutdown_postcondition(home,7,Duration::ZERO).unwrap_err().message.contains("clean saved state"));
+    }
 
     #[test]
     fn status_prefers_verified_live_ipc_even_when_disk_classification_fails() {

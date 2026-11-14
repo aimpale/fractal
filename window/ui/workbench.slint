@@ -1,0 +1,142 @@
+import { Palette, Copy, Caption, QuietButton } from "ink.slint";
+import { ListView } from "std-widgets.slint";
+
+export struct NavigationEntry {
+    id: string, title: string, detail: string, kind: string,
+    depth: int, expanded: bool, busy: bool
+}
+
+// Lucide 0.468.0, ISC. Original SVGs and license are in assets/lucide.
+export component Glyph inherits Image {
+    in property <string> name;
+    width: 18px; height: 18px; image-fit: contain;
+    colorize: Palette.secondary;
+    source: name == "plus" ? @image-url("../assets/lucide/plus.svg")
+        : name == "search" ? @image-url("../assets/lucide/search.svg")
+        : name == "folder" ? @image-url("../assets/lucide/folder.svg")
+        : name == "panel-left" ? @image-url("../assets/lucide/panel-left.svg")
+        : name == "activity" ? @image-url("../assets/lucide/activity.svg")
+        : name == "settings" ? @image-url("../assets/lucide/settings-2.svg")
+        : name == "help" ? @image-url("../assets/lucide/circle-help.svg")
+        : name == "file" ? @image-url("../assets/lucide/file.svg")
+        : name == "sliders" ? @image-url("../assets/lucide/sliders-horizontal.svg")
+        : name == "command" ? @image-url("../assets/lucide/command.svg")
+        : name == "down" ? @image-url("../assets/lucide/chevron-down.svg")
+        : name == "right" ? @image-url("../assets/lucide/chevron-right.svg")
+        : name == "close" ? @image-url("../assets/lucide/x.svg")
+        : name == "bot" ? @image-url("../assets/lucide/bot.svg")
+        : name == "history" ? @image-url("../assets/lucide/history.svg")
+        : name == "list" ? @image-url("../assets/lucide/list-checks.svg")
+        : name == "sun" ? @image-url("../assets/lucide/sun.svg")
+        : name == "moon" ? @image-url("../assets/lucide/moon.svg")
+        : @image-url("../assets/lucide/message-square.svg");
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback activated();
+    width: 40px; height: 40px;
+    forward-focus: button;
+    button := QuietButton {
+        width: parent.width; height: parent.height;
+        label: ""; accessible-label: root.label;
+        selected: root.selected; available: root.available;
+        activated => { root.activated(); }
+    }
+    Glyph { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        name: root.icon; colorize: root.selected ? Palette.fg : Palette.secondary;
+        opacity: root.available ? 1 : 0.45;
+    }
+}
+
+export component NavigationButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback activated();
+    height: 36px;
+    forward-focus: button;
+    button := QuietButton {
+        width: parent.width; height: parent.height; label: "";
+        accessible-label: root.label; selected: root.selected;
+        available: root.available; activated => { root.activated(); }
+    }
+    Glyph { x: 10px; y: 9px; name: root.icon; colorize: Palette.fg; }
+    Copy { x: 38px; width: parent.width - 82px; height: parent.height;
+        text: root.label; font-weight: root.selected ? 530 : 450;
+    }
+    Caption { x: parent.width - 54px; width: 42px; height: parent.height;
+        text: root.hint; horizontal-alignment: right; font-size: 11px;
+    }
+}
+
+// Adapted from Slint 1.18.1 custom-controls.mdx SideBar:
+// reference-width/break-point decide collapsed mode; expanded is independent.
+// Contents stay instantiated when collapsed, preserving list scroll and input.
+export component WorkbenchSideBar inherits Rectangle {
+    in property <length> reference-width;
+    in property <length> break-point: 1200px;
+    in-out property <bool> expanded: false;
+    out property <bool> collapsed: reference-width < break-point;
+    out property <bool> showing: !collapsed || expanded;
+    width: 280px;
+    visible: showing;
+    background: Palette.bg.mix(Palette.surface, 0.25);
+    Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: Palette.line; }
+    @children
+}
+
+export component NavigationList inherits Rectangle {
+    in property <[NavigationEntry]> entries;
+    in property <string> selected;
+    in property <string> selected-project;
+    callback picked(string, string);
+    callback toggled(string);
+    private property <int> cursor: 0;
+    changed entries => { root.cursor = min(root.cursor, max(0, root.entries.length - 1)); }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(e) => {
+            if e.text == Key.DownArrow { root.cursor = min(root.entries.length - 1, root.cursor + 1); list.content-y = min(0px, max(list.height - list.content-height, -root.cursor * 36px)); return accept; }
+            if e.text == Key.UpArrow { root.cursor = max(0, root.cursor - 1); list.content-y = min(0px, max(list.height - list.content-height, -root.cursor * 36px)); return accept; }
+            if e.text == Key.Return && root.entries.length > 0 { root.picked(root.entries[root.cursor].kind, root.entries[root.cursor].id); return accept; }
+            if (e.text == Key.LeftArrow || e.text == Key.RightArrow) && root.entries.length > 0 && root.entries[root.cursor].kind == "project" {
+                if (e.text == Key.LeftArrow && root.entries[root.cursor].expanded) || (e.text == Key.RightArrow && !root.entries[root.cursor].expanded) { root.toggled(root.entries[root.cursor].id); }
+                return accept;
+            }
+            if e.text == Key.Home { root.cursor = 0; list.content-y = 0px; return accept; }
+            if e.text == Key.End { root.cursor = max(0, root.entries.length - 1); list.content-y = min(0px, list.height - list.content-height); return accept; }
+            return reject;
+        }
+        list := ListView {
+            width: parent.width; height: parent.height;
+            horizontal-scrollbar-policy: always-off;
+            for row[index] in root.entries: Rectangle {
+                height: 36px;
+                background: (row.kind == "session" && row.id == root.selected) || (row.kind == "project" && row.id == root.selected-project && root.selected == "") ? Palette.recess.transparentize(0.25) : hit.has-hover ? Palette.hover : transparent;
+                border-radius: 7px;
+                if keyboard.has-focus && root.cursor == index: Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; background: transparent; border-radius: 7px; border-width: 1px; border-color: Palette.focus-ring; }
+                Glyph { x: row.depth == 0 ? 8px : 30px; y: 10px; width: 16px; height: 16px;
+                    name: row.kind == "project" ? (row.expanded ? "down" : "right") : "message";
+                }
+                Copy { x: row.depth == 0 ? 34px : 54px; width: parent.width - self.x - 38px; height: parent.height;
+                    text: row.title; font-weight: row.kind == "project" || row.id == root.selected ? 530 : 450;
+                }
+                if row.busy: Caption { x: parent.width - 24px; width: 16px; height: parent.height; text: "◌"; }
+                accessible-role: button; accessible-label: row.title + " " + row.detail;
+                hit := TouchArea { mouse-cursor: pointer;
+                    clicked => { keyboard.focus(); root.cursor = index; root.picked(row.kind, row.id); }
+                }
+                if row.kind == "project": TouchArea { x: 0px; width: 30px; height: parent.height; mouse-cursor: pointer;
+                    clicked => { keyboard.focus(); root.cursor = index; root.toggled(row.id); }
+                }
+            }
+        }
+    }
+}

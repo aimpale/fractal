@@ -19,6 +19,12 @@ fn req(task: &str) -> StartRequest {
         requested_model: None,
         requested_effort: None,
         worker_filesystem: FilesystemRights::WorkspaceWrite,
+        logical_session_id: String::new(),
+        native_thread_id: String::new(),
+        producer: String::new(),
+        zones: Vec::new(),
+        session_trust: false,
+        explicit_authorization: false,
     }
 }
 

@@ -149,10 +149,24 @@ fn validate(state: &AppState) -> Result<(), String> {
         return Err("presentation lists an unknown session".into());
     }
     for work in &state.works {
-        if work.work_id.is_empty() || !works.insert(work.work_id.as_str()) || work.mode != crate::model::MODE_CODEX_DSH_PRIVATE_V1 {
+        if work.work_id.is_empty() || !works.insert(work.work_id.as_str()) {
             return Err("invalid/duplicate work identity or mode".into());
         }
         let Some(project) = state.projects.iter().find(|p| p.id == work.project_id) else { return Err("work project is missing".into()); };
+        if work.mode == crate::model::MODE_ADDRESSED_RETURN_V1 {
+            let Some(session) = project.sessions.iter().find(|s| s.id == work.session_id) else {
+                return Err("addressed work has no logical primary session".into());
+            };
+            if session.is_work() || session.work_id.is_some() || session.provider != "codex"
+                || work.primary_provider != "codex" || work.worker_provider != "dsh"
+                || work.native_thread_id.is_empty() || work.return_kind != "existing_thread" {
+                return Err("addressed work does not match its ordinary Codex primary".into());
+            }
+            continue;
+        }
+        if work.mode != crate::model::MODE_CODEX_DSH_PRIVATE_V1 {
+            return Err("invalid/duplicate work identity or mode".into());
+        }
         if !project.sessions.iter().any(|s| s.id == work.session_id && s.work_id.as_deref() == Some(work.work_id.as_str()) && s.is_work()) {
             return Err("work/session ownership does not match".into());
         }
@@ -343,6 +357,26 @@ pub fn recover_interrupted(state: &mut AppState) -> usize {
         if recover_session(session, now) { changed += 1; }
     }
     for work in &mut state.works {
+        if work.terminal_at_ms.is_none() && work.revoke_adopted_at_ms.is_none()
+            && crate::delegation::restart_disposition(work) == crate::delegation::RestartDisposition::KeepPending
+        {
+            work.stage = "return_deferred".into();
+            work.stage_label = "ожидает возврата".into();
+            work.needs_human = false;
+            work.can_stop = true;
+            work.can_revoke = true;
+            work.updated_at_ms = now;
+            work.facts.push(crate::model::WorkFactRecord {
+                label: "Восстановление".into(),
+                value: "pending addressed return kept for the original logical primary; not sent again".into(),
+                status: "known".into(),
+                source: "host".into(),
+                event_ref: format!("{}/return-pending", work.work_id),
+                epistemic: "host_observed".into(),
+            });
+            changed += 1;
+            continue;
+        }
         if work.terminal_at_ms.is_none() && work.revoke_adopted_at_ms.is_none() {
             work.stage = "unknown".into();
             work.stage_label = "исход неизвестен".into();
@@ -541,6 +575,50 @@ mod tests {
         assert_eq!(s.messages[1].status, "unknown");
         assert_eq!(s.messages[2].role, "notice");
         assert!(s.in_flight.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn addressed_pending_return_survives_restart_without_retrying_a_sent_one() {
+        let dir = home("addressed-restart");
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::default_for(&dir);
+        state.new_session("codex");
+        let sid = state.active_session().unwrap().id.clone();
+        {
+            let session = state.active_session_mut().unwrap();
+            session.native_session_id = Some("thread-a".into());
+            session.session_trust = true;
+        }
+        let pid = state.active_project.clone().unwrap();
+        let row = |id: &str, delivery: &str, result: &str| crate::model::WorkRecord {
+            work_id: id.into(),
+            session_id: sid.clone(),
+            project_id: pid.clone(),
+            mode: crate::model::MODE_ADDRESSED_RETURN_V1.into(),
+            primary_provider: "codex".into(),
+            worker_provider: "dsh".into(),
+            native_thread_id: "thread-a".into(),
+            return_kind: "existing_thread".into(),
+            delivery_state: delivery.into(),
+            result_id: result.into(),
+            ..crate::model::WorkRecord::default()
+        };
+        state.works.push(row("w-pending", "pending", "res-1"));
+        state.works.push(row("w-sent", "sending", "res-2"));
+        save(&dir, &state).unwrap();
+        let changed = recover_interrupted(&mut state);
+        assert!(changed >= 2);
+        let pending = state.work("w-pending").unwrap();
+        assert!(pending.terminal_at_ms.is_none());
+        assert_eq!(pending.session_id, sid);
+        assert_eq!(pending.stage, "return_deferred");
+        assert_eq!(pending.primary_provider, "codex");
+        let sent = state.work("w-sent").unwrap();
+        assert!(sent.terminal_at_ms.is_some());
+        assert_eq!(sent.terminal_status, "unknown_after_crash");
+        assert_eq!(state.session(&sid).unwrap().provider, "codex");
+        assert!(state.session(&sid).unwrap().session_trust);
         let _ = fs::remove_dir_all(&dir);
     }
 }

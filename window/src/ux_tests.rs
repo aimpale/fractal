@@ -4,6 +4,68 @@ use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[test]
+fn compact_configuration_keeps_requested_unknown_and_observed_distinct() {
+    let mut face = desk::ConfigFace::default();
+    face.requested_model = "requested-new".into();
+    face.requested_effort = "high".into();
+    assert_eq!(configuration_summary(Some(&face)), "Параметры CLI ещё не подтверждены");
+    face.known = true;
+    face.pending = true;
+    assert!(configuration_summary(Some(&face)).contains("CLI не сообщил действующую модель"));
+    assert!(!configuration_summary(Some(&face)).contains("requested-new"));
+    face.effective_model = "observed-old".into();
+    assert!(configuration_summary(Some(&face)).contains("усилие не сообщено"));
+    assert!(!configuration_summary(Some(&face)).contains("high"));
+    face.effective_effort = "medium".into();
+    face.pending = false;
+    assert_eq!(configuration_summary(Some(&face)), "CLI: observed-old · medium");
+    face.request_inflight = true;
+    assert!(configuration_summary(Some(&face)).starts_with("Выбор отправляется"));
+}
+
+#[test]
+fn permission_card_shows_action_and_keeps_the_exact_request_in_disclosure() {
+    let request = PermissionRequest { id:"permission-opaque".into(),title:"Разрешение на команду".into(),
+        detail:r#"{"command":["tool","--read"],"reason":"Прочитать выбранный файл","threadId":"private-opaque"}"#.into(),
+        options:vec![] };
+    let shown = permission_card(&request);
+    assert_eq!(shown.body.as_str(), "tool --read\nПрочитать выбранный файл");
+    assert_eq!(shown.detail.as_str(), request.detail);
+    assert!(!shown.body.contains("private-opaque"));
+}
+
+#[test]
+fn history_page_answer_replaces_the_empty_conversation_surface() {
+    Headless::install();
+    let mut f = ViewerFixture::new();
+    let id = f.ui.active_id().unwrap();
+    f.ui.desk.next_history(&id).unwrap();
+    f.ui.desk.arm_history("owned-empty", &id);
+    f.ui.desk.observe_history(&desk::HostReply {
+        request_id:"owned-empty".into(),op:"history.page".into(),outcome:"accepted".into(),code:"ok".into(),message:String::new(),
+        result:serde_json::json!({"session_id":id,"fragments":[],"next":null,"complete":true}),
+    }).unwrap();
+    assert!(f.ui.desk.next_history(&id).is_none());
+    let mut shot = f.ui.snapshot.clone();
+    shot.seq += 1;
+    shot.state.session_mut(&id).unwrap().in_flight = Some("new-observed-attempt".into());
+    f.ui.apply_snapshot(shot);
+    let refresh = f.ui.desk.next_history(&id).expect("a new observed attempt must reopen the old history end");
+    assert_eq!(refresh.payload["start_index"], 0);
+    f.ui.desk.arm_history("owned-history", &id);
+    f.ui.desk.observe_history(&desk::HostReply {
+        request_id:"owned-history".into(),op:"history.page".into(),outcome:"accepted".into(),code:"ok".into(),message:String::new(),
+        result:serde_json::json!({"session_id":id,"fragments":[{"index":0,"message_id":"answer","role":"assistant","author":"QA",
+            "status":"complete","meta":"","body_sha256":"stable","body_offset":0,"body_total_bytes":6,
+            "body":"Answer","message_complete":true}],"next":null,"complete":true}),
+    }).unwrap();
+    let ui = AppWindow::new().unwrap();
+    f.ui.sync(&ui);
+    assert!(!ui.get_conversation_empty(), "bounded snapshot headers cannot hide the independently loaded history");
+    assert!(ui.get_live_page1().iter().any(|row| row.body.as_str() == "Answer"));
+}
+
 struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
 struct FixtureHome(PathBuf);
 struct FixtureServer(Option<fractal_execution::ipc::ServerHandle>);
@@ -498,6 +560,14 @@ fn polling_cannot_overwrite_unsaved_draft_and_new_epoch_needs_reattach() {
 #[test]
 fn async_submit_receipt_keeps_a_newer_draft_and_never_waits_on_the_renderer() {
     let mut f = ViewerFixture::new();
+    // A prepared CLI can report its default without an explicit user choice.
+    // That observed value must not change the requested capture basis of Send.
+    let id = f.ui.active_id().unwrap();
+    let config = f.ui.desk.config.entry(id).or_default();
+    config.known = true;
+    config.effective_model = "observed-default".into();
+    config.effective_effort = "medium".into();
+    config.revision = Some(0);
     f.ui.draft_changed("first submitted request".into());
     let mut accepted = f.ui.snapshot.clone();
     accepted.state.active_session_mut().unwrap().draft.clear();
@@ -920,9 +990,220 @@ fn real_window_reader_reaches_a_large_middle_tool_through_history_wire() {
     drop(ui); drop(state);
 }
 
+/// Literal copied product host -> production Viewer/controller -> AppWindow.
+/// The only offline write follows physical clean exit, uses store validation,
+/// and creates owned QA history. This is not a model/tool or memory test.
+#[test]
+#[ignore = "finite real-product-host history proof; explicit fresh owned root and executables"]
+fn real_product_host_history_reader_whole_case() {
+    use std::process::{Child, Command, Stdio};
+    use slint::platform::WindowEvent;
+    let root=PathBuf::from(std::env::var_os("FRACTAL_CONNECTED_HISTORY_ROOT").expect("owned proof root"));
+    assert!(root.is_dir());
+    let home=root.join("authority"); assert!(!home.exists(),"fresh owned authority only");
+    let host=PathBuf::from(std::env::var_os("FRACTAL_HOST_EXE").expect("copied product host"));
+    let peer=PathBuf::from(std::env::var_os("FRACTAL_CODEX_EXE").expect("owned synthetic metadata peer"));
+    assert!(host.is_file() && peer.is_file());
+    let audit=root.join("peer-audit"); std::fs::create_dir(&audit).unwrap();
+    struct OwnedHost { child:Child, home:PathBuf, finished:bool }
+    impl OwnedHost {
+        fn start(host:&std::path::Path, home:&std::path::Path, root:&std::path::Path, peer:&std::path::Path, audit:&std::path::Path, label:&str)->Self {
+            let mut command=Command::new(host);
+            command.args(["host","--home"]).arg(home).arg("--cwd").arg(root)
+                .env("FRACTAL_CODEX_EXE",peer).env("FRACTAL_GROK_EXE",root.join("absent-grok.exe"))
+                .env("FRACTAL_DSH_CMD",root.join("absent-dsh.cmd")).env("FRACTAL_OWNED_PEER_AUDIT",audit)
+                .stdin(Stdio::null()).stdout(std::fs::File::create(root.join(format!("{label}.stdout.log"))).unwrap())
+                .stderr(std::fs::File::create(root.join(format!("{label}.stderr.log"))).unwrap());
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
+            Self{child:command.spawn().expect("owned copied host starts"),home:home.into(),finished:false}
+        }
+        fn client(&mut self)->fractal_execution::ipc::Client {
+            let deadline=Instant::now()+Duration::from_secs(10);
+            loop {
+                if let Ok(client)=fractal_execution::ipc::Client::attach(&self.home,"window") {return client;}
+                assert!(self.child.try_wait().unwrap().is_none(),"owned host exited before attach");
+                assert!(Instant::now()<deadline,"owned host attach deadline");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        fn shutdown(&mut self,client:&fractal_execution::ipc::Client)->Value {
+            let reply=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-shutdown"),
+                op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(5)).unwrap();
+            assert_eq!(reply.receipt.outcome,"accepted");
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let exit=loop {if let Some(exit)=self.child.try_wait().unwrap(){break exit;}
+                assert!(Instant::now()<deadline,"owned host physical exit deadline");std::thread::sleep(Duration::from_millis(20));};
+            self.finished=true; assert_eq!(exit.code(),Some(0));
+            serde_json::json!({"pid":self.child.id(),"epoch":client.host_epoch,"receipt":reply.receipt,"physical_exit_code":exit.code()})
+        }
+    }
+    impl Drop for OwnedHost {
+        fn drop(&mut self) {
+            if !self.finished {
+                if let Ok(client)=fractal_execution::ipc::Client::attach(&self.home,"window") {
+                    let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-failure-cleanup"),op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
+                }
+                let deadline=Instant::now()+Duration::from_secs(5);
+                while self.child.try_wait().ok().flatten().is_none() && Instant::now()<deadline {std::thread::sleep(Duration::from_millis(20));}
+                if self.child.try_wait().ok().flatten().is_none() {let _=self.child.kill();let _=self.child.wait();}
+            }
+        }
+    }
+    let mut first=OwnedHost::start(&host,&home,&root,&peer,&audit,"initial-host");
+    let client=first.client();
+    let initial_exit=first.shutdown(&client); drop(client); drop(first);
+    // No active authority writer exists here. Exactly one validated offline
+    // save replaces 130 fsync-per-session public fixture setup operations.
+    let mut durable:AppState=serde_json::from_slice(&std::fs::read(fractal_execution::store::state_path(&home)).unwrap()).unwrap();
+    assert!(durable.clean_shutdown);
+    durable.projects.clear(); durable.unbound_sessions.clear();
+    let count=fractal_execution::presentation::PAGE_HEADER_LIMIT+2;
+    for index in 0..count {
+        let mut session=fractal_execution::Session::new("codex",&format!("Owned history {index}"));
+        session.draft=format!("catalogue draft {index}"); session.draft_revision=1;
+        durable.unbound_sessions.push(session);
+    }
+    let anchor=durable.unbound_sessions[0].id.clone();
+    let target=durable.unbound_sessions[count-1].id.clone();
+    durable.unbound_sessions[0].draft="anchor draft preserved".into();
+    durable.unbound_sessions[0].messages=vec![ChatMessage::new("assistant","QA","ANCHOR-ONLY-BODY")];
+    let unit="Юникод🙂 \"\\\n";
+    let body=format!("TOOL-START\n{}\nTOOL-MIDDLE\n{}\nTOOL-END",unit.repeat(85_000),unit.repeat(85_000));
+    assert!(body.len()>2_000_000);
+    let last=durable.unbound_sessions.last_mut().unwrap();
+    // Unbound snapshot headers have a16KiB cap. A valid longer draft makes
+    // this target itself absent, rather than relying on preceding budget use
+    // (the projector may skip a large row and still admit a later small one).
+    let initial_target_draft="target draft preserved ".repeat(1024);
+    last.draft=initial_target_draft.clone();
+    last.messages=vec![ChatMessage::new("user","QA","TARGET-BEFORE"),ChatMessage::new("tool","owned synthetic fixture",&body),ChatMessage::new("assistant","QA","TARGET-AFTER")];
+    durable.active_project=None;durable.active_session=Some(anchor.clone());
+    durable.presentation.open_sessions=vec![anchor.clone()];durable.presentation.selected_session=Some(anchor.clone());durable.presentation.selected_project=None;
+    durable.index_revision+=1;durable.presentation.revision+=1;
+    fractal_execution::store::save(&home,&durable).expect("owned offline state passes production validity checks");
+    std::fs::write(root.join("expected-tool.utf8"),&body).unwrap();
+    let mut running=OwnedHost::start(&host,&home,&root,&peer,&audit,"history-host");
+    let client=running.client();let epoch=client.host_epoch;
+    let initial=client.snapshot().unwrap().snapshot.unwrap();
+    assert!(initial.history_truncated && initial.state.session(&target).is_none(),"target genuinely outside initial bounded snapshot");
+    assert!(epoch>initial_exit["epoch"].as_u64().unwrap());
+    Headless::install();
+    let adapter=SOFTWARE_WINDOW.with(|slot|slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900,1000));
+    let ui=AppWindow::new().unwrap();ui.set_motion(false);ui.set_live(true);ui.set_event_demo(false);
+    let mut bridge=Ui::from_snapshot(home.clone(),Viewer::start(fractal_execution::ipc::Client::attach(&home,"window").unwrap()).unwrap(),initial,None);
+    bridge.read_history=true;
+    let state=Rc::new(RefCell::new(bridge));bind_callbacks(&ui,state.clone());state.borrow_mut().sync(&ui);ui.show().unwrap();
+    let deadline=Instant::now()+Duration::from_secs(90);
+    let settle=|phase:&str,predicate:&dyn Fn()->bool| {
+        loop {{let mut st=state.borrow_mut();st.poll_host();st.sync(&ui);}
+            slint::platform::update_timers_and_animations();
+            assert_eq!(state.borrow().snapshot.host_epoch,epoch,"same actual host epoch throughout AppWindow path");
+            if predicate(){break;}
+            assert!(Instant::now()<deadline,"finite wholecase deadline {phase}: {}",ui.get_status());
+            std::thread::sleep(Duration::from_millis(2));}
+    };
+    let geometry=|| {
+        let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];ui.window().request_redraw();
+        adapter.draw_if_needed(|renderer|{renderer.render(&mut pixels,900);});
+        qa_picker_bounds(&ui,900,1000)
+    };
+    settle("first actual index page",&||state.borrow().desk.session_catalogue_loaded());
+    assert_eq!(state.borrow().desk.sessions.len(),128);
+    assert!(!ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
+    let geometry_before=geometry();
+    ui.invoke_catalogue_more();
+    settle("public journal continuation discovers omitted target",&||ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
+    assert_eq!(state.borrow().desk.sessions.len(),count);
+    ui.invoke_session_picked(target.clone().into());
+    settle("target selected and draft inspected",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()==initial_target_draft);
+    ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:" + new edit".into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:" + new edit".into()});
+    let target_draft=ui.get_draft().to_string();assert!(target_draft.contains(" + new edit"));
+    ui.invoke_reader_open_message("2".into());
+    let mut reconstructed=String::new();let mut display_ranges=Vec::new();let mut reader_requests=Vec::<String>::new();
+    loop {
+        // BodyReader's existing Debug surface exposes its bound ticket for
+        // evidence only. No reply is intercepted or replaced by the test.
+        let diagnostic=format!("{:?}",state.borrow().body_reader);
+        if let Some(ticket)=diagnostic.split("ticket: Some(Ticket { id: ").nth(1) {
+            let id:String=serde_json::from_str(ticket.split(',').next().unwrap()).unwrap();
+            if !reader_requests.contains(&id){reader_requests.push(id);}
+        }
+        settle("actual AppWindow history range",&||!state.borrow().body_reader.inflight());
+        let chunk=ui.get_reader_body().to_string();assert!(!chunk.is_empty() && chunk.len()<=reader::DISPLAY_BYTES);
+        assert_eq!(state.borrow().body_reader.byte_offset(),reconstructed.len());
+        assert_eq!(state.borrow().body_reader.session_id(),Some(target.as_str()));
+        display_ranges.push(serde_json::json!({"offset":reconstructed.len(),"bytes":chunk.len(),"can_next":ui.get_reader_can_next()}));
+        reconstructed.push_str(&chunk);
+        assert!(state.borrow().body_reader.storage_bytes()<=reader::WIRE_BYTES+96*1024);
+        assert_eq!(ui.get_draft().as_str(),target_draft);
+        if !ui.get_reader_can_next(){break;}
+        ui.invoke_reader_step(1);
+    }
+    assert_eq!(reconstructed,body,"every actual displayed UTF-8 byte, including all three markers");
+    assert!(reader_requests.len()>1);
+    std::fs::write(root.join("appwindow-tool.utf8"),&reconstructed).unwrap();
+    ui.invoke_reader_step(2);settle("adjacent actual assistant",&||!state.borrow().body_reader.inflight());
+    assert_eq!(ui.get_reader_body().as_str(),"TARGET-AFTER");
+    ui.invoke_reader_close();
+    // Independent real-IPC receipt transcript supplies exact fragment IDs,
+    // hashes and cursor refusals from the same host epoch as the UI path.
+    let mut receipts=Vec::new();let mut wire_body=String::new();let mut cursor=Value::Null;let mut first_cursor=None;
+    let call=|session:&str,payload:Value|client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-proof"),op:fractal_execution::protocol::OP_HISTORY.into(),target:serde_json::json!({"session_id":session}),payload,expected_seq:None,expected_epoch:Some(epoch)},Duration::from_secs(5)).unwrap();
+    for _ in 0..64 {
+        assert!(Instant::now()<deadline);
+        let reply=call(&target,if cursor.is_null(){serde_json::json!({"start_index":1})}else{serde_json::json!({"cursor":cursor})});
+        assert_eq!(reply.receipt.outcome,"accepted");
+        let page:fractal_execution::presentation::HistoryPage=serde_json::from_value(reply.receipt.result.clone()).unwrap();
+        assert_eq!(page.session_id,target);
+        for fragment in page.fragments.iter().filter(|fragment|fragment.index==1) {
+            assert_eq!(fragment.body_offset,wire_body.len());assert_eq!(fragment.body_total_bytes,body.len());wire_body.push_str(&fragment.body);
+        }
+        if first_cursor.is_none(){first_cursor=page.next.clone();}
+        let mut record=serde_json::to_value(&reply.receipt).unwrap();
+        for fragment in record["result"]["fragments"].as_array_mut().unwrap(){fragment.as_object_mut().unwrap().remove("body");}
+        receipts.push(record);
+        if page.complete{break;}
+        cursor=serde_json::to_value(page.next.unwrap()).unwrap();
+    }
+    assert_eq!(wire_body,body);std::fs::write(root.join("wire-tool.utf8"),&wire_body).unwrap();
+    let good=serde_json::to_value(first_cursor.unwrap()).unwrap();
+    let mut stale=good.clone();stale["body_sha256"]=serde_json::json!("0".repeat(64));
+    let mut wrong_id=good.clone();wrong_id["message_id"]=serde_json::json!("foreign-message");
+    let mut bad_boundary=good.clone();bad_boundary["offset"]=serde_json::json!("TOOL-START\n".len()+1);
+    for (session,payload,code) in [(&target,serde_json::json!({"cursor":stale}),"stale_cursor"),(&target,serde_json::json!({"cursor":wrong_id}),"stale_cursor"),(&target,serde_json::json!({"cursor":bad_boundary}),"invalid_argument"),(&anchor,serde_json::json!({"cursor":good}),"stale_cursor")] {
+        let reply=call(session,payload);assert_eq!(reply.receipt.outcome,"rejected");assert_eq!(reply.receipt.code,code);
+        assert_ne!(reply.receipt.result.get("complete"),Some(&Value::Bool(true)));receipts.push(serde_json::to_value(reply.receipt).unwrap());
+    }
+    ui.invoke_session_picked(anchor.clone().into());settle("anchor selection and draft restored",&||ui.get_selected_session().as_str()==anchor && ui.get_draft().as_str()=="anchor draft preserved");
+    ui.invoke_reader_open_message("1".into());settle("other session actual body",&||!state.borrow().body_reader.inflight());
+    assert_eq!(ui.get_reader_body().as_str(),"ANCHOR-ONLY-BODY");ui.invoke_reader_close();
+    ui.invoke_session_picked(target.clone().into());settle("new target draft survives history and selection",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()==target_draft);
+    let geometry_after=geometry();
+    let snapshot=client.snapshot().unwrap().snapshot.unwrap();assert_eq!(snapshot.host_epoch,epoch);
+    assert!(snapshot.runtime.values().all(|runtime|!runtime.busy && runtime.attempt_id.is_none()));
+    let final_inspect=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-final-inspect"),op:desk::OP_SESSION_INSPECT.into(),target:serde_json::json!({"session_id":target}),payload:Value::Null,expected_seq:None,expected_epoch:Some(epoch)},Duration::from_secs(5)).unwrap();
+    assert_eq!(final_inspect.receipt.result["draft"],target_draft);
+    ui.hide().unwrap();drop(ui);drop(state);
+    let final_exit=running.shutdown(&client);
+    let persisted:AppState=serde_json::from_slice(&std::fs::read(fractal_execution::store::state_path(&home)).unwrap()).unwrap();
+    assert!(persisted.clean_shutdown);assert_eq!(persisted.session(&target).unwrap().messages[1].body,body);
+    assert_eq!(persisted.session(&anchor).unwrap().draft,"anchor draft preserved");assert_eq!(persisted.session(&target).unwrap().draft,target_draft);
+    assert!(persisted.iter_sessions().all(|session|session.in_flight.is_none() && session.last_outcome.is_none()),"read/select produced no model attempt");
+    std::fs::write(root.join("proof.json"),serde_json::to_vec_pretty(&serde_json::json!({"scope":"real product host IPC/history + actual AppWindow public callbacks; synthetic offline history, no model/tool/memory claim",
+        "initial_exit":initial_exit,"final_exit":final_exit,"host_epoch":epoch,"anchor":anchor,"target":target,"session_count":count,"outside_initial_snapshot":true,"journal_pages":2,
+        "reader_request_ids":reader_requests,"display_ranges":display_ranges,"actual_host_history_receipts":receipts,"final_inspect":final_inspect.receipt,
+        "geometry_before":geometry_before,"geometry_after":geometry_after,"body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
+}
+
 struct Headless {
     window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
     start: std::time::Instant,
+}
+
+thread_local! {
+    static SOFTWARE_WINDOW: RefCell<Option<Rc<slint::platform::software_renderer::MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
 
 impl Headless {
@@ -934,9 +1215,445 @@ impl Headless {
             let platform = Headless { window: window.clone(), start: std::time::Instant::now() };
             slint::platform::set_platform(Box::new(platform)).expect("slint platform");
             window.set_size(slint::PhysicalSize::new(900, 740));
+            SOFTWARE_WINDOW.with(|slot| *slot.borrow_mut() = Some(window));
             installed.set(true);
         });
     }
+}
+
+/// Production AppWindow rendered by Slint's software backend. This test never
+/// creates a desktop window or sends OS mouse/keyboard events. All scene data
+/// are explicitly synthetic; the separate wire tests exercise the controller.
+fn qa_picker_catalogue(ui:&AppWindow) {
+    ui.set_available_models(ModelRc::new(VecModel::from(vec![
+        ChoiceEntry{id:"qa-balanced".into(),title:"QA balanced".into(),detail:"Synthetic offered model".into()},
+        ChoiceEntry{id:"qa-detailed".into(),title:"QA detailed".into(),detail:"Synthetic offered model".into()},
+    ])));
+    ui.set_available_efforts(ModelRc::new(VecModel::from(vec![
+        ChoiceEntry{id:"medium".into(),title:"medium".into(),detail:"Synthetic offered effort".into()},
+        ChoiceEntry{id:"high".into(),title:"high".into(),detail:"Synthetic offered effort".into()},
+    ])));
+    ui.set_selected_model("qa-balanced".into());ui.set_selected_effort("high".into());
+    ui.set_model_choice_state("ready".into());ui.set_effort_choice_state("ready".into());
+    ui.set_model_choice_reason("".into());ui.set_effort_choice_reason("".into());
+}
+
+fn qa_picker_bounds(ui: &AppWindow, width: u32, height: u32) -> Value {
+    assert_eq!(ui.get_viewport_width(), width as f32, "logical width matches the rendered buffer");
+    assert_eq!(ui.get_viewport_height(), height as f32, "logical height matches the rendered buffer");
+    let y = ui.get_picker_y();
+    assert_eq!(y, height as f32 - 81.0, "accepted baseline is 98px below composer top, centered in 32px");
+    let controls = [
+        ("provider", ui.get_provider_picker_x(), ui.get_provider_picker_width()),
+        ("model", ui.get_model_picker_x(), ui.get_model_picker_width()),
+        ("effort", ui.get_effort_picker_x(), ui.get_effort_picker_width()),
+    ];
+    for (name, x, control_width) in controls {
+        assert!(control_width > 32.0 && x - control_width / 2.0 >= 0.0 && x + control_width / 2.0 <= width as f32,
+            "{name} bounds must lie inside the actual frame: x={x}, width={control_width}, viewport={width}");
+        assert!(y - 16.0 >= 0.0 && y + 16.0 <= height as f32, "{name} vertical bounds must lie inside the actual frame");
+    }
+    serde_json::json!({"physical_size":[width,height],"logical_size":[ui.get_viewport_width(),ui.get_viewport_height()],
+        "picker_y":y,"controls":controls.map(|(name,x,w)|serde_json::json!({"name":name,"x":x-w/2.0,"y":y-16.0,"width":w,"height":32})),
+        "model_enabled":ui.get_model_picker_enabled(),"effort_enabled":ui.get_effort_picker_enabled()})
+}
+
+#[test]
+#[ignore = "finite design evidence, explicit output directory"]
+fn design_frames() {
+    use slint::Rgb8Pixel;
+    use std::io::Write;
+    Headless::install();
+    let out = std::env::var_os("FRACTAL_DESIGN_FRAMES").expect("owned evidence directory");
+    std::fs::create_dir_all(&out).unwrap();
+    let ui = AppWindow::new().unwrap();
+    ui.set_live(true); ui.set_motion(false); ui.set_has_session(true);
+    ui.set_event_demo(false); ui.set_conversation_empty(false);
+    ui.set_session_title("QA · Схема памяти и перенос данных".into());
+    ui.set_selected_session("qa-conversation".into());
+    ui.set_project_name("Fractal".into()); ui.set_project_path("QA/Fractal".into());
+    ui.set_provider("codex".into());qa_picker_catalogue(&ui);
+    ui.set_config_summary("QA: синтетический исполнитель для композиции".into());
+    ui.set_process_label("Codex".into()); ui.set_process_text("Ответ получен".into());
+    ui.set_status("Синтетические QA-данные. Не рабочая сессия пользователя.".into());
+    ui.set_activity_note("Синтетические QA-данные".into());
+    let nav = vec![
+        NavigationEntry{id:"".into(),title:"Без проекта".into(),detail:"".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
+        NavigationEntry{id:"qa-note".into(),title:"Заметки на неделю".into(),detail:"Grok".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+        NavigationEntry{id:"QA/Fractal".into(),title:"Fractal".into(),detail:"QA/Fractal".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
+        NavigationEntry{id:"qa-conversation".into(),title:"Схема памяти и перенос данных".into(),detail:"Codex".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+        NavigationEntry{id:"qa-cache".into(),title:"Проверка кэша проекта".into(),detail:"Grok".into(),kind:"session".into(),depth:1,expanded:false,busy:true},
+        NavigationEntry{id:"qa-window".into(),title:"Рабочее окно".into(),detail:"dsh".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+        NavigationEntry{id:"QA/Notes".into(),title:"Личные заметки".into(),detail:"QA/Notes".into(),kind:"project".into(),depth:0,expanded:false,busy:false},
+    ];
+    ui.set_navigation_entries(ModelRc::new(VecModel::from(nav)));
+    ui.set_open_sessions(ModelRc::new(VecModel::from(vec![
+        ChoiceEntry{id:"qa-conversation".into(),title:"Схема памяти".into(),detail:"codex".into()},
+        ChoiceEntry{id:"qa-cache".into(),title:"Проверка кэша".into(),detail:"grok".into()},
+    ])));
+    ui.set_live_page1(ModelRc::new(VecModel::from(vec![
+        card("user", "вы", "Переведи схему памяти на новую версию. Проверку переноса на копии отдай dsh, а я пока посмотрю другой разговор.", ""),
+        card("text", "Codex", "Готовлю перенос. Проверку на копии поручил dsh — результат вернётся в этот разговор.", ""),
+        card("text", "Codex", "Проверка завершена. Индекс по времени добавлен, исходные записи сохранены.\n\nТеперь можно открыть прежний разговор из списка слева и продолжить с того же места. Черновик хранится отдельно в каждом разговоре.", ""),
+        card("user", "вы", "Покажи, как изменился поиск по времени.", ""),
+        card("text", "Codex", "Поиск принимает начало и конец периода. Если дата не задана, используются все доступные записи.\n\nДля примера выберите неделю — результаты сохранят свой порядок и ссылки на источник.", ""),
+    ])));
+    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    ui.show().unwrap();
+    for (name,width,height,dark,panel,drawer) in [
+        ("wide-light",1600,1000,false,"",false), ("wide-dark",1600,1000,true,"",false),
+        ("narrow-light",900,1000,false,"",false), ("narrow-dark",900,1000,true,"",false),
+        ("wide-observation",1600,1000,false,"observation",false),
+        ("narrow-navigation",900,1000,false,"",true),
+        ("narrow-conversation",900,1000,true,"conversation",false),
+        ("narrow-loading",900,1000,false,"loading",false),
+        ("narrow-unavailable",900,1000,false,"unavailable",false),
+        ("minimum-ready",900,740,false,"",false),
+        ("minimum-loading",900,740,false,"loading",false),
+        ("minimum-unavailable",900,740,true,"unavailable",false),
+    ] {
+        ui.set_dark(dark); ui.global::<Palette>().set_phase(if dark {1.0} else {0.0});
+        ui.set_menu("".into());qa_picker_catalogue(&ui);
+        ui.set_right_panel(if panel=="observation" {"observation"}else{""}.into()); ui.set_sidebar_expanded(drawer);
+        adapter.set_size(slint::PhysicalSize::new(width,height));
+        if panel=="loading" || panel=="unavailable" {
+            ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+            ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+            ui.set_selected_model("".into());ui.set_selected_effort("".into());
+            ui.set_model_choice_state(panel.into());ui.set_effort_choice_state(panel.into());
+            ui.set_model_choice_reason(if panel=="loading"{"Каталог моделей ещё не получен от CLI"}else{"CLI не предложил варианты выбора модели"}.into());
+            ui.set_effort_choice_reason(if panel=="loading"{"Каталог усилий ещё не получен от CLI"}else{"CLI не предложил выбор усилия"}.into());
+        }
+        if panel=="conversation" {ui.set_menu("conversation".into());}
+        slint::platform::update_timers_and_animations();
+        if panel!="conversation" {ui.invoke_focus_composer();}
+        ui.window().request_redraw();
+        let mut pixels=vec![Rgb8Pixel::default();width as usize*height as usize];
+        adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,width as usize); });
+        let bounds=qa_picker_bounds(&ui,width,height);
+        std::fs::write(std::path::Path::new(&out).join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
+        let file=std::path::Path::new(&out).join(format!("{name}.ppm"));
+        let mut file=std::fs::File::create(file).unwrap();
+        writeln!(file,"P6\n{width} {height}\n255").unwrap();
+        let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
+        file.write_all(&bytes).unwrap();
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
+fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    Headless::install();
+    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900,1000));
+    let ui=AppWindow::new().unwrap();
+    ui.set_motion(false); ui.set_has_session(true); ui.set_provider("codex".into());
+    qa_picker_catalogue(&ui);
+    ui.set_live(true); ui.set_event_demo(false); ui.show().unwrap();
+    let click=|x:f32,y:f32| {
+        let position=slint::LogicalPosition::new(x,y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
+    };
+    click(878.0,76.0);
+    assert_eq!(ui.get_right_panel().as_str(),"observation","right rail opens the implemented observation home");
+    click(878.0,76.0);
+    assert_eq!(ui.get_right_panel().as_str(),"");
+    click(ui.get_conversation_context_x(),76.0);
+    assert_eq!(ui.get_menu().as_str(),"conversation","current CLI inspector has its own conversation-header home");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
+    click(28.0,76.0);
+    assert!(ui.get_sidebar_expanded());
+    click(110.0,126.0);
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:"memory".into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:"memory".into()});
+    assert_eq!(ui.get_search_query().as_str(),"memory");
+    adapter.set_size(slint::PhysicalSize::new(1600,1000));
+    adapter.set_size(slint::PhysicalSize::new(900,1000));
+    assert_eq!(ui.get_search_query().as_str(),"memory","responsive transitions preserve search state");
+    click(420.0,320.0);
+    assert!(!ui.get_sidebar_expanded());
+    let picked=Rc::new(RefCell::new(String::new()));
+    let captured=picked.clone(); ui.on_provider_picked(move|id|*captured.borrow_mut()=id.to_string());
+    click(ui.get_provider_picker_x(),ui.get_picker_y());
+    assert_eq!(ui.get_menu().as_str(),"providers","accepted CLI picker has its native popup");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    assert_eq!(picked.borrow().as_str(),"grok","arrow/return chooses exact offered native id");
+    assert_eq!(ui.get_menu().as_str(),"");
+    let model=Rc::new(RefCell::new(String::new()));let captured=model.clone();
+    ui.on_model_picked(move|id|*captured.borrow_mut()=id.to_string());
+    let effort=Rc::new(RefCell::new(String::new()));let captured=effort.clone();
+    ui.on_effort_picked(move|id|*captured.borrow_mut()=id.to_string());
+    assert!(ui.get_model_picker_enabled() && ui.get_effort_picker_enabled());
+    for (x,menu) in [(ui.get_model_picker_x(),"models"),(ui.get_effort_picker_x(),"efforts")] {
+        click(x,ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),menu,"each accepted native picker opens through public input");
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+        assert_eq!(ui.get_menu().as_str(),"");
+    }
+    assert_eq!(model.borrow().as_str(),"qa-detailed");assert_eq!(effort.borrow().as_str(),"high");
+    click(88.0,860.0);
+    assert_eq!(ui.get_menu().as_str(),"attach","composer + remains attachment-specific");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
+    assert_eq!(ui.get_menu().as_str(),"","Escape closes native popup");
+    click(ui.get_provider_picker_x(),ui.get_picker_y()); assert_eq!(ui.get_menu().as_str(),"providers");
+    click(420.0,500.0); assert_eq!(ui.get_menu().as_str(),"","native outside click closes popup");
+    let navigation=Rc::new(RefCell::new(String::new()));
+    let captured=navigation.clone();ui.on_navigation_picked(move|_,id|*captured.borrow_mut()=id.to_string());
+    let toggles=Rc::new(std::cell::Cell::new(0));
+    let captured=toggles.clone();ui.on_navigation_toggled(move |_|captured.set(captured.get()+1));
+    ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
+        NavigationEntry{id:"group".into(),title:"Group".into(),detail:"".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
+        NavigationEntry{id:"first".into(),title:"First".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+        NavigationEntry{id:"last".into(),title:"Last".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+    ])));
+    click(28.0,76.0); click(100.0,222.0);
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::RightArrow.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::RightArrow.into()});
+    assert_eq!(toggles.get(),0,"Right on an expanded group leaves it expanded");
+    for _ in 0..2 {
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
+    }
+    ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
+        NavigationEntry{id:"filtered".into(),title:"Filtered".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+    ])));
+    slint::platform::update_timers_and_animations();
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    assert_eq!(navigation.borrow().as_str(),"filtered","filtered list clamps its old cursor before activation");
+    ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+    ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+    ui.set_model_choice_state("unavailable".into());ui.set_effort_choice_state("unavailable".into());
+    ui.set_model_choice_reason("CLI не предложил выбор модели".into());
+    ui.set_effort_choice_reason("CLI не предложил выбор усилия".into());
+    assert!(ui.get_model_picker_x()>ui.get_provider_picker_x() && ui.get_effort_picker_x()>ui.get_model_picker_x(),"all three controls remain laid out when catalogues are unavailable");
+    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
+    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
+    ui.hide().unwrap();
+}
+
+#[test]
+fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_ids() {
+    Headless::install();
+    let ui=AppWindow::new().unwrap();let mut fixture=ViewerFixture::new();
+    let session=fixture.ui.active_id().unwrap();
+    fixture.ui.sync(&ui);
+    assert_eq!(ui.get_model_choice_state().as_str(),"loading");
+    assert_eq!(ui.get_effort_choice_state().as_str(),"loading");
+    assert!(!ui.get_model_choice_reason().is_empty() && !ui.get_effort_choice_reason().is_empty());
+    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    let mut unsupported=inspect_value(&session,None)["runtime"].clone();
+    unsupported["cause"]=serde_json::json!({"code":"unsupported","message":"CLI reports that model selection is unsupported","next_action":null});
+    fixture.ui.desk.observe_runtime(&session,serde_json::from_value(unsupported).unwrap());fixture.ui.sync(&ui);
+    assert_eq!(ui.get_model_choice_state().as_str(),"unavailable");
+    assert_eq!(ui.get_model_choice_reason().as_str(),"CLI reports that model selection is unsupported");
+    fixture.ui.snapshot.catalogs.insert(session,serde_json::from_value(serde_json::json!({"models":[],"efforts":[]})).unwrap());
+    fixture.ui.sync(&ui);
+    assert_eq!(ui.get_model_choice_state().as_str(),"unavailable");
+    assert_eq!(ui.get_effort_choice_state().as_str(),"unavailable");
+    assert!(ui.get_model_choice_reason().contains("не предложил") && ui.get_effort_choice_reason().contains("не предложил"));
+    assert_eq!(ui.get_available_models().row_count(),0);assert_eq!(ui.get_available_efforts().row_count(),0);
+    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+}
+
+#[test]
+fn terminal_runtime_rejects_late_inspect_before_the_session_header_consumer() {
+    Headless::install();let ui=AppWindow::new().unwrap();let mut fixture=ViewerFixture::new();
+    let id=fixture.ui.active_id().unwrap();let running=inspect_value(&id,Some("attempt-A"));
+    fixture.ui.desk.inspect_intent(&id);fixture.ui.desk.note_inspect("early".into(),&id,false);
+    let (early,reply)=inspect_wire(&id,"early",running.clone());
+    fixture.ui.desk.observe_inspect(&id,&contract_reply(&reply)).unwrap();
+    fixture.ui.desk.inspect_intent(&id);fixture.ui.desk.note_inspect("late".into(),&id,false);
+    fixture.ui.inspect_inflight.insert(id.clone(),"late".into());
+    let mut terminal=running["runtime"].clone();
+    terminal["attempt_id"]=Value::Null;terminal["busy"]=serde_json::json!(false);terminal["phase"]=serde_json::json!("idle");
+    terminal["observed_at"]=serde_json::json!(20);
+    terminal["outcome"]=serde_json::json!({"attempt_id":"attempt-A","state":"failed","source":"native_terminal",
+        "observed_at":20,"connection_epoch":1,"native_session_id":null,"native_turn_id":null,"cause":null});
+    fixture.ui.desk.observe_runtime(&id,serde_json::from_value(terminal).unwrap());
+    let (command,reply)=inspect_wire(&id,"late",running);
+    fixture.ui.route_contract(&command,&reply);
+    assert!(!fixture.ui.inspected_sessions.contains_key(&id),"late header cannot recreate the old running attempt");
+    assert!(!fixture.ui.inspect_inflight.contains_key(&id),"completed stale read does not prevent a later fresh read");
+    fixture.ui.sync(&ui);
+    assert!(!ui.get_session_busy());assert!(ui.get_recovery_note().contains("ошибкой"));
+    assert!(!ui.get_recovery_note().contains("жив") && !ui.get_recovery_can_continue());
+    drop(early);
+}
+
+/// Optional finite end-to-end check against an explicitly supplied compatible
+/// production host and owned synthetic native peer. Never uses a user home.
+#[test]
+#[ignore = "requires owned QA home and explicit host/peer executable paths"]
+fn design_connected_host_path() {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    let home=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_HOME").expect("owned QA home"));
+    let qa_root=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_QA_ROOT").expect("explicit owned QA root"));
+    assert_eq!(home.parent().and_then(|path|path.canonicalize().ok()),qa_root.canonicalize().ok());
+    assert!(qa_root.is_dir() && !home.exists(),"connected proof requires a fresh direct child of the owned QA root");
+    assert!(std::env::var_os("FRACTAL_HOST_EXE").is_some());
+    assert!(std::env::var_os("FRACTAL_CODEX_EXE").is_some());
+    for key in ["FRACTAL_GROK_EXE","FRACTAL_DSH_CMD"] {
+        let omitted=PathBuf::from(std::env::var_os(key).expect("other prepare lanes must use an explicit absent owned path"));
+        assert!(omitted.starts_with(&home) && !omitted.is_file(),"this UI proof launches only its owned Codex peer");
+    }
+    std::fs::create_dir_all(&home).unwrap();
+    struct HostShutdown(PathBuf);
+    impl Drop for HostShutdown {
+        fn drop(&mut self) {
+            if let Ok(client)=fractal_execution::ipc::Client::attach(&self.0,"window") {
+                // Only this fresh owned synthetic home exists here. On a test
+                // failure retire each exact observed own attempt, rather than
+                // leaving a held peer until its fixture lifetime expires.
+                if let Ok(reply)=client.snapshot() {
+                    if let Some(snapshot)=reply.snapshot {
+                        for (session,runtime) in snapshot.runtime {
+                            if let Some(attempt)=runtime.attempt_id.filter(|_|runtime.busy) {
+                                let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("qa-stop"),op:OP_CHAT_STOP.into(),target:serde_json::json!({"session_id":session}),payload:serde_json::json!({"attempt_id":attempt}),expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
+                            }
+                        }
+                    }
+                }
+                let deadline=Instant::now()+Duration::from_secs(3);
+                while Instant::now()<deadline {
+                    if client.snapshot().ok().and_then(|reply|reply.snapshot).is_some_and(|snapshot|snapshot.runtime.values().all(|runtime|!runtime.busy)) {break;}
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("qa-shutdown"),op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
+            }
+        }
+    }
+    let _shutdown=HostShutdown(home.clone());
+    Headless::install();
+    let adapter=SOFTWARE_WINDOW.with(|slot|slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900,1000));
+    let ui=AppWindow::new().unwrap(); ui.set_motion(false); ui.set_live(true); ui.set_event_demo(false);
+    let mut bridge=Ui::attach(home.clone(),None,None).expect("owned production host attaches");
+    bridge.read_history=true; // Same production switch as main(), not the thin fixture default.
+    let state=Rc::new(RefCell::new(bridge));
+    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui); ui.show().unwrap();
+    let settle=|phase:&str,predicate:&dyn Fn()->bool| {
+        eprintln!("QA phase: {phase}");
+        let deadline=Instant::now()+Duration::from_secs(15);
+        loop {
+            {let mut st=state.borrow_mut(); st.poll_host(); st.sync(&ui);}
+            slint::platform::update_timers_and_animations();
+            if predicate(){break;}
+            assert!(Instant::now()<deadline,"owned connected path deadline in {phase}: {}",ui.get_status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let click=|x:f32,y:f32| {
+        let position=slint::LogicalPosition::new(x,y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
+    };
+    let save=|name:&str| {
+        use std::io::Write;
+        ui.window().request_redraw();
+        let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];
+        adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,900); });
+        let bounds=qa_picker_bounds(&ui,900,1000);
+        std::fs::write(home.join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
+        let mut file=std::fs::File::create(home.join(format!("{name}.ppm"))).unwrap();
+        writeln!(file,"P6\n900 1000\n255").unwrap();
+        let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
+        file.write_all(&bytes).unwrap();
+    };
+    let send=|text:&str| {
+        settle("previous source draft clear acknowledged",&||ui.get_draft().is_empty());
+        ui.invoke_focus_composer();
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:text.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:text.into()});
+        assert_eq!(ui.get_draft().as_str(),text);
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    };
+    click(28.0,124.0); // Real narrow New session rail trigger.
+    settle("new no-project conversation",&||ui.get_has_session() && ui.get_available_models().row_count()>0);
+    let unbound=ui.get_selected_session().to_string();
+    assert!(ui.get_project_path().is_empty());
+    assert!(ui.get_navigation_entries().iter().any(|row|row.id.is_empty() && row.title=="Без проекта"));
+    let project=home.with_file_name(format!("{}-project",home.file_name().unwrap().to_string_lossy()));
+    std::fs::create_dir_all(&project).unwrap(); // Sibling of authority, never an overlap.
+    ui.invoke_project_open(project.to_string_lossy().into_owned().into());
+    settle("open nongit project",&||std::fs::canonicalize(ui.get_project_path().as_str()).ok()==std::fs::canonicalize(&project).ok() && !ui.get_project_path().is_empty());
+    ui.invoke_new_session();
+    settle("new project conversation",&||ui.get_selected_session().as_str()!=unbound && ui.get_available_models().row_count()>0);
+    let origin=ui.get_selected_session().to_string();
+    click(ui.get_provider_picker_x(),ui.get_picker_y());
+    assert_eq!(ui.get_menu().as_str(),"providers");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
+    let model=ui.get_available_models().row_data(0).unwrap().id;
+    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"models");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    settle("public model selection acknowledged",&||ui.get_selected_model()==model
+        && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight && face.revision.is_some()));
+    settle("offered efforts available",&||ui.get_effort_picker_enabled());
+    let effort=ui.get_available_efforts().row_data(0).unwrap().id;
+    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"efforts");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    settle("public effort selection acknowledged",&||ui.get_selected_effort()==effort
+        && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight));
+    let attachment=project.join("qa-note.txt");std::fs::write(&attachment,"Owned QA attachment, no adjacent directory access.").unwrap();
+    ui.invoke_attach_submit(attachment.to_string_lossy().into_owned().into());
+    settle("attachment host reference prepared",&||state.borrow().desk.attachments.get(&origin).is_some_and(|chips|chips.iter().any(|chip|chip.state=="staged" && !chip.id.is_empty())));
+    send("QA ordinary answer with an attached file");
+    settle("public send and rendered native answer",&||!ui.get_session_busy() && ui.get_live_page1().iter().any(|row|row.kind=="text" && row.body.contains("Синтетический ответ")));
+    assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"accepted send is no longer displayed as an unacknowledged host request");
+    assert!(ui.get_recovery_note().is_empty(),"actual native completed outcome must not be presented as unknown");
+    assert_eq!(ui.get_selected_session().as_str(),origin,"same open AppWindow receives response");
+    save("connected-answer");
+    send("QA_HOLD");settle("actual held native turn started",&||ui.get_session_busy()
+        && ui.get_draft().is_empty()
+        && state.borrow().snapshot.runtime.get(&origin).and_then(|runtime|runtime.attempt_id.as_ref()).is_some_and(|attempt|
+            state.borrow().snapshot.state.session(&origin).is_some_and(|session|session.messages.iter().any(|message|
+                message.id==format!("user-{attempt}") && message.status=="done"))));
+    let held_attempt=state.borrow().snapshot.runtime[&origin].attempt_id.clone().unwrap();
+    ui.invoke_session_picked(unbound.clone().into());settle("switch away while busy",&||ui.get_selected_session().as_str()==unbound);
+    ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:"independent draft".into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:"independent draft".into()});
+    ui.invoke_session_picked(origin.clone().into());settle("return to busy origin",&||ui.get_selected_session().as_str()==origin && ui.get_session_busy());
+    ui.invoke_stop();settle("same attempt observed native stop",&||!ui.get_session_busy()
+        && state.borrow().snapshot.runtime.get(&origin).and_then(|runtime|runtime.outcome.as_ref()).is_some_and(|outcome|
+            outcome.attempt_id==held_attempt && outcome.source==fractal_execution::model::OutcomeSource::NativeTerminal
+            && matches!(outcome.state.as_str(),"cancelled"|"interrupted")));
+    send("QA_PERMISSION");settle("observed native permission",&||ui.get_permission_pending());
+    assert!(!ui.get_permission_title().is_empty() && !ui.get_permission_body().is_empty(),"decision pane contains the actual native request before its choices");
+    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
+    save("connected-permission");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
+    let offered=ui.get_permission_options().iter().next().expect("actual native choice").id;
+    ui.invoke_permission_option(offered);settle("exact permission reply terminal",&||!ui.get_permission_pending() && !ui.get_session_busy());
+    send("QA_ERROR");
+    settle("visible native 401 terminal",&||ui.get_process_text().contains("401") && !ui.get_session_busy());
+    assert!(!ui.get_session_busy());
+    assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"terminal outcome cannot retain an obsolete local waiting notice");
+    assert!(ui.get_recovery_note().contains("ошибкой") && !ui.get_recovery_note().contains("жив"),"native failure must defeat the earlier running inspection immediately");
+    assert!(!ui.get_recovery_can_continue(),"terminal error alone does not invent a continuation");
+    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
+    save("connected-error");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
+    ui.invoke_session_picked(unbound.clone().into());settle("independent draft restored",&||ui.get_selected_session().as_str()==unbound);
+    assert_eq!(ui.get_draft().as_str(),"independent draft");
+    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"provider_model_effort_public_input":true,"current_cli_settings_home":"conversation-header-popup","native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"stopped_native_attempt":held_attempt,"stop_basis":"same-attempt native_terminal cancelled/interrupted after actual native TurnStarted","native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
+    std::fs::write(home.join("connected-proof.json"),serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
+    ui.hide().unwrap();
 }
 
 impl slint::platform::Platform for Headless {

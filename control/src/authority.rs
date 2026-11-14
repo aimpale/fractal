@@ -144,6 +144,12 @@ impl Owner {
                 "max_assignments": req.max_assignments,
                 "continuation": req.continuation,
                 "authority": req.authority,
+                "logical_session_id": req.logical_session_id,
+                "native_thread_id": req.native_thread_id,
+                "producer": req.producer,
+                "zones": req.zones,
+                "session_trust": req.session_trust,
+                "explicit_authorization": req.explicit_authorization,
             }),
         ))?;
         Ok(view)

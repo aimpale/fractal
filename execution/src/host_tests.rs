@@ -1,7 +1,11 @@
 //! Host authority regressions. All native effects end at a held mock channel.
 //! No model, live profile or user database is opened by this fixture.
 
+#[path = "host_auth_cause_tests.rs"]
+mod auth_cause;
+
 use super::*;
+use crate::model::MODE_CHAT;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
@@ -91,6 +95,41 @@ impl Fixture {
 
     fn session(&self) -> String {
         self.host.state.active_session.clone().unwrap()
+    }
+
+    fn attached_primary(&mut self) -> String {
+        let id = self.session();
+        let root = PathBuf::from(&self.host.state.project_of_session(&id).unwrap().path);
+        let session = self.host.state.session_mut(&id).unwrap();
+        session.native_session_id = Some("thread-a".into());
+        session.model = "fixture-model".into();
+        session.effort = "low".into();
+        let live = self.host.live.get_mut(&id).unwrap();
+        live.binding_native = "thread-a".into();
+        live.effective_model = "fixture-model".into();
+        live.effective_effort = "low".into();
+        live.scope_confirmed = true;
+        live.scope_kind = ScopeKind::ReadOnly { root };
+        id
+    }
+
+    fn pending_addressed_return(&mut self) -> (String, String) {
+        let id = self.attached_primary();
+        let project = self.host.state.project_of_session(&id).unwrap().clone();
+        let work_id = "addressed-work".to_string();
+        self.host.state.works.push(WorkRecord {
+            work_id: work_id.clone(), revision: 1, session_id: id.clone(), project_id: project.id,
+            project_root: project.path, mode: MODE_ADDRESSED_RETURN_V1.into(),
+            primary_provider: "codex".into(), worker_provider: "dsh".into(), producer: "host".into(),
+            native_thread_id: "thread-a".into(), native_connection_id: format!("logical:{id}"),
+            return_kind: "existing_thread".into(), goal: "bounded delegated task".into(),
+            criteria: "preserve task conditions".into(), delivery_state: "pending".into(),
+            result_id: "res-1".into(), notification_id: "ntf-1".into(), attempt_id: "child-attempt".into(),
+            stage: "return_deferred".into(), can_stop: true, can_revoke: true,
+            ..Default::default()
+        });
+        self.host.work_session = Some(id.clone());
+        (id, work_id)
     }
 
     fn command(&self, id: &str, op: &str, target: serde_json::Value, payload: serde_json::Value) -> CommandEnvelope {
@@ -235,6 +274,9 @@ fn delayed_issued_for_old_intent_cannot_bind_or_run_the_new_goal() {
     let mut f = Fixture::new();
     let source = f.session();
     let project = f.host.state.active_project.clone().unwrap();
+    f.host.state.session_mut(&source).unwrap().native_session_id = Some("thread-a".into());
+    f.host.state.session_mut(&source).unwrap().session_trust = true;
+    f.host.live.get_mut(&source).unwrap().binding_native = "thread-a".into();
     f._bridge_events.send(BridgeEvent::Issued {
         request_id: "old-timed-out-intent".into(), work_id:"old-work".into(),
         revision:1, grant_id:"old-grant".into(),
@@ -252,6 +294,11 @@ fn delayed_issued_for_old_intent_cannot_bind_or_run_the_new_goal() {
     let current = f.host.state.work("new-work").unwrap();
     assert_eq!(current.request_id, "new-intent");
     assert_eq!(current.goal, "only the new exact goal");
+    assert_eq!(current.mode, MODE_ADDRESSED_RETURN_V1);
+    assert_eq!(current.session_id, source);
+    assert_eq!(f.host.state.session(&source).unwrap().mode, MODE_CHAT);
+    assert!(f.host.state.session(&source).unwrap().work_id.is_none());
+    assert_eq!(f.host.state.iter_sessions().count(), 1);
     assert!(f.host.state.work("old-work").is_none());
     match f.bridge_commands.try_recv().unwrap() {
         BridgeCommand::Issue(issued) => {
@@ -808,4 +855,560 @@ fn unknown_ordinary_writer_blocks_work_in_another_directory() {
     f.no_effect();
 }
 
+#[test]
+fn session_trust_is_typed_local_and_does_not_send_native_config_or_copy_to_new_session() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    let command = f.command("trust-on", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":0,"session_trust":true}));
+    let receipt = f.host.handle_command(command);
+    assert_eq!(receipt.receipt.outcome, "accepted", "{}", receipt.receipt.message);
+    assert!(f.host.state.session(&id).unwrap().session_trust);
+    let fresh = f.host.state.new_session("codex").unwrap();
+    assert!(!f.host.state.session(&fresh).unwrap().session_trust);
+    f.no_effect();
+    let bad = f.command("trust-bad-type", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":1,"session_trust":"true"}));
+    assert_eq!(f.host.handle_command(bad).receipt.code, "invalid_argument");
+    let forged = f.command("trust-forged", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":1,"session_trust":true,"user_authority":true}));
+    assert_eq!(f.host.handle_command(forged).receipt.code, "fake_authority");
+    f.no_effect();
+}
+
+#[test]
+fn addressed_trust_off_and_explicit_unsupported_choices_fail_before_control_or_native_effects() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    let project = f.host.state.active_project.clone().unwrap();
+    let make = |name: &str, extra: serde_json::Value, f: &Fixture| {
+        let mut payload = serde_json::json!({"project_id":project,"from_session":id,"goal":"bounded task"});
+        for (key,value) in extra.as_object().unwrap() { payload[key.as_str()] = value.clone(); }
+        f.command(name, OP_WORK_START, serde_json::Value::Null, payload)
+    };
+    let request = make("trust-off", serde_json::json!({}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "explicit_authorization_required");
+    let request = make("unsupported-worker", serde_json::json!({"authorize":true,"executor":"grok"}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "worker_unsupported");
+    let request = make("wrong-model", serde_json::json!({"authorize":true,"model":"different-model"}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "config_mismatch");
+    let request = make("forged-work", serde_json::json!({"authorize":true,"user_authority":true}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "fake_authority");
+    assert!(f.host.state.works.is_empty());
+    f.no_effect();
+}
+
+#[test]
+fn trust_change_while_control_issue_is_pending_revokes_the_unused_grant_without_dispatch() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    f.host.state.session_mut(&id).unwrap().session_trust = true;
+    let project = f.host.state.active_project.clone().unwrap();
+    let config = f.command("race-trust-off", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":0,"session_trust":false}));
+    let home = f.host.home.clone();
+    let events = f._bridge_events.clone();
+    let concurrent = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let client = loop {
+            match ipc::Client::attach(&home, "p3-admission-race") {
+                Ok(client) => break client,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("owned admission-race listener did not publish: {error}"),
+            }
+        };
+        let reply = client.call(config, Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.receipt.outcome, "accepted");
+        events.send(BridgeEvent::Issued {request_id:"race-work".into(),work_id:"unused-work".into(),revision:1,grant_id:"unused-grant".into()}).unwrap();
+    });
+    let request = f.command("race-work", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_id":project,"from_session":id,"goal":"bounded goal"}));
+    let response = f.host.handle_command(request);
+    concurrent.join().unwrap();
+    assert_eq!(response.receipt.code, "stale_admission");
+    assert!(!f.host.state.session(&id).unwrap().session_trust);
+    assert!(f.host.state.works.is_empty());
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Issue(_)));
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Revoke {work_id,..} if work_id=="unused-work"));
+    f.no_effect();
+}
+
+#[test]
+fn addressed_child_retains_a_distinct_write_claim_when_its_primary_is_read_only() {
+    let mut f = Fixture::new();
+    let (id, _) = f.pending_addressed_return();
+    f.host.work_stop = Some(Arc::new(AtomicBool::new(false)));
+    let root = PathBuf::from(&f.host.state.project_of_session(&id).unwrap().path);
+    let writers = f.host.active_writers(&id).unwrap();
+    assert!(writers.iter().any(|writer| writer.session_id.starts_with("child:")));
+    let other = admission::scope_limited("other-session", vec![root]);
+    assert!(admission::conflicts(&other, &writers).unwrap().is_some());
+    assert!(f.host.admit_ordinary(&id).is_err());
+    f.no_effect();
+}
+
+#[test]
+fn addressed_return_defers_busy_then_uses_the_original_primary_once_after_viewer_switch() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    f.host.live.get_mut(&id).unwrap().turn.attempt_id = Some("busy-turn".into());
+    f.host.state.session_mut(&id).unwrap().in_flight = Some("busy-turn".into());
+    assert!(!f.host.drive_addressed_return());
+    assert_eq!(f.host.state.work(&work_id).unwrap().delivery_state, "pending");
+    f.no_effect();
+    f.host.live.get_mut(&id).unwrap().turn.attempt_id = None;
+    f.host.state.session_mut(&id).unwrap().in_flight = None;
+    let viewer = f.host.state.new_session("codex").unwrap();
+    let commands = std::mem::replace(&mut f.bridge_commands, mpsc::channel().1);
+    let expected = id.clone();
+    let responder = std::thread::spawn(move || match commands.recv_timeout(Duration::from_secs(3)).unwrap() {
+        BridgeCommand::CommitReturn {logical_session_id,native_thread_id,criteria,reply,..} => {
+            assert_eq!(logical_session_id, expected); assert_eq!(native_thread_id,"thread-a");
+            assert_eq!(criteria,"preserve task conditions");
+            reply.send(ReturnPermit::Deliver {notification_id:"ntf-1".into(),payload:"delegated_result fixture".into(),thread_id:"thread-a".into()}).unwrap();
+        },
+        other => panic!("unexpected control command {other:?}"),
+    });
+    assert!(f.host.drive_addressed_return());
+    responder.join().unwrap();
+    assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt {attempt_id,..} if attempt_id=="return-ntf-1"));
+    assert!(f.host.live.get(&id).unwrap().turn.ctx.is_none());
+    assert!(f.host.live.get(&id).unwrap().turn.native_command);
+    assert_eq!(f.host.state.session(&id).unwrap().native_session_id.as_deref(),Some("thread-a"));
+    assert!(f.host.state.session(&id).unwrap().messages.iter().any(|message| message.meta=="delegated_result"));
+    assert!(f.host.state.session(&viewer).unwrap().messages.is_empty());
+    assert!(!f.host.drive_addressed_return());
+    assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn changed_primary_thread_blocks_return_without_opening_a_replacement() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    f.host.state.session_mut(&id).unwrap().native_session_id = Some("different-thread".into());
+    f.host.live.get_mut(&id).unwrap().binding_native = "different-thread".into();
+    assert!(f.host.drive_addressed_return());
+    assert_eq!(f.host.state.work(&work_id).unwrap().terminal_status,"return_blocked");
+    assert_eq!(f.host.state.work(&work_id).unwrap().native_thread_id,"thread-a");
+    assert!(f.spawned.lock().unwrap().is_empty());
+    f.no_effect();
+}
+
+#[test]
+fn native_return_terminal_requests_final_control_receipt_after_live_polling_ends() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let attempt = "return-ntf-1".to_string();
+    let record = f.host.state.work_mut(&work_id).unwrap();
+    record.return_attempt = attempt.clone(); record.delivery_state = "accepted".into();
+    let live = f.host.live.get_mut(&id).unwrap();
+    live.turn.attempt_id = Some(attempt.clone()); live.turn.confirmed = true;
+    live.turn.native_command = true; live.turn.assistant = "bounded final answer".into();
+    f.host.state.session_mut(&id).unwrap().in_flight = Some(attempt);
+    let commands = std::mem::replace(&mut f.bridge_commands, mpsc::channel().1);
+    let responder = std::thread::spawn(move || match commands.recv_timeout(Duration::from_secs(3)).unwrap() {
+        BridgeCommand::NoteReturn {phase,thread_id,turn_id,reply,..} => {
+            assert_eq!(phase,"completed"); assert_eq!(thread_id,"thread-a"); assert_eq!(turn_id,"actual-native-turn");
+            reply.send(Ok("continuation-1".into())).unwrap();
+        },
+        other => panic!("unexpected control command {other:?}"),
+    });
+    assert!(f.host.finish_direct_turn_observed(&id,"completed".into(),String::new(),crate::model::OutcomeSource::NativeTerminal,Some("actual-native-turn".into())));
+    responder.join().unwrap();
+    assert!(f.host.state.work(&work_id).unwrap().terminal_at_ms.is_some());
+    assert!(f.host.state.live_work().is_none());
+    assert_eq!(f.host.pending_inspect.as_deref(),Some(work_id.as_str()));
+    assert_eq!(f.host.state.work(&work_id).unwrap().continuation_state,"completed");
+    assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn p3_rework_malformed_work_fields_never_issue_a_grant_or_create_a_primary() {
+    let non_strings = [serde_json::Value::Null, serde_json::json!(123), serde_json::json!(true), serde_json::json!([]), serde_json::json!({})];
+    let mut cases = Vec::new();
+    for field in ["project_id", "goal", "criteria", "model", "effort", "mode", "executor", "source_session_id", "source_draft"] {
+        for value in &non_strings { cases.push((field, value.clone())); }
+    }
+    // Null is the documented legacy CLI source, but other non-strings must
+    // never erase a selected source and fall into a fresh private primary.
+    for value in &non_strings[1..] { cases.push(("from_session",value.clone())); }
+    for value in [serde_json::Value::Null, serde_json::json!(1), serde_json::json!("true"), serde_json::json!([]), serde_json::json!({})] {
+        cases.push(("authorize",value));
+    }
+    for value in [serde_json::Value::Null, serde_json::json!(1), serde_json::json!(true), serde_json::json!("zone"), serde_json::json!({}), serde_json::json!(["zone",1])] {
+        cases.push(("zones",value));
+    }
+    for (field,value) in cases {
+        let mut f = Fixture::new();
+        let source = f.attached_primary();
+        let project = f.host.state.active_project.clone().unwrap();
+        let mut payload = serde_json::json!({"project_id":project,"goal":"bounded task","from_session":source,"authorize":true});
+        // Mode is deliberately absent: this reproduces the bad from_session
+        // counterexample that formerly selected the legacy fresh-primary route.
+        payload[field] = value;
+        f._bridge_events.send(BridgeEvent::Issued {request_id:"bad-work-type".into(),work_id:"must-not-exist".into(),revision:1,grant_id:"must-not-exist".into()}).unwrap();
+        let request = f.command("bad-work-type",OP_WORK_START,serde_json::Value::Null,payload);
+        let reply = f.host.handle_command(request);
+        assert_eq!(reply.receipt.code,"invalid_argument","field {field}: {}",reply.receipt.message);
+        assert!(f.host.state.works.is_empty(),"field {field} created work");
+        assert_eq!(f.host.state.iter_sessions().count(),1,"field {field} created a primary");
+        let session = f.host.state.session(&source).unwrap();
+        assert_eq!(session.mode,MODE_CHAT); assert!(session.work_id.is_none());
+        assert_eq!(session.native_session_id.as_deref(),Some("thread-a"));
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert!(f.host.work_session.is_none()); assert!(f.host.work_stop.is_none());
+        f.no_effect(); // No Issue means the actual grant-producing door was never called.
+    }
+}
+
+#[test]
+fn p3_rework_non_object_work_payloads_cannot_reach_authority() {
+    for payload in [serde_json::Value::Null,serde_json::json!(true),serde_json::json!(7),serde_json::json!("task"),serde_json::json!([])] {
+        let mut f = Fixture::new();
+        let command = f.command("non-object-work",OP_WORK_START,serde_json::Value::Null,payload);
+        assert_eq!(f.host.handle_command(command).receipt.code,"invalid_argument");
+        assert!(f.host.state.works.is_empty()); assert_eq!(f.host.state.iter_sessions().count(),1);
+        f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_unknown_or_empty_source_cannot_select_a_fresh_legacy_primary() {
+    for source in ["","unknown-session"] {
+        let mut f=Fixture::new();
+        let project=f.host.state.active_project.clone().unwrap();
+        f._bridge_events.send(BridgeEvent::Issued {request_id:"unknown-source".into(),work_id:"must-not-exist".into(),revision:1,grant_id:"must-not-exist".into()}).unwrap();
+        let command=f.command("unknown-source",OP_WORK_START,serde_json::Value::Null,
+            serde_json::json!({"project_id":project,"goal":"bounded task","from_session":source}));
+        assert_eq!(f.host.handle_command(command).receipt.code,"not_found");
+        assert!(f.host.state.works.is_empty()); assert_eq!(f.host.state.iter_sessions().count(),1);
+        assert!(f.spawned.lock().unwrap().is_empty()); f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_legacy_omitted_and_nullable_source_preserve_the_explicit_legacy_route() {
+    for source in [None,Some(serde_json::Value::Null)] {
+        let mut f = Fixture::new();
+        let original = f.session();
+        let project = f.host.state.active_project.clone().unwrap();
+        let mut payload = serde_json::json!({"project_id":project,"goal":"exact legacy goal","criteria":"exact criterion","model":"requested-model","effort":"low","executor":"dsh"});
+        if let Some(source) = source { payload["from_session"] = source; }
+        f._bridge_events.send(BridgeEvent::Issued {request_id:"valid-legacy".into(),work_id:"legacy-work".into(),revision:1,grant_id:"legacy-grant".into()}).unwrap();
+        let command = f.command("valid-legacy",OP_WORK_START,serde_json::Value::Null,payload);
+        let reply = f.host.handle_command(command);
+        assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
+        let row = f.host.state.work("legacy-work").unwrap();
+        assert_eq!(row.mode,MODE_CODEX_DSH_PRIVATE_V1); assert_ne!(row.session_id,original);
+        assert_eq!(f.host.state.iter_sessions().count(),2);
+        match f.bridge_commands.try_recv().unwrap() {
+            BridgeCommand::Issue(request) => {
+                assert!(request.addressed.is_none()); assert_eq!(request.goal,"exact legacy goal");
+                assert_eq!(request.criteria,"exact criterion"); assert_eq!(request.requested_model,"requested-model");
+                assert_eq!(request.requested_effort,"low");
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(f.bridge_commands.try_recv().unwrap(),BridgeCommand::Run {work_id,..} if work_id=="legacy-work"));
+        f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_all_typed_addressed_fields_preserve_the_existing_primary_and_constraints() {
+    let mut f = Fixture::new();
+    let source = f.attached_primary();
+    let project = f.host.state.active_project.clone().unwrap();
+    let payload = serde_json::json!({"project_id":project,"goal":"exact addressed goal","criteria":"exact condition",
+        "model":"fixture-model","effort":"low","from_session":source,"mode":MODE_ADDRESSED_RETURN_V1,
+        "source_session_id":source,"source_draft":"/work exact addressed goal","executor":"dsh","zones":["one-zone"],"authorize":true});
+    f._bridge_events.send(BridgeEvent::Issued {request_id:"typed-addressed".into(),work_id:"addressed-work".into(),revision:1,grant_id:"addressed-grant".into()}).unwrap();
+    let command = f.command("typed-addressed",OP_WORK_START,serde_json::Value::Null,payload);
+    let reply = f.host.handle_command(command);
+    assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
+    let row = f.host.state.work("addressed-work").unwrap();
+    assert_eq!(row.mode,MODE_ADDRESSED_RETURN_V1); assert_eq!(row.session_id,source);
+    assert_eq!(f.host.state.iter_sessions().count(),1);
+    assert_eq!(f.host.state.session(&source).unwrap().native_session_id.as_deref(),Some("thread-a"));
+    match f.bridge_commands.try_recv().unwrap() {
+        BridgeCommand::Issue(request) => {
+            assert_eq!(request.goal,"exact addressed goal"); assert_eq!(request.criteria,"exact condition");
+            assert_eq!(request.requested_model,"fixture-model"); assert_eq!(request.requested_effort,"low");
+            assert_eq!(request.zones,vec!["one-zone".to_string()]); assert!(request.explicit_authorization);
+            let primary=request.addressed.unwrap(); assert_eq!(primary.logical_session_id,source); assert_eq!(primary.native_thread_id,"thread-a");
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(),BridgeCommand::Run {work_id,..} if work_id=="addressed-work"));
+    f.no_effect();
+}
+
+#[test]
+fn p3_rework_malformed_config_fields_cannot_silently_enable_trust_or_change_native_settings() {
+    let non_strings=[serde_json::Value::Null,serde_json::json!(1),serde_json::json!(false),serde_json::json!([]),serde_json::json!({})];
+    let mut cases=Vec::new();
+    for key in ["model","effort","mode"] {for value in &non_strings {cases.push((key,value.clone()));}}
+    for value in [serde_json::Value::Null,serde_json::json!(1),serde_json::json!("true"),serde_json::json!([]),serde_json::json!({})] {cases.push(("session_trust",value));}
+    for value in [serde_json::Value::Null,serde_json::json!("0"),serde_json::json!(false),serde_json::json!(-1),serde_json::json!(1.0),serde_json::json!([]),serde_json::json!({})] {cases.push(("expected_config_revision",value));}
+    for (key,value) in cases {
+        let mut f=Fixture::new(); let source=f.attached_primary();
+        let mut payload=serde_json::json!({"expected_config_revision":0,"session_trust":true});
+        payload[key]=value;
+        let command=f.command("bad-config-type",OP_CHAT_CONFIG,serde_json::json!({"session_id":source}),payload);
+        assert_eq!(f.host.handle_command(command).receipt.code,"invalid_argument","field {key}");
+        let session=f.host.state.session(&source).unwrap();
+        assert!(!session.session_trust); assert_eq!(session.config_revision,0);
+        assert_eq!(session.model,"fixture-model"); assert_eq!(session.effort,"low");
+        assert_eq!(session.native_session_id.as_deref(),Some("thread-a"));
+        assert!(f.host.state.works.is_empty()); f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_control_projection_reports_the_admitted_addressed_or_legacy_mode() {
+    for mode in [MODE_ADDRESSED_RETURN_V1,MODE_CODEX_DSH_PRIVATE_V1] {
+        let mut f=Fixture::new();
+        let work_id=if mode==MODE_ADDRESSED_RETURN_V1 {f.pending_addressed_return().1}
+            else {f.two_works();"work-b".to_string()};
+        let view=fractal_control::store::InspectView {
+            work:fractal_control::model::Work {id:work_id.clone(),project:"owned fixture".into(),scope:"bounded".into(),created_at_ms:1,revoked_at_ms:None,revoke_reason:None},
+            revisions:vec![],grants:vec![],bindings:vec![],assignments:vec![],attempts:vec![],results:vec![],notifications:vec![],continuations:vec![],events:vec![],
+        };
+        assert!(f.host.apply_control_view(&work_id,&view));
+        let fact=f.host.state.work(&work_id).unwrap().facts.iter().find(|fact|fact.label=="Режим").unwrap();
+        assert_eq!(fact.value,mode); assert_eq!(fact.status,"known"); assert_eq!(fact.epistemic,"host_observed");
+        f.no_effect();
+    }
+}
+
 include!("host_direct_tests.rs");
+
+// B03 exercises the production prepare/admission boundary. Native actors end at
+// distinct held command receivers, so replacement, reuse and retirement are
+// observable effects rather than an assertion of the host's actor count.
+fn b03_bound_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    let id = f.session();
+    let (executable, profile) = crate::backend::provider_identity("codex");
+    let live = f.host.live.get_mut(&id).unwrap();
+    live.binding_executable = executable;
+    live.binding_profile = profile;
+    direct_ready(&mut f, &id);
+    f
+}
+
+fn b03_prepare(f: &mut Fixture, request: &str, id: &str) -> CommandReceipt {
+    f.host.handle_command(f.command(request, OP_SESSION_PREPARE,
+        serde_json::json!({"session_id": id}), serde_json::Value::Null)).receipt
+}
+
+fn b03_start_actor(f: &mut Fixture, id: &str) -> Receiver<NativeCommand> {
+    assert_eq!(b03_prepare(f, &format!("prepare-{id}"), id).outcome, "accepted");
+    let receiver = f.spawned.lock().unwrap().remove(0);
+    assert!(matches!(receiver.try_recv().unwrap(), NativeCommand::Connect { provider, .. } if provider == "codex"));
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    direct_ready(f, id);
+    receiver
+}
+
+fn b03_four_actors(f: &mut Fixture) -> Vec<(String, Receiver<NativeCommand>)> {
+    let original = f.session();
+    f.host.drop_backend(&original);
+    while let Ok(command) = f.native.try_recv() {
+        assert!(matches!(command, NativeCommand::Disconnect));
+    }
+    (0..4).map(|_| {
+        let id = f.host.state.new_session("codex").unwrap();
+        let receiver = b03_start_actor(f, &id);
+        (id, receiver)
+    }).collect()
+}
+
+fn b03_permission(f: &mut Fixture, id: &str) {
+    f.host.apply_native(id, NativeEvent::Permission(PermissionRequest {
+        id: format!("permission-{id}"), title: "B03 held approval".into(), detail: "owned fixture".into(),
+        options: vec![crate::backend::PermissionOption { id: "reject".into(), label: "Reject".into(), kind: "reject_once".into() }],
+    }));
+}
+
+#[test]
+fn b03_same_binding_prepare_reuses_exact_actor_without_connect_bind_or_prompt() {
+    let mut f = b03_bound_fixture();
+    let id = f.session();
+    f.host.state.session_mut(&id).unwrap().draft = "unsent draft".into();
+    let before = f.host.runtime_view(&id).unwrap();
+    for request in ["warm-one", "warm-two"] {
+        let receipt = b03_prepare(&mut f, request, &id);
+        assert_eq!(receipt.outcome, "accepted");
+        assert_eq!(receipt.result["auth_ready"], false);
+        let after = f.host.runtime_view(&id).unwrap();
+        assert_eq!(after.actor_id, before.actor_id);
+        assert_eq!(after.connection_epoch, before.connection_epoch);
+        assert_eq!(after.host_epoch, before.host_epoch);
+        assert!(after.ready);
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert_eq!(f.host.state.session(&id).unwrap().draft, "unsent draft");
+        assert!(f.host.state.session(&id).unwrap().messages.is_empty());
+        assert!(f.host.state.session(&id).unwrap().in_flight.is_none());
+        f.no_effect();
+    }
+}
+
+#[test]
+fn b03_changed_binding_retires_old_receiver_and_connects_new_identity_without_prompt() {
+    // A stale opaque profile selector is installed in the held actor. No
+    // process environment, profile directory or auth material is accessed.
+    for changed in ["cwd", "profile", "policy", "executable", "native_id", "provider"] {
+        let mut f = b03_bound_fixture();
+        let id = f.session();
+        f.host.state.session_mut(&id).unwrap().draft = "keep changed-binding draft".into();
+        let before_epoch = f.host.live[&id].connection_epoch;
+        match changed {
+            "cwd" => {
+                let path = f._dir.path().join("new-cwd");
+                std::fs::create_dir(&path).unwrap();
+                let project = f.host.state.project_of_session(&id).unwrap().id.clone();
+                f.host.state.projects.iter_mut().find(|p| p.id == project).unwrap().path = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
+            }
+            "profile" => f.host.live.get_mut(&id).unwrap().binding_profile = "stale-opaque-fixture-selector".into(),
+            "policy" => f.host.state.session_mut(&id).unwrap().requested_mode = "workspace-write".into(),
+            "executable" => f.host.live.get_mut(&id).unwrap().binding_executable = "stale-fixture-entry".into(),
+            "native_id" => f.host.state.session_mut(&id).unwrap().native_session_id = Some("replacement-native-id".into()),
+            "provider" => f.host.state.session_mut(&id).unwrap().provider = "grok".into(),
+            _ => unreachable!(),
+        }
+        let expected = f.host.state.session(&id).unwrap().clone();
+        let expected_cwd = normalize_windows_path(Path::new(&f.host.session_cwd(&id).unwrap())).to_string_lossy().into_owned();
+        let receipt = b03_prepare(&mut f, &format!("changed-{changed}"), &id);
+        assert_eq!(receipt.outcome, "accepted", "{changed}: {}", receipt.message);
+        assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Disconnect), "old {changed} actor was reused");
+        while let Ok(command) = f.native.try_recv() { assert!(matches!(command, NativeCommand::Disconnect)); }
+        let receiver = f.spawned.lock().unwrap().remove(0);
+        match receiver.try_recv().unwrap() {
+            NativeCommand::Connect { provider, cwd, resume, .. } => {
+                assert_eq!(provider, expected.provider);
+                assert_eq!(cwd, expected_cwd);
+                assert_eq!(resume, expected.native_session_id);
+            }
+            command => panic!("{changed} produced {command:?}, expected a new Connect"),
+        }
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "prepare sent a model task");
+        let live = &f.host.live[&id];
+        assert_eq!(live.connection_epoch, before_epoch + 1);
+        assert!(!live.connected);
+        assert_eq!(live.binding_profile, crate::backend::provider_identity(&expected.provider).1);
+        assert_eq!(f.host.state.session(&id).unwrap().draft, "keep changed-binding draft");
+        assert!(f.host.state.session(&id).unwrap().in_flight.is_none());
+    }
+}
+
+#[test]
+fn b03_incompatible_busy_permission_and_coordinator_actors_refuse_without_retirement() {
+    for pin in ["busy", "permission", "coordinator"] {
+        let mut f = b03_bound_fixture();
+        let id = f.session();
+        match pin {
+            "busy" => {
+                let send = f.host.handle_command(f.command("busy-send", OP_CHAT_SEND, serde_json::json!({"session_id": id}), send_payload("held attempt")));
+                assert_eq!(send.receipt.outcome, "accepted");
+                assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+            }
+            "permission" => b03_permission(&mut f, &id),
+            "coordinator" => f.host.work_session = Some(id.clone()),
+            _ => unreachable!(),
+        }
+        f.host.state.session_mut(&id).unwrap().draft = "preserved pinned draft".into();
+        f.host.live.get_mut(&id).unwrap().binding_profile = "old-fixture-selector".into();
+        let before = f.host.runtime_view(&id).unwrap();
+        let receipt = b03_prepare(&mut f, &format!("incompatible-{pin}"), &id);
+        assert_eq!(receipt.code, "native_unavailable", "{pin}: {}", receipt.message);
+        assert!(receipt.message.contains("pinned actor"));
+        let after = f.host.runtime_view(&id).unwrap();
+        assert_eq!(after.actor_id, before.actor_id);
+        assert_eq!(after.connection_epoch, before.connection_epoch);
+        assert!(f.host.live[&id].backend.is_some());
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert_eq!(f.host.state.session(&id).unwrap().draft, "preserved pinned draft");
+        f.no_effect();
+    }
+}
+
+#[test]
+fn b03_four_pinned_actors_refuse_fifth_until_exact_stop_terminal_releases_a_slot() {
+    let mut f = Fixture::new();
+    let actors = b03_four_actors(&mut f);
+    let (busy, busy_commands) = &actors[0];
+    let send = f.host.handle_command(f.command("first-busy", OP_CHAT_SEND, serde_json::json!({"session_id": busy}), send_payload("actual held prompt")));
+    assert_eq!(send.receipt.outcome, "accepted");
+    let attempt = send.receipt.result["attempt_id"].as_str().unwrap().to_string();
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+    f.host.apply_native(busy, NativeEvent::TurnStarted { attempt_id: attempt.clone(), turn_id: "held-native-turn".into() });
+    b03_permission(&mut f, &actors[1].0);
+    f.host.work_session = Some(actors[2].0.clone());
+    f.host.apply_native(&actors[3].0, NativeEvent::ToolActivity { id: Some("owned-background-tool".into()), pending: true });
+    for (id, _) in &actors { f.host.state.session_mut(id).unwrap().draft = format!("retained-{id}"); }
+    let fifth = f.host.state.new_session("codex").unwrap();
+    f.host.state.session_mut(&fifth).unwrap().draft = "fifth must not send".into();
+    let before: Vec<_> = actors.iter().map(|(id,_)| (id.clone(), f.host.runtime_view(id).unwrap())).collect();
+    for request in ["full-budget", "full-budget-again"] {
+        let receipt = b03_prepare(&mut f, request, &fifth);
+        assert_eq!(receipt.code, "native_unavailable");
+        assert!(receipt.message.contains("every actor is pinned"));
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert!(f.host.state.session(&fifth).unwrap().in_flight.is_none());
+        assert_eq!(f.host.state.session(&fifth).unwrap().draft, "fifth must not send");
+        for (id, receiver) in &actors {
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "full-budget admission retired or prompted {id}");
+            assert_eq!(f.host.state.session(id).unwrap().draft, format!("retained-{id}"));
+        }
+    }
+    let stopped = f.host.handle_command(f.command("exact-stop", OP_CHAT_STOP, serde_json::json!({"session_id":busy}), serde_json::json!({"attempt_id":attempt})));
+    assert_eq!(stopped.receipt.outcome, "accepted");
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Cancel { attempt_id } if attempt_id == attempt));
+    assert_eq!(b03_prepare(&mut f, "stop-ack-is-not-retirement", &fifth).code, "native_unavailable");
+    f.host.apply_native(busy, NativeEvent::NativeTerminal { attempt_id: attempt, status: "cancelled".into(), native_turn_id: Some("held-native-turn".into()) });
+    assert_eq!(b03_prepare(&mut f, "after-native-terminal", &fifth).outcome, "accepted");
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Disconnect));
+    let replacement = f.spawned.lock().unwrap().remove(0);
+    assert!(matches!(replacement.try_recv().unwrap(), NativeCommand::Connect { .. }));
+    assert!(matches!(replacement.try_recv(), Err(TryRecvError::Empty)));
+    for ((id, receiver), (_, old)) in actors.iter().skip(1).zip(before.iter().skip(1)) {
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "another actor was retired");
+        let current = f.host.runtime_view(id).unwrap();
+        assert_eq!(current.actor_id, old.actor_id);
+        assert_eq!(current.connection_epoch, old.connection_epoch);
+    }
+}
+
+#[test]
+fn b03_capacity_and_ttl_retire_only_idle_actor_preserving_busy_permission_coordinator() {
+    for cause in ["capacity", "ttl"] {
+        let mut f = Fixture::new();
+        let actors = b03_four_actors(&mut f);
+        let (busy, commands) = &actors[0];
+        let send = f.host.handle_command(f.command("keep-busy", OP_CHAT_SEND, serde_json::json!({"session_id":busy}), send_payload("do not evict")));
+        assert_eq!(send.receipt.outcome, "accepted");
+        assert!(matches!(commands.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+        b03_permission(&mut f, &actors[1].0);
+        f.host.work_session = Some(actors[2].0.clone());
+        let expired = Instant::now() - ACTOR_IDLE_TTL - Duration::from_secs(1);
+        for (id,_) in &actors { f.host.live.get_mut(id).unwrap().idle_since = Some(expired); }
+        if cause == "capacity" { f.host.live.get_mut(&actors[3].0).unwrap().idle_since = Some(Instant::now()); }
+        let fresh = f.host.state.new_session("codex").unwrap();
+        assert_eq!(b03_prepare(&mut f, &format!("replace-idle-{cause}"), &fresh).outcome, "accepted");
+        assert!(matches!(actors[3].1.try_recv().unwrap(), NativeCommand::Disconnect), "{cause} did not release idle actor");
+        assert!(f.host.live[&actors[3].0].backend.is_none());
+        let replacement = f.spawned.lock().unwrap().remove(0);
+        assert!(matches!(replacement.try_recv().unwrap(), NativeCommand::Connect { .. }));
+        assert!(matches!(replacement.try_recv(), Err(TryRecvError::Empty)));
+        for (id, receiver) in actors.iter().take(3) {
+            assert!(f.host.live[id].backend.is_some(), "{cause} released pinned {id}");
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "{cause} emitted a command to pinned {id}");
+        }
+        assert_eq!(f.host.live[&actors[1].0].permissions.len(), 1);
+        assert_eq!(f.host.work_session.as_deref(), Some(actors[2].0.as_str()));
+        assert!(f.host.state.session(busy).unwrap().in_flight.is_some());
+    }
+}

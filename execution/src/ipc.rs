@@ -65,6 +65,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_IO_OPERATIONS: usize = 128;
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
+const SHUTDOWN_ACK_GRACE: Duration = Duration::from_secs(2);
 static IO_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
 static RETIRED_IO: OnceLock<Mutex<Vec<PendingIo>>> = OnceLock::new();
 
@@ -84,6 +85,7 @@ pub struct ServerHandle {
     pub host_epoch: u64,
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    shutdown_replies: Arc<AtomicUsize>,
 }
 
 impl ServerHandle {
@@ -93,6 +95,19 @@ impl ServerHandle {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// A queued reply is not delivery. Keep the process alive while the
+    /// shutdown connection writes its receipt and the client acknowledges
+    /// reading that exact receipt. A vanished/stalled client cannot hold the
+    /// owner indefinitely; expiration does not manufacture an ACK or replay.
+    pub fn drain_shutdown_replies(&self) -> bool {
+        let deadline = Instant::now() + SHUTDOWN_ACK_GRACE;
+        while self.shutdown_replies.load(Ordering::SeqCst) != 0 {
+            if Instant::now() >= deadline { return false; }
+            thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 }
 
@@ -125,18 +140,21 @@ pub fn start_server(home: &Path, host_epoch: u64) -> std::io::Result<ServerHandl
     let (tx, rx) = mpsc::sync_channel(128);
     let stop = Arc::new(AtomicBool::new(false));
     let clients = Arc::new(AtomicUsize::new(0));
+    let shutdown_replies = Arc::new(AtomicUsize::new(0));
     let thread_stop = stop.clone();
     let thread_clients = clients.clone();
     let thread_home = home.clone();
+    let thread_shutdown_replies = shutdown_replies.clone();
     thread::Builder::new()
         .name("fractal-ipc-listener".into())
-        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients))?;
+        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients, thread_shutdown_replies))?;
     Ok(ServerHandle {
         incoming: rx,
         home,
         host_epoch,
         stop,
         clients,
+        shutdown_replies,
     })
 }
 
@@ -147,6 +165,7 @@ fn listener_loop(
     incoming: SyncSender<ServerIncoming>,
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    shutdown_replies: Arc<AtomicUsize>,
 ) {
     let mut next_client = 1u64;
     let mut first_instance = true;
@@ -165,10 +184,11 @@ fn listener_loop(
                 continue;
             }
         };
-        if !connect_pipe(&pipe, CONNECT_TIMEOUT) {
+        if !connect_pipe_stoppable(&pipe, CONNECT_TIMEOUT, Some(&stop)) {
             drop(pipe);
             continue;
         }
+        if stop.load(Ordering::SeqCst) { break; }
         if clients.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
             drop(pipe);
             continue;
@@ -180,10 +200,11 @@ fn listener_loop(
         let incoming = incoming.clone();
         let clients = clients.clone();
         let stop = stop.clone();
+        let shutdown_replies = shutdown_replies.clone();
         let count_on_failure = clients.clone();
         if thread::Builder::new()
             .name(format!("fractal-ipc-{client_id}"))
-            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop)).is_err() {
+            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop, shutdown_replies)).is_err() {
             count_on_failure.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -272,6 +293,10 @@ fn create_pipe(name: &str, first_instance: bool) -> std::io::Result<Pipe> {
 }
 
 fn connect_pipe(pipe: &Pipe, timeout: Duration) -> bool {
+    connect_pipe_stoppable(pipe, timeout, None)
+}
+
+fn connect_pipe_stoppable(pipe: &Pipe, timeout: Duration, stop: Option<&AtomicBool>) -> bool {
     let mut op = match PendingIo::new(pipe, Vec::new()) {
         Ok(op) => op,
         Err(_) => return false,
@@ -280,7 +305,7 @@ fn connect_pipe(pipe: &Pipe, timeout: Duration) -> bool {
     if ok == 0 {
         let code = unsafe { GetLastError() };
         if code == ERROR_IO_PENDING {
-            return finish_io(op, timeout).is_ok();
+            return finish_io_stoppable(op, timeout, stop).is_ok();
         } else if code != ERROR_PIPE_CONNECTED {
             return false;
         }
@@ -350,10 +375,21 @@ fn reap_io() {
 }
 
 fn finish_io(op: PendingIo, timeout: Duration) -> std::io::Result<(PendingIo, usize)> {
-    if wait_event(op.overlapped.hEvent, timeout) {
-        if let Some(result) = op.completion() {
-            return result.map(|bytes| (op, bytes));
+    finish_io_stoppable(op, timeout, None)
+}
+
+fn finish_io_stoppable(op: PendingIo, timeout: Duration, stop: Option<&AtomicBool>) -> std::io::Result<(PendingIo, usize)> {
+    let wait_deadline = Instant::now() + timeout;
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) { break; }
+        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+        let wait = if stop.is_some() { remaining.min(Duration::from_millis(10)) } else { remaining };
+        if wait_event(op.overlapped.hEvent, wait) {
+            if let Some(result) = op.completion() {
+                return result.map(|bytes| (op, bytes));
+            }
         }
+        if Instant::now() >= wait_deadline { break; }
     }
     unsafe { CancelIoEx(op.pipe.handle, &*op.overlapped) };
     // Cancellation is only a request. Poll completion for a finite grace, then
@@ -512,6 +548,7 @@ fn connection_loop(
     incoming: SyncSender<ServerIncoming>,
     clients: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
+    shutdown_replies: Arc<AtomicUsize>,
 ) {
     struct ClientCount(Arc<AtomicUsize>);
     impl Drop for ClientCount {
@@ -586,12 +623,44 @@ fn connection_loop(
             break;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        // Registered before reactor admission, so shutdown cannot miss its
+        // delivery barrier. The guard also releases it on any I/O failure.
+        struct ShutdownReply(Option<Arc<AtomicUsize>>);
+        impl Drop for ShutdownReply {
+            fn drop(&mut self) {
+                if let Some(count) = &self.0 { count.fetch_sub(1, Ordering::SeqCst); }
+            }
+        }
+        let shutdown_request = command.op == crate::protocol::OP_SHUTDOWN;
+        let _shutdown_reply = ShutdownReply(if shutdown_request {
+            shutdown_replies.fetch_add(1, Ordering::SeqCst);
+            Some(shutdown_replies.clone())
+        } else { None });
         if incoming.try_send(ServerIncoming::Command { command, reply: reply_tx }).is_err() {
             break;
         }
         match reply_rx.recv_timeout(Duration::from_secs(70)) {
             Ok(reply) => {
                 if write_json(&pipe, &reply).is_err() {
+                    break;
+                }
+                if shutdown_request && reply.receipt.outcome == "accepted" {
+                    // DisconnectNamedPipe discards unread buffered data. Wait
+                    // for the client to read the receipt before disconnecting.
+                    let deadline = Instant::now() + SHUTDOWN_ACK_GRACE;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() { break; }
+                        match frames.next(&pipe, remaining) {
+                            Ok(Some(bytes)) => {
+                                if serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                                    .is_some_and(|ack| shutdown_ack_matches(&ack, host_epoch, &reply.receipt.request_id)) { break; }
+                                // Unrelated frames neither execute a second
+                                // command nor acknowledge this receipt.
+                            }
+                            _ => break,
+                        }
+                    }
                     break;
                 }
             }
@@ -603,6 +672,13 @@ fn connection_loop(
     }
     unsafe { DisconnectNamedPipe(pipe.handle()) };
     let _ = incoming.try_send(ServerIncoming::Disconnected { client_id });
+}
+
+fn shutdown_ack_matches(ack: &serde_json::Value, host_epoch: u64, request_id: &str) -> bool {
+    ack.get("protocol").and_then(|v| v.as_u64()) == Some(PROTOCOL as u64)
+        && ack.get("kind").and_then(|v| v.as_str()) == Some("shutdown_receipt_ack")
+        && ack.get("host_epoch").and_then(|v| v.as_u64()) == Some(host_epoch)
+        && ack.get("request_id").and_then(|v| v.as_str()) == Some(request_id)
 }
 
 fn open_pipe(name: &str) -> std::io::Result<Pipe> {
@@ -738,6 +814,16 @@ impl Client {
                         if reply.snapshot.as_ref().is_some_and(|s| s.host_epoch != self.host_epoch) {
                             self.closed.store(true, Ordering::SeqCst);
                             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "host epoch changed; reset required"));
+                        }
+                        if command.op == crate::protocol::OP_SHUTDOWN && reply.receipt.outcome == "accepted" {
+                            // We already possess the receipt: failure to ACK
+                            // cannot turn admission into rejection or trigger a
+                            // resend. The owner still has a finite exit grace.
+                            let _ = write_json(pipe, &serde_json::json!({
+                                "protocol": PROTOCOL, "kind": "shutdown_receipt_ack",
+                                "host_epoch": self.host_epoch, "request_id": command.request_id,
+                            }));
+                            self.closed.store(true, Ordering::SeqCst);
                         }
                         return Ok(reply);
                     }
@@ -904,6 +990,55 @@ pub fn pipe_sessions(pipe: HANDLE) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_a_listener_cancels_its_owned_pending_connect_promptly() {
+        let name = format!(r"\\.\pipe\fractal-io-test-{}", crate::model::new_id("stopped-connect"));
+        let pipe = create_pipe(&name, true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let cancel = thread::spawn(move || { thread::sleep(Duration::from_millis(20)); signal.store(true, Ordering::SeqCst); });
+        let started = Instant::now();
+        assert!(!connect_pipe_stoppable(&pipe, Duration::from_secs(30), Some(&stop)));
+        assert!(started.elapsed() < Duration::from_secs(1), "a stopped listener must not retain its 30s pending connect");
+        cancel.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_delivery_barrier_waits_for_the_exact_receipt_read_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_server(dir.path(), 41).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let client = loop {
+            if let Ok(client) = Client::attach(dir.path(), "owned-shutdown-regression") { break client; }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        let command = CommandEnvelope { protocol: PROTOCOL, kind: "command".into(), request_id: "shutdown-one".into(),
+            op: crate::protocol::OP_SHUTDOWN.into(), target: serde_json::Value::Null, payload: serde_json::Value::Null,
+            expected_seq: None, expected_epoch: Some(41) };
+        let mut io = client.io.lock().unwrap();
+        write_json(&io.0, &command).unwrap();
+        let ServerIncoming::Command { reply, .. } = server.incoming.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("missing command"); };
+        reply.send(WireReply { protocol: PROTOCOL, kind: "reply".into(),
+            receipt: crate::model::CommandReceipt::accepted("shutdown-one", crate::protocol::OP_SHUTDOWN, 1, "admitted"),
+            snapshot_seq: 1, snapshot: None }).unwrap();
+        server.stop();
+        let (done_tx, done_rx) = mpsc::channel();
+        let owner = thread::spawn(move || { done_tx.send(server.drain_shutdown_replies()).unwrap(); });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err(), "queue/write is not a client read ACK");
+        let (pipe, frames) = &mut *io;
+        let bytes = frames.next(pipe, Duration::from_secs(1)).unwrap().unwrap();
+        let received: WireReply = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(received.receipt.request_id, "shutdown-one");
+        assert!(!shutdown_ack_matches(&serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":40,"request_id":"shutdown-one"}),41,"shutdown-one"));
+        assert!(!shutdown_ack_matches(&serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":41,"request_id":"another"}),41,"shutdown-one"));
+        write_json(pipe, &serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":41,"request_id":"another"})).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err(), "another request's ACK must not release this delivery barrier");
+        write_json(pipe, &serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":41,"request_id":"shutdown-one"})).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        owner.join().unwrap();
+    }
 
     fn pair() -> (Pipe, Pipe) {
         let name = format!(r"\\.\pipe\fractal-io-test-{}", crate::model::new_id("pipe"));

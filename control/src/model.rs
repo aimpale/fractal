@@ -315,6 +315,30 @@ pub struct StartRequest {
     pub requested_effort: Option<String>,
     #[serde(default)]
     pub worker_filesystem: FilesystemRights,
+    /// Selected logical primary. Empty keeps the legacy private route.
+    #[serde(default)]
+    pub logical_session_id: String,
+    /// Thread already attached to that primary. Never a freshly minted id.
+    #[serde(default)]
+    pub native_thread_id: String,
+    #[serde(default)]
+    pub producer: String,
+    #[serde(default)]
+    pub zones: Vec<String>,
+    #[serde(default)]
+    pub session_trust: bool,
+    #[serde(default)]
+    pub explicit_authorization: bool,
+}
+
+/// Frozen primary the host already attached. Control records it; it does not
+/// spawn a second Codex for this route.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddressedPrimary {
+    pub logical_session_id: String,
+    pub provider: String,
+    pub native_thread_id: String,
+    pub producer: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

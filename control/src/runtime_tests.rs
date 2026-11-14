@@ -31,6 +31,12 @@ fn adopting_historical_revoke_does_not_revoke_another_runtime_but_its_own_marker
         requested_model: None,
         requested_effort: None,
         worker_filesystem: FilesystemRights::WorkspaceWrite,
+        logical_session_id: String::new(),
+        native_thread_id: String::new(),
+        producer: String::new(),
+        zones: Vec::new(),
+        session_trust: false,
+        explicit_authorization: false,
     };
     let mut owner = Owner::open(&home).unwrap();
     let historical = owner.issue_work(&request("historical-a")).unwrap();
@@ -48,7 +54,7 @@ fn adopting_historical_revoke_does_not_revoke_another_runtime_but_its_own_marker
             permission_mode: "workspace-write".into(), approval_policy: "never".into(),
         },
         timeout: Duration::from_secs(60), primary_extra: String::new(), expected_tokens: vec![],
-        proof_dir: home.join("proof"), general: true, stop: None,
+        proof_dir: home.join("proof"), general: true, addressed: None, stop: None,
     };
     let mut runtime = Runtime::new(&mut owner, &active.work.id, config).unwrap();
     assert!(runtime.codex.is_none() && runtime.state.worker.is_none());
@@ -80,4 +86,40 @@ fn adopting_historical_revoke_does_not_revoke_another_runtime_but_its_own_marker
     assert!(runtime.codex.is_none() && runtime.state.worker.is_none());
     runtime.check_revoke();
     assert!(runtime.state.revoked);
+}
+
+#[test]
+fn addressed_runtime_cannot_substitute_another_primary_or_reenter_the_private_harness() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let profiles = temp.path().join("inert-owned-fixtures");
+    std::fs::create_dir(&project).unwrap(); std::fs::create_dir(&profiles).unwrap();
+    let executable = profiles.join("not-an-executable.fixture");
+    let patch = profiles.join("not-a-profile.fixture");
+    std::fs::write(&executable,b"inert fixture, never executed").unwrap();
+    std::fs::write(&patch,b"inert fixture, never read as native configuration").unwrap();
+    let mut owner = Owner::open(&temp.path().join("authority")).unwrap();
+    let request = StartRequest {
+        project:"owned fixture".into(),cwd:project.clone(),scope:"addressed-return-v1: frozen primary".into(),
+        allowed_task:"bounded task".into(),destination:"dsh".into(),primary:"codex".into(),max_assignments:1,
+        continuation:true,authority:"trusted-user:test".into(),requested_model:None,requested_effort:None,
+        worker_filesystem:FilesystemRights::WorkspaceWrite,logical_session_id:"session-a".into(),native_thread_id:"thread-a".into(),
+        producer:"host".into(),zones:vec![],session_trust:false,explicit_authorization:true,
+    };
+    let view = owner.issue_work(&request).unwrap();
+    let config = RuntimeConfig {
+        codex:CodexConfig {exe:executable.clone(),home:profiles.clone(),cwd:project.clone(),model:None,effort:None,sandbox:"read-only".into(),approval_policy:"on-request".into()},
+        dsh:DshConfig {cmd:executable,home:profiles,cwd:project,additional_dirs:vec![],native_patch:patch.clone(),local_patch:patch,permission_mode:"workspace-write".into(),approval_policy:"never".into()},
+        timeout:Duration::from_secs(10),primary_extra:String::new(),expected_tokens:vec![],proof_dir:temp.path().join("proof"),general:true,
+        addressed:Some(AddressedPrimary {logical_session_id:"session-a".into(),provider:"codex".into(),native_thread_id:"thread-a".into(),producer:"host".into()}),stop:None,
+    };
+    let runtime = Runtime::new(&mut owner,&view.work.id,config.clone()).unwrap();
+    assert!(runtime.codex.is_none() && runtime.state.worker.is_none());
+    drop(runtime);
+    let mut wrong = config.clone(); wrong.addressed.as_mut().unwrap().native_thread_id = "another-thread".into();
+    assert!(matches!(Runtime::new(&mut owner,&view.work.id,wrong),Err(RuntimeError::Preflight(message)) if message.contains("frozen authorized primary")));
+    let mut private = config; private.addressed = None;
+    assert!(matches!(Runtime::new(&mut owner,&view.work.id,private),Err(RuntimeError::Preflight(message)) if message.contains("fresh private primary")));
+    assert!(owner.inspect(&view.work.id).unwrap().attempts.is_empty());
+    assert!(owner.inspect(&view.work.id).unwrap().bindings.is_empty());
 }

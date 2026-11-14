@@ -14,7 +14,7 @@ use crate::ipc::{self, ServerHandle, ServerIncoming};
 use crate::memory::AutomaticMemory;
 use crate::model::{
     new_id, now_ms, AppState, ChatMessage, CommandReceipt,
-    ReceiptRecord, Session, WorkFactRecord, WorkRecord, MODE_CODEX_DSH_PRIVATE_V1,
+    ReceiptRecord, Session, WorkFactRecord, WorkRecord, MODE_ADDRESSED_RETURN_V1, MODE_CODEX_DSH_PRIVATE_V1,
     STATE_VERSION,
 };
 use crate::presentation::{self, AttachmentRef, ChatSendResult, ConfigView, DraftAck, NativeCommand as SlashCommand, RuntimeView, SafeCause, TimingView};
@@ -28,7 +28,7 @@ use crate::protocol::{
     OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
 use crate::store;
-use crate::work::{self, Bridge, BridgeCommand, BridgeEvent, GeneralWorkRequest};
+use crate::work::{self, Bridge, BridgeCommand, BridgeEvent, GeneralWorkRequest, ReturnPermit};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -327,6 +327,9 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     let bridge = work::start(&home).map_err(|e| format!("control bridge refused: {e}"))?;
     let server = ipc::start_server(&home, epoch).map_err(|e| format!("IPC endpoint failed: {e}"))?;
     let observer = work::Observer::start(&home)?;
+    let work_session = state.works.iter().rev().find(|w| {
+        w.terminal_at_ms.is_none() && w.revoke_adopted_at_ms.is_none() && w.mode == MODE_ADDRESSED_RETURN_V1
+    }).map(|w| w.session_id.clone());
     let mut host = Host {
         home: home.clone(),
         _lease,
@@ -355,7 +358,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         last_save: Instant::now(),
         last_work_poll: Instant::now() - WORK_POLL_INTERVAL,
         work_stop: None,
-        work_session: None,
+        work_session,
         shutdown: false,
         no_clients_since: None,
     };
@@ -418,7 +421,7 @@ impl Host {
                     }
                 }
             }
-            let changed = self.poll_native() | self.poll_warm() | self.poll_bridge() | self.poll_work() | self.diagnostics.poll();
+            let changed = self.poll_native() | self.poll_warm() | self.poll_bridge() | self.poll_work() | self.drive_addressed_return() | self.diagnostics.poll();
             if changed { self.seq = self.seq.saturating_add(1); }
             if self.dirty && self.last_save.elapsed() >= SAVE_INTERVAL {
                 self.save_state()?;
@@ -461,6 +464,9 @@ impl Host {
         self.state.clean_shutdown = !active_work;
         self.state.host_epoch_last = self.epoch;
         store::save(&self.home, &self.state).map_err(|e| format!("state save failed: {e}"))?;
+        if !self.server.drain_shutdown_replies() {
+            eprintln!("fractal host: shutdown receipt delivery unconfirmed; no command replay");
+        }
         eprintln!(
             "fractal host: shutdown home={} epoch={} clean={} active_work={}",
             self.home.display(),
@@ -1218,7 +1224,19 @@ impl Host {
     }
 
     fn command_config(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        let request:presentation::ChatConfigRequest=match serde_json::from_value(command.payload.clone()) {
+        if let Err((code, message)) = validate_config_fields(&command.payload) {
+            return self.reject(command, code, message);
+        }
+        let trust_update = match command.payload.get("session_trust") {
+            Some(value) => match value.as_bool() {
+                Some(value) => Some(value),
+                None => return self.reject(command, "invalid_argument", "session_trust must be a boolean"),
+            },
+            None => None,
+        };
+        let mut native_payload = command.payload.clone();
+        if let Some(fields) = native_payload.as_object_mut() { fields.remove("session_trust"); }
+        let request:presentation::ChatConfigRequest=match serde_json::from_value(native_payload) {
             Ok(v)=>v,Err(_)=>return self.reject(command,"invalid_argument","config payload types/fields are invalid"),
         };
         let Some(id) = session_id_from(command) else {
@@ -1278,17 +1296,19 @@ impl Host {
         target.model = model.clone();
         target.effort = effort.clone();
         target.requested_mode = mode.clone();
+        if let Some(trust) = trust_update { target.session_trust = trust; }
         target.config_revision = target.config_revision.saturating_add(1);
         target.updated_at = now_ms();
         let revision = target.config_revision;
         if let Err(e)=self.save_state() {
             if let Some(target)=self.state.session_mut(&id) {
                 target.model=session.model;target.effort=session.effort;target.requested_mode=session.requested_mode;
+                target.session_trust=session.session_trust;
                 target.config_revision=session.config_revision;target.updated_at=session.updated_at;
             }
             return self.reject(command,"storage_failed",e);
         }
-        if let Some(live) = self.live.get_mut(&id) {
+        if let Some(live) = self.live.get_mut(&id).filter(|_| request.model.is_some() || request.effort.is_some() || request.mode.is_some()) {
             live.config_pending = true;
             if !mode.is_empty()&&mode==live.effective_mode {live.binding_policy=mode.clone();}
             if let Some(backend)=&live.backend {
@@ -1535,6 +1555,7 @@ impl Host {
         live.backend_started = true;
         live.connected = false;
         live.connection_epoch = live.connection_epoch.saturating_add(1);
+        live.diagnostic = None;
         live.binding_provider = session.provider.clone();
         live.binding_cwd = cwd;
         live.binding_policy = policy;
@@ -1645,6 +1666,12 @@ impl Host {
             if session.id == except || !self.writer_active(&session.id) { continue; }
             others.push(self.scope_of(&session.id)?);
         }
+        if let Some(work) = self.state.live_work().filter(|work| work.mode == MODE_ADDRESSED_RETURN_V1 && self.work_stop.is_some()) {
+            // A child write claim remains distinct from its idle or read-only
+            // primary, even though both belong to the same logical session.
+            others.push(admission::scope_limited(&format!("child:{}", work.work_id), vec![PathBuf::from(&work.project_root)]));
+            return Ok(others);
+        }
         let work = self.state.live_work().map(|work| (work.session_id.clone(), work.project_id.clone()));
         if let Some((work_session, project_id)) = work {
             if work_session != except && !others.iter().any(|scope| scope.session_id == work_session) {
@@ -1665,6 +1692,11 @@ impl Host {
     }
 
     fn admit_ordinary(&self, session_id: &str) -> Result<(), String> {
+        if self.work_stop.is_some() && self.state.live_work().is_some_and(|work| {
+            work.session_id == session_id && work.mode == MODE_ADDRESSED_RETURN_V1
+        }) {
+            return Err("the selected primary has an owned dsh attempt; this turn was not started".into());
+        }
         let candidate = self.scope_of(session_id)?;
         let others = self.active_writers(session_id)?;
         match admission::conflicts(&candidate, &others) {
@@ -1720,6 +1752,7 @@ impl Host {
                 l.mode_pending||(!s.model.is_empty()&&s.model!=l.effective_model)||(!s.effort.is_empty()&&s.effort!=l.effective_effort)||(!s.requested_mode.is_empty()&&s.requested_mode!=l.effective_mode))),
             models: live.map(|l| l.catalog.models.clone()).unwrap_or_default(),
             modes,
+            session_trust: session.is_some_and(|s| s.session_trust),
         }
     }
 
@@ -2056,6 +2089,9 @@ impl Host {
         let Some(live) = self.live.get_mut(&session_id) else {
             return self.reject(command, "native_unavailable", "live session missing");
         };
+        // A durably admitted new intent starts a new diagnostic context, even
+        // while native acceptance is pending. Rejected requests do not clear it.
+        live.diagnostic = None;
         live.turn.pending_attempt = Some(attempt_id.clone());
         live.last_attempt = Some(attempt_id.clone());
         live.turn.attempt_id = Some(attempt_id.clone());
@@ -2466,7 +2502,7 @@ fn safe_cause(live: &LiveSession) -> Option<SafeCause> {
     let diagnostic = live.diagnostic.as_ref()?;
     if !diagnostic.kind.is_cause() || diagnostic.history_only { return None; }
     let (code, message, next) = match diagnostic.kind {
-        crate::diagnostics::Kind::AuthError => ("auth_unconfirmed", "native authentication was not confirmed", "use a real negative auth stimulus; an empty profile is not this proof"),
+        crate::diagnostics::Kind::AuthError => ("auth_unconfirmed", "native CLI reported an authentication error", "restore authentication using the selected native CLI's normal sign-in or credential settings, then explicitly send a new request"),
         crate::diagnostics::Kind::AccessDenied => ("access_denied", "native access was denied", "answer the exact offered permission or start a later attempt"),
         crate::diagnostics::Kind::RpcError => ("native_rpc", "native call failed and the raw detail was excluded", "inspect this attempt before any new effect"),
         crate::diagnostics::Kind::SpawnFailed => ("spawn_failed", "native process did not start", "prepare again after the spawn fact is reviewed"),
@@ -2480,15 +2516,15 @@ fn safe_cause(live: &LiveSession) -> Option<SafeCause> {
 
 impl Host {
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        // Presence is meaningful at this effect boundary. A malformed source,
+        // mode or executor must never turn into the legacy/default route.
+        if let Err((code, message)) = validate_work_start_fields(&command.payload) {
+            return self.reject(command, code, message);
+        }
         if self.admitting_project.is_some() { return self.reject(command, "busy", "another work admission is in progress"); }
         if self.work_session.is_some() { return self.reject(command, "busy", "the previous coordinator has not finished its owned cleanup/adoption"); }
-        if command.payload.get("mode").and_then(|v| v.as_str()).is_some_and(|mode| mode != MODE_CODEX_DSH_PRIVATE_V1) {
+        if command.payload.get("mode").and_then(|v| v.as_str()).is_some_and(|mode| mode != MODE_CODEX_DSH_PRIVATE_V1 && mode != MODE_ADDRESSED_RETURN_V1) {
             return self.reject(command, "unsupported_mode", "unknown work mode; no primary switch or policy downgrade");
-        }
-        if command.payload.as_object().is_some_and(|payload| payload.keys().any(|key| ![
-            "project_id", "goal", "criteria", "model", "effort", "from_session", "mode", "source_session_id", "source_draft"
-        ].contains(&key.as_str()))) {
-            return self.reject(command, "unsupported_argument", "work route/cwd/profile/rights are frozen by the typed host mode");
         }
         let goal = command
             .payload
@@ -2509,6 +2545,56 @@ impl Host {
         let Some(project) = self.state.projects.iter().find(|p| p.id == project_id).cloned() else {
             return self.reject(command, "no_project", "exact work project not found");
         };
+        let from_session = command.payload.get("from_session").and_then(|v| v.as_str()).map(str::to_string);
+        if let Some(from) = &from_session {
+            if self.state.session(from).is_none() {
+                return self.reject(command, "not_found", "selected source session not found");
+            }
+            if !project.sessions.iter().any(|session| &session.id == from) {
+                return self.reject(command, "target_mismatch", "source session does not belong to the exact work project");
+            }
+        }
+        let zones = match command.payload.get("zones") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(items)) if items.iter().all(|item| item.is_string()) =>
+                items.iter().map(|item| item.as_str().unwrap().to_string()).collect::<Vec<_>>(),
+            Some(_) => return self.reject(command, "invalid_argument", "zones must be an array of strings"),
+        };
+        if command.payload.get("authorize").is_some_and(|value| !value.is_boolean()) {
+            return self.reject(command, "invalid_argument", "authorize must be a boolean");
+        }
+        let executor = command.payload.get("executor").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let authorize = command.payload.get("authorize").and_then(|v| v.as_bool()).unwrap_or(false);
+        let requested_mode = command.payload.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let selected = from_session.as_ref().and_then(|id| self.state.session(id));
+        let attached = selected.and_then(|session| self.live.get(&session.id).map(|live| {
+            live.connected && live.backend.is_some() && !live.binding_native.is_empty()
+                && live.binding_provider == session.provider
+                && session.native_session_id.as_deref() == Some(live.binding_native.as_str())
+        })).unwrap_or(false);
+        let decision = fractal_control::route::assess(&fractal_control::route::RouteQuery {
+            requested_mode,
+            primary_provider: selected.map(|s| s.provider.clone()).unwrap_or_else(|| "codex".into()),
+            worker: executor,
+            logical_session_id: from_session.clone().unwrap_or_default(),
+            session_mode: selected.map(|s| s.mode.clone()).unwrap_or_else(|| crate::model::MODE_CHAT.into()),
+            native_thread_id: selected.and_then(|s| s.native_session_id.clone()).unwrap_or_default(),
+            session_trust: selected.is_some_and(|s| s.session_trust),
+            explicit_authorization: authorize,
+            fake_authority: false,
+            primary_in_flight: selected.is_some_and(|s| s.in_flight.is_some()) || selected.is_some_and(|s| self.live.get(&s.id).is_some_and(|l| l.busy())),
+            recovery_state: selected.map(|s| s.observed_recovery(false).to_string()).unwrap_or_else(|| "idle".into()),
+            binding_attached: attached,
+            zones: zones.clone(),
+            goal: goal.clone(),
+        });
+        let session_trust = selected.is_some_and(|s| s.session_trust);
+        if let fractal_control::route::RouteKind::Refused { code, message } = decision {
+            return self.reject(command, &code, message);
+        }
+        if let fractal_control::route::RouteKind::Addressed(route) = decision {
+            return self.start_addressed(command, &project, &goal, &zones, authorize, session_trust, route);
+        }
         if project.sessions.iter().any(|s| s.in_flight.is_some()) {
             return self.reject(command, "busy", "exact project has an ordinary turn in flight; no overlapping worker writes admitted");
         }
@@ -2523,22 +2609,6 @@ impl Host {
                 }
             }
             Err(error) => return self.reject(command, "busy", format!("{error}; no coordinated worker was started")),
-        }
-        if let Some(from) = command
-            .payload
-            .get("from_session")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let Some(session) = self.state.session(from) else {
-                return self.reject(command, "not_found", "selected source session not found");
-            };
-            if session.provider != "codex" || session.is_work() {
-                return self.reject(command, "unsupported", "/work requires selected ordinary Codex session; no hidden primary switch");
-            }
-            if !project.sessions.iter().any(|session| session.id == from) {
-                return self.reject(command, "target_mismatch", "source session does not belong to the exact work project");
-            }
         }
         if let Some(work) = self.state.live_work() {
             return self.reject(
@@ -2588,43 +2658,16 @@ impl Host {
             requested_model: requested_model.clone(),
             requested_effort: requested_effort.clone(),
             timeout: WORK_TIMEOUT,
+            zones: Vec::new(),
+            session_trust: false,
+            explicit_authorization: false,
+            addressed: None,
         };
         if self.bridge.tx.send(BridgeCommand::Issue(request)).is_err() {
             return self.reject(command, "control_unavailable", "control coordinator is not live");
         }
         self.admitting_project = Some(project.id.clone());
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let issued = loop {
-            match self.bridge.rx.try_recv() {
-                Ok(BridgeEvent::Issued { request_id, work_id, revision, grant_id }) if request_id == command.request_id => {
-                    break Ok((work_id, revision, grant_id))
-                }
-                Ok(BridgeEvent::IssueFailed { request_id, code, message }) if request_id == command.request_id => {
-                    break Err((code, message));
-                }
-                Ok(BridgeEvent::Fatal { message }) => {
-                    break Err(("control_unavailable".into(), message));
-                }
-                Ok(_) => continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(("control_unavailable".into(), "control bridge closed during admission".into())),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-            if Instant::now() >= deadline { break Err(("control_timeout".into(), "work admission outcome unknown; no replay".into())); }
-            // Keep the one serial authority responsive while SQLite admission
-            // runs on its owner thread. The frozen project above is immutable.
-            if self.poll_native() | self.poll_work() { self.seq = self.seq.saturating_add(1); }
-            for _ in 0..4 {
-                let Ok(incoming) = self.server.incoming.try_recv() else { break };
-                if let ServerIncoming::Command { command, reply } = incoming {
-                    let mut response = self.handle_command(command);
-                    self.seq = self.seq.saturating_add(1);
-                    response.snapshot_seq = self.seq;
-                    response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
-                    let _ = reply.try_send(response);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(3));
-        };
+        let issued = self.await_control_issue(&command.request_id);
         self.admitting_project = None;
         let (work_id, revision, grant_id) = match issued {
             Ok(issued) => issued,
@@ -2769,6 +2812,233 @@ impl Host {
         receipt
     }
 
+    fn await_control_issue(&mut self, request_id: &str) -> Result<(String, u64, String), (String, String)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.bridge.rx.try_recv() {
+                Ok(BridgeEvent::Issued { request_id: id, work_id, revision, grant_id }) if id == request_id => {
+                    return Ok((work_id, revision, grant_id));
+                }
+                Ok(BridgeEvent::IssueFailed { request_id: id, code, message }) if id == request_id => {
+                    return Err((code, message));
+                }
+                Ok(BridgeEvent::Fatal { message }) => return Err(("control_unavailable".into(), message)),
+                Ok(_) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(("control_unavailable".into(), "control bridge closed during admission".into()));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(("control_timeout".into(), "work admission outcome unknown; no replay".into()));
+            }
+            if self.poll_native() | self.poll_work() { self.seq = self.seq.saturating_add(1); }
+            for _ in 0..4 {
+                let Ok(incoming) = self.server.incoming.try_recv() else { break };
+                if let ServerIncoming::Command { command, reply } = incoming {
+                    let mut response = self.handle_command(command);
+                    self.seq = self.seq.saturating_add(1);
+                    response.snapshot_seq = self.seq;
+                    response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
+                    let _ = reply.try_send(response);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn start_addressed(
+        &mut self,
+        command: &CommandEnvelope,
+        project: &crate::model::Project,
+        goal: &str,
+        zones: &[String],
+        authorize: bool,
+        session_trust: bool,
+        route: fractal_control::route::AddressedRoute,
+    ) -> CommandReceipt {
+        if project.sessions.iter().any(|s| s.id != route.logical_session_id && s.in_flight.is_some()) {
+            return self.reject(command, "busy", "another session in this project has a turn in flight; no overlapping worker writes admitted");
+        }
+        let coordinated = admission::scope_limited("work", vec![PathBuf::from(&project.path)]);
+        match self.active_writers("") {
+            Ok(writers) => {
+                if let Some(refusal) = admission::conflicts(&coordinated, &writers).unwrap_or(Some(admission::AdmissionRefusal {
+                    other_session: "unknown".into(),
+                    reason: "ordinary writable scope is not a confirmed limited fact".into(),
+                })) {
+                    return self.reject(command, "busy", format!("{}; no coordinated worker was started", refusal.reason));
+                }
+            }
+            Err(error) => return self.reject(command, "busy", format!("{error}; no coordinated worker was started")),
+        }
+        if let Some(work) = self.state.live_work() {
+            return self.reject(command, "busy", format!("coordinated work {} is still active; one work per home", work.work_id));
+        }
+        let project_root = match std::fs::canonicalize(&project.path) {
+            Ok(path) if path.is_dir() => normalize_windows_path(&path),
+            _ => return self.reject(command, "invalid_argument", "project root unavailable; no writable admission"),
+        };
+        if let Err(e) = fractal_control::scope::separate_home(&self.home, &project_root) {
+            return self.reject(command, "scope_rejected", format!("authority home and writable project must be non-overlapping siblings: {e}"));
+        }
+        let criteria = command.payload.get("criteria").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if criteria.len() > 8 * 1024 {
+            return self.reject(command, "too_large", "work criteria exceed the exact 8 KiB UTF-8 byte budget; no truncated criteria admitted");
+        }
+        let requested_model = command.payload.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let requested_effort = command.payload.get("effort").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let session_id = route.logical_session_id.clone();
+        let source = self.state.session(&session_id).cloned().unwrap();
+        let source_config_revision = source.config_revision;
+        let model = if source.model.is_empty() { self.live.get(&session_id).map(|live| live.effective_model.clone()).unwrap_or_default() } else { source.model.clone() };
+        let effort = if source.effort.is_empty() { self.live.get(&session_id).map(|live| live.effective_effort.clone()).unwrap_or_default() } else { source.effort.clone() };
+        if (!requested_model.is_empty() && requested_model != model) || (!requested_effort.is_empty() && requested_effort != effort) {
+            return self.reject(command, "config_mismatch", "configure the existing primary with chat.config before delegation; work.start cannot silently replace its model or effort");
+        }
+        let request = GeneralWorkRequest {
+            request_id: command.request_id.clone(),
+            project_label: project.name.clone(),
+            project_root: project_root.clone(),
+            goal: goal.to_string(),
+            criteria: criteria.clone(),
+            requested_model: model.clone(),
+            requested_effort: effort.clone(),
+            timeout: WORK_TIMEOUT,
+            zones: zones.to_vec(),
+            session_trust,
+            explicit_authorization: authorize,
+            addressed: Some(fractal_control::model::AddressedPrimary {
+                logical_session_id: session_id.clone(),
+                provider: route.provider.clone(),
+                native_thread_id: route.native_thread_id.clone(),
+                producer: "host".into(),
+            }),
+        };
+        if self.bridge.tx.send(BridgeCommand::Issue(request)).is_err() {
+            return self.reject(command, "control_unavailable", "control coordinator is not live");
+        }
+        self.admitting_project = Some(project.id.clone());
+        let issued = self.await_control_issue(&command.request_id);
+        self.admitting_project = None;
+        let (work_id, revision, grant_id) = match issued {
+            Ok(issued) => issued,
+            Err((code, message)) => return self.reject(command, &code, message),
+        };
+        let current = self.state.session(&session_id);
+        let current_binding = self.live.get(&session_id);
+        let current_source = current.is_some_and(|session| {
+            session.provider == route.provider && session.config_revision == source_config_revision
+                && session.native_session_id.as_deref() == Some(route.native_thread_id.as_str())
+                && session.in_flight.is_none() && session.observed_recovery(false) == "idle"
+                && (session.session_trust || authorize)
+                && self.state.project_of_session(&session_id).is_some_and(|value| value.id == project.id)
+        }) && current_binding.is_some_and(|live| {
+            live.connected && live.backend.is_some() && live.binding_provider == route.provider
+                && live.binding_native == route.native_thread_id && !live.busy()
+        });
+        let scopes_current = self.active_writers("").ok().is_some_and(|writers| matches!(admission::conflicts(&coordinated, &writers), Ok(None)));
+        if !current_source || !scopes_current {
+            let _ = self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.clone(), reason: "addressed admission facts changed before dispatch; no worker started".into() });
+            return self.reject(command, "stale_admission", "primary, config, trust or writable-scope facts changed during admission; no worker was dispatched");
+        }
+        let previous_session = self.state.session(&session_id).cloned();
+        let mut notice = ChatMessage::new(
+            "notice",
+            "СИСТЕМА",
+            &format!(
+                "Поручение {work_id} отдано official dsh и вернётся в эту сессию Codex. Это не новая logical session и не новый native thread."
+            ),
+        );
+        notice.meta = "system".into();
+        if let Some(session) = self.state.session_mut(&session_id) {
+            session.messages.push(notice);
+            session.updated_at = now_ms();
+        }
+        let mut record = WorkRecord {
+            work_id: work_id.clone(),
+            revision,
+            request_id: command.request_id.clone(),
+            session_id: session_id.clone(),
+            project_id: project.id.clone(),
+            mode: MODE_ADDRESSED_RETURN_V1.into(),
+            goal: goal.to_string(),
+            goal_sha256: sha256(goal),
+            criteria,
+            project_root: project_root.display().to_string(),
+            created_at_ms: now_ms(),
+            updated_at_ms: now_ms(),
+            stage: "issued".into(),
+            stage_label: "выдано".into(),
+            can_inspect: true,
+            can_revoke: true,
+            primary_model_requested: model,
+            primary_effort_requested: effort,
+            primary_provider: route.provider.clone(),
+            worker_provider: route.worker.clone(),
+            producer: "host".into(),
+            zones: zones.to_vec(),
+            return_kind: "existing_thread".into(),
+            native_thread_id: route.native_thread_id.clone(),
+            native_connection_id: format!("logical:{session_id}"),
+            ..Default::default()
+        };
+        record.facts.push(fact(
+            "Адресат",
+            &format!("session {session_id} provider {} thread {}", route.provider, route.native_thread_id),
+            "known",
+            "accepted authority",
+            &format!("{work_id}/address"),
+            "host_observed",
+        ));
+        record.facts.push(fact(
+            "Исполнитель",
+            if route.explicit_worker { "official dsh chosen by the command" } else { "official dsh, the only supported worker" },
+            "known",
+            "route table",
+            &format!("grant/{grant_id}"),
+            "host_observed",
+        ));
+        self.state.works.push(record);
+        self.work_stop = Some(Arc::new(AtomicBool::new(false)));
+        self.work_session = Some(session_id.clone());
+        if let Err(error) = self.save_state() {
+            let _ = self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.clone(), reason: "host could not durably record the addressed work before native launch".into() });
+            self.state.works.retain(|w| w.work_id != work_id);
+            if let Some(previous) = previous_session {
+                if let Some(session) = self.state.session_mut(&session_id) { *session = previous; }
+            }
+            self.work_stop = None;
+            self.work_session = None;
+            return self.reject(command, "storage_failed", format!("work was not saved; native run not started: {error}"));
+        }
+        let stop = self.work_stop.clone().unwrap();
+        if self.bridge.tx.send(BridgeCommand::Run { work_id: work_id.clone(), stop }).is_err() {
+            if let Some(record) = self.state.work_mut(&work_id) {
+                record.stage = "unknown".into();
+                record.terminal_status = "control_run_not_started".into();
+                record.last_error = "control bridge did not accept native run".into();
+            }
+            return self.reject(command, "control_unavailable", "native work was not started; no effect");
+        }
+        self.last_work_poll = Instant::now() - WORK_POLL_INTERVAL;
+        self.status_line = format!("Addressed work {work_id} issued to {}", route.worker);
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "work issued to the selected Codex primary; dsh is the worker; return uses the existing thread");
+        receipt.result = serde_json::json!({
+            "work_id": work_id,
+            "work_revision": revision,
+            "grant_id": grant_id,
+            "session_id": session_id,
+            "mode": MODE_ADDRESSED_RETURN_V1,
+            "primary_provider": route.provider,
+            "worker": route.worker,
+            "native_thread_id": route.native_thread_id,
+            "explicit_worker": route.explicit_worker,
+            "return_kind": "existing_thread",
+        });
+        receipt
+    }
+
     fn command_work_view(&self, command: &CommandEnvelope) -> CommandReceipt {
         let work_id = command
             .target
@@ -2857,6 +3127,39 @@ impl Host {
             || command.payload.get("attempt_id").and_then(|v| v.as_str()).is_some_and(|id| id != current.attempt_id) {
             return self.reject(command, "stale_target", "Stop revision/attempt is not current");
         }
+        if self.work_stop.is_none() && current.mode == MODE_ADDRESSED_RETURN_V1 {
+            if current.return_attempt.is_empty() {
+                if let Err(error) = self.note_return(&current.notification_id, "blocked", &current.native_thread_id, "", "trusted Stop before return; no native send") {
+                    return self.reject(command, "control_unavailable", format!("pending return Stop outcome requires inspection: {error}"));
+                }
+                if let Some(record) = self.state.work_mut(&work_id) {
+                    record.delivery_state = "blocked".into();
+                    record.stage = "stopped".into();
+                    record.stage_label = "остановлено до отправки".into();
+                    record.terminal_at_ms = Some(now_ms());
+                    record.terminal_status = "stopped_before_return".into();
+                    record.can_stop = false;
+                    record.needs_human = false;
+                }
+                self.work_session = None;
+                self.dirty = true;
+                return CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "pending return stopped before any send; grant was not revoked");
+            }
+            if let Some(record) = self.state.work_mut(&work_id) {
+                record.stage = "stop-requested".into();
+                record.stage_label = "остановка запрошена; native terminal не подтверждён".into();
+                record.needs_human = true;
+                record.updated_at_ms = now_ms();
+            }
+            if !current.return_attempt.is_empty() {
+                let attempt = current.return_attempt.clone();
+                if let Some(live) = self.live.get(&current.session_id) {
+                    if let Some(backend) = &live.backend { let _ = backend.send(NativeCommand::Cancel { attempt_id: attempt }); }
+                }
+            }
+            self.dirty = true;
+            return CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "addressed return stop requested; grant revoke and rollback are separate");
+        }
         let Some(stop) = &self.work_stop else { return self.reject(command, "not_found", "coordinator is not live"); };
         stop.store(true, Ordering::SeqCst);
         if let Some(record) = self.state.work_mut(&work_id) {
@@ -2904,6 +3207,45 @@ fn fact(label: &str, value: &str, status: &str, source: &str, event_ref: &str, e
         event_ref: short_chars(event_ref, 200),
         epistemic: epistemic.into(),
     }
+}
+
+/// A finite public work request shape. Optional means absent, except for the
+/// explicitly nullable from_session used by the normal legacy CLI. No type
+/// conversion or failed as_str/as_bool can erase a supplied constraint.
+fn validate_work_start_fields(payload: &serde_json::Value) -> Result<(), (&'static str, String)> {
+    let fields = payload.as_object().ok_or_else(|| ("invalid_argument", "work.start payload must be an object".to_string()))?;
+    if fields.keys().any(|key| matches!(key.as_str(), "user_authority" | "authority" | "grant_id" | "trust")) {
+        return Err(("fake_authority", "payload authority, grant id, or trust does not mint a grant".into()));
+    }
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "project_id" | "goal" | "criteria" | "model" | "effort" | "mode" |
+            "source_session_id" | "source_draft" | "executor" => value.is_string(),
+            "from_session" => value.is_null() || value.is_string(),
+            "authorize" => value.is_boolean(),
+            "zones" => value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
+            _ => return Err(("unsupported_argument", "unsupported work.start field; route/cwd/profile/rights are frozen".into())),
+        };
+        if !valid { return Err(("invalid_argument", format!("work.start field {key} has an invalid JSON type"))); }
+    }
+    Ok(())
+}
+
+fn validate_config_fields(payload: &serde_json::Value) -> Result<(), (&'static str, String)> {
+    let fields = payload.as_object().ok_or_else(|| ("invalid_argument", "chat.config payload must be an object".to_string()))?;
+    if fields.keys().any(|key| matches!(key.as_str(), "user_authority" | "authority" | "grant_id")) {
+        return Err(("fake_authority", "a client authority flag does not change session trust".into()));
+    }
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "model" | "effort" | "mode" => value.is_string(),
+            "session_trust" => value.is_boolean(),
+            "expected_config_revision" => value.as_u64().is_some(),
+            _ => return Err(("invalid_argument", "unsupported chat.config field".into())),
+        };
+        if !valid { return Err(("invalid_argument", format!("chat.config field {key} has an invalid JSON type"))); }
+    }
+    Ok(())
 }
 
 impl Host {
@@ -2955,11 +3297,15 @@ impl Host {
 
     fn apply_diagnostics(&mut self, session_id: &str, batch: DiagBatch) -> bool {
         use crate::diagnostics::{Kind, Stage, Severity};
+        let Some(session) = self.state.session(session_id) else { return false };
+        let provider = session.provider.clone();
+        let prior_outcome = session.last_outcome.as_ref().filter(|outcome|
+            outcome.native_session_id == session.native_session_id).cloned();
         let Some(live) = self.live.get_mut(session_id) else { return false };
         let mut changed = batch.lost > 0;
         let mut lost = batch.lost;
         for event in batch.events {
-            if event.epoch != live.native_epoch { continue; }
+            if event.epoch != live.native_epoch || event.provider != provider { continue; }
             changed = true;
             if let Some(millis) = event.duration_ms {
                 if live.timings.len() >= MAX_TIMINGS { live.timings.remove(0); }
@@ -2974,11 +3320,46 @@ impl Host {
                     || (event.stage == Stage::Turn && terminal_recovered);
                 let current = event.attempt.as_deref().is_none_or(|id| live.turn.attempt_id.as_deref() == Some(id)
                     || live.turn.pending_attempt.as_deref() == Some(id)
-                    || (!attempt_active && !terminal_recovered && live.last_attempt.as_deref() == Some(id)));
+                    || (!attempt_active && !terminal_recovered && live.last_attempt.as_deref() == Some(id)
+                        && prior_outcome.as_ref().is_some_and(|outcome| outcome.attempt_id == id
+                            && outcome.connection_epoch == Some(live.connection_epoch))));
                 let preserve = live.diagnostic.as_ref().is_some_and(|old| old.severity == Severity::Error
                     && matches!(event.kind, Kind::Eof | Kind::Exit | Kind::Unknown | Kind::Retry)
                     && (event.attempt.is_none() || old.attempt.is_none() || event.attempt == old.attempt));
-                if current && !recovered && !preserve { live.diagnostic = Some(event); }
+                // Codex can end its internal 401 retries with a code-less
+                // native error for that exact turn. Keep the proven cause as
+                // primary; the generic event is still recorded in history.
+                // Concrete RPC codes and IO/protocol faults remain visible.
+                let auth_summary = live.diagnostic.as_ref().is_some_and(|old|
+                    old.kind == Kind::AuthError && old.code == Some(401)
+                    && old.stage == Stage::Turn && event.stage == Stage::Turn
+                    && old.epoch == event.epoch && old.provider == event.provider
+                    && old.attempt.as_ref().is_some_and(|id| !id.is_empty()) && old.attempt == event.attempt
+                    && event.kind == Kind::RpcError && event.code.is_none()
+                    && event.source == crate::diagnostics::Source::NativeEvent);
+                if current && !recovered && !preserve && !auth_summary { live.diagnostic = Some(event); }
+            }
+        }
+        // Native terminal events and diagnostics have separate bounded lanes.
+        // If the terminal was consumed first, enrich only the exact failed
+        // native outcome; never infer a terminal state from a diagnostic.
+        if live.turn.attempt_id.is_none() && live.turn.pending_attempt.is_none() && live.queued.is_none() {
+            if let Some(diagnostic) = live.diagnostic.as_ref().filter(|d|
+                d.kind == Kind::AuthError && d.code == Some(401) && d.stage == Stage::Turn
+                && !d.history_only && d.attempt.as_ref().is_some_and(|id| !id.is_empty())) {
+                if let Some(session) = self.state.session_mut(session_id) {
+                    let native_session_id = session.native_session_id.as_deref();
+                    if let Some(outcome) = session.last_outcome.as_mut().filter(|outcome|
+                        outcome.state == "failed" && outcome.source == crate::model::OutcomeSource::NativeTerminal
+                        && Some(outcome.attempt_id.as_str()) == diagnostic.attempt.as_deref()
+                        && outcome.connection_epoch == Some(live.connection_epoch)
+                        && outcome.native_session_id.as_deref() == native_session_id
+                        && outcome.native_turn_id.as_ref().is_some_and(|id| !id.is_empty())
+                        && outcome.cause.as_ref().is_none_or(|cause| cause.code == "native_rpc")) {
+                        outcome.cause = safe_cause(live);
+                        self.dirty = true;
+                    }
+                }
             }
         }
         live.diagnostics_lost = live.diagnostics_lost.saturating_add(lost);
@@ -3262,11 +3643,7 @@ impl Host {
                     evidence,
                 };
                 if let Some(live) = self.live.get_mut(session_id) {
-                    if let Some(existing) = live.turn.tools.iter_mut().find(|t| t.call_id == record.call_id) {
-                        *existing = record;
-                    } else {
-                        live.turn.tools.push(record);
-                    }
+                    crate::delegation::remember_tool(&mut live.turn.tools, record);
                     live.status = "Инструмент".into();
                 }
                 true
@@ -3303,6 +3680,18 @@ impl Host {
                     .unwrap_or(false);
                 if !matches {
                     return false;
+                }
+                if attempt_id.starts_with("return-") {
+                    let notification_id = attempt_id.trim_start_matches("return-").to_string();
+                    let thread = self.state.session(session_id).and_then(|s| s.native_session_id.clone()).unwrap_or_default();
+                    if let Ok(continuation_id) = self.note_return(&notification_id, "accepted", &thread, &turn_id, "") {
+                        if let Some(record) = self.state.works.iter_mut().rev().find(|w| w.session_id == session_id && w.return_attempt == attempt_id) {
+                            record.continuation_id = continuation_id;
+                            record.delivery_state = "accepted".into();
+                            record.stage = "native_accepted".into();
+                            record.stage_label = stage_label("native_accepted").into();
+                        }
+                    }
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.turn.confirmed = true;
@@ -3525,6 +3914,42 @@ impl Host {
         } else if !live.scope_retained() {live.scope_expanded=false;}
         let original = ctx.as_ref().map(|ctx| ctx.user_text.clone());
         let observed=crate::model::ObservedOutcome{attempt_id:attempt.clone().unwrap_or_default(),state:normalized_terminal(&status).into(),source,observed_at:now_ms(),connection_epoch:Some(live.connection_epoch),native_session_id:self.state.session(session_id).and_then(|s|s.native_session_id.clone()),native_turn_id,cause:safe_cause(live)};
+        if attempt.as_deref().unwrap_or("").starts_with("return-") {
+            let attempt_id = attempt.clone().unwrap_or_default();
+            let notification_id = attempt_id.trim_start_matches("return-").to_string();
+            let thread = observed.native_session_id.clone().unwrap_or_default();
+            let real_terminal = confirmed && observed.source == crate::model::OutcomeSource::NativeTerminal
+                && observed.native_turn_id.as_ref().is_some_and(|id| !id.is_empty());
+            let phase = if real_terminal {
+                match normalized_terminal(&status) { "completed" => "completed", "cancelled" => "cancelled", "failed" | "refused" | "max_tokens" => "failed", _ => "unknown" }
+            } else { "unknown" };
+            let note = if phase == "unknown" { detail.clone() } else { outcome.assistant_text.clone() };
+            let evidence = self.note_return(&notification_id, phase, &thread, observed.native_turn_id.as_deref().unwrap_or(""), &note);
+            if let Some(record) = self.state.works.iter_mut().rev().find(|w| w.return_attempt == attempt_id) {
+                let known_terminal = phase != "unknown" && evidence.is_ok();
+                match evidence {
+                    Ok(id) if !id.is_empty() => record.continuation_id = id,
+                    Err(error) => record.last_error = short_chars(&error, 300),
+                    _ => {}
+                }
+                record.delivery_state = if known_terminal { "continued".into() }
+                    else if !record.continuation_id.is_empty() { "accepted".into() } else { "unknown".into() };
+                record.continuation_state = if known_terminal { phase.into() } else { "unknown".into() };
+                record.stage = if known_terminal { "continuation_terminal".into() } else { "unknown".into() };
+                record.stage_label = stage_label(&record.stage).into();
+                record.terminal_at_ms = Some(now_ms());
+                record.terminal_status = if known_terminal { format!("return_{phase}") } else { "return_unknown".into() };
+                record.primary_final_text = short_chars(&outcome.assistant_text, 12_000);
+                record.needs_human = !known_terminal || phase != "completed";
+                record.can_stop = false;
+                record.can_revoke = false;
+                // The work is terminal, so periodic live-work inspection
+                // stops. Fetch the final authoritative receipt once rather
+                // than leaving continued_at/terminal facts permanently stale.
+                self.pending_inspect = Some(record.work_id.clone());
+            }
+            self.work_session = None;
+        }
         if let Some(target) = self.state.session_mut(session_id) {
             target.in_flight = None;
             target.last_outcome=Some(observed);
@@ -3641,10 +4066,16 @@ impl Host {
             let Some(record) = self.state.work_mut(work_id) else { return };
             session_id = record.session_id.clone();
             record.updated_at_ms = terminal_at;
-            record.terminal_at_ms = Some(terminal_at);
+            let park_return = record.mode == MODE_ADDRESSED_RETURN_V1
+                && outcome.notification_state.as_deref() == Some("pending")
+                && outcome.result_id.is_some()
+                && record.revoke_adopted_at_ms.is_none();
+            record.terminal_at_ms = if park_return { None } else { Some(terminal_at) };
             record.primary_final_text = short_chars(&final_text, 12_000);
             record.binding_id = outcome.binding_id.clone().unwrap_or_default();
-            record.native_thread_id = outcome.thread_id.clone().unwrap_or_default();
+            if outcome.thread_id.as_ref().is_some_and(|t| !t.is_empty()) {
+                record.native_thread_id = outcome.thread_id.clone().unwrap_or_default();
+            }
             record.assignment_id = outcome.assignment_id.clone().unwrap_or_default();
             record.attempt_id = outcome.attempt_id.clone().unwrap_or_default();
             record.result_id = outcome.result_id.clone().unwrap_or_default();
@@ -3704,6 +4135,31 @@ impl Host {
                 &format!("{work_id}/terminal"),
                 "host_observed",
             ));
+            if park_return {
+                record.stage = "return_deferred".into();
+                record.stage_label = stage_label("return_deferred").into();
+                record.terminal_status.clear();
+                record.terminal_at_ms = None;
+                record.can_stop = true;
+                record.can_revoke = true;
+                record.needs_human = false;
+            }
+        }
+        let park_return = self.state.work(work_id).is_some_and(|r| {
+            r.mode == MODE_ADDRESSED_RETURN_V1 && r.terminal_at_ms.is_none() && r.delivery_state == "pending"
+        });
+        if park_return {
+            if let Some(target) = self.state.session_mut(&session_id) {
+                target.messages.push(ChatMessage::new(
+                    "notice", "СИСТЕМА",
+                    "Результат поручения записан. Возврат уйдёт в этот Codex thread, когда ход свободен.",
+                ));
+            }
+            self.work_stop = None;
+            self.status_line = format!("Addressed work {work_id} is waiting for the same primary");
+            self.dirty = true;
+            let _ = self.save_state();
+            return;
         }
         if let Some(target) = self.state.session_mut(&session_id) {
             target.in_flight = None;
@@ -3755,12 +4211,199 @@ impl Host {
         changed
     }
 
+    fn note_return(&mut self, notification_id: &str, phase: &str, thread_id: &str, turn_id: &str, detail: &str) -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bridge.tx.send(BridgeCommand::NoteReturn {
+            notification_id: notification_id.to_string(),
+            phase: phase.to_string(),
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            detail: short_chars(detail, 4000),
+            reply: tx,
+        }).map_err(|_| "control bridge is not live".to_string())?;
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "control return note timed out".to_string())?
+    }
+
+    fn drive_addressed_return(&mut self) -> bool {
+        if self.work_stop.is_some() { return false; }
+        let Some(work) = self.state.live_work().cloned() else { return false; };
+        if work.mode != MODE_ADDRESSED_RETURN_V1 || work.terminal_at_ms.is_some() { return false; }
+        if work.delivery_state != "pending" || !work.return_attempt.is_empty() { return false; }
+        if work.stage == "stop-requested" || work.revoke_requested_at_ms.is_some() { return false; }
+        let session_id = work.session_id.clone();
+        let Some(session) = self.state.session(&session_id).cloned() else { return false; };
+        let live_thread = session.native_session_id.clone().unwrap_or_default();
+        let attached = self.live.get(&session_id).is_some_and(|live| {
+            live.connected && live.backend.is_some() && !live.binding_native.is_empty() && live.binding_native == live_thread
+        });
+        if !attached {
+            if self.live.get(&session_id).is_none_or(|live| live.backend.is_none()) && session.recovery_state != "unknown" {
+                let _ = self.ensure_backend(&session_id);
+            }
+            return false;
+        }
+        let idle = session.in_flight.is_none() && !self.live.get(&session_id).is_some_and(|live| live.busy());
+        let permission = self.live.get(&session_id).is_some_and(|live| !live.permissions.is_empty());
+        let (action, reason) = fractal_control::route::admit_return(&fractal_control::route::ReturnQuery {
+            notification_state: work.delivery_state.clone(),
+            target_session: session_id.clone(),
+            target_thread: work.native_thread_id.clone(),
+            live_session: session_id.clone(),
+            live_thread: live_thread,
+            viewer_session: self.state.active_session.clone().unwrap_or_default(),
+            binding_attached: true,
+            primary_idle: idle,
+            pending_permission: permission,
+            work_revoked: false,
+            revision_open: true,
+            notification_revision: work.revision,
+            current_revision: work.revision,
+            continuation_right: true,
+            host_authority: true,
+        });
+        if action == fractal_control::route::ReturnAction::Block {
+            if let Some(record) = self.state.work_mut(&work.work_id) {
+                record.stage = "return_deferred".into();
+                record.stage_label = stage_label("return_deferred").into();
+                record.terminal_at_ms = Some(now_ms());
+                record.terminal_status = "return_blocked".into();
+                record.last_error = short_chars(&reason, 300);
+                record.needs_human = true;
+                record.can_stop = false;
+            }
+            self.work_session = None;
+            self.dirty = true;
+            let _ = self.save_state();
+            return true;
+        }
+        if action != fractal_control::route::ReturnAction::Deliver { return false; }
+        let model = if !session.model.is_empty() {
+            session.model.clone()
+        } else {
+            self.live.get(&session_id).map(|live| live.effective_model.clone()).unwrap_or_default()
+        };
+        if model.is_empty() { return false; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.bridge.tx.send(BridgeCommand::CommitReturn {
+            work_id: work.work_id.clone(),
+            logical_session_id: session_id.clone(),
+            native_thread_id: work.native_thread_id.clone(),
+            primary_idle: idle,
+            pending_permission: permission,
+            binding_attached: true,
+            criteria: work.criteria.clone(),
+            reply: tx,
+        }).is_err() { return false; }
+        let Ok(permit) = rx.recv_timeout(Duration::from_secs(5)) else { return false; };
+        let (notification_id, payload, thread_id) = match permit {
+            ReturnPermit::Deliver { notification_id, payload, thread_id } => (notification_id, payload, thread_id),
+            ReturnPermit::NoRetry(message) => {
+                if let Some(record) = self.state.work_mut(&work.work_id) {
+                    record.delivery_state = "unknown".into();
+                    record.stage = "unknown".into();
+                    record.stage_label = stage_label("unknown").into();
+                    record.terminal_at_ms = Some(now_ms());
+                    record.terminal_status = "return_not_retried".into();
+                    record.last_error = short_chars(&message, 300);
+                    record.can_stop = false;
+                }
+                self.work_session = None;
+                self.dirty = true;
+                let _ = self.save_state();
+                return true;
+            }
+            ReturnPermit::Defer(message) => {
+                if let Some(record) = self.state.work_mut(&work.work_id) {
+                    record.last_error = short_chars(&message, 300);
+                }
+                return false;
+            }
+            ReturnPermit::Block(message) => {
+                if let Some(record) = self.state.work_mut(&work.work_id) {
+                    record.stage = "return_deferred".into();
+                    record.stage_label = stage_label("return_deferred").into();
+                    record.terminal_at_ms = Some(now_ms());
+                    record.terminal_status = "return_blocked".into();
+                    record.last_error = short_chars(&message, 300);
+                    record.can_stop = false;
+                    record.needs_human = true;
+                }
+                self.work_session = None;
+                self.dirty = true;
+                let _ = self.save_state();
+                return true;
+            }
+        };
+        if self.state.session(&session_id).and_then(|s| s.native_session_id.clone()).as_deref() != Some(thread_id.as_str()) {
+            let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "thread changed before send; no fresh thread");
+            if let Some(record) = self.state.work_mut(&work.work_id) {
+                record.delivery_state = "unknown".into();
+                record.stage = "unknown".into();
+                record.terminal_at_ms = Some(now_ms());
+                record.terminal_status = "unknown_after_thread_change".into();
+                record.return_attempt = format!("return-{notification_id}");
+            }
+            self.work_session = None;
+            self.dirty = true;
+            let _ = self.save_state();
+            return true;
+        }
+        let attempt = format!("return-{notification_id}");
+        let sent = self.live.get(&session_id).and_then(|live| live.backend.as_ref()).is_some_and(|backend| backend.send(NativeCommand::Prompt {
+            attempt_id: attempt.clone(),
+            text: payload.clone(),
+            model,
+            effort: session.effort.clone(),
+            expected_mode: String::new(),
+        }));
+        if !sent {
+            let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "return prompt was not queued; no retry");
+            if let Some(record) = self.state.work_mut(&work.work_id) {
+                record.delivery_state = "unknown".into();
+                record.stage = "unknown".into();
+                record.terminal_at_ms = Some(now_ms());
+                record.terminal_status = "return_not_queued".into();
+                record.return_attempt = attempt;
+            }
+            self.work_session = None;
+            self.dirty = true;
+            let _ = self.save_state();
+            return true;
+        }
+        if let Some(live) = self.live.get_mut(&session_id) {
+            live.diagnostic = None;
+            live.turn.attempt_id = Some(attempt.clone());
+            live.turn.pending_attempt = Some(attempt.clone());
+            live.turn.native_command = true;
+            live.turn.started_at = Some(Instant::now());
+        }
+        if let Some(target) = self.state.session_mut(&session_id) {
+            target.in_flight = Some(attempt.clone());
+            let mut message = ChatMessage::new("notice", "ВОЗВРАТ", &short_chars(&payload, 4000));
+            message.meta = "delegated_result".into();
+            message.id = format!("user-{attempt}");
+            target.messages.push(message);
+        }
+        if let Some(record) = self.state.work_mut(&work.work_id) {
+            record.return_attempt = attempt;
+            record.delivery_state = "sending".into();
+            record.stage = "return_sending".into();
+            record.stage_label = stage_label("return_sending").into();
+            record.notification_id = notification_id;
+            record.updated_at_ms = now_ms();
+        }
+        self.dirty = true;
+        let _ = self.save_state();
+        true
+    }
+
     fn refresh_work_from_control(&mut self, work_id: &str) -> bool {
         self.pending_inspect = Some(work_id.to_string());
         false
     }
 
     fn apply_control_view(&mut self, work_id: &str, view: &fractal_control::store::InspectView) -> bool {
+        let Some(admitted_mode) = self.state.work(work_id).map(|work| work.mode.clone()) else { return false; };
         let revision = view.revisions.last();
         let grant = view.grants.last();
         let binding = view.bindings.last();
@@ -3772,7 +4415,7 @@ impl Host {
         let mut facts = Vec::new();
         facts.push(fact(
             "Режим",
-            MODE_CODEX_DSH_PRIVATE_V1,
+            &admitted_mode,
             "known",
             "host work admission",
             &format!("{work_id}/issued"),
@@ -3982,11 +4625,13 @@ impl Host {
         record.result_status = result.map(|r| r.status.clone()).unwrap_or_default();
         record.result_text = short_chars(&result_text, 20 * 1024);
         record.result_sha256 = result.map(|r| r.sha256.clone()).unwrap_or_default();
-        record.binding_id = binding.map(|b| b.id.clone()).unwrap_or_default();
-        record.native_thread_id = binding.map(|b| b.thread_id.clone()).unwrap_or_default();
-        record.native_connection_id = binding.map(|b| b.connection_id.clone()).unwrap_or_default();
-        record.primary_model_reported = binding.and_then(|b| b.model_reported.clone()).unwrap_or_default();
-        record.primary_effort_reported = binding.and_then(|b| b.effort_reported.clone()).unwrap_or_default();
+        if let Some(found) = binding {
+            record.binding_id = found.id.clone();
+            if !found.thread_id.is_empty() { record.native_thread_id = found.thread_id.clone(); }
+            if !found.connection_id.is_empty() { record.native_connection_id = found.connection_id.clone(); }
+            record.primary_model_reported = found.model_reported.clone().unwrap_or_default();
+            record.primary_effort_reported = found.effort_reported.clone().unwrap_or_default();
+        }
         record.assignment_id = assignment.map(|a| a.id.clone()).unwrap_or_default();
         record.attempt_id = attempt.map(|a| a.id.clone()).unwrap_or_default();
         record.result_id = result.map(|r| r.id.clone()).unwrap_or_default();

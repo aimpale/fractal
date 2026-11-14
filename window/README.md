@@ -120,3 +120,31 @@ patch. Конечные command/manifest/native/GUI proofs — в текущей
 убирается; executable/source/SHA и достаточное свидетельство сохраняются отдельно.
 
 Будущий общий target и его жизненный цикл — [tools](../tools/README.md#общая-rust-сборка-и-окончание-хранения).
+
+## Workbench design candidate (14 November 2026)
+
+Navigation now has a dedicated left home: new session, search of the loaded
+catalogue, project groups with nested conversations, and history reading.
+The right rail opens background observation. The conversation header opens
+the current CLI/permission inspector as “Параметры разговора”. Future
+media or modules are not presented as active controls. The accepted composer
+keeps attachment, input/send and CLI/model/effort selection only.
+All three native selectors stay visible; unavailable catalogues produce
+disabled labelled controls and reasons, without fabricated offered IDs.
+
+The responsive sidebar adapts the official Slint 1.18.1 SideBar recipe. Standard
+ListView and ScrollView own list/scroll behaviour; native PopupWindow owns
+outside-close and focus restoration. Lucide 0.468.0 source SVGs and license are
+included. See DESIGN.md for decisions, source references and function homes.
+
+New UI state remains local to the viewer. Search filters only loaded catalogue
+rows; “Показать ещё” loads real additional pages. Closing or narrowing a sidebar
+does not recreate its content. Expanding project groups is separate from opening
+a project. Project/session callbacks retain exact existing host identities.
+
+`ux_tests::design_frames` renders the generated production AppWindow to owned
+software buffers (explicitly synthetic QA content), without a desktop window.
+`workbench_public_input_uses_rails_search_and_native_popup_keyboard` dispatches
+public Slint events to that software window. Existing wire tests continue to
+exercise the real window controller, including late replies, independent drafts,
+project/no-project selection, requested configuration and exact permissions.
