@@ -906,7 +906,16 @@ fn trust_change_while_control_issue_is_pending_revokes_the_unused_grant_without_
     let home = f.host.home.clone();
     let events = f._bridge_events.clone();
     let concurrent = std::thread::spawn(move || {
-        let client = ipc::Client::attach(&home, "p3-admission-race").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let client = loop {
+            match ipc::Client::attach(&home, "p3-admission-race") {
+                Ok(client) => break client,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("owned admission-race listener did not publish: {error}"),
+            }
+        };
         let reply = client.call(config, Duration::from_secs(5)).unwrap();
         assert_eq!(reply.receipt.outcome, "accepted");
         events.send(BridgeEvent::Issued {request_id:"race-work".into(),work_id:"unused-work".into(),revision:1,grant_id:"unused-grant".into()}).unwrap();

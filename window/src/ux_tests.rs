@@ -1265,7 +1265,9 @@ fn terminal_runtime_rejects_late_inspect_before_the_session_header_consumer() {
 fn design_connected_host_path() {
     use slint::platform::{Key, PointerEventButton, WindowEvent};
     let home=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_HOME").expect("owned QA home"));
-    assert!(home.to_string_lossy().contains("ui-design-20261114"));
+    let qa_root=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_QA_ROOT").expect("explicit owned QA root"));
+    assert_eq!(home.parent().and_then(|path|path.canonicalize().ok()),qa_root.canonicalize().ok());
+    assert!(qa_root.is_dir() && !home.exists(),"connected proof requires a fresh direct child of the owned QA root");
     assert!(std::env::var_os("FRACTAL_HOST_EXE").is_some());
     assert!(std::env::var_os("FRACTAL_CODEX_EXE").is_some());
     for key in ["FRACTAL_GROK_EXE","FRACTAL_DSH_CMD"] {
