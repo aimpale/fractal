@@ -1570,7 +1570,7 @@ impl Desk {
         let current = self.runtime_faces.get(session).filter(|runtime| runtime.session_id == session);
         let terminal = current.and_then(|runtime|runtime.outcome.as_ref().filter(|outcome|
             outcome.source == OutcomeSource::NativeTerminal && !outcome.attempt_id.is_empty()
-            && matches!(outcome.state.as_str(),"complete"|"failed"|"cancelled"|"interrupted")
+            && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted")
             && runtime.connection_epoch.is_some() && outcome.connection_epoch == runtime.connection_epoch
             && outcome.observed_at <= runtime.observed_at));
         let actual_new_attempt = [in_flight,current.and_then(|runtime|runtime.attempt_id.as_deref())]
@@ -1607,7 +1607,7 @@ impl Desk {
                 }
                 if outcome.source == OutcomeSource::NativeTerminal {
                     return match outcome.state.as_str() {
-                        "complete" => if runtime.native_background_pending {RecoveryOffer::Reconcile}else{RecoveryOffer::Idle},
+                        "completed" | "complete" => if runtime.native_background_pending {RecoveryOffer::Reconcile}else{RecoveryOffer::Idle},
                         "failed" => RecoveryOffer::Failed,
                         "cancelled" | "interrupted" => RecoveryOffer::Stopped,
                         _ => RecoveryOffer::Reconcile,
@@ -1682,7 +1682,7 @@ impl Desk {
                 if known.host_epoch != incoming.host_epoch || known.observed_at > incoming.observed_at { return false; }
                 if let Some(terminal) = known.outcome.as_ref().filter(|outcome|
                     !known.busy && outcome.source == OutcomeSource::NativeTerminal
-                    && matches!(outcome.state.as_str(),"complete"|"failed"|"cancelled"|"interrupted")
+                    && matches!(outcome.state.as_str(),"completed"|"complete"|"failed"|"cancelled"|"interrupted")
                     && known.connection_epoch.is_some() && outcome.connection_epoch == known.connection_epoch
                     && outcome.observed_at <= known.observed_at) {
                     if incoming.connection_epoch == terminal.connection_epoch {
@@ -2697,6 +2697,16 @@ mod tests {
         let mut wrong_connection=runtime(40,None,Some("complete"));wrong_connection.connection_epoch=Some(8);
         desk.observe_runtime("A",wrong_connection);
         assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"a previous connection's terminal is not accepted as this one's success");
+        let completed=runtime(45,None,Some("completed"));
+        desk.observe_runtime("A",completed.clone());
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Idle,"the actual host vocabulary is completed");
+        let mut background=completed;background.observed_at=46;background.native_background_pending=true;
+        desk.observe_runtime("A",background);
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"a completed typed turn does not resolve observed background tasks");
+        desk.observe_runtime("A",runtime(47,None,Some("complete")));
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Idle,"legacy complete remains readable");
+        desk.observe_runtime("A",runtime(48,None,Some("completion")));
+        assert_eq!(desk.recovery_offer("A",None,false),RecoveryOffer::Reconcile,"unrecognized vocabulary never invents completion");
         let cancelled=runtime(50,None,Some("cancelled"));
         desk.inspect_intent("A");desk.note_inspect("fresh".into(),"A",false);
         desk.observe_inspect("A",&inspect("fresh",&cancelled,"interrupted",true)).unwrap();

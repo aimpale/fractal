@@ -1379,6 +1379,7 @@ fn design_connected_host_path() {
     send("QA ordinary answer with an attached file");
     settle("public send and rendered native answer",&||!ui.get_session_busy() && ui.get_live_page1().iter().any(|row|row.kind=="text" && row.body.contains("Синтетический ответ")));
     assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"accepted send is no longer displayed as an unacknowledged host request");
+    assert!(ui.get_recovery_note().is_empty(),"actual native completed outcome must not be presented as unknown");
     assert_eq!(ui.get_selected_session().as_str(),origin,"same open AppWindow receives response");
     save("connected-answer");
     send("QA_HOLD");settle("actual held native turn started",&||ui.get_session_busy()
