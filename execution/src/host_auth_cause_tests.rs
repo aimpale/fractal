@@ -142,7 +142,7 @@ fn auth401_preservation_does_not_hide_concrete_rpc_or_protocol_faults() {
 
 #[test]
 fn auth401_late_diagnostics_cannot_cross_identity_or_invent_a_terminal() {
-    for mismatch in ["epoch", "provider", "attempt", "history", "unproven", "session"] {
+    for mismatch in ["epoch", "provider", "attempt", "history", "unproven", "session", "connection"] {
         let (mut f, id) = fixture();
         assert!(!f.host.apply_native(&id, NativeEvent::NativeTerminal {
             attempt_id: "foreign-request-attempt".into(), status: "failed".into(), native_turn_id: Some("foreign-turn".into()),
@@ -156,13 +156,14 @@ fn auth401_late_diagnostics_cannot_cross_identity_or_invent_a_terminal() {
             "history" => auth.history_only = true,
             "unproven" => { auth.attempt = None; auth.history_only = true; }
             "session" => { f.host.state.session_mut(&id).unwrap().native_session_id = Some("new-native-session".into()); }
+            "connection" => { f.host.live.get_mut(&id).unwrap().connection_epoch = 2; }
             _ => unreachable!(),
         }
         push(&mut f, &id, vec![auth]);
         let outcome = f.host.state.session(&id).unwrap().last_outcome.as_ref().unwrap();
         assert_eq!(outcome.state, "failed");
         assert!(outcome.cause.is_none(), "{mismatch} diagnostic enriched another outcome");
-        if mismatch != "session" { assert!(f.host.runtime_view(&id).unwrap().cause.is_none(), "{mismatch} became current"); }
+        assert!(f.host.runtime_view(&id).unwrap().cause.is_none(), "{mismatch} became current");
         f.no_effect();
     }
     for status in ["unknown", "completed"] {

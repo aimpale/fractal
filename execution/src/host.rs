@@ -3297,7 +3297,10 @@ impl Host {
 
     fn apply_diagnostics(&mut self, session_id: &str, batch: DiagBatch) -> bool {
         use crate::diagnostics::{Kind, Stage, Severity};
-        let Some(provider) = self.state.session(session_id).map(|session| session.provider.clone()) else { return false };
+        let Some(session) = self.state.session(session_id) else { return false };
+        let provider = session.provider.clone();
+        let prior_outcome = session.last_outcome.as_ref().filter(|outcome|
+            outcome.native_session_id == session.native_session_id).cloned();
         let Some(live) = self.live.get_mut(session_id) else { return false };
         let mut changed = batch.lost > 0;
         let mut lost = batch.lost;
@@ -3317,7 +3320,9 @@ impl Host {
                     || (event.stage == Stage::Turn && terminal_recovered);
                 let current = event.attempt.as_deref().is_none_or(|id| live.turn.attempt_id.as_deref() == Some(id)
                     || live.turn.pending_attempt.as_deref() == Some(id)
-                    || (!attempt_active && !terminal_recovered && live.last_attempt.as_deref() == Some(id)));
+                    || (!attempt_active && !terminal_recovered && live.last_attempt.as_deref() == Some(id)
+                        && prior_outcome.as_ref().is_some_and(|outcome| outcome.attempt_id == id
+                            && outcome.connection_epoch == Some(live.connection_epoch))));
                 let preserve = live.diagnostic.as_ref().is_some_and(|old| old.severity == Severity::Error
                     && matches!(event.kind, Kind::Eof | Kind::Exit | Kind::Unknown | Kind::Retry)
                     && (event.attempt.is_none() || old.attempt.is_none() || event.attempt == old.attempt));
