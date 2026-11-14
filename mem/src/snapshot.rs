@@ -217,8 +217,8 @@ impl super::Memory {
                 (ids, replayed, dependents)
             };
             self.failpoint("restore_after_sanitize")?;
-            let checkpoint = staged.checkpoint()?;
-            if checkpoint.0 != 0 { return Err(MemError::Busy("restore staging checkpoint busy; target unpublished".into())); }
+            let wal_checkpoint = staged.checkpoint()?;
+            if wal_checkpoint.0 != 0 { return Err(MemError::Busy("restore staging checkpoint busy; target unpublished".into())); }
             staged.connection().execute("VACUUM INTO ?1", [ready.to_string_lossy().to_string()])?;
             let checked = verify_snapshot(&ready)?;
             if !checked.ok { return Err(MemError::Verify(format!("sanitized restore failed verification: {} / {}", checked.integrity, checked.fts_integrity))); }

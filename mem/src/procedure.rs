@@ -979,7 +979,7 @@ fn procedure_text(procedure: &Procedure) -> String {
 fn flag_text(name: &str, value: &Option<String>) -> String {
     match value {
         Some(value) => format!("{name}={value}"),
-        None => name.clone(),
+        None => name.to_string(),
     }
 }
 
