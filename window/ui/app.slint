@@ -21,6 +21,50 @@ component Grain inherits Rectangle {
 export struct Message { author: string, body: string }
 export struct ChoiceEntry { id: string, title: string, detail: string }
 
+// Accepted composer ink from 9028bf20 (Fractal Preview). Keep its intrinsic
+// sizing and paint isolated from the newer shared TextButton variants.
+component ComposerChoice inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    in property <bool> filled: false;
+    in property <string> description: "";
+    callback activated();
+    callback focus-entered();
+    height: 32px;
+    preferred-width: measure.preferred-width + 32px;
+    horizontal-stretch: 0;
+    border-radius: 8px;
+    border-width: root.filled && !root.selected ? 1px : 0px;
+    border-color: Palette.line;
+    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : root.selected ? Palette.recess : root.filled ? #EEF1F6.mix(#263041, 1 - Palette.phase) : transparent;
+    opacity: root.available ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.description;
+    if root.description != "": Tooltip { text: @markdown("\{root.description}"); }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.available;
+        changed has-focus => { if self.has-focus { root.focus-entered(); } }
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    measure := Copy {
+        x: 16px; y: 0px; height: parent.height;
+        width: max(0px, parent.width - 32px);
+        text: root.label; font-size: 13px; font-weight: root.filled ? 530 : 450;
+        color: root.selected || !root.filled ? Palette.fg : Palette.secondary;
+    }
+    if keyboard.has-focus: Rectangle {
+        width: parent.width; height: parent.height; border-radius: 8px;
+        border-width: 1px; border-color: Palette.focus-ring; background: transparent;
+    }
+    touch := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { keyboard.focus(); root.activated(); } }
+}
+
 component ChoiceMenu inherits Rectangle {
     in property <string> heading;
     in property <[ChoiceEntry]> entries;
@@ -96,6 +140,11 @@ export component AppWindow inherits Window {
     out property <float> model-picker-x: (composer.x + navigation-scroll.x + navigation-scroll.content-x + model-choice.x + model-choice.width / 2) / 1px;
     out property <float> effort-picker-x: (composer.x + navigation-scroll.x + navigation-scroll.content-x + effort-choice.x + effort-choice.width / 2) / 1px;
     out property <float> picker-y: (composer.y + navigation-scroll.y + 16px) / 1px;
+    out property <float> viewport-width: root.width / 1px;
+    out property <float> viewport-height: root.height / 1px;
+    out property <float> provider-picker-width: provider-choice.width / 1px;
+    out property <float> model-picker-width: model-choice.width / 1px;
+    out property <float> effort-picker-width: effort-choice.width / 1px;
     out property <float> conversation-context-x: (root.left-reserve + root.content-area - 36px) / 1px;
     in property <[NavigationEntry]> navigation-entries;
     in-out property <string> search-query: "";
@@ -453,20 +502,18 @@ export component AppWindow inherits Window {
                 content-width: navigation-row.preferred-width; content-height: 32px;
                 navigation-row := HorizontalLayout {
                     x: 0px; y: 0px; width: self.preferred-width; height: 32px; spacing: 0px;
-                    provider-choice := TextButton { label: root.provider-label; disclosure: true; description: "Выбрать CLI"; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "providers"; } }
+                    provider-choice := ComposerChoice { label: root.provider-label; description: "Выбрать CLI"; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "providers"; } }
                     Caption { text: "/"; width: 12px; horizontal-alignment: center; }
-                    model-choice := TextButton {
-                        label: root.available-models.length > 0 ? (root.selected-model == "" ? "Модель" : root.selected-model) : !root.has-session ? "Модель: нет сессии" : root.model-choice-state == "loading" ? "Модель: ожидание" : "Модель: нет выбора";
-                        disclosure: root.available-models.length > 0;
+                    model-choice := ComposerChoice {
+                        label: root.selected-model == "" ? "Модель" : root.selected-model;
                         description: root.available-models.length > 0 ? "Выбрать модель CLI" : root.model-choice-reason;
                         available: root.navigation-open && root.has-session && root.available-models.length > 0;
                         focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); }
                         activated => { root.menu = "models"; }
                     }
                     Caption { text: "/"; width: 12px; horizontal-alignment: center; }
-                    effort-choice := TextButton {
-                        label: root.available-efforts.length > 0 ? (root.selected-effort == "" ? "Усилие" : root.selected-effort) : !root.has-session ? "Усилие: нет сессии" : root.effort-choice-state == "loading" ? "Усилие: ожидание" : "Усилие: нет выбора";
-                        disclosure: root.available-efforts.length > 0;
+                    effort-choice := ComposerChoice {
+                        label: root.selected-effort == "" ? "Усилие" : root.selected-effort;
                         description: root.available-efforts.length > 0 ? "Выбрать усилие CLI" : root.effort-choice-reason;
                         available: root.navigation-open && root.has-session && root.available-efforts.length > 0;
                         focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); }

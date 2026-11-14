@@ -1031,6 +1031,26 @@ fn qa_picker_catalogue(ui:&AppWindow) {
     ui.set_model_choice_reason("".into());ui.set_effort_choice_reason("".into());
 }
 
+fn qa_picker_bounds(ui: &AppWindow, width: u32, height: u32) -> Value {
+    assert_eq!(ui.get_viewport_width(), width as f32, "logical width matches the rendered buffer");
+    assert_eq!(ui.get_viewport_height(), height as f32, "logical height matches the rendered buffer");
+    let y = ui.get_picker_y();
+    assert_eq!(y, height as f32 - 81.0, "accepted baseline is 98px below composer top, centered in 32px");
+    let controls = [
+        ("provider", ui.get_provider_picker_x(), ui.get_provider_picker_width()),
+        ("model", ui.get_model_picker_x(), ui.get_model_picker_width()),
+        ("effort", ui.get_effort_picker_x(), ui.get_effort_picker_width()),
+    ];
+    for (name, x, control_width) in controls {
+        assert!(control_width > 32.0 && x - control_width / 2.0 >= 0.0 && x + control_width / 2.0 <= width as f32,
+            "{name} bounds must lie inside the actual frame: x={x}, width={control_width}, viewport={width}");
+        assert!(y - 16.0 >= 0.0 && y + 16.0 <= height as f32, "{name} vertical bounds must lie inside the actual frame");
+    }
+    serde_json::json!({"physical_size":[width,height],"logical_size":[ui.get_viewport_width(),ui.get_viewport_height()],
+        "picker_y":y,"controls":controls.map(|(name,x,w)|serde_json::json!({"name":name,"x":x-w/2.0,"y":y-16.0,"width":w,"height":32})),
+        "model_enabled":ui.get_model_picker_enabled(),"effort_enabled":ui.get_effort_picker_enabled()})
+}
+
 #[test]
 #[ignore = "finite design evidence, explicit output directory"]
 fn design_frames() {
@@ -1073,22 +1093,26 @@ fn design_frames() {
     ])));
     let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
     ui.show().unwrap();
-    for (name,width,dark,panel,drawer) in [
-        ("wide-light",1600,false,"",false), ("wide-dark",1600,true,"",false),
-        ("narrow-light",900,false,"",false), ("narrow-dark",900,true,"",false),
-        ("wide-observation",1600,false,"observation",false),
-        ("narrow-navigation",900,false,"",true),
-        ("narrow-conversation",900,true,"conversation",false),
-        ("narrow-loading",900,false,"loading",false),
-        ("narrow-unavailable",900,false,"unavailable",false),
+    for (name,width,height,dark,panel,drawer) in [
+        ("wide-light",1600,1000,false,"",false), ("wide-dark",1600,1000,true,"",false),
+        ("narrow-light",900,1000,false,"",false), ("narrow-dark",900,1000,true,"",false),
+        ("wide-observation",1600,1000,false,"observation",false),
+        ("narrow-navigation",900,1000,false,"",true),
+        ("narrow-conversation",900,1000,true,"conversation",false),
+        ("narrow-loading",900,1000,false,"loading",false),
+        ("narrow-unavailable",900,1000,false,"unavailable",false),
+        ("minimum-ready",900,740,false,"",false),
+        ("minimum-loading",900,740,false,"loading",false),
+        ("minimum-unavailable",900,740,true,"unavailable",false),
     ] {
         ui.set_dark(dark); ui.global::<Palette>().set_phase(if dark {1.0} else {0.0});
         ui.set_menu("".into());qa_picker_catalogue(&ui);
         ui.set_right_panel(if panel=="observation" {"observation"}else{""}.into()); ui.set_sidebar_expanded(drawer);
-        adapter.set_size(slint::PhysicalSize::new(width,1000));
+        adapter.set_size(slint::PhysicalSize::new(width,height));
         if panel=="loading" || panel=="unavailable" {
             ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
             ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+            ui.set_selected_model("".into());ui.set_selected_effort("".into());
             ui.set_model_choice_state(panel.into());ui.set_effort_choice_state(panel.into());
             ui.set_model_choice_reason(if panel=="loading"{"Каталог моделей ещё не получен от CLI"}else{"CLI не предложил варианты выбора модели"}.into());
             ui.set_effort_choice_reason(if panel=="loading"{"Каталог усилий ещё не получен от CLI"}else{"CLI не предложил выбор усилия"}.into());
@@ -1097,11 +1121,13 @@ fn design_frames() {
         slint::platform::update_timers_and_animations();
         if panel!="conversation" {ui.invoke_focus_composer();}
         ui.window().request_redraw();
-        let mut pixels=vec![Rgb8Pixel::default();width as usize*1000];
+        let mut pixels=vec![Rgb8Pixel::default();width as usize*height as usize];
         adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,width as usize); });
+        let bounds=qa_picker_bounds(&ui,width,height);
+        std::fs::write(std::path::Path::new(&out).join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
         let file=std::path::Path::new(&out).join(format!("{name}.ppm"));
         let mut file=std::fs::File::create(file).unwrap();
-        writeln!(file,"P6\n{width} 1000\n255").unwrap();
+        writeln!(file,"P6\n{width} {height}\n255").unwrap();
         let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
         file.write_all(&bytes).unwrap();
     }
@@ -1330,6 +1356,8 @@ fn design_connected_host_path() {
         ui.window().request_redraw();
         let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];
         adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,900); });
+        let bounds=qa_picker_bounds(&ui,900,1000);
+        std::fs::write(home.join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
         let mut file=std::fs::File::create(home.join(format!("{name}.ppm"))).unwrap();
         writeln!(file,"P6\n900 1000\n255").unwrap();
         let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
