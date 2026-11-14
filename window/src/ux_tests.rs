@@ -1319,6 +1319,7 @@ fn design_connected_host_path() {
         file.write_all(&bytes).unwrap();
     };
     let send=|text:&str| {
+        settle("previous source draft clear acknowledged",&||ui.get_draft().is_empty());
         ui.invoke_focus_composer();
         ui.window().dispatch_event(WindowEvent::KeyPressed{text:text.into()});
         ui.window().dispatch_event(WindowEvent::KeyReleased{text:text.into()});
@@ -1362,12 +1363,18 @@ fn design_connected_host_path() {
     settle("public send and rendered native answer",&||!ui.get_session_busy() && ui.get_live_page1().iter().any(|row|row.kind=="text" && row.body.contains("Синтетический ответ")));
     assert_eq!(ui.get_selected_session().as_str(),origin,"same open AppWindow receives response");
     save("connected-answer");
-    send("QA_HOLD");settle("start held native turn",&||ui.get_session_busy());
+    send("QA_HOLD");settle("actual held native turn started",&||ui.get_session_busy()
+        && ui.get_process_text().contains("Ход идёт") && ui.get_draft().is_empty()
+        && state.borrow().snapshot.runtime.get(&origin).is_some_and(|runtime|runtime.attempt_id.is_some()));
+    let held_attempt=state.borrow().snapshot.runtime[&origin].attempt_id.clone().unwrap();
     ui.invoke_session_picked(unbound.clone().into());settle("switch away while busy",&||ui.get_selected_session().as_str()==unbound);
     ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:"independent draft".into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:"independent draft".into()});
     ui.invoke_session_picked(origin.clone().into());settle("return to busy origin",&||ui.get_selected_session().as_str()==origin && ui.get_session_busy());
-    ui.invoke_stop();settle("observed native stop",&||!ui.get_session_busy());
+    ui.invoke_stop();settle("same attempt observed native stop",&||!ui.get_session_busy()
+        && state.borrow().snapshot.runtime.get(&origin).and_then(|runtime|runtime.outcome.as_ref()).is_some_and(|outcome|
+            outcome.attempt_id==held_attempt && outcome.source==fractal_execution::model::OutcomeSource::NativeTerminal
+            && matches!(outcome.state.as_str(),"cancelled"|"interrupted")));
     send("QA_PERMISSION");settle("observed native permission",&||ui.get_permission_pending());
     assert!(!ui.get_permission_title().is_empty() && !ui.get_permission_body().is_empty(),"decision pane contains the actual native request before its choices");
     click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
@@ -1387,7 +1394,7 @@ fn design_connected_host_path() {
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     ui.invoke_session_picked(unbound.clone().into());settle("independent draft restored",&||ui.get_selected_session().as_str()==unbound);
     assert_eq!(ui.get_draft().as_str(),"independent draft");
-    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"provider_model_effort_public_input":true,"current_cli_settings_home":"conversation-header-popup","native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
+    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"provider_model_effort_public_input":true,"current_cli_settings_home":"conversation-header-popup","native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"stopped_native_attempt":held_attempt,"stop_basis":"same-attempt native_terminal cancelled/interrupted after actual native TurnStarted","native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
     std::fs::write(home.join("connected-proof.json"),serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
     ui.hide().unwrap();
 }
