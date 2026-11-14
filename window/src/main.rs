@@ -418,6 +418,7 @@ impl Ui {
         if snapshot.seq < self.snapshot.seq {
             return false;
         }
+        let follows_host_status = self.status.is_empty() || self.status == self.snapshot.status_line;
         let previous_session = self.last_session.clone();
         self.overlay_observed_sessions(&mut snapshot);
         self.desk.adopt_view(
@@ -446,7 +447,8 @@ impl Ui {
             if previous.is_some_and(|item| item.in_flight != session.in_flight) || terminal != previous_terminal {
                 self.desk.refresh_history_tail(&session.id);
                 if terminal != previous_terminal && terminal.is_some() && self.active_id().as_deref() == Some(session.id.as_str())
-                    && self.status.starts_with("Сохраняю точный черновик перед отправкой") {
+                    && (self.status.starts_with("Сохраняю точный черновик перед отправкой")
+                        || self.status.starts_with("Ожидаю подтверждение host;")) {
                     self.status.clear();
                 }
             }
@@ -494,9 +496,9 @@ impl Ui {
             self.draft_dirty = !self.desk.dirty_sessions().is_empty();
         }
         self.stopping = self.active_id().is_some_and(|id| self.desk.stop_pending(&id));
-        if self.snapshot.status_line.is_empty() {
-            // Keep a consumer notice already shown in the window.
-        } else if self.status.is_empty() {
+        // Follow observed host status, including its removal, while preserving
+        // an independent local consumer notice until its own receipt arrives.
+        if follows_host_status || self.status.is_empty() {
             self.status = self.snapshot.status_line.clone();
         }
         true
@@ -578,6 +580,10 @@ impl Ui {
                         self.route_contract(&event.command, &reply);
                     }
                     let accepted = reply.receipt.outcome == "accepted";
+                    if accepted && event.command.op == OP_CHAT_SEND && self.pending_inputs.is_empty()
+                        && self.status.starts_with("Ожидаю подтверждение host;") {
+                        self.status.clear();
+                    }
                     if reply.receipt.outcome == "unknown" {
                         self.status = format!("Исход неизвестен ({}); повтора нет", reply.receipt.code);
                     }

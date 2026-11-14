@@ -70,12 +70,13 @@ export component TextButton inherits Rectangle {
     in property <bool> available: true;
     in property <bool> filled: false;
     in property <bool> multiline: false;
+    in property <bool> disclosure: false;
     callback activated();
     callback focus-entered();
     height: root.multiline ? max(32px, measure.preferred-height + 12px) : 32px;
     min-width: 32px;
     max-width: root.multiline ? 100000px : 180px;
-    preferred-width: root.multiline ? 180px : min(180px, measure.preferred-width + 32px);
+    preferred-width: root.multiline ? 180px : min(180px, measure.preferred-width + 32px + (root.disclosure ? 12px : 0px));
     horizontal-stretch: root.multiline ? 1 : 0;
     border-radius: 8px;
     border-width: root.filled && !root.selected ? 1px : 0px;
@@ -97,11 +98,15 @@ export component TextButton inherits Rectangle {
     }
     measure := Copy {
         x: 16px; y: root.multiline ? 6px : 0px; height: root.multiline ? self.preferred-height : parent.height;
-        width: max(0px, parent.width - 32px);
+        width: max(0px, parent.width - 32px - (root.disclosure ? 12px : 0px));
         text: root.label; font-size: 13px; font-weight: root.filled ? 530 : 450;
         wrap: root.multiline ? word-wrap : no-wrap;
         overflow: root.multiline ? clip : elide;
         color: root.selected || !root.filled ? Palette.fg : Palette.secondary;
+    }
+    if root.disclosure: Copy {
+        x: parent.width - 26px; y: 0px; width: 12px; height: parent.height;
+        text: "⌄"; font-size: 13px; color: Palette.fg; horizontal-alignment: center;
     }
     if keyboard.has-focus: Rectangle {
         width: parent.width; height: parent.height; border-radius: 8px;

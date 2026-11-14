@@ -453,10 +453,11 @@ export component AppWindow inherits Window {
                 content-width: navigation-row.preferred-width; content-height: 32px;
                 navigation-row := HorizontalLayout {
                     x: 0px; y: 0px; width: self.preferred-width; height: 32px; spacing: 0px;
-                    provider-choice := TextButton { label: root.provider-label + " ⌄"; description: "Выбрать CLI"; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "providers"; } }
+                    provider-choice := TextButton { label: root.provider-label; disclosure: true; description: "Выбрать CLI"; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "providers"; } }
                     Caption { text: "/"; width: 12px; horizontal-alignment: center; }
                     model-choice := TextButton {
-                        label: root.available-models.length > 0 ? (root.selected-model == "" ? "Модель" : root.selected-model) + " ⌄" : !root.has-session ? "Модель: нет сессии" : root.model-choice-state == "loading" ? "Модель: ожидание" : "Модель: нет выбора";
+                        label: root.available-models.length > 0 ? (root.selected-model == "" ? "Модель" : root.selected-model) : !root.has-session ? "Модель: нет сессии" : root.model-choice-state == "loading" ? "Модель: ожидание" : "Модель: нет выбора";
+                        disclosure: root.available-models.length > 0;
                         description: root.available-models.length > 0 ? "Выбрать модель CLI" : root.model-choice-reason;
                         available: root.navigation-open && root.has-session && root.available-models.length > 0;
                         focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); }
@@ -464,7 +465,8 @@ export component AppWindow inherits Window {
                     }
                     Caption { text: "/"; width: 12px; horizontal-alignment: center; }
                     effort-choice := TextButton {
-                        label: root.available-efforts.length > 0 ? (root.selected-effort == "" ? "Усилие" : root.selected-effort) + " ⌄" : !root.has-session ? "Усилие: нет сессии" : root.effort-choice-state == "loading" ? "Усилие: ожидание" : "Усилие: нет выбора";
+                        label: root.available-efforts.length > 0 ? (root.selected-effort == "" ? "Усилие" : root.selected-effort) : !root.has-session ? "Усилие: нет сессии" : root.effort-choice-state == "loading" ? "Усилие: ожидание" : "Усилие: нет выбора";
+                        disclosure: root.available-efforts.length > 0;
                         description: root.available-efforts.length > 0 ? "Выбрать усилие CLI" : root.effort-choice-reason;
                         available: root.navigation-open && root.has-session && root.available-efforts.length > 0;
                         focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); }

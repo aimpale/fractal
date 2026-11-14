@@ -1378,6 +1378,7 @@ fn design_connected_host_path() {
     settle("attachment host reference prepared",&||state.borrow().desk.attachments.get(&origin).is_some_and(|chips|chips.iter().any(|chip|chip.state=="staged" && !chip.id.is_empty())));
     send("QA ordinary answer with an attached file");
     settle("public send and rendered native answer",&||!ui.get_session_busy() && ui.get_live_page1().iter().any(|row|row.kind=="text" && row.body.contains("Синтетический ответ")));
+    assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"accepted send is no longer displayed as an unacknowledged host request");
     assert_eq!(ui.get_selected_session().as_str(),origin,"same open AppWindow receives response");
     save("connected-answer");
     send("QA_HOLD");settle("actual held native turn started",&||ui.get_session_busy()
@@ -1405,6 +1406,7 @@ fn design_connected_host_path() {
     send("QA_ERROR");
     settle("visible native 401 terminal",&||ui.get_process_text().contains("401") && !ui.get_session_busy());
     assert!(!ui.get_session_busy());
+    assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"terminal outcome cannot retain an obsolete local waiting notice");
     assert!(ui.get_recovery_note().contains("ошибкой") && !ui.get_recovery_note().contains("жив"),"native failure must defeat the earlier running inspection immediately");
     assert!(!ui.get_recovery_can_continue(),"terminal error alone does not invent a continuation");
     click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
