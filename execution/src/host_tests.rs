@@ -1012,4 +1012,149 @@ fn native_return_terminal_requests_final_control_receipt_after_live_polling_ends
     assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
 }
 
+#[test]
+fn p3_rework_malformed_work_fields_never_issue_a_grant_or_create_a_primary() {
+    let non_strings = [serde_json::Value::Null, serde_json::json!(123), serde_json::json!(true), serde_json::json!([]), serde_json::json!({})];
+    let mut cases = Vec::new();
+    for field in ["project_id", "goal", "criteria", "model", "effort", "mode", "executor", "source_session_id", "source_draft"] {
+        for value in &non_strings { cases.push((field, value.clone())); }
+    }
+    // Null is the documented legacy CLI source, but other non-strings must
+    // never erase a selected source and fall into a fresh private primary.
+    for value in &non_strings[1..] { cases.push(("from_session",value.clone())); }
+    for value in [serde_json::Value::Null, serde_json::json!(1), serde_json::json!("true"), serde_json::json!([]), serde_json::json!({})] {
+        cases.push(("authorize",value));
+    }
+    for value in [serde_json::Value::Null, serde_json::json!(1), serde_json::json!(true), serde_json::json!("zone"), serde_json::json!({}), serde_json::json!(["zone",1])] {
+        cases.push(("zones",value));
+    }
+    for (field,value) in cases {
+        let mut f = Fixture::new();
+        let source = f.attached_primary();
+        let project = f.host.state.active_project.clone().unwrap();
+        let mut payload = serde_json::json!({"project_id":project,"goal":"bounded task","from_session":source,"authorize":true});
+        // Mode is deliberately absent: this reproduces the bad from_session
+        // counterexample that formerly selected the legacy fresh-primary route.
+        payload[field] = value;
+        f._bridge_events.send(BridgeEvent::Issued {request_id:"bad-work-type".into(),work_id:"must-not-exist".into(),revision:1,grant_id:"must-not-exist".into()}).unwrap();
+        let request = f.command("bad-work-type",OP_WORK_START,serde_json::Value::Null,payload);
+        let reply = f.host.handle_command(request);
+        assert_eq!(reply.receipt.code,"invalid_argument","field {field}: {}",reply.receipt.message);
+        assert!(f.host.state.works.is_empty(),"field {field} created work");
+        assert_eq!(f.host.state.iter_sessions().count(),1,"field {field} created a primary");
+        let session = f.host.state.session(&source).unwrap();
+        assert_eq!(session.mode,MODE_CHAT); assert!(session.work_id.is_none());
+        assert_eq!(session.native_session_id.as_deref(),Some("thread-a"));
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert!(f.host.work_session.is_none()); assert!(f.host.work_stop.is_none());
+        f.no_effect(); // No Issue means the actual grant-producing door was never called.
+    }
+}
+
+#[test]
+fn p3_rework_non_object_work_payloads_cannot_reach_authority() {
+    for payload in [serde_json::Value::Null,serde_json::json!(true),serde_json::json!(7),serde_json::json!("task"),serde_json::json!([])] {
+        let mut f = Fixture::new();
+        let command = f.command("non-object-work",OP_WORK_START,serde_json::Value::Null,payload);
+        assert_eq!(f.host.handle_command(command).receipt.code,"invalid_argument");
+        assert!(f.host.state.works.is_empty()); assert_eq!(f.host.state.iter_sessions().count(),1);
+        f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_legacy_omitted_and_nullable_source_preserve_the_explicit_legacy_route() {
+    for source in [None,Some(serde_json::Value::Null)] {
+        let mut f = Fixture::new();
+        let original = f.session();
+        let project = f.host.state.active_project.clone().unwrap();
+        let mut payload = serde_json::json!({"project_id":project,"goal":"exact legacy goal","criteria":"exact criterion","model":"requested-model","effort":"low","executor":"dsh"});
+        if let Some(source) = source { payload["from_session"] = source; }
+        f._bridge_events.send(BridgeEvent::Issued {request_id:"valid-legacy".into(),work_id:"legacy-work".into(),revision:1,grant_id:"legacy-grant".into()}).unwrap();
+        let command = f.command("valid-legacy",OP_WORK_START,serde_json::Value::Null,payload);
+        let reply = f.host.handle_command(command);
+        assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
+        let row = f.host.state.work("legacy-work").unwrap();
+        assert_eq!(row.mode,MODE_CODEX_DSH_PRIVATE_V1); assert_ne!(row.session_id,original);
+        assert_eq!(f.host.state.iter_sessions().count(),2);
+        match f.bridge_commands.try_recv().unwrap() {
+            BridgeCommand::Issue(request) => {
+                assert!(request.addressed.is_none()); assert_eq!(request.goal,"exact legacy goal");
+                assert_eq!(request.criteria,"exact criterion"); assert_eq!(request.requested_model,"requested-model");
+                assert_eq!(request.requested_effort,"low");
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(f.bridge_commands.try_recv().unwrap(),BridgeCommand::Run {work_id,..} if work_id=="legacy-work"));
+        f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_all_typed_addressed_fields_preserve_the_existing_primary_and_constraints() {
+    let mut f = Fixture::new();
+    let source = f.attached_primary();
+    let project = f.host.state.active_project.clone().unwrap();
+    let payload = serde_json::json!({"project_id":project,"goal":"exact addressed goal","criteria":"exact condition",
+        "model":"fixture-model","effort":"low","from_session":source,"mode":MODE_ADDRESSED_RETURN_V1,
+        "source_session_id":source,"source_draft":"/work exact addressed goal","executor":"dsh","zones":["one-zone"],"authorize":true});
+    f._bridge_events.send(BridgeEvent::Issued {request_id:"typed-addressed".into(),work_id:"addressed-work".into(),revision:1,grant_id:"addressed-grant".into()}).unwrap();
+    let command = f.command("typed-addressed",OP_WORK_START,serde_json::Value::Null,payload);
+    let reply = f.host.handle_command(command);
+    assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
+    let row = f.host.state.work("addressed-work").unwrap();
+    assert_eq!(row.mode,MODE_ADDRESSED_RETURN_V1); assert_eq!(row.session_id,source);
+    assert_eq!(f.host.state.iter_sessions().count(),1);
+    assert_eq!(f.host.state.session(&source).unwrap().native_session_id.as_deref(),Some("thread-a"));
+    match f.bridge_commands.try_recv().unwrap() {
+        BridgeCommand::Issue(request) => {
+            assert_eq!(request.goal,"exact addressed goal"); assert_eq!(request.criteria,"exact condition");
+            assert_eq!(request.requested_model,"fixture-model"); assert_eq!(request.requested_effort,"low");
+            assert_eq!(request.zones,vec!["one-zone".to_string()]); assert!(request.explicit_authorization);
+            let primary=request.addressed.unwrap(); assert_eq!(primary.logical_session_id,source); assert_eq!(primary.native_thread_id,"thread-a");
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(),BridgeCommand::Run {work_id,..} if work_id=="addressed-work"));
+    f.no_effect();
+}
+
+#[test]
+fn p3_rework_malformed_config_fields_cannot_silently_enable_trust_or_change_native_settings() {
+    let non_strings=[serde_json::Value::Null,serde_json::json!(1),serde_json::json!(false),serde_json::json!([]),serde_json::json!({})];
+    let mut cases=Vec::new();
+    for key in ["model","effort","mode"] {for value in &non_strings {cases.push((key,value.clone()));}}
+    for value in [serde_json::Value::Null,serde_json::json!(1),serde_json::json!("true"),serde_json::json!([]),serde_json::json!({})] {cases.push(("session_trust",value));}
+    for value in [serde_json::Value::Null,serde_json::json!("0"),serde_json::json!(false),serde_json::json!(-1),serde_json::json!(1.0),serde_json::json!([]),serde_json::json!({})] {cases.push(("expected_config_revision",value));}
+    for (key,value) in cases {
+        let mut f=Fixture::new(); let source=f.attached_primary();
+        let mut payload=serde_json::json!({"expected_config_revision":0,"session_trust":true});
+        payload[key]=value;
+        let command=f.command("bad-config-type",OP_CHAT_CONFIG,serde_json::json!({"session_id":source}),payload);
+        assert_eq!(f.host.handle_command(command).receipt.code,"invalid_argument","field {key}");
+        let session=f.host.state.session(&source).unwrap();
+        assert!(!session.session_trust); assert_eq!(session.config_revision,0);
+        assert_eq!(session.model,"fixture-model"); assert_eq!(session.effort,"low");
+        assert_eq!(session.native_session_id.as_deref(),Some("thread-a"));
+        assert!(f.host.state.works.is_empty()); f.no_effect();
+    }
+}
+
+#[test]
+fn p3_rework_control_projection_reports_the_admitted_addressed_or_legacy_mode() {
+    for mode in [MODE_ADDRESSED_RETURN_V1,MODE_CODEX_DSH_PRIVATE_V1] {
+        let mut f=Fixture::new();
+        let work_id=if mode==MODE_ADDRESSED_RETURN_V1 {f.pending_addressed_return().1}
+            else {f.two_works();"work-b".to_string()};
+        let view=fractal_control::store::InspectView {
+            work:fractal_control::model::Work {id:work_id.clone(),project:"owned fixture".into(),scope:"bounded".into(),created_at_ms:1,revoked_at_ms:None,revoke_reason:None},
+            revisions:vec![],grants:vec![],bindings:vec![],assignments:vec![],attempts:vec![],results:vec![],notifications:vec![],continuations:vec![],events:vec![],
+        };
+        assert!(f.host.apply_control_view(&work_id,&view));
+        let fact=f.host.state.work(&work_id).unwrap().facts.iter().find(|fact|fact.label=="Режим").unwrap();
+        assert_eq!(fact.value,mode); assert_eq!(fact.status,"known"); assert_eq!(fact.epistemic,"host_observed");
+        f.no_effect();
+    }
+}
+
 include!("host_direct_tests.rs");

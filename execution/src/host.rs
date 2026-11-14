@@ -1221,8 +1221,8 @@ impl Host {
     }
 
     fn command_config(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        if ["user_authority", "authority", "grant_id"].iter().any(|key| command.payload.get(*key).is_some()) {
-            return self.reject(command, "fake_authority", "a client authority flag does not change session trust");
+        if let Err((code, message)) = validate_config_fields(&command.payload) {
+            return self.reject(command, code, message);
         }
         let trust_update = match command.payload.get("session_trust") {
             Some(value) => match value.as_bool() {
@@ -2509,21 +2509,15 @@ fn safe_cause(live: &LiveSession) -> Option<SafeCause> {
 
 impl Host {
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        // Presence is meaningful at this effect boundary. A malformed source,
+        // mode or executor must never turn into the legacy/default route.
+        if let Err((code, message)) = validate_work_start_fields(&command.payload) {
+            return self.reject(command, code, message);
+        }
         if self.admitting_project.is_some() { return self.reject(command, "busy", "another work admission is in progress"); }
         if self.work_session.is_some() { return self.reject(command, "busy", "the previous coordinator has not finished its owned cleanup/adoption"); }
         if command.payload.get("mode").and_then(|v| v.as_str()).is_some_and(|mode| mode != MODE_CODEX_DSH_PRIVATE_V1 && mode != MODE_ADDRESSED_RETURN_V1) {
             return self.reject(command, "unsupported_mode", "unknown work mode; no primary switch or policy downgrade");
-        }
-        if command.payload.as_object().is_some_and(|payload| payload.keys().any(|key| {
-            matches!(key.as_str(), "user_authority" | "authority" | "grant_id" | "trust")
-        })) {
-            return self.reject(command, "fake_authority", "payload authority, grant id, or trust does not mint a grant");
-        }
-        if command.payload.as_object().is_some_and(|payload| payload.keys().any(|key| ![
-            "project_id", "goal", "criteria", "model", "effort", "from_session", "mode", "source_session_id", "source_draft",
-            "executor", "zones", "authorize",
-        ].contains(&key.as_str()))) {
-            return self.reject(command, "unsupported_argument", "work route/cwd/profile/rights are frozen by the typed host mode");
         }
         let goal = command
             .payload
@@ -3206,6 +3200,45 @@ fn fact(label: &str, value: &str, status: &str, source: &str, event_ref: &str, e
         event_ref: short_chars(event_ref, 200),
         epistemic: epistemic.into(),
     }
+}
+
+/// A finite public work request shape. Optional means absent, except for the
+/// explicitly nullable from_session used by the normal legacy CLI. No type
+/// conversion or failed as_str/as_bool can erase a supplied constraint.
+fn validate_work_start_fields(payload: &serde_json::Value) -> Result<(), (&'static str, String)> {
+    let fields = payload.as_object().ok_or_else(|| ("invalid_argument", "work.start payload must be an object".to_string()))?;
+    if fields.keys().any(|key| matches!(key.as_str(), "user_authority" | "authority" | "grant_id" | "trust")) {
+        return Err(("fake_authority", "payload authority, grant id, or trust does not mint a grant".into()));
+    }
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "project_id" | "goal" | "criteria" | "model" | "effort" | "mode" |
+            "source_session_id" | "source_draft" | "executor" => value.is_string(),
+            "from_session" => value.is_null() || value.is_string(),
+            "authorize" => value.is_boolean(),
+            "zones" => value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
+            _ => return Err(("unsupported_argument", format!("unsupported work.start field {key}; route/cwd/profile/rights are frozen"))),
+        };
+        if !valid { return Err(("invalid_argument", format!("work.start field {key} has an invalid JSON type"))); }
+    }
+    Ok(())
+}
+
+fn validate_config_fields(payload: &serde_json::Value) -> Result<(), (&'static str, String)> {
+    let fields = payload.as_object().ok_or_else(|| ("invalid_argument", "chat.config payload must be an object".to_string()))?;
+    if fields.keys().any(|key| matches!(key.as_str(), "user_authority" | "authority" | "grant_id")) {
+        return Err(("fake_authority", "a client authority flag does not change session trust".into()));
+    }
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "model" | "effort" | "mode" => value.is_string(),
+            "session_trust" => value.is_boolean(),
+            "expected_config_revision" => value.as_u64().is_some(),
+            _ => return Err(("invalid_argument", format!("unsupported chat.config field {key}"))),
+        };
+        if !valid { return Err(("invalid_argument", format!("chat.config field {key} has an invalid JSON type"))); }
+    }
+    Ok(())
 }
 
 impl Host {
@@ -4323,6 +4356,7 @@ impl Host {
     }
 
     fn apply_control_view(&mut self, work_id: &str, view: &fractal_control::store::InspectView) -> bool {
+        let Some(admitted_mode) = self.state.work(work_id).map(|work| work.mode.clone()) else { return false; };
         let revision = view.revisions.last();
         let grant = view.grants.last();
         let binding = view.bindings.last();
@@ -4334,7 +4368,7 @@ impl Host {
         let mut facts = Vec::new();
         facts.push(fact(
             "Режим",
-            MODE_CODEX_DSH_PRIVATE_V1,
+            &admitted_mode,
             "known",
             "host work admission",
             &format!("{work_id}/issued"),
