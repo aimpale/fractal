@@ -1060,7 +1060,7 @@ fn real_product_host_history_reader_whole_case() {
     let count=fractal_execution::presentation::PAGE_HEADER_LIMIT+2;
     for index in 0..count {
         let mut session=fractal_execution::Session::new("codex",&format!("Owned history {index}"));
-        session.draft="padding ".repeat(1024); session.draft_revision=1;
+        session.draft=format!("catalogue draft {index}"); session.draft_revision=1;
         durable.unbound_sessions.push(session);
     }
     let anchor=durable.unbound_sessions[0].id.clone();
@@ -1071,7 +1071,11 @@ fn real_product_host_history_reader_whole_case() {
     let body=format!("TOOL-START\n{}\nTOOL-MIDDLE\n{}\nTOOL-END",unit.repeat(85_000),unit.repeat(85_000));
     assert!(body.len()>2_000_000);
     let last=durable.unbound_sessions.last_mut().unwrap();
-    last.draft="target draft preserved".into();
+    // Unbound snapshot headers have a16KiB cap. A valid longer draft makes
+    // this target itself absent, rather than relying on preceding budget use
+    // (the projector may skip a large row and still admit a later small one).
+    let initial_target_draft="target draft preserved ".repeat(1024);
+    last.draft=initial_target_draft.clone();
     last.messages=vec![ChatMessage::new("user","QA","TARGET-BEFORE"),ChatMessage::new("tool","owned synthetic fixture",&body),ChatMessage::new("assistant","QA","TARGET-AFTER")];
     durable.active_project=None;durable.active_session=Some(anchor.clone());
     durable.presentation.open_sessions=vec![anchor.clone()];durable.presentation.selected_session=Some(anchor.clone());durable.presentation.selected_project=None;
@@ -1112,7 +1116,7 @@ fn real_product_host_history_reader_whole_case() {
     settle("public journal continuation discovers omitted target",&||ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
     assert_eq!(state.borrow().desk.sessions.len(),count);
     ui.invoke_session_picked(target.clone().into());
-    settle("target selected and draft inspected",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()=="target draft preserved");
+    settle("target selected and draft inspected",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()==initial_target_draft);
     ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:" + new edit".into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:" + new edit".into()});
     let target_draft=ui.get_draft().to_string();assert!(target_draft.contains(" + new edit"));
