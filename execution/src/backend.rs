@@ -2669,6 +2669,13 @@ fn begin_codex_session(c:&mut Codex,tx:&crate::queue::Sender<Event>) {
                     "approvalPolicy": "on-request",
                     "config": {"sandbox_workspace_write":{"writable_roots":[],"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true}}
                 });
+                // Codex on Windows otherwise normally downgrades an explicit
+                // workspace-write request to read-only when its native sandbox
+                // backend is Disabled. Request the restricted-token backend for
+                // this thread only; native constraints/returned policy remain
+                // authoritative and there is no unrestricted fallback.
+                #[cfg(windows)]
+                { params["config"]["windows"]=json!({"sandbox":"unelevated"}); }
                 if !c.selected_model.is_empty() && c.models.iter().any(|m| m.id == c.selected_model) {
                     params["model"] = json!(c.selected_model);
                 }
@@ -4782,6 +4789,33 @@ mod tests {
         let (diag_tx, _diag_rx) = mpsc::sync_channel(DIAG_WIRE_CAPACITY);
         spawn_command(peer, "codex", &home.to_string_lossy(), epoch, home,
             &proto_tx, &diag_tx, &Arc::new(AtomicU64::new(0))).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_thread_preparation_requests_native_restriction_without_a_prompt() {
+        let home=test_home("fractal-codex-restricted-prepare");
+        let body=r#"import json,sys
+r=json.loads(sys.stdin.readline())
+assert r['method']=='thread/start'
+p=r['params']
+assert p['sandbox']=='workspace-write' and p['approvalPolicy']=='on-request'
+assert p['config']['windows']['sandbox']=='unelevated'
+s=p['config']['sandbox_workspace_write']
+assert s['writable_roots']==[] and s['exclude_tmpdir_env_var'] and s['exclude_slash_tmp']
+print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'},'cwd':p['cwd'],'model':'fixture-model','sandbox':{'type':'workspaceWrite','writableRoots':[],'excludeTmpdirEnvVar':True,'excludeSlashTmp':True}}}),flush=True)
+"#;
+        let mut peer=python_peer(&home,body);peer.creation_flags(CREATE_NO_WINDOW);
+        let (initial,_)=event_channel();
+        let (events,_)=collect_until_closed(&home,peer,6,|c| {
+            c.cwd=home.to_string_lossy().into_owned();begin_codex_session(c,&initial);
+        });
+        let scope=events.iter().position(|e|matches!(e,Event::Scope{policy,confirmed_limited:true,..} if policy=="workspace-write")).expect("verified native scope before ready");
+        let ready=events.iter().position(|e|matches!(e,Event::SessionReady{..})).expect("native readiness");
+        assert!(scope<ready);
+        assert!(!events.iter().any(|e|matches!(e,Event::TurnStarted{..}|Event::NativeTerminal{..}|Event::AssistantStart{..})),"preparation emitted a model turn");
+        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
