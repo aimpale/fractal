@@ -69,7 +69,7 @@ children принадлежат host/private Jobs. Stop exact attempt, revoke н
 
 ## Данные и пределы
 
-Новый writer — state.version2; fresh explicit home, никакой in-place migration
+Новый writer — state.version4; fresh explicit home, никакой in-place migration
 старого Fractal-data. Legacy inspection offline/read-only; future/foreign/corrupt
 authority или потерянный обязательный journal отказывают до writes/native.
 State и control не объявляются общей SQL транзакцией; crash gaps консервативны.
