@@ -400,6 +400,17 @@ fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str,
         turn_id_source: if confirmed { "native-probe" } else { "none" }.into(),
     });
     backend.shutdown();
+    // Preserve neutral facts before subsequent correction/restore assertions:
+    // a late guard failure must not lose actual native session/action evidence.
+    let turn_receipt=serde_json::json!({
+        "kind":"p4a-native-turn","attempt":attempt,"nativeSession":native,
+        "requestedModel":model_id,"requestedEffort":effort,"observedModel":observed_model,
+        "observedEffort":observed_effort,"status":status,"confirmed":confirmed,
+        "prefixPresent":prefix.is_some(),"procedurePresent":prefix.as_deref().unwrap_or("").contains("Remedy option"),
+        "commands":commands,"exits":exits,"sourceErrorObserved":error_in_output,"deniedCommands":denied,
+        "rawNativeStreamSaved":false,"assistantThoughtSaved":false,
+    });
+    std::fs::write(home.join(format!("native-turn-{attempt}.json")),serde_json::to_vec_pretty(&turn_receipt).unwrap()).unwrap();
     assert_eq!(fixture_hashes(project),fixture_before,"native executor changed an immutable utility/verifier");
     let _ = diagnostics;
     ProbeTurn {

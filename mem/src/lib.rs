@@ -1798,7 +1798,10 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
     // an erasable payload projection, not an identity or a permanent blacklist.
     // A procedure dedups on its conditions so a later path example is not a new law.
     let dedup_text = if conditions.starts_with("proc:v1|") {
-        search::normalize_text(&conditions)
+        let Some(identity) = procedure::identity(&conditions) else {
+            return Ok(InsertOutcome {skipped:Some("procedure identity is incomplete".into()),..Default::default()});
+        };
+        identity
     } else {
         search::normalize_text(&body)
     };

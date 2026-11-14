@@ -491,3 +491,32 @@ fn ordinary_diagnosis_between_failure_and_remedy_preserves_all_observed_roots() 
     memory.forget_event(&help,"withdraw intermediary diagnostic observation").unwrap();
     assert!(!recall_text(&memory,&project,&full_prompt(SCRIPT,ERROR)).contains(&id));
 }
+
+#[test]
+fn changed_case_operands_are_one_controlled_procedure_with_correction_and_restore_lineage() {
+    let dir=tempfile::tempdir().unwrap(); let mut memory=mem(&dir); let project=project(dir.path());
+    let (_,first)=finish(&mut memory,&project,"Convert first table.",pair("alpha"));
+    let id=procedure_from(&first,&memory);
+    let different_fail=fail_command().replace("./in.csv","./beta.csv").replace("./out.json","./beta.json");
+    let different_remedy=remedy_command().replace("./in.csv","./beta.csv").replace("./out.json","./beta.json");
+    let prompt=format!("{different_fail}\n{ERROR}");
+    let (used,repeat)=finish(&mut memory,&project,&prompt,vec![
+        observation("beta-fail",&different_fail,false,Some(1),ERROR),
+        observation("beta-fix",&different_remedy,true,Some(0),""),
+    ]);
+    assert!(repeat.created_ids.is_empty(),"operand examples created a new rule: {repeat:?}");
+    assert!(repeat.deduplicated_ids.contains(&id));
+    assert_eq!(application(&memory,&used.turn_id,&id).0,1);
+    let count:i64=memory.connection().query_row("SELECT count(*) FROM memories WHERE conditions LIKE 'proc:v1|%'",[],|r|r.get(0)).unwrap();
+    assert_eq!(count,1);
+    let snap=dir.path().join("before-correction.db");memory.snapshot(&snap).unwrap();
+    let archive=dir.path().join("external-copy.db");std::fs::copy(&snap,&archive).unwrap();
+    memory.correct(&id,1,"Do not use this observed procedure anymore.","correct-alpha").unwrap();
+    assert!(!recall_text(&memory,&project,&prompt).contains("Remedy option"));
+    let alpha_root=memory.event_uid_for(&project.key,"alpha-fail").unwrap();
+    memory.forget_event(&alpha_root,"withdraw original observation").unwrap();
+    assert_eq!(application(&memory,&used.turn_id,&id).0,0);
+    let target=dir.path().join("restored/store.db");memory.restore(&archive,&target,false).unwrap();
+    let restored=Memory::open(target).unwrap();
+    assert!(!recall_text(&restored,&project,&prompt).contains("Remedy option"));
+}

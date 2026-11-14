@@ -857,6 +857,13 @@ pub(crate) fn parse_procedure(text: &str) -> Option<Procedure> {
     Some(Procedure { program, operation, error, interpreter, atoms, examples })
 }
 
+/// Examples describe a source occurrence, not another knowledge identity.
+/// Keep critical values/case/order byte-exact; the FTS normalizer is not a
+/// semantic equality operation for argv or explicit error conditions.
+pub(crate) fn identity(conditions: &str) -> Option<String> {
+    encode_fields(&parse_procedure(conditions)?, false)
+}
+
 fn field(part: &str, name: &str) -> Option<String> {
     dec(part.strip_prefix(&format!("{name}="))?)
 }
@@ -1045,6 +1052,16 @@ mod acceptance_guards {
             r#"python s.py "%OUTSIDE%" ./b.json"#,r#"python s.py "./a.csv;outside" ./b.json"#] {
             assert!(parse_invocation(command).is_none(),"{command}");
         }
+    }
+
+    #[test]
+    fn procedure_identity_ignores_examples_and_preserves_critical_case() {
+        let p=procedure("python s.py ./a.csv ./b.json","python s.py ./a.csv ./b.json --mode=Upper");
+        let first=identity(&encode_procedure(&p).unwrap()).unwrap();
+        let mut next=p.clone(); next.examples=vec!["./different.csv".into(),"./different.json".into()];
+        assert_eq!(identity(&encode_procedure(&next).unwrap()).unwrap(),first);
+        for atom in &mut next.atoms {if let Atom::Remedy {value,..}=atom {*value=Some("upper".into());}}
+        assert_ne!(identity(&encode_procedure(&next).unwrap()).unwrap(),first);
     }
 }
 
