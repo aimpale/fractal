@@ -1185,13 +1185,14 @@ fn design_connected_host_path() {
     bridge.read_history=true; // Same production switch as main(), not the thin fixture default.
     let state=Rc::new(RefCell::new(bridge));
     bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui); ui.show().unwrap();
-    let settle=|predicate:&dyn Fn()->bool| {
+    let settle=|phase:&str,predicate:&dyn Fn()->bool| {
+        eprintln!("QA phase: {phase}");
         let deadline=Instant::now()+Duration::from_secs(15);
         loop {
             {let mut st=state.borrow_mut(); st.poll_host(); st.sync(&ui);}
             slint::platform::update_timers_and_animations();
             if predicate(){break;}
-            assert!(Instant::now()<deadline,"owned connected path deadline: {}",ui.get_status());
+            assert!(Instant::now()<deadline,"owned connected path deadline in {phase}: {}",ui.get_status());
             std::thread::sleep(Duration::from_millis(20));
         }
     };
@@ -1219,41 +1220,41 @@ fn design_connected_host_path() {
         ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
     };
     click(28.0,124.0); // Real narrow New session rail trigger.
-    settle(&||ui.get_has_session() && ui.get_available_models().row_count()>0);
+    settle("new no-project conversation",&||ui.get_has_session() && ui.get_available_models().row_count()>0);
     let unbound=ui.get_selected_session().to_string();
     assert!(ui.get_project_path().is_empty());
     assert!(ui.get_navigation_entries().iter().any(|row|row.id.is_empty() && row.title=="Без проекта"));
     let project=home.with_file_name(format!("{}-project",home.file_name().unwrap().to_string_lossy()));
     std::fs::create_dir_all(&project).unwrap(); // Sibling of authority, never an overlap.
     ui.invoke_project_open(project.to_string_lossy().into_owned().into());
-    settle(&||ui.get_project_path().as_str()==project.to_string_lossy());
+    settle("open nongit project",&||std::fs::canonicalize(ui.get_project_path().as_str()).ok()==std::fs::canonicalize(&project).ok() && !ui.get_project_path().is_empty());
     ui.invoke_new_session();
-    settle(&||ui.get_selected_session().as_str()!=unbound && ui.get_available_models().row_count()>0);
+    settle("new project conversation",&||ui.get_selected_session().as_str()!=unbound && ui.get_available_models().row_count()>0);
     let origin=ui.get_selected_session().to_string();
     let attachment=project.join("qa-note.txt");std::fs::write(&attachment,"Owned QA attachment, no adjacent directory access.").unwrap();
     ui.invoke_attach_submit(attachment.to_string_lossy().into_owned().into());
-    settle(&||ui.get_attachments().row_count()>0);
+    settle("attachment host reference prepared",&||state.borrow().desk.attachments.get(&origin).is_some_and(|chips|chips.iter().any(|chip|chip.state=="staged" && !chip.id.is_empty())));
     send("QA ordinary answer with an attached file");
-    settle(&||!ui.get_session_busy() && ui.get_live_page1().iter().any(|row|row.kind=="text" && row.body.contains("Синтетический ответ")));
+    settle("public send and rendered native answer",&||!ui.get_session_busy() && ui.get_live_page1().iter().any(|row|row.kind=="text" && row.body.contains("Синтетический ответ")));
     assert_eq!(ui.get_selected_session().as_str(),origin,"same open AppWindow receives response");
     save("connected-answer");
-    send("QA_HOLD");settle(&||ui.get_session_busy());
-    ui.invoke_session_picked(unbound.clone().into());settle(&||ui.get_selected_session().as_str()==unbound);
+    send("QA_HOLD");settle("start held native turn",&||ui.get_session_busy());
+    ui.invoke_session_picked(unbound.clone().into());settle("switch away while busy",&||ui.get_selected_session().as_str()==unbound);
     ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:"independent draft".into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:"independent draft".into()});
-    ui.invoke_session_picked(origin.clone().into());settle(&||ui.get_selected_session().as_str()==origin && ui.get_session_busy());
-    ui.invoke_stop();settle(&||!ui.get_session_busy());
-    send("QA_PERMISSION");settle(&||ui.get_permission_pending());
+    ui.invoke_session_picked(origin.clone().into());settle("return to busy origin",&||ui.get_selected_session().as_str()==origin && ui.get_session_busy());
+    ui.invoke_stop();settle("observed native stop",&||!ui.get_session_busy());
+    send("QA_PERMISSION");settle("observed native permission",&||ui.get_permission_pending());
     assert!(!ui.get_permission_title().is_empty() && !ui.get_permission_body().is_empty(),"decision pane contains the actual native request before its choices");
     click(878.0,76.0);assert_eq!(ui.get_right_panel().as_str(),"assistant");
     save("connected-permission");
     let offered=ui.get_permission_options().iter().next().expect("actual native choice").id;
-    ui.invoke_permission_option(offered);settle(&||!ui.get_permission_pending() && !ui.get_session_busy());
+    ui.invoke_permission_option(offered);settle("exact permission reply terminal",&||!ui.get_permission_pending() && !ui.get_session_busy());
     send("QA_ERROR");
-    settle(&||ui.get_process_text().contains("401") && !ui.get_session_busy());
+    settle("visible native 401 terminal",&||ui.get_process_text().contains("401") && !ui.get_session_busy());
     assert!(!ui.get_session_busy());
     save("connected-error");
-    ui.invoke_session_picked(unbound.clone().into());settle(&||ui.get_selected_session().as_str()==unbound);
+    ui.invoke_session_picked(unbound.clone().into());settle("independent draft restored",&||ui.get_selected_session().as_str()==unbound);
     assert_eq!(ui.get_draft().as_str(),"independent draft");
     let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"busy_switch_return_stop":true,"native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
     std::fs::write(home.join("connected-proof.json"),serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
