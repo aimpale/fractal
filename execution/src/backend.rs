@@ -110,6 +110,7 @@ pub enum Event {
         roots: Vec<String>,
         confirmed_limited: bool,
         read_only: bool,
+        reason: String,
     },
     Binding {
         executable: String,
@@ -2732,25 +2733,38 @@ fn observe_codex_thread(c: &mut Codex, result: &Value, tx: &crate::queue::Sender
     if let Some(model)=codex_str(result,"model") {c.actual_model=model.to_string();}
     if let Some(effort)=codex_str(result,"reasoningEffort").or_else(||codex_str(result,"effort")) {c.actual_effort=effort.to_string();}
     let sandbox=codex_value(result,"sandbox").or_else(||codex_value(result,"sandboxPolicy"));
-    let mut roots=vec![returned_cwd.unwrap().to_string()];
+    let _=tx.send(codex_scope_event(sandbox,returned_cwd.unwrap()));
+    true
+}
+
+/// Only known policy fields enter this public explanation; arbitrary native
+/// response strings and profile contents never enter diagnostics.
+fn codex_scope_event(sandbox: Option<&Value>, cwd: &str) -> Event {
+    let mut roots=vec![cwd.to_string()];
     let mut policy="unknown";let mut limited=false;let mut read_only=false;
+    let mut reason="Native sandbox object is absent or unsupported; write scope remains unbounded.".to_string();
     if let Some(Value::Object(value))=sandbox {
         let kind=value.get("type").and_then(Value::as_str).unwrap_or("");
         read_only=matches!(kind,"readOnly"|"read-only");
-        if read_only {policy="read-only";}
-        else if matches!(kind,"workspaceWrite"|"workspace-write") {
+        if read_only {
+            policy="read-only";
+            reason="Native read-only policy observed; this is not proof of an OS sandbox.".into();
+        } else if matches!(kind,"workspaceWrite"|"workspace-write") {
             policy="workspace-write";
             let extra=value.get("writableRoots").or_else(||value.get("writable_roots")).and_then(Value::as_array);
-            let no_tmp=value.get("excludeTmpdirEnvVar").or_else(||value.get("exclude_tmpdir_env_var")).and_then(Value::as_bool)==Some(true)
-                && value.get("excludeSlashTmp").or_else(||value.get("exclude_slash_tmp")).and_then(Value::as_bool)==Some(true);
-            if let Some(extra)=extra.filter(|v|v.len()<=64 && v.iter().all(|p|p.as_str().is_some_and(|s|Path::new(s).is_absolute()))) {
-                limited=no_tmp;
+            let env=value.get("excludeTmpdirEnvVar").or_else(||value.get("exclude_tmpdir_env_var")).and_then(Value::as_bool);
+            let slash=value.get("excludeSlashTmp").or_else(||value.get("exclude_slash_tmp")).and_then(Value::as_bool);
+            let valid=extra.filter(|v|v.len()<=64 && v.iter().all(|p|p.as_str().is_some_and(|s|Path::new(s).is_absolute())));
+            if let Some(extra)=valid {
+                limited=env==Some(true)&&slash==Some(true);
                 roots.extend(extra.iter().map(|v|v.as_str().unwrap().to_string()));
             }
+            let flag=|v:Option<bool>|match v {Some(true)=>"true",Some(false)=>"false",None=>"missing"};
+            reason=format!("Native workspace-write observed; roots={}; excludeTmpdirEnvVar={}; excludeSlashTmp={}; write scope {}. Cooperative policy is not proof of an OS sandbox.",
+                if valid.is_some(){"verified"}else{"missing_or_invalid"},flag(env),flag(slash),if limited{"limited"}else{"unbounded"});
         }
     }
-    let _=tx.send(Event::Scope{policy:policy.into(),roots:if limited||read_only{roots}else{Vec::new()},confirmed_limited:limited,read_only});
-    true
+    Event::Scope{policy:policy.into(),roots:if limited||read_only{roots}else{Vec::new()},confirmed_limited:limited,read_only,reason}
 }
 
 fn emit_codex_catalog(c: &Codex, tx: &crate::queue::Sender<Event>) {
@@ -4186,6 +4200,19 @@ mod tests {
         let m = &c.models[0];
         assert_eq!(m.efforts.len(), 2);
         assert_eq!(m.default_effort, "low");
+    }
+
+    #[test]
+    fn codex_scope_explanation_distinguishes_native_policy_from_write_roots() {
+        let policy=json!({"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
+        let Event::Scope{policy,confirmed_limited,reason,..}=codex_scope_event(Some(&policy),r"C:\owned") else {panic!("scope missing")};
+        assert_eq!(policy,"workspace-write");assert!(confirmed_limited);assert!(reason.contains("scope limited"));
+        let policy=json!({"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":false});
+        let Event::Scope{policy,confirmed_limited,roots,reason,..}=codex_scope_event(Some(&policy),r"C:\owned") else {panic!("scope missing")};
+        assert_eq!(policy,"workspace-write");assert!(!confirmed_limited);assert!(roots.is_empty());
+        assert!(reason.contains("excludeTmpdirEnvVar=false"));assert!(reason.contains("excludeSlashTmp=missing"));
+        let Event::Scope{policy,confirmed_limited,reason,..}=codex_scope_event(Some(&json!({"type":"arbitrary-private-native-text"})),r"C:\owned") else {panic!("scope missing")};
+        assert_eq!(policy,"unknown");assert!(!confirmed_limited);assert!(!reason.contains("arbitrary-private"));
     }
 
     fn test_acp() -> Acp {

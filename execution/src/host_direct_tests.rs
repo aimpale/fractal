@@ -8,6 +8,22 @@ fn direct_ready(f:&mut Fixture,id:&str) {
 }
 
 #[test]
+fn direct_scope_keeps_observed_policy_and_clears_stale_effective_mode() {
+    let mut f=Fixture::new();let id=f.session();
+    let root=f.host.live.get(&id).unwrap().binding_cwd.clone();
+    f.host.apply_native(&id,NativeEvent::Scope{policy:"workspace-write".into(),roots:vec![root],confirmed_limited:true,read_only:false,reason:"limited fixture".into()});
+    assert_eq!(f.host.config_view(&id).effective_mode.as_deref(),Some("workspace-write"));
+    assert!(f.host.config_view(&id).modes[0].supported);
+    f.host.apply_native(&id,NativeEvent::Scope{policy:"workspace-write".into(),roots:vec![],confirmed_limited:false,read_only:false,reason:"excludeTmpdirEnvVar=false".into()});
+    let view=f.host.config_view(&id);
+    assert_eq!(view.effective_mode.as_deref(),Some("workspace-write"));
+    assert!(view.modes[0].reason.as_deref().unwrap().contains("excludeTmpdirEnvVar=false"));
+    assert!(matches!(f.host.live.get(&id).unwrap().scope_kind,ScopeKind::Unbounded));
+    f.host.apply_native(&id,NativeEvent::Scope{policy:"unknown".into(),roots:vec![],confirmed_limited:false,read_only:false,reason:"missing policy".into()});
+    assert!(f.host.config_view(&id).effective_mode.is_none());assert!(!f.host.config_view(&id).modes[0].supported);
+}
+
+#[test]
 fn direct_link_is_an_actual_record_and_only_a_later_send_delivers_its_reference() {
     let mut f=Fixture::new();let source=f.session();
     let old=f.host.state.session_mut(&source).unwrap();

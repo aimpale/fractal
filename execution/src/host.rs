@@ -137,6 +137,7 @@ struct LiveSession {
     binding_native: String,
     scope_kind: ScopeKind,
     scope_confirmed: bool,
+    scope_reason: String,
     effective_model: String,
     effective_effort: String,
     effective_mode: String,
@@ -192,6 +193,7 @@ impl LiveSession {
             binding_native: String::new(),
             scope_kind: ScopeKind::Unbounded,
             scope_confirmed: false,
+            scope_reason: String::new(),
             effective_model: String::new(),
             effective_effort: String::new(),
             effective_mode: String::new(),
@@ -1511,6 +1513,7 @@ impl Host {
         live.binding_profile = profile;
         live.scope_kind = ScopeKind::Unbounded;
         live.scope_confirmed = false;
+        live.scope_reason.clear();
         live.phase = "preparing".into();
         live.idle_since = None;
         live.spawn_started = Some(Instant::now());
@@ -1534,6 +1537,7 @@ impl Host {
             live.effective_model.clear();live.effective_effort.clear();live.effective_mode.clear();
             live.modes.clear();live.mode_route.clear();live.config_pending=false;
             live.scope_kind=ScopeKind::Unbounded;live.scope_confirmed=false;live.scope_expanded=false;
+            live.scope_reason.clear();
             live.binding_executable.clear();live.binding_profile.clear();live.binding_native.clear();
 
             live.memory = AutomaticMemory::new(&self.home);
@@ -1668,7 +1672,7 @@ impl Host {
                     label: "Workspace write".into(),
                     supported: live.scope_confirmed && matches!(live.scope_kind, ScopeKind::Limited { .. }),
                     enforcement: "cooperative".into(),
-                    reason: Some("Codex may be asked for sandbox=workspace-write. Effective scope is only the echoed sandbox object, not a Windows sandbox.".into()),
+                    reason: Some(if live.scope_reason.is_empty() { "Native sandbox policy has not been observed; write scope remains unbounded.".into() } else {live.scope_reason.clone()}),
                 }]
             } else {
                 Vec::new()
@@ -3061,8 +3065,10 @@ impl Host {
                 }
                 true
             }
-            NativeEvent::Scope { policy, roots, confirmed_limited, read_only } => {
+            NativeEvent::Scope { policy, roots, confirmed_limited, read_only, reason } => {
                 if let Some(live) = self.live.get_mut(session_id) {
+                    live.scope_reason = reason;
+                    live.effective_mode = if policy == "unknown" {String::new()} else {policy.clone()};
                     if read_only {
                         let root = PathBuf::from(roots.first().cloned().unwrap_or_else(|| live.binding_cwd.clone()));
                         live.scope_kind = ScopeKind::ReadOnly { root };
