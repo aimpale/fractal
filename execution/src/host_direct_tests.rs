@@ -88,6 +88,27 @@ fn direct_cli_message_keeps_a_different_ui_draft_and_stale_basis_refuses() {
 }
 
 #[test]
+fn direct_unspecified_effort_preserves_only_the_confirmed_choice_of_the_same_model() {
+    for (wanted_model,actual_effort,explicit_effort,expected) in [
+        ("","max","","max"),
+        ("other-model","max","","low"),
+        ("","","","low"),
+        ("","max","low","low"),
+    ] {
+        let mut f=Fixture::new();let id=f.session();direct_ready(&mut f,&id);
+        let choices=vec![crate::model::Choice{id:"low".into(),label:"Low".into(),detail:String::new()},crate::model::Choice{id:"max".into(),label:"Max".into(),detail:String::new()}];
+        let models=["fixture-model","other-model"].into_iter().map(|model|crate::model::ModelChoice{id:model.into(),label:model.into(),detail:String::new(),efforts:choices.clone(),default_effort:"low".into()}).collect();
+        f.host.apply_native(&id,NativeEvent::Catalog{provider:"codex".into(),models,efforts:choices,current_model:"fixture-model".into(),current_effort:actual_effort.into(),observed:true});
+        let session=f.host.state.session_mut(&id).unwrap();session.model=wanted_model.into();session.effort=explicit_effort.into();
+        let reply=f.host.handle_command(f.command("preserve-native-effort",OP_CHAT_SEND,serde_json::json!({"session_id":id}),send_payload("explicit user message")));
+        assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
+        let NativeCommand::Prompt{model,effort,..}=f.native.try_recv().unwrap() else {panic!("native prompt missing")};
+        assert_eq!(effort,expected,"model={wanted_model}, observed={actual_effort}, requested={explicit_effort}");
+        assert_eq!(model,if wanted_model.is_empty(){"fixture-model"}else{wanted_model});f.no_effect();
+    }
+}
+
+#[test]
 fn direct_new_empty_edit_is_not_overwritten_by_presend_source_failure() {
     let mut f=Fixture::new();let id=f.session();
     let s=f.host.state.session_mut(&id).unwrap();s.draft="original".into();s.draft_edit_id="case".into();

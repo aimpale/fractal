@@ -2205,7 +2205,10 @@ impl Host {
             queued.requested_effort.clone()
         } else {
             let default_effort = catalog.models.iter().find(|m| m.id == model).map(|m| m.default_effort.clone()).unwrap_or_default();
-            match presentation::confirmed_effort(&efforts, &default_effort, "") {
+            let fallback_effort=self.live.get(session_id)
+                .filter(|live|live.effective_model==model&&efforts.iter().any(|choice|choice.id==live.effective_effort))
+                .map(|live|live.effective_effort.clone()).unwrap_or(default_effort);
+            match presentation::confirmed_effort(&efforts, &fallback_effort, "") {
                 Some(value) => value,
                 None => {
                     let message = "effort is unconfirmed; no silent default and no native send".to_string();
