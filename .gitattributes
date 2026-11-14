@@ -2,3 +2,6 @@
 # исходных файлов Windows. Обычная текстуализация Git их нормализует и ломает
 # применимость. Остальные файлы репозитория остаются обычным текстом.
 *.diff -text
+
+# This embedded resource has an intentional byte-level SHA256 contract.
+execution/resources/GLOBAL-INSTRUCTIONS-v1.md text eol=lf
