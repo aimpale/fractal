@@ -143,6 +143,7 @@ struct LiveSession {
     effective_mode: String,
     config_pending: bool,
     mode_route: String,
+    mode_pending: bool,
     modes: Vec<presentation::CapabilityView>,
     instruction_attempt: Option<String>,
     idle_since: Option<Instant>,
@@ -199,6 +200,7 @@ impl LiveSession {
             effective_mode: String::new(),
             config_pending: false,
             mode_route: String::new(),
+            mode_pending: false,
             modes: Vec::new(),
             instruction_attempt: None,
             idle_since: None,
@@ -212,12 +214,31 @@ impl LiveSession {
     }
 
     fn busy(&self) -> bool {
-        self.queued.is_some() || self.turn.pending_attempt.is_some() || self.turn.attempt_id.is_some() || self.native_background_pending()
+        self.queued.is_some() || self.turn.pending_attempt.is_some() || self.turn.attempt_id.is_some() || self.native_background_pending() || self.cleanup_pending || !self.permissions.is_empty()
     }
     fn native_background_pending(&self)->bool {
-        !self.pending_tools.is_empty() || self.opaque_tools || (self.native_user_started && match (self.owned_baseline,self.owned_active) {
+        !self.pending_tools.is_empty() || self.opaque_tools
+    }
+    fn owned_scope_unresolved(&self)->bool {
+        self.native_user_started && match (self.owned_baseline,self.owned_active) {
             (_,Some(0))=>false,(Some(baseline),Some(active))=>active>baseline,_=>true,
-        })
+        }
+    }
+    fn scope_retained(&self)->bool {self.busy()||self.owned_scope_unresolved()}
+    fn hold_reason(&self)->Option<String> {
+        let reason=if self.cleanup_pending {Some("cleanup_pending")}
+        else if !self.permissions.is_empty(){Some("pending_permission")}
+        else if self.native_background_pending(){Some("known_native_tasks")}
+        else if self.queued.is_some()||self.turn.attempt_id.is_some()||self.turn.pending_attempt.is_some(){Some("active_attempt")}
+        else if self.owned_scope_unresolved(){Some("owned_processes_unresolved")}
+        else {None};reason.map(str::to_string)
+    }
+    fn idle_phase(&self)->&'static str {
+        if self.cleanup_pending {"cleanup_pending"}
+        else if !self.permissions.is_empty(){"permission_wait"}
+        else if self.native_background_pending(){"background_pending"}
+        else if self.owned_scope_unresolved(){"scope_held"}
+        else {"idle"}
     }
 }
 
@@ -563,6 +584,8 @@ impl Host {
         Some(RuntimeView {
             outcome:session.and_then(|s|s.last_outcome.clone()),
             native_background_pending:live.native_background_pending(),
+            actor_pinned:Some(actor_pinned(session_id,self.work_session.as_deref(),session.is_some_and(|s|s.is_work()),live)),
+            scope_hold_reason:live.hold_reason(),
             owned_active_processes:live.owned_active,
             owned_baseline_processes:live.owned_baseline,
             session_id: session_id.into(),
@@ -612,7 +635,7 @@ impl Host {
         // budget, terminal, or explicit Stop. Idle host shutdown waits until
         // nothing accepted is still owned.
         let work_live = self.state.live_work().is_some() || self.work_session.is_some();
-        let direct_live = self.live.values().any(|live| live.busy() || live.cleanup_pending || !live.permissions.is_empty());
+        let direct_live = self.live.values().any(LiveSession::scope_retained);
         if !work_live && !direct_live && since.elapsed() >= IDLE_GRACE {
             self.shutdown = true;
         }
@@ -1258,18 +1281,24 @@ impl Host {
         target.config_revision = target.config_revision.saturating_add(1);
         target.updated_at = now_ms();
         let revision = target.config_revision;
+        if let Err(e)=self.save_state() {
+            if let Some(target)=self.state.session_mut(&id) {
+                target.model=session.model;target.effort=session.effort;target.requested_mode=session.requested_mode;
+                target.config_revision=session.config_revision;target.updated_at=session.updated_at;
+            }
+            return self.reject(command,"storage_failed",e);
+        }
         if let Some(live) = self.live.get_mut(&id) {
             live.config_pending = true;
-            if !mode.is_empty() && live.mode_route == "session/set_mode" {
-                if let Some(backend) = &live.backend {
-                    backend.send(NativeCommand::SetMode { mode_id: mode.clone() });
+            if !mode.is_empty()&&mode==live.effective_mode {live.binding_policy=mode.clone();}
+            if let Some(backend)=&live.backend {
+                if request.mode.is_some() && !mode.is_empty() && matches!(live.mode_route.as_str(),"session/set_mode"|"session/set_config_option") {
+                    live.mode_pending=backend.send(NativeCommand::SetMode { mode_id: mode.clone() });
                 }
-            } else if let Some(backend) = &live.backend {
                 backend.send(NativeCommand::SetConfig { model: model.clone(), effort: effort.clone() });
                 backend.send(NativeCommand::ModelSelected { model: model.clone() });
             }
         }
-        if let Err(e) = self.save_state() { return self.reject(command, "storage_failed", e); }
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "next-turn config accepted");
         receipt.result = serde_json::to_value(self.config_view(&id)).unwrap_or(serde_json::json!({"revision": revision}));
         receipt
@@ -1536,6 +1565,7 @@ impl Host {
             live.native_user_started=false;live.owned_active=None;live.owned_baseline=None;live.pending_tools.clear();live.opaque_tools=false;
             live.effective_model.clear();live.effective_effort.clear();live.effective_mode.clear();
             live.modes.clear();live.mode_route.clear();live.config_pending=false;
+            live.mode_pending=false;
             live.scope_kind=ScopeKind::Unbounded;live.scope_confirmed=false;live.scope_expanded=false;
             live.scope_reason.clear();
             live.binding_executable.clear();live.binding_profile.clear();live.binding_native.clear();
@@ -1589,7 +1619,7 @@ impl Host {
 
     fn writer_active(&self, session_id: &str) -> bool {
         let session_busy = self.state.session(session_id).is_some_and(|session| session.in_flight.is_some() || session.is_work() && self.work_session.as_deref() == Some(session_id));
-        let live_busy = self.live.get(session_id).is_some_and(|live| live.busy() || live.cleanup_pending || !live.permissions.is_empty());
+        let live_busy = self.live.get(session_id).is_some_and(LiveSession::scope_retained);
         session_busy || live_busy
     }
 
@@ -1687,7 +1717,7 @@ impl Host {
             effective_effort: live.and_then(|l| (!l.effective_effort.is_empty()).then(|| l.effective_effort.clone())),
             effective_mode: live.and_then(|l| (!l.effective_mode.is_empty()).then(|| l.effective_mode.clone())),
             pending: session.is_some_and(|s|live.is_some_and(|l|
-                (!s.model.is_empty()&&s.model!=l.effective_model)||(!s.effort.is_empty()&&s.effort!=l.effective_effort)||(!s.requested_mode.is_empty()&&s.requested_mode!=l.effective_mode))),
+                l.mode_pending||(!s.model.is_empty()&&s.model!=l.effective_model)||(!s.effort.is_empty()&&s.effort!=l.effective_effort)||(!s.requested_mode.is_empty()&&s.requested_mode!=l.effective_mode))),
             models: live.map(|l| l.catalog.models.clone()).unwrap_or_default(),
             modes,
         }
@@ -1822,7 +1852,7 @@ impl Host {
         };
         let runtime = self.runtime_view(id).unwrap_or(RuntimeView {
             outcome:session.last_outcome.clone(),
-            native_background_pending:false,owned_active_processes:None,owned_baseline_processes:None,
+            native_background_pending:false,actor_pinned:Some(false),scope_hold_reason:None,owned_active_processes:None,owned_baseline_processes:None,
             session_id: id.into(), actor_id: None, attempt_id: session.in_flight.clone(), connection_epoch: None,
             host_epoch: self.epoch, phase: "detached".into(), busy: session.in_flight.is_some(), ready: false,
             observed_at: now_ms(), cause: None, timings: Vec::new(),
@@ -1902,7 +1932,7 @@ impl Host {
         if session.is_work() {
             return self.reject(command, "unsupported", "coordinated work session does not accept ordinary chat input; start a new work");
         }
-        if session.in_flight.is_some() {
+        if session.in_flight.is_some() || self.live.get(&session_id).is_some_and(LiveSession::busy) {
             return self.reject(command, "busy", "native turn is in flight; input/draft preserved");
         }
         let Some(expected_draft) = command.payload.get("expected_draft_revision").and_then(|v| v.as_u64()) else {
@@ -2122,7 +2152,10 @@ impl Host {
             return Ok(());
         }
         if let Some(live)=self.live.get_mut(session_id) {
-            if live.queued.as_ref().is_some_and(|q|!q.requested_mode.is_empty()&&q.requested_mode!=live.effective_mode) {
+            if live.native_background_pending()||live.cleanup_pending||!live.permissions.is_empty() {
+                live.status="Known native task, permission, or cleanup is pending; model turn has not been sent".into();return Ok(());
+            }
+            if live.mode_pending||live.queued.as_ref().is_some_and(|q|!q.requested_mode.is_empty()&&q.requested_mode!=live.effective_mode) {
                 live.status="Native mode confirmation pending; model turn has not been sent".into();
                 return Ok(());
             }
@@ -2243,9 +2276,9 @@ impl Host {
             live.status = "Отправка…".into();
             let send_ok = live.backend.as_ref().map(|backend| {
                 if queued.native_command {
-                    backend.send(NativeCommand::SlashPrompt{attempt_id:queued.attempt_id.clone(),text:queued.original.clone(),reference,model:model.clone(),effort:effort.clone()})
+                    backend.send(NativeCommand::SlashPrompt{attempt_id:queued.attempt_id.clone(),text:queued.original.clone(),reference,model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone()})
                 } else {
-                    backend.send(NativeCommand::Prompt { attempt_id:queued.attempt_id.clone(),text:sent_text.clone(),model:model.clone(),effort:effort.clone() })
+                    backend.send(NativeCommand::Prompt { attempt_id:queued.attempt_id.clone(),text:sent_text.clone(),model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone() })
                 }
             }).unwrap_or(false);
             (sent_text, notices, send_ok)
@@ -2323,7 +2356,7 @@ impl Host {
             return self.stop_work(command);
         }
         if let Some(l)=self.live.get_mut(&session_id) {
-            if l.turn.attempt_id.is_none()&&l.queued.is_none()&&l.native_background_pending(){
+            if l.turn.attempt_id.is_none()&&l.queued.is_none()&&l.scope_retained(){
                 let attempt=l.last_attempt.clone().unwrap_or_default();
                 if command.payload.get("attempt_id").and_then(|v|v.as_str())!=Some(attempt.as_str()){return self.reject(command,"stale_revision","background Stop must address its exact source attempt");}
                 l.cleanup_pending=true;l.cleanup_attempt=Some(attempt);l.cleanup_requested=false;l.phase="cleanup_pending".into();
@@ -2382,7 +2415,7 @@ fn provider_display(provider: &str) -> &'static str {
 }
 
 fn actor_pinned(session_id: &str, work_session: Option<&str>, session_is_work: bool, live: &LiveSession) -> bool {
-    session_is_work || live.busy() || live.cleanup_pending || !live.permissions.is_empty() || work_session == Some(session_id)
+    session_is_work || live.scope_retained() || work_session == Some(session_id)
 }
 
 
@@ -2851,7 +2884,7 @@ impl Host {
     }
 
     fn command_shutdown(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        if self.state.live_work().is_some() || self.work_session.is_some() || self.live.values().any(LiveSession::busy) {
+        if self.state.live_work().is_some() || self.work_session.is_some() || self.live.values().any(LiveSession::scope_retained) {
             return self.reject(command, "busy", "cannot shutdown with accepted undelivered work; Stop/revoke first");
         }
         self.shutdown = true;
@@ -2932,12 +2965,13 @@ impl Host {
             if event.kind == Kind::QueueLoss { lost = lost.saturating_add(event.lost.unwrap_or(0)); }
             self.diagnostics.record(event.clone());
             if event.kind.is_cause() && !event.history_only {
-                let terminal_recovered = !live.busy() && matches!(live.turn.last_status.as_str(), "completed" | "done" | "end_turn" | "cancelled" | "interrupted");
+                let attempt_active=live.queued.is_some()||live.turn.pending_attempt.is_some()||live.turn.attempt_id.is_some();
+                let terminal_recovered = !attempt_active && !live.native_background_pending() && matches!(live.turn.last_status.as_str(), "completed" | "done" | "end_turn" | "cancelled" | "interrupted");
                 let recovered = (live.connected && matches!(event.stage, Stage::Spawn | Stage::Handshake | Stage::Catalog | Stage::Session))
                     || (event.stage == Stage::Turn && terminal_recovered);
                 let current = event.attempt.as_deref().is_none_or(|id| live.turn.attempt_id.as_deref() == Some(id)
                     || live.turn.pending_attempt.as_deref() == Some(id)
-                    || (!live.busy() && !terminal_recovered && live.last_attempt.as_deref() == Some(id)));
+                    || (!attempt_active && !terminal_recovered && live.last_attempt.as_deref() == Some(id)));
                 let preserve = live.diagnostic.as_ref().is_some_and(|old| old.severity == Severity::Error
                     && matches!(event.kind, Kind::Eof | Kind::Exit | Kind::Unknown | Kind::Retry)
                     && (event.attempt.is_none() || old.attempt.is_none() || event.attempt == old.attempt));
@@ -2981,7 +3015,7 @@ impl Host {
             NativeEvent::OwnedActivity{baseline,active}=>{
                 if let Some(l)=self.live.get_mut(session_id){
                     l.owned_baseline=baseline;l.owned_active=active;
-                    if l.turn.attempt_id.is_none()&&l.queued.is_none(){l.phase=if l.native_background_pending(){"background_pending"}else{"idle"}.into();}
+                    if l.turn.attempt_id.is_none()&&l.queued.is_none(){l.phase=l.idle_phase().into();}
                 }
                 true
             }
@@ -2991,7 +3025,7 @@ impl Host {
                         if let Some(id)=id {if l.pending_tools.len()<256 {l.pending_tools.insert(id);}else{l.opaque_tools=true;}}
                         else {l.opaque_tools=true;}
                     } else if let Some(id)=id {l.pending_tools.remove(&id);}
-                    if l.turn.attempt_id.is_none(){l.phase=if l.native_background_pending(){"background_pending"}else{"idle"}.into();}
+                    if l.turn.attempt_id.is_none()&&l.queued.is_none(){l.phase=l.idle_phase().into();}
                 }
                 true
             }
@@ -3046,24 +3080,35 @@ impl Host {
                     live.modes = available.into_iter().map(|mode| presentation::CapabilityView {
                         id: mode.id.clone(),
                         label: mode.name,
-                        supported: route == "session/set_mode",
+                        supported: matches!(route.as_str(),"session/set_mode"|"session/set_config_option"),
                         enforcement: "native".into(),
                         reason: if route.is_empty() { Some("config options take priority over legacy modes, or no mode was offered".into()) } else { mode.description.is_empty().then(|| mode.description).or(None) },
                     }).collect();
-                    if !current_id.is_empty() { live.effective_mode = current_id; }
+                    live.effective_mode = current_id;
+                    if self.state.session(session_id).is_some_and(|s|!s.requested_mode.is_empty()&&s.requested_mode==live.effective_mode) {live.binding_policy=live.effective_mode.clone();}
                 }
                 true
             }
             NativeEvent::ModeCurrent { id } => {
                 if let Some(live) = self.live.get_mut(session_id) {
                     if id.is_empty() {
+                        live.effective_mode.clear();
                         live.config_pending = true;
                     } else {
                         live.effective_mode = id;
+                        if self.state.session(session_id).is_some_and(|s|!s.requested_mode.is_empty()&&s.requested_mode==live.effective_mode) {live.binding_policy=live.effective_mode.clone();}
                         live.config_pending = false;
                     }
                 }
                 true
+            }
+            NativeEvent::ModePending(pending)=>{if let Some(live)=self.live.get_mut(session_id){live.mode_pending=pending;}true}
+            NativeEvent::ConfigUnconfirmed{model,effort}=>{
+                if let Some(live)=self.live.get_mut(session_id) {
+                    if model {live.effective_model.clear();live.catalog.current_model.clear();}
+                    if effort {live.effective_effort.clear();live.catalog.current_effort.clear();}
+                    live.config_pending=true;
+                }true
             }
             NativeEvent::Scope { policy, roots, confirmed_limited, read_only, reason } => {
                 if let Some(live) = self.live.get_mut(session_id) {
@@ -3469,12 +3514,12 @@ impl Host {
         } else {
             format!("Ход не завершён: {status} {}", short_chars(&detail, 160))
         };
-        live.phase=if live.native_background_pending(){"background_pending"}else{"idle"}.into();
+        live.phase=live.idle_phase().into();
         live.status = turn_status.clone();
         if status=="unknown" && source!=crate::model::OutcomeSource::NativeTerminal {
             live.cleanup_pending=true; live.cleanup_attempt=attempt.clone(); live.phase="cleanup_pending".into();
             live.cleanup_requested=attempt.as_ref().is_some_and(|a|live.backend.as_ref().is_some_and(|b|b.send(NativeCommand::Retire{attempt_id:a.clone()})));
-        } else if !live.native_background_pending() {live.scope_expanded=false;}
+        } else if !live.scope_retained() {live.scope_expanded=false;}
         let original = ctx.as_ref().map(|ctx| ctx.user_text.clone());
         let observed=crate::model::ObservedOutcome{attempt_id:attempt.clone().unwrap_or_default(),state:normalized_terminal(&status).into(),source,observed_at:now_ms(),connection_epoch:Some(live.connection_epoch),native_session_id:self.state.session(session_id).and_then(|s|s.native_session_id.clone()),native_turn_id,cause:safe_cause(live)};
         if let Some(target) = self.state.session_mut(session_id) {

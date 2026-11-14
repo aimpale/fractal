@@ -24,6 +24,27 @@ fn direct_scope_keeps_observed_policy_and_clears_stale_effective_mode() {
 }
 
 #[test]
+fn direct_native_config_mode_and_model_choices_both_reach_the_bound_actor() {
+    let mut f=Fixture::new();let id=f.session();direct_ready(&mut f,&id);
+    f.host.apply_native(&id,NativeEvent::Modes{current_id:"ask".into(),available:vec![crate::backend::OfferedMode{id:"code".into(),name:"Native code".into(),description:String::new()}],route:"session/set_config_option".into()});
+    let reply=f.host.handle_command(f.command("native-config-mode",OP_CHAT_CONFIG,serde_json::json!({"session_id":id}),serde_json::json!({"expected_config_revision":0,"model":"fixture-model","mode":"code"})));
+    assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
+    assert_eq!(reply.receipt.result["effective_mode"],"ask");assert_eq!(reply.receipt.result["pending"],true);
+    let persisted:AppState=serde_json::from_slice(&std::fs::read(store::state_path(&f.host.home)).unwrap()).unwrap();assert_eq!(persisted.session(&id).unwrap().requested_mode,"code");
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::SetMode{mode_id} if mode_id=="code"));
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::SetConfig{model,..} if model=="fixture-model"));
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::ModelSelected{..}));f.no_effect();
+    f.host.apply_native(&id,NativeEvent::ModeCurrent{id:"code".into()});
+    assert!(f.host.config_view(&id).pending,"native mode RPC is still unsettled");
+    f.host.apply_native(&id,NativeEvent::ModePending(false));
+    assert_eq!(f.host.config_view(&id).effective_mode.as_deref(),Some("code"));assert!(!f.host.config_view(&id).pending);
+    assert_eq!(f.host.live.get(&id).unwrap().binding_policy,"code");assert!(matches!(f.host.live.get(&id).unwrap().scope_kind,ScopeKind::Unbounded),"native mode name is not a permission/scope guarantee");
+    f.host.state.session_mut(&id).unwrap().effort="low".into();f.host.live.get_mut(&id).unwrap().effective_effort="max".into();
+    f.host.apply_native(&id,NativeEvent::ConfigUnconfirmed{model:false,effort:true});
+    let config=f.host.config_view(&id);assert_eq!(config.requested_effort,"low");assert!(config.effective_effort.is_none());assert!(config.pending);
+}
+
+#[test]
 fn direct_link_is_an_actual_record_and_only_a_later_send_delivers_its_reference() {
     let mut f=Fixture::new();let source=f.session();
     let old=f.host.state.session_mut(&source).unwrap();
@@ -113,9 +134,42 @@ fn direct_native_terminal_does_not_release_observed_background_work() {
     let runtime=f.host.runtime_view(&id).unwrap();assert!(runtime.busy);assert!(runtime.native_background_pending);
     assert_eq!(runtime.outcome.unwrap().source,crate::model::OutcomeSource::NativeTerminal);
     assert!(f.host.writer_active(&id));
+    let revision=f.host.state.session(&id).unwrap().draft_revision;
+    let blocked=f.host.handle_command(f.command("known-task-still-running",OP_CHAT_SEND,serde_json::json!({"session_id":id}),serde_json::json!({"text":"must wait for known tool","client_edit_id":"later","expected_draft_revision":revision,"expected_config_revision":0,"attachment_refs":[]})));
+    assert_eq!(blocked.receipt.code,"busy");f.no_effect();
     f.host.apply_native(&id,NativeEvent::ToolActivity{id:Some("observed-tool".into()),pending:false});assert!(f.host.writer_active(&id));
     f.host.apply_native(&id,NativeEvent::OwnedActivity{baseline:Some(1),active:None});assert!(f.host.writer_active(&id),"query failure is not zero active work");
     f.host.apply_native(&id,NativeEvent::OwnedActivity{baseline:Some(1),active:Some(1)});assert!(!f.host.writer_active(&id));
+}
+
+#[test]
+fn direct_count_only_scope_pin_allows_next_explicit_request_but_retains_admission_and_actor() {
+    let mut f=Fixture::new();let id=f.session();direct_ready(&mut f,&id);
+    let reply=f.host.handle_command(f.command("pinned-send",OP_CHAT_SEND,serde_json::json!({"session_id":id}),send_payload("first")));
+    let attempt=reply.receipt.result["attempt_id"].as_str().unwrap().to_string();let _=f.native.try_recv().unwrap();
+    f.host.apply_native(&id,NativeEvent::TurnStarted{turn_id:"turn-1".into(),attempt_id:attempt.clone()});
+    f.host.apply_native(&id,NativeEvent::OwnedActivity{baseline:Some(2),active:Some(4)});
+    f.host.apply_native(&id,NativeEvent::NativeTerminal{attempt_id:attempt.clone(),status:"completed".into(),native_turn_id:Some("turn-1".into())});
+    let view=f.host.runtime_view(&id).unwrap();assert!(!view.busy);assert!(!view.native_background_pending);
+    assert_eq!(view.actor_pinned,Some(true));assert_eq!(view.scope_hold_reason.as_deref(),Some("owned_processes_unresolved"));assert_eq!(view.phase,"scope_held");
+    assert!(f.host.writer_active(&id));
+    let other=f.host.state.new_session("codex").unwrap();assert!(f.host.admit_ordinary(&other).is_err());
+    f.host.expire_idle_actors(Instant::now()+Duration::from_secs(3600));assert!(f.host.live.get(&id).unwrap().backend.is_some());
+    f.host.apply_native(&id,NativeEvent::OwnedActivity{baseline:Some(2),active:None});
+    assert!(!f.host.runtime_view(&id).unwrap().busy);assert!(f.host.writer_active(&id));
+    let revision=f.host.state.session(&id).unwrap().draft_revision;
+    let next=f.host.handle_command(f.command("pinned-next-explicit",OP_CHAT_SEND,serde_json::json!({"session_id":id}),serde_json::json!({"text":"explicit next input","client_edit_id":"next-edit","expected_draft_revision":revision,"expected_config_revision":0,"attachment_refs":[]})));
+    assert_eq!(next.receipt.outcome,"accepted","{}",next.receipt.message);
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Prompt{..}));
+    let next_attempt=next.receipt.result["attempt_id"].as_str().unwrap().to_string();
+    f.host.apply_native(&id,NativeEvent::TurnStarted{turn_id:"turn-2".into(),attempt_id:next_attempt.clone()});
+    f.host.apply_native(&id,NativeEvent::NativeTerminal{attempt_id:next_attempt.clone(),status:"completed".into(),native_turn_id:Some("turn-2".into())});
+    let shutdown=f.host.handle_command(f.command("pinned-shutdown",OP_SHUTDOWN,serde_json::Value::Null,serde_json::json!({})));
+    assert_eq!(shutdown.receipt.code,"busy");f.no_effect();
+    let stopped=f.host.handle_command(f.command("retire-owned-pin",OP_CHAT_STOP,serde_json::json!({"session_id":id}),serde_json::json!({"attempt_id":next_attempt})));
+    assert_eq!(stopped.receipt.outcome,"accepted");
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Retire{attempt_id} if attempt_id==next_attempt));
+    f.host.apply_native(&id,NativeEvent::Retired{attempt_id:next_attempt,confirmed:true});assert!(!f.host.writer_active(&id));
 }
 
 #[test]

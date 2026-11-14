@@ -166,6 +166,12 @@ pub struct RuntimeView {
     pub outcome: Option<crate::model::ObservedOutcome>,
     #[serde(default)]
     pub native_background_pending: bool,
+    /// An actor/scope resource claim can outlive a typed native turn without
+    /// proving an executing background task. None means not projected.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub actor_pinned: Option<bool>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub scope_hold_reason: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub owned_active_processes: Option<u32>,
     #[serde(default,skip_serializing_if="Option::is_none")]

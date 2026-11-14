@@ -103,6 +103,10 @@ pub enum Event {
     ModeCurrent {
         id: String,
     },
+    ModePending(bool),
+    /// A requested native override superseded the previous echo, but there is
+    /// no current-value confirmation yet. Never label the request effective.
+    ConfigUnconfirmed { model:bool, effort:bool },
     /// Cooperative writable scope observed from a native response. A label
     /// without `confirmed_limited` stays an unknown writer.
     Scope {
@@ -198,6 +202,7 @@ pub enum Command {
         text: String,
         model: String,
         effort: String,
+        expected_mode: String,
     },
     SlashPrompt {
         attempt_id: String,
@@ -205,6 +210,7 @@ pub enum Command {
         reference: String,
         model: String,
         effort: String,
+        expected_mode: String,
     },
     Cancel {
         attempt_id: String,
@@ -638,6 +644,13 @@ struct Acp {
     efforts: Vec<Choice>,
     model_config_id: String,
     effort_config_id: String,
+    config_options_present: bool,
+    mode_config_id: String,
+    actual_mode: String,
+    mode_choices: Vec<OfferedMode>,
+    mode_route: String,
+    inflight_mode: Option<(i64,String,String)>,
+    expected_mode: String,
     pending_prompt: Option<String>,
     pending_reference: Option<String>,
     pending_configs: VecDeque<(String, String)>,
@@ -1099,6 +1112,7 @@ fn start_live(
                 efforts: Vec::new(),
                 model_config_id: "model".into(),
                 effort_config_id: "reasoning_effort".into(),
+                config_options_present:false,mode_config_id:String::new(),actual_mode:String::new(),mode_choices:Vec::new(),mode_route:String::new(),inflight_mode:None,expected_mode:String::new(),
                 pending_prompt: None,
                 pending_reference: None,
                 pending_configs: VecDeque::new(),
@@ -1745,10 +1759,10 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         return;
     }
     let cmd=match cmd {
-        Command::SlashPrompt{attempt_id,text,reference,model,effort}=>{
+        Command::SlashPrompt{attempt_id,text,reference,model,effort,expected_mode}=>{
             if let Live::Acp(a)=l { a.pending_reference=Some(reference); }
             else { turn_failed(tx,&attempt_id,"this native route has no advertised slash prompt path"); return; }
-            Command::Prompt{attempt_id,text,model,effort}
+            Command::Prompt{attempt_id,text,model,effort,expected_mode}
         }
         command @ Command::Prompt{..}=>{ if let Live::Acp(a)=l { a.pending_reference=None; } command }
         command=>command,
@@ -1761,6 +1775,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 text,
                 model,
                 effort,
+                expected_mode:_,
             },
         ) => {
             if c.busy {
@@ -1783,6 +1798,13 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             c.selected_effort = effort.clone();
             c.current_attempt = Some(attempt_id.clone());
             c.cancel_pending = false;
+            let model_unconfirmed=!model.is_empty()&&model!=c.actual_model;
+            let effort_unconfirmed=!effort.is_empty()&&effort!=c.actual_effort;
+            if model_unconfirmed {c.actual_model.clear();}
+            if effort_unconfirmed {c.actual_effort.clear();}
+            if model_unconfirmed||effort_unconfirmed {
+                let _=tx.send(Event::ConfigUnconfirmed{model:model_unconfirmed,effort:effort_unconfirmed});
+            }
             let params = json!({
                 "threadId": thread_id,
                 "input": [{"type": "text", "text": text, "text_elements": []}],
@@ -1862,6 +1884,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 text,
                 model,
                 effort,
+                expected_mode,
             },
         ) => {
             if a.busy {
@@ -1877,6 +1900,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             a.selected_model = model.clone();
             a.selected_effort = effort.clone();
             a.pending_prompt = Some(text);
+            a.expected_mode=expected_mode;
             a.pending_configs.clear();
             a.current_attempt = Some(attempt_id.clone());
             a.cancel_pending = false;
@@ -1961,9 +1985,21 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 let _ = tx.send(Event::Error("session/set_mode refused: ACP session is not ready".into()));
                 return;
             };
-            let params = json!({"sessionId": session_id, "modeId": mode_id});
-            if let Err(error) = send_acp_request(a, "session/set_mode", params, Pending::AcpSetMode) {
-                let _ = tx.send(Event::Error(format!("session/set_mode: {error}")));
+            if a.busy||a.current_attempt.is_some()||!a.mode_choices.iter().any(|m|m.id==mode_id)||a.mode_route.is_empty() {
+                let _=tx.send(Event::Error("native mode is busy, no longer offered, or has no supported route; no request was sent".into()));return;
+            }
+            let config_id=a.mode_config_id.clone();
+            let params=if a.mode_route=="session/set_config_option" {
+                json!({"sessionId":session_id,"configId":config_id,"value":mode_id})
+            } else {json!({"sessionId":session_id,"modeId":mode_id})};
+            a.inflight_mode=Some((a.next_id,config_id,mode_id));
+            let _=tx.send(Event::ModePending(true));
+            let method=a.mode_route.clone();
+            if let Err(error) = send_acp_request(a, &method, params, Pending::AcpSetMode) {
+                a.inflight_mode=None;
+                let _=tx.send(Event::ModePending(false));
+                let _=tx.send(Event::ModeCurrent{id:String::new()});
+                let _ = tx.send(Event::Error(format!("native mode request: {error}")));
             }
         }
         (Live::Codex(_), Command::SetMode { .. }) => {
@@ -2002,6 +2038,11 @@ fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
 }
 
 fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
+    if a.inflight_mode.is_some() {return;}
+    if a.pending_prompt.is_some()&&!a.expected_mode.is_empty()&&a.actual_mode!=a.expected_mode {
+        let attempt=a.current_attempt.take().unwrap_or_default();a.pending_prompt=None;a.pending_reference=None;a.pending_configs.clear();
+        turn_failed(tx,&attempt,"native mode changed or is unconfirmed after configuration; prompt was not sent");return;
+    }
     if let Some((config_id, value)) = a.pending_configs.pop_front() {
         let Some(session_id) = a.session_id.clone() else {
             let attempt = a.current_attempt.take().unwrap_or_default();
@@ -2250,6 +2291,11 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
     let Some(PendingRequest { kind: pending, epoch, attempt }) = pending else {
         return;
     };
+    if matches!(pending,Pending::AcpSetMode) {
+        if let Live::Acp(a)=&*l {
+            if !a.inflight_mode.as_ref().is_some_and(|(request,_,_)|*request==id) {return;}
+        }
+    }
     let error = v.get("error");
     let active_attempt = match &*l {
         Live::Codex(c) => c.current_attempt.as_deref(),
@@ -2331,6 +2377,9 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 }
             }
             Pending::AcpSetMode => {
+                if let Live::Acp(a)=l {a.inflight_mode=None;a.actual_mode.clear();}
+                let _=tx.send(Event::ModeCurrent{id:String::new()});
+                let _=tx.send(Event::ModePending(false));
                 let _ = tx.send(Event::Error(format!("{safe_text}; mode outcome unknown, no replay")));
             }
             Pending::CodexThread => {
@@ -2526,6 +2575,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
         (Live::Acp(a), Pending::AcpSetConfig) => {
             let requested = a.inflight_config.take();
             apply_acp_config(a, &result);
+            emit_acp_modes(a,&result,tx);
             emit_acp_catalog(a, tx);
             let confirmed = match &requested {
                 Some((id, value)) => option_current(&result, id).as_deref() == Some(value.as_str()),
@@ -2544,13 +2594,25 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             )));
             acp_send_next(a, tx, diag);
         }
-        (Live::Acp(_), Pending::AcpSetMode) => {
-            let current = result.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
-            if current.is_empty() {
-                let _ = tx.send(Event::Error("mode response omitted currentModeId; effective mode stays unknown".into()));
+        (Live::Acp(a), Pending::AcpSetMode) => {
+            let Some((_,config_id,wanted))=a.inflight_mode.take() else {return;};
+            let _=tx.send(Event::ModePending(false));
+            if !config_id.is_empty() {
+                apply_acp_config(a,&result);emit_acp_modes(a,&result,tx);emit_acp_catalog(a,tx);
+                if option_current(&result,&config_id).as_deref()!=Some(wanted.as_str()) {
+                    let _=tx.send(Event::ModeCurrent{id:String::new()});
+                    let _=tx.send(Event::Error("native mode currentValue missing or mismatched; no prompt or replay".into()));
+                    a.actual_mode.clear();
+                }
+            } else if let Some(current)=result.get("currentModeId").and_then(Value::as_str).filter(|s|!s.is_empty()) {
+                a.actual_mode=current.to_string();let _=tx.send(Event::ModeCurrent{id:a.actual_mode.clone()});
+            } else if a.actual_mode!=wanted {
+                // v1 set_mode may ACK with {}. Only its typed current-mode
+                // notification supplies the observed effective choice.
+                let _=tx.send(Event::Notice("native mode request acknowledged; awaiting current_mode_update".into()));
                 return;
             }
-            let _ = tx.send(Event::ModeCurrent { id: current.to_string() });
+            acp_send_next(a,tx,diag);
         }
         (Live::Acp(a), Pending::AcpPrompt) => {
             confirm_acp_prompt(a, tx);
@@ -2798,10 +2860,7 @@ fn parse_options(value: &Value) -> Vec<Choice> {
         if let Some(children) = o.get("options").and_then(|v| v.as_array()) {
             let group = o.get("group").and_then(|v| v.as_str()).unwrap_or("");
             for child in children {
-                let v = child
-                    .get("value")
-                    .map(value_to_string)
-                    .unwrap_or_default();
+                let v = child.get("value").and_then(Value::as_str).unwrap_or("").to_string();
                 if v.is_empty() {
                     continue;
                 }
@@ -2825,7 +2884,7 @@ fn parse_options(value: &Value) -> Vec<Choice> {
                 });
             }
         } else {
-            let v = o.get("value").map(value_to_string).unwrap_or_default();
+            let v = o.get("value").and_then(Value::as_str).unwrap_or("").to_string();
             if v.is_empty() {
                 continue;
             }
@@ -2958,6 +3017,18 @@ fn apply_acp_config(a: &mut Acp, result: &Value) {
     let Some(options) = options else {
         return;
     };
+    a.config_options_present=true;
+    a.mode_config_id.clear();a.actual_mode.clear();a.mode_choices.clear();a.mode_route.clear();
+    if let Some(option)=options.iter().find(|o|o.get("category").and_then(Value::as_str)==Some("mode")||o.get("id").and_then(Value::as_str)==Some("mode")) {
+        if option.get("type").and_then(Value::as_str)==Some("select") {
+            if let (Some(id),Some(current))=(option.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()),option.get("currentValue").and_then(Value::as_str)) {
+                a.mode_config_id=id.to_string();a.actual_mode=current.to_string();
+                let choices=parse_options(option.get("options").unwrap_or(&Value::Null));
+                a.mode_choices=choices.into_iter().map(|c|OfferedMode{id:c.id,name:c.label,description:c.detail}).collect();
+                if !a.mode_choices.is_empty() {a.mode_route="session/set_config_option".into();}
+            }
+        }
+    }
     let mut model_values: Vec<Choice> = Vec::new();
     let mut efforts = Vec::new();
     let mut current_model = None;
@@ -2965,7 +3036,7 @@ fn apply_acp_config(a: &mut Acp, result: &Value) {
     for o in &options {
         let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let category = o.get("category").and_then(|v| v.as_str()).unwrap_or("");
-        let current = o.get("currentValue").map(value_to_string);
+        let current = o.get("currentValue").and_then(Value::as_str).map(str::to_string);
         if id == a.model_config_id || id == "model" || (a.model_config_id == "model" && category == "model") {
             if !id.is_empty() { a.model_config_id = id.to_string(); }
             model_values = parse_options(o.get("options").unwrap_or(&Value::Null));
@@ -3012,7 +3083,7 @@ fn option_current(result: &Value, config_id: &str) -> Option<String> {
     let options = result.get("configOptions").and_then(Value::as_array)
         .or_else(|| result.pointer("/_meta/x.ai/sessionConfig/options").and_then(Value::as_array))?;
     let option = options.iter().find(|option| option.get("id").and_then(Value::as_str) == Some(config_id))?;
-    option.get("currentValue").map(value_to_string)
+    option.get("currentValue").and_then(Value::as_str).map(str::to_string)
 }
 
 fn emit_acp_commands(update: &Value, tx: &crate::queue::Sender<Event>) {
@@ -3036,7 +3107,10 @@ fn emit_acp_commands(update: &Value, tx: &crate::queue::Sender<Event>) {
     let _ = tx.send(Event::Commands { status: "advertised".into(), commands });
 }
 
-fn emit_acp_modes(a: &Acp, result: &Value, tx: &crate::queue::Sender<Event>) {
+fn emit_acp_modes(a: &mut Acp, result: &Value, tx: &crate::queue::Sender<Event>) {
+    if a.config_options_present {
+        let _=tx.send(Event::Modes{current_id:a.actual_mode.clone(),available:a.mode_choices.clone(),route:a.mode_route.clone()});return;
+    }
     let Some(modes) = result.get("modes") else { return; };
     let current_id = modes.get("currentModeId").and_then(Value::as_str).unwrap_or("").to_string();
     let mut available = Vec::new();
@@ -3051,9 +3125,9 @@ fn emit_acp_modes(a: &Acp, result: &Value, tx: &crate::queue::Sender<Event>) {
             });
         }
     }
-    let config_present = result.get("configOptions").is_some() || !a.models.is_empty();
-    let route = if config_present || available.is_empty() { String::new() } else { "session/set_mode".into() };
-    let _ = tx.send(Event::Modes { current_id, available, route });
+    a.actual_mode=current_id.clone();a.mode_choices=available.clone();a.mode_config_id.clear();
+    a.mode_route=if available.is_empty() {String::new()}else{"session/set_mode".into()};
+    let _ = tx.send(Event::Modes { current_id, available, route:a.mode_route.clone() });
 }
 
 fn emit_acp_catalog(a: &Acp, tx: &crate::queue::Sender<Event>) {
@@ -3569,6 +3643,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
         }
         "config_option_update" => {
             apply_acp_config(a, u);
+            emit_acp_modes(a,u,tx);
             emit_acp_catalog(a, tx);
         }
         "usage_update" => {
@@ -3588,7 +3663,9 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
         }
         "available_commands_update" => emit_acp_commands(u, tx),
         "current_mode_update" => {
+            if a.config_options_present {return;}
             let id = u.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
+            a.actual_mode=id.to_string();
             if id.is_empty() {
                 let _ = tx.send(Event::ModeCurrent { id: String::new() });
             } else {
@@ -4152,7 +4229,7 @@ mod tests {
         backend.shutdown();
         assert!(!backend.send(Command::Prompt {
             attempt_id: "closed-probe".into(), text: "not sent".into(),
-            model: String::new(), effort: String::new(),
+            model: String::new(), effort: String::new(),expected_mode:String::new(),
         }));
     }
 
@@ -4244,6 +4321,7 @@ mod tests {
             efforts: Vec::new(),
             model_config_id: "model".into(),
             effort_config_id: "reasoning_effort".into(),
+            config_options_present:false,mode_config_id:String::new(),actual_mode:String::new(),mode_choices:Vec::new(),mode_route:String::new(),inflight_mode:None,expected_mode:String::new(),
             pending_prompt: None,
                 pending_reference: None,
             pending_configs: VecDeque::new(),
@@ -4278,6 +4356,101 @@ mod tests {
         assert_eq!(a.models[0].label, "G / one");
         assert_eq!(a.models[0].efforts.len(), 2);
         assert_eq!(a.selected_effort, "high");
+    }
+
+    #[test]
+    fn acp_modes_prefer_actual_config_options_and_do_not_infer_permission_scope() {
+        let mut a=test_acp();a.models.push(ModelChoice{id:"from-init".into(),label:String::new(),detail:String::new(),efforts:vec![],default_effort:String::new()});
+        let (tx,rx)=event_channel();
+        emit_acp_modes(&mut a,&json!({"modes":{"currentModeId":"ask","availableModes":[{"id":"ask"},{"id":"code"}]}}),&tx);
+        assert!(matches!(rx.try_recv().unwrap(),Event::Modes{route,..} if route=="session/set_mode"),"initialize models do not mean configOptions were offered");
+        let full=json!({"configOptions":[{"id":"opaque.mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"code"},{"value":7}]}],"modes":{"currentModeId":"legacy-stale","availableModes":[{"id":"legacy-stale"}]}});
+        apply_acp_config(&mut a,&full);emit_acp_modes(&mut a,&full,&tx);
+        let Event::Modes{current_id,available,route}=rx.try_recv().unwrap() else {panic!("mode menu missing")};
+        assert_eq!(current_id,"ask");assert_eq!(route,"session/set_config_option");assert_eq!(available.len(),2);assert_eq!(a.mode_config_id,"opaque.mode");
+        handle_acp_update(&mut a,&json!({"sessionUpdate":"current_mode_update","currentModeId":"legacy-stale"}),&tx);assert!(rx.try_recv().is_err());
+        apply_acp_config(&mut a,&json!({"configOptions":[]}));emit_acp_modes(&mut a,&full,&tx);
+        assert!(matches!(rx.try_recv().unwrap(),Event::Modes{current_id,available,route} if current_id.is_empty()&&available.is_empty()&&route.is_empty()));
+    }
+
+    #[test]
+    fn acp_config_mode_uses_exact_wire_id_and_requires_native_current_value() {
+        let home=test_home("fractal-acp-native-mode");
+        let body=r#"import json,sys
+r=json.loads(sys.stdin.readline())
+assert r['method']=='session/set_config_option'
+assert r['params']=={'sessionId':'s','configId':'opaque.mode','value':'code'}
+print(json.dumps({'id':r['id'],'result':{'configOptions':[{'id':'opaque.mode','category':'mode','type':'select','currentValue':'code','options':[{'value':'ask'},{'value':'code'}]}]}}),flush=True)
+"#;
+        let mut peer=python_peer(&home,body);#[cfg(windows)] peer.creation_flags(CREATE_NO_WINDOW);
+        let (proto_tx,proto_rx)=wire_channel();let (diag_tx,diag_rx)=mpsc::sync_channel(DIAG_WIRE_CAPACITY);
+        let proc=spawn_command(peer,"grok",&home.to_string_lossy(),8,&home,&proto_tx,&diag_tx,&Arc::new(AtomicU64::new(0))).unwrap();
+        let mut a=test_acp();a.proc=proc;
+        apply_acp_config(&mut a,&json!({"configOptions":[{"id":"opaque.mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"code"}]}]}));
+        let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();let mut actor=Live::Acp(a);
+        handle_command(&mut actor,Command::SetMode{mode_id:"code".into()},&tx,&mut diag);
+        let Live::Acp(a)=&actor else {unreachable!()};assert_eq!(a.actual_mode,"ask","request labels cannot change observed mode");
+        let mut live=Some(actor);let deadline=Instant::now()+Duration::from_secs(4);
+        let mut observed=false;
+        while Instant::now()<deadline&&!observed {
+            if let Ok(wire)=proto_rx.recv_timeout(Duration::from_millis(50)){handle_wire(&mut live,wire,&mut diag,&tx);}
+            while let Ok(wire)=diag_rx.try_recv(){handle_wire(&mut live,wire,&mut diag,&tx);}
+            for event in rx.try_iter() {
+                if matches!(event,Event::Modes{ref current_id,ref route,..} if current_id=="code"&&route=="session/set_config_option"){observed=true;}
+                assert!(!matches!(event,Event::TurnStarted{..}|Event::NativeTerminal{..}),"mode selection started a model");
+            }
+        }
+        assert!(observed,"native currentValue did not reach the mode consumer");drop(live);
+        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn stale_native_mode_response_cannot_overwrite_the_current_request() {
+        let mut a=test_acp();a.inflight_mode=Some((8,"opaque.mode".into(),"code".into()));a.actual_mode="ask".into();
+        a.pending.insert(7,PendingRequest::capture(Pending::AcpSetMode,a.proc.epoch,None));
+        let mut live=Live::Acp(a);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
+        handle_response(&mut live,7,json!({"error":{"code":-1}}),&tx,&mut diag);
+        let Live::Acp(a)=live else {unreachable!()};assert_eq!(a.actual_mode,"ask");assert_eq!(a.inflight_mode.unwrap().0,8);assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn acp_prompt_waits_for_mode_rpc_even_if_the_old_effective_choice_matches() {
+        let home=test_home("fractal-mode-settlement");let mut a=test_acp();a.proc=readable_stdin_peer(&home,9);
+        a.actual_mode="code".into();a.actual_model="m".into();a.next_id=2;
+        a.inflight_mode=Some((1,"opaque.mode".into(),"code".into()));
+        a.pending.insert(1,PendingRequest::capture(Pending::AcpSetMode,9,None));
+        let mut live=Live::Acp(a);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
+        handle_command(&mut live,Command::Prompt{attempt_id:"guarded".into(),text:"user text".into(),model:"m".into(),effort:String::new(),expected_mode:"code".into()},&tx,&mut diag);
+        let Live::Acp(a)=&live else {unreachable!()};assert_eq!(a.next_id,2);assert!(!a.busy);assert!(a.pending_prompt.is_some());
+        handle_response(&mut live,1,json!({"result":{"configOptions":[{"id":"opaque.mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"code"}]}]}}),&tx,&mut diag);
+        let Live::Acp(a)=&live else {unreachable!()};assert!(a.busy);assert_eq!(a.next_id,3);assert!(a.pending.get(&2).is_some_and(|p|matches!(p.kind,Pending::AcpPrompt)));
+        assert!(!rx.try_iter().any(|e|matches!(e,Event::TurnDone{..})));drop(live);
+        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn dependent_model_config_mode_change_rejects_before_the_native_prompt() {
+        let home=test_home("fractal-dependent-mode-guard");let mut a=test_acp();a.proc=readable_stdin_peer(&home,9);
+        a.actual_mode="code".into();a.actual_model="old-model".into();
+        let mut live=Live::Acp(a);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
+        handle_command(&mut live,Command::Prompt{attempt_id:"guarded".into(),text:"user text".into(),model:"new-model".into(),effort:String::new(),expected_mode:"code".into()},&tx,&mut diag);
+        handle_response(&mut live,1,json!({"result":{"configOptions":[
+            {"id":"model","currentValue":"new-model","options":[{"value":"new-model"}]},
+            {"id":"opaque.mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"code"}]}]}}),&tx,&mut diag);
+        let Live::Acp(a)=&live else {unreachable!()};assert_eq!(a.next_id,2,"dependent ACK sent an unintended prompt");assert!(!a.busy);assert!(a.pending_prompt.is_none());
+        assert!(rx.try_iter().any(|e|matches!(e,Event::TurnDone{attempt_id,status,..} if attempt_id=="guarded"&&status=="failed")));drop(live);
+        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_turn_override_invalidates_the_previous_effort_echo_without_claiming_the_request() {
+        let home=test_home("fractal-codex-effort-observation");
+        let mut c=test_support::test_codex(readable_stdin_peer(&home,7));c.thread_id=Some("t".into());c.actual_model="m".into();c.actual_effort="max".into();
+        let mut live=Live::Codex(c);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
+        handle_command(&mut live,Command::Prompt{attempt_id:"a".into(),text:"user input".into(),model:"m".into(),effort:"low".into(),expected_mode:String::new()},&tx,&mut diag);
+        let Live::Codex(c)=&live else {unreachable!()};assert!(c.actual_effort.is_empty());assert_eq!(c.selected_effort,"low");
+        assert!(rx.try_iter().any(|e|matches!(e,Event::ConfigUnconfirmed{model:false,effort:true})));drop(live);
+        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -4511,6 +4684,7 @@ mod tests {
                 text: "fixture prompt".into(),
                 model: "test-model".into(),
                 effort: "low".into(),
+                expected_mode:String::new(),
             },
             &tx,
             &mut diag,
@@ -4836,7 +5010,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
                 "id":"old-turn","status":"cancelled","error":null}}), &tx, &mut diag);
         }
         handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
-            text:"synthetic new request".into(), model:"test-model".into(), effort:"low".into() }, &tx, &mut diag);
+            text:"synthetic new request".into(), model:"test-model".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
         while rx.try_recv().is_ok() {}
         let _ = diag.drain();
         handle_response(&mut live, 1, json!({"id":1,"error":{
@@ -4864,10 +5038,10 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         let (tx, _rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
-            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into() }, &tx, &mut diag);
+            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
         handle_command(&mut live, Command::Cancel { attempt_id:"old-attempt".into() }, &tx, &mut diag);
         handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
-            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into() }, &tx, &mut diag);
+            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
         if let Live::Acp(a) = &live {
             assert!(a.pending.contains_key(&1) && a.pending.contains_key(&2));
             assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"));
@@ -4898,10 +5072,10 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         let (tx, _rx) = event_channel();
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
-            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into() }, &tx, &mut diag);
+            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
         handle_command(&mut live, Command::Cancel { attempt_id:"old-attempt".into() }, &tx, &mut diag);
         handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
-            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into() }, &tx, &mut diag);
+            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
         let next = match &live { Live::Acp(a) => a.next_id, _ => unreachable!() };
         handle_response(&mut live, 1, json!({"id":1,"result":{}}), &tx, &mut diag);
         if let Live::Acp(a) = &live {
@@ -5400,7 +5574,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         let join = thread::spawn(move || owner_loop(owner_home, events, incoming, proto_tx, proto_rx,
             diag_tx, diag_rx, DiagEmitter::from_bus(bus), Some(Live::Codex(codex)), 1, Duration::ZERO));
         let backend = Backend { closed:AtomicBool::new(false), tx:commands, join:Mutex::new(Some(join)), diagnostics:Mutex::new(inbox) };
-        assert!(backend.send(Command::Prompt { attempt_id:"stalled-write".into(), text:"x".repeat(512 * 1024), model:"fixture".into(), effort:"low".into() }));
+        assert!(backend.send(Command::Prompt { attempt_id:"stalled-write".into(), text:"x".repeat(512 * 1024), model:"fixture".into(), effort:"low".into(),expected_mode:String::new() }));
         thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
         backend.shutdown();

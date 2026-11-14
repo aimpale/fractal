@@ -1,12 +1,7 @@
 //! Explicit, ignored integration probe: real installed CLIs, no GUI or tools.
 #![allow(dead_code)]
 
-#[path = "../src/model.rs"] mod model;
-#[path = "../src/diagnostics.rs"] mod diagnostics;
-#[path = "../src/backend.rs"] mod backend;
-#[path = "../src/queue.rs"] mod queue;
-#[path = "../src/handoff.rs"] mod handoff;
-#[path = "../src/memory.rs"] mod memory;
+use fractal_execution::{model, diagnostics, backend, handoff, memory};
 
 use backend::{Backend, Command, Event};
 use handoff::{MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome};
@@ -48,7 +43,7 @@ fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> ser
     let notices=memory.take_notices();
     assert!(notices.iter().all(|n| !n.contains("недоступна")),"{notices:?}");
     ctx.sent_text=prefix.as_ref().map(|p|format!("{p}\n\n{prompt}")).unwrap_or_else(||prompt.into());
-    backend.send(Command::Prompt {attempt_id:attempt.clone(),text:ctx.sent_text.clone(),model:model.clone(),effort:effort.clone()});
+    backend.send(Command::Prompt {attempt_id:attempt.clone(),text:ctx.sent_text.clone(),model:model.clone(),effort:effort.clone(),expected_mode:String::new()});
     let mut response=String::new();
     let mut started=None;
     let mut tools=std::collections::HashMap::new();
