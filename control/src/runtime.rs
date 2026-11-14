@@ -32,6 +32,8 @@ pub struct RuntimeConfig {
     /// General non-invoice work path.  The old synthetic invoice proof path is
     /// selected only when this is false.
     pub general: bool,
+    /// Selected logical primary. None keeps the private Codex harness.
+    pub addressed: Option<AddressedPrimary>,
     /// Trusted host Stop request.  This is a native attempt stop, not a revoke:
     /// it never revokes the work or grant and never authorizes an automatic
     /// retry of a possibly-sent effect.

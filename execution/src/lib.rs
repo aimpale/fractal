@@ -13,6 +13,7 @@ pub mod queue;
 pub mod journal;
 pub mod viewer;
 pub mod client;
+pub mod delegation;
 pub mod diagnostics;
 pub mod handoff;
 pub mod host;
@@ -37,5 +38,5 @@ pub use presentation::{
 
 pub use model::{
     AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project, ReceiptRecord, Session,
-    WorkFactRecord, WorkRecord, MODE_CHAT, MODE_CODEX_DSH_PRIVATE_V1, STATE_VERSION,
+    WorkFactRecord, WorkRecord, MODE_ADDRESSED_RETURN_V1, MODE_CHAT, MODE_CODEX_DSH_PRIVATE_V1, STATE_VERSION,
 };

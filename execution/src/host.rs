@@ -1720,6 +1720,7 @@ impl Host {
                 l.mode_pending||(!s.model.is_empty()&&s.model!=l.effective_model)||(!s.effort.is_empty()&&s.effort!=l.effective_effort)||(!s.requested_mode.is_empty()&&s.requested_mode!=l.effective_mode))),
             models: live.map(|l| l.catalog.models.clone()).unwrap_or_default(),
             modes,
+            session_trust: session.is_some_and(|s| s.session_trust),
         }
     }
 
@@ -2588,6 +2589,10 @@ impl Host {
             requested_model: requested_model.clone(),
             requested_effort: requested_effort.clone(),
             timeout: WORK_TIMEOUT,
+            zones: Vec::new(),
+            session_trust: false,
+            explicit_authorization: false,
+            addressed: None,
         };
         if self.bridge.tx.send(BridgeCommand::Issue(request)).is_err() {
             return self.reject(command, "control_unavailable", "control coordinator is not live");

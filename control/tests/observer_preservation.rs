@@ -55,7 +55,9 @@ fn observer_reads_committed_wal_on_private_copy_without_creating_source_shm() {
     let request = StartRequest { project:"owned fixture".into(), cwd:std::env::current_dir().unwrap(),
         scope:"fixture scope".into(), allowed_task:"observe committed work".into(), destination:"dsh".into(), primary:"codex".into(),
         max_assignments:1, continuation:true, authority:"fixture:user".into(), requested_model:None,
-        requested_effort:None, worker_filesystem:FilesystemRights::WorkspaceWrite };
+        requested_effort:None, worker_filesystem:FilesystemRights::WorkspaceWrite,
+        logical_session_id:String::new(), native_thread_id:String::new(), producer:String::new(),
+        zones:Vec::new(), session_trust:false, explicit_authorization:false };
     let work = owner.issue_work(&request).unwrap().work;
     let inspected = root.path().join("current");
     copy_pair(&seed, &inspected);

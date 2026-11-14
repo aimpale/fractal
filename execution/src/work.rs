@@ -38,6 +38,10 @@ pub struct GeneralWorkRequest {
     pub requested_model: String,
     pub requested_effort: String,
     pub timeout: Duration,
+    pub zones: Vec<String>,
+    pub session_trust: bool,
+    pub explicit_authorization: bool,
+    pub addressed: Option<fractal_control::model::AddressedPrimary>,
 }
 
 #[derive(Debug)]
@@ -177,6 +181,12 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                     requested_model: (!req.requested_model.is_empty()).then_some(req.requested_model.clone()),
                     requested_effort: (!req.requested_effort.is_empty()).then_some(req.requested_effort.clone()),
                     worker_filesystem: FilesystemRights::WorkspaceWrite,
+                    logical_session_id: req.addressed.as_ref().map(|a| a.logical_session_id.clone()).unwrap_or_default(),
+                    native_thread_id: req.addressed.as_ref().map(|a| a.native_thread_id.clone()).unwrap_or_default(),
+                    producer: req.addressed.as_ref().map(|a| a.producer.clone()).unwrap_or_default(),
+                    zones: req.zones.clone(),
+                    session_trust: req.session_trust,
+                    explicit_authorization: req.explicit_authorization,
                 };
                 match owner.issue_work(&start) {
                     Ok(view) => {
@@ -216,6 +226,7 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                     expected_tokens: Vec::new(),
                     proof_dir: home.join("proof"),
                     general: true,
+                    addressed: req.addressed.clone(),
                     stop: Some(stop),
                 };
                 let runtime = match Runtime::new(&mut owner, &work_id, config) {

@@ -201,6 +201,9 @@ pub struct ConfigView {
     pub pending: bool,
     pub models: Vec<ModelChoice>,
     pub modes: Vec<CapabilityView>,
+    /// Direct-user session trust. Default false so an old snapshot stays off.
+    #[serde(default)]
+    pub session_trust: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

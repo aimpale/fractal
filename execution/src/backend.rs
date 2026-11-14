@@ -2024,17 +2024,60 @@ fn confirm_acp_prompt(a: &mut Acp, tx: &crate::queue::Sender<Event>) {
 }
 
 fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
-    if item.get("type")?.as_str()? != "commandExecution" { return None; }
-    let code = i32::try_from(item.get("exitCode")?.as_i64()?).ok()?;
-    let command = item.get("command")?.as_str()?.to_string();
-    if command.trim().is_empty() { return None; }
+    command_evidence(item)
+}
+
+/// Success is only a top-level exit code of 0 with no nested failure.
+/// Nested `rc` / `isError` / partial / unknown never promote `success`.
+fn command_evidence(item: &Value) -> Option<ToolEvidence> {
+    let typ = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if typ != "commandExecution" && typ != "" && typ != "tool_call" {
+        return None;
+    }
+    if typ != "commandExecution" && item.get("command").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
+        return None;
+    }
+    let command = item.get("command").and_then(Value::as_str).unwrap_or("").trim();
+    if command.is_empty() { return None; }
+    let code = i32::try_from(item.get("exitCode").and_then(Value::as_i64)
+        .or_else(|| item.get("exit_code").and_then(Value::as_i64))?).ok()?;
+    let success = code == 0 && !nested_problem(item);
     Some(ToolEvidence {
-        command,
-        success: code == 0,
+        command: command.to_string(),
+        success,
         exit_code: Some(code),
         output: truncate(item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or(""), 8000),
         source: "codex/commandExecution/exitCode".into(),
     })
+}
+
+fn nested_problem(value: &Value) -> bool {
+    if let Some(items) = value.as_array() {
+        return items.iter().any(nested_problem);
+    }
+    let Some(map) = value.as_object() else { return false; };
+    if map.get("isError").and_then(Value::as_bool) == Some(true)
+        || map.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Some(status) = map.get("status").and_then(Value::as_str) {
+        if matches!(status, "failed" | "error" | "partial" | "unknown" | "cancelled" | "rejected" | "denied") {
+            return true;
+        }
+    }
+    if map.get("rc").and_then(Value::as_i64).is_some_and(|n| n != 0) { return true; }
+    for (key, child) in map {
+        if key == "rc" || key == "status" || key == "isError" || key == "is_error" { continue; }
+        if key != "exitCode" && key != "exit_code" && child.as_i64().is_none() && nested_problem(child) {
+            return true;
+        }
+        if (key == "exitCode" || key == "exit_code") && map.len() > 0 {
+            // A nested object's own non-zero exit is a failure. The top-level
+            // command exit is also visited; zero is not a problem, non-zero is.
+            if child.as_i64().is_some_and(|n| n != 0) { return true; }
+        }
+    }
+    false
 }
 
 fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
@@ -3634,7 +3677,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
                 .unwrap_or_default();
             a.tool_titles.insert(id.to_string(), title.clone());
             let _ = tx.send(Event::Tool {
-                evidence: None,
+                evidence: command_evidence(&call),
                 id: id.into(),
                 title,
                 detail: truncate(&detail, 1600),
@@ -4242,6 +4285,13 @@ mod tests {
         assert_eq!(evidence.exit_code, Some(7));
         assert_eq!(evidence.command, "check fixture");
         assert_eq!(evidence.output, "fixture failed");
+        let nested = serde_json::json!({"type":"commandExecution","status":"completed","command":"nested",
+            "exitCode":0,"aggregatedOutput":"outer ok","content":[{"isError":true,"rc":2}]});
+        assert!(!codex_command_evidence(&nested).unwrap().success);
+        let partial = serde_json::json!({"type":"commandExecution","status":"partial","command":"partial","exitCode":0});
+        assert!(!codex_command_evidence(&partial).unwrap().success);
+        let unknown = serde_json::json!({"type":"commandExecution","status":"unknown","command":"unknown","exitCode":0});
+        assert!(!codex_command_evidence(&unknown).unwrap().success);
     }
 
     #[test]

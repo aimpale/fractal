@@ -31,6 +31,12 @@ fn adopting_historical_revoke_does_not_revoke_another_runtime_but_its_own_marker
         requested_model: None,
         requested_effort: None,
         worker_filesystem: FilesystemRights::WorkspaceWrite,
+        logical_session_id: String::new(),
+        native_thread_id: String::new(),
+        producer: String::new(),
+        zones: Vec::new(),
+        session_trust: false,
+        explicit_authorization: false,
     };
     let mut owner = Owner::open(&home).unwrap();
     let historical = owner.issue_work(&request("historical-a")).unwrap();
@@ -48,7 +54,7 @@ fn adopting_historical_revoke_does_not_revoke_another_runtime_but_its_own_marker
             permission_mode: "workspace-write".into(), approval_policy: "never".into(),
         },
         timeout: Duration::from_secs(60), primary_extra: String::new(), expected_tokens: vec![],
-        proof_dir: home.join("proof"), general: true, stop: None,
+        proof_dir: home.join("proof"), general: true, addressed: None, stop: None,
     };
     let mut runtime = Runtime::new(&mut owner, &active.work.id, config).unwrap();
     assert!(runtime.codex.is_none() && runtime.state.worker.is_none());
