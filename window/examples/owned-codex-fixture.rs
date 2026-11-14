@@ -223,6 +223,20 @@ impl Peer {
 }
 
 fn main() -> io::Result<()> {
+    // Optional owned-proof audit contains protocol method names only, no input
+    // bodies. Each peer owns its own file; normal examples are unaffected.
+    struct Audit(Option<std::fs::File>);
+    impl Audit {
+        fn event(&mut self, event: Value) {
+            if let Some(file) = &mut self.0 { let _ = writeln!(file, "{event}"); let _ = file.flush(); }
+        }
+    }
+    impl Drop for Audit { fn drop(&mut self) { self.event(json!({"event":"peer_exit","pid":std::process::id()})); } }
+    let mut audit = Audit(std::env::var_os("FRACTAL_OWNED_PEER_AUDIT").map(|directory| {
+        std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(std::path::PathBuf::from(directory).join(format!("peer-{}.jsonl",std::process::id()))).expect("owned audit file")
+    }));
+    audit.event(json!({"event":"peer_started","pid":std::process::id()}));
     let (send, receive) = mpsc::sync_channel::<io::Result<Value>>(16);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(io::stdin());
@@ -251,7 +265,10 @@ fn main() -> io::Result<()> {
     };
     while started.elapsed() < LIFETIME {
         match receive.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(value)) => peer.handle(&mut out, value)?,
+            Ok(Ok(value)) => {
+                audit.event(json!({"event":"native_method","method":value.get("method")}));
+                peer.handle(&mut out, value)?;
+            }
             Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {},

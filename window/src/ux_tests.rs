@@ -990,6 +990,209 @@ fn real_window_reader_reaches_a_large_middle_tool_through_history_wire() {
     drop(ui); drop(state);
 }
 
+/// Literal copied product host -> production Viewer/controller -> AppWindow.
+/// The only offline write follows physical clean exit, uses store validation,
+/// and creates owned QA history. This is not a model/tool or memory test.
+#[test]
+#[ignore = "finite real-product-host history proof; explicit fresh owned root and executables"]
+fn real_product_host_history_reader_whole_case() {
+    use std::process::{Child, Command, Stdio};
+    use slint::platform::WindowEvent;
+    let root=PathBuf::from(std::env::var_os("FRACTAL_CONNECTED_HISTORY_ROOT").expect("owned proof root"));
+    assert!(root.is_dir());
+    let home=root.join("authority"); assert!(!home.exists(),"fresh owned authority only");
+    let host=PathBuf::from(std::env::var_os("FRACTAL_HOST_EXE").expect("copied product host"));
+    let peer=PathBuf::from(std::env::var_os("FRACTAL_CODEX_EXE").expect("owned synthetic metadata peer"));
+    assert!(host.is_file() && peer.is_file());
+    let audit=root.join("peer-audit"); std::fs::create_dir(&audit).unwrap();
+    struct OwnedHost { child:Child, home:PathBuf, finished:bool }
+    impl OwnedHost {
+        fn start(host:&std::path::Path, home:&std::path::Path, root:&std::path::Path, peer:&std::path::Path, audit:&std::path::Path, label:&str)->Self {
+            let mut command=Command::new(host);
+            command.args(["host","--home"]).arg(home).arg("--cwd").arg(root)
+                .env("FRACTAL_CODEX_EXE",peer).env("FRACTAL_GROK_EXE",root.join("absent-grok.exe"))
+                .env("FRACTAL_DSH_CMD",root.join("absent-dsh.cmd")).env("FRACTAL_OWNED_PEER_AUDIT",audit)
+                .stdin(Stdio::null()).stdout(std::fs::File::create(root.join(format!("{label}.stdout.log"))).unwrap())
+                .stderr(std::fs::File::create(root.join(format!("{label}.stderr.log"))).unwrap());
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
+            Self{child:command.spawn().expect("owned copied host starts"),home:home.into(),finished:false}
+        }
+        fn client(&mut self)->fractal_execution::ipc::Client {
+            let deadline=Instant::now()+Duration::from_secs(10);
+            loop {
+                if let Ok(client)=fractal_execution::ipc::Client::attach(&self.home,"window") {return client;}
+                assert!(self.child.try_wait().unwrap().is_none(),"owned host exited before attach");
+                assert!(Instant::now()<deadline,"owned host attach deadline");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        fn shutdown(&mut self,client:&fractal_execution::ipc::Client)->Value {
+            let reply=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-shutdown"),
+                op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(5)).unwrap();
+            assert_eq!(reply.receipt.outcome,"accepted");
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let exit=loop {if let Some(exit)=self.child.try_wait().unwrap(){break exit;}
+                assert!(Instant::now()<deadline,"owned host physical exit deadline");std::thread::sleep(Duration::from_millis(20));};
+            self.finished=true; assert_eq!(exit.code(),Some(0));
+            serde_json::json!({"pid":self.child.id(),"epoch":client.host_epoch,"receipt":reply.receipt,"physical_exit_code":exit.code()})
+        }
+    }
+    impl Drop for OwnedHost {
+        fn drop(&mut self) {
+            if !self.finished {
+                if let Ok(client)=fractal_execution::ipc::Client::attach(&self.home,"window") {
+                    let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-failure-cleanup"),op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
+                }
+                let deadline=Instant::now()+Duration::from_secs(5);
+                while self.child.try_wait().ok().flatten().is_none() && Instant::now()<deadline {std::thread::sleep(Duration::from_millis(20));}
+                if self.child.try_wait().ok().flatten().is_none() {let _=self.child.kill();let _=self.child.wait();}
+            }
+        }
+    }
+    let mut first=OwnedHost::start(&host,&home,&root,&peer,&audit,"initial-host");
+    let client=first.client();
+    let initial_exit=first.shutdown(&client); drop(client); drop(first);
+    // No active authority writer exists here. Exactly one validated offline
+    // save replaces 130 fsync-per-session public fixture setup operations.
+    let mut durable:AppState=serde_json::from_slice(&std::fs::read(fractal_execution::store::state_path(&home)).unwrap()).unwrap();
+    assert!(durable.clean_shutdown);
+    durable.projects.clear(); durable.unbound_sessions.clear();
+    let count=fractal_execution::presentation::PAGE_HEADER_LIMIT+2;
+    for index in 0..count {
+        let mut session=fractal_execution::Session::new("codex",&format!("Owned history {index}"));
+        session.draft="padding ".repeat(1024); session.draft_revision=1;
+        durable.unbound_sessions.push(session);
+    }
+    let anchor=durable.unbound_sessions[0].id.clone();
+    let target=durable.unbound_sessions[count-1].id.clone();
+    durable.unbound_sessions[0].draft="anchor draft preserved".into();
+    durable.unbound_sessions[0].messages=vec![ChatMessage::new("assistant","QA","ANCHOR-ONLY-BODY")];
+    let unit="Юникод🙂 \"\\\n";
+    let body=format!("TOOL-START\n{}\nTOOL-MIDDLE\n{}\nTOOL-END",unit.repeat(85_000),unit.repeat(85_000));
+    assert!(body.len()>2_000_000);
+    let last=durable.unbound_sessions.last_mut().unwrap();
+    last.draft="target draft preserved".into();
+    last.messages=vec![ChatMessage::new("user","QA","TARGET-BEFORE"),ChatMessage::new("tool","owned synthetic fixture",&body),ChatMessage::new("assistant","QA","TARGET-AFTER")];
+    durable.active_project=None;durable.active_session=Some(anchor.clone());
+    durable.presentation.open_sessions=vec![anchor.clone()];durable.presentation.selected_session=Some(anchor.clone());durable.presentation.selected_project=None;
+    durable.index_revision+=1;durable.presentation.revision+=1;
+    fractal_execution::store::save(&home,&durable).expect("owned offline state passes production validity checks");
+    std::fs::write(root.join("expected-tool.utf8"),&body).unwrap();
+    let mut running=OwnedHost::start(&host,&home,&root,&peer,&audit,"history-host");
+    let client=running.client();let epoch=client.host_epoch;
+    let initial=client.snapshot().unwrap().snapshot.unwrap();
+    assert!(initial.history_truncated && initial.state.session(&target).is_none(),"target genuinely outside initial bounded snapshot");
+    assert!(epoch>initial_exit["epoch"].as_u64().unwrap());
+    Headless::install();
+    let adapter=SOFTWARE_WINDOW.with(|slot|slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900,1000));
+    let ui=AppWindow::new().unwrap();ui.set_motion(false);ui.set_live(true);ui.set_event_demo(false);
+    let mut bridge=Ui::from_snapshot(home.clone(),Viewer::start(fractal_execution::ipc::Client::attach(&home,"window").unwrap()).unwrap(),initial,None);
+    bridge.read_history=true;
+    let state=Rc::new(RefCell::new(bridge));bind_callbacks(&ui,state.clone());state.borrow_mut().sync(&ui);ui.show().unwrap();
+    let deadline=Instant::now()+Duration::from_secs(90);
+    let settle=|phase:&str,predicate:&dyn Fn()->bool| {
+        loop {{let mut st=state.borrow_mut();st.poll_host();st.sync(&ui);}
+            slint::platform::update_timers_and_animations();
+            assert_eq!(state.borrow().snapshot.host_epoch,epoch,"same actual host epoch throughout AppWindow path");
+            if predicate(){break;}
+            assert!(Instant::now()<deadline,"finite wholecase deadline {phase}: {}",ui.get_status());
+            std::thread::sleep(Duration::from_millis(2));}
+    };
+    let geometry=|| {
+        let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];ui.window().request_redraw();
+        adapter.draw_if_needed(|renderer|{renderer.render(&mut pixels,900);});
+        qa_picker_bounds(&ui,900,1000)
+    };
+    settle("first actual index page",&||state.borrow().desk.session_catalogue_loaded());
+    assert_eq!(state.borrow().desk.sessions.len(),128);
+    assert!(!ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
+    let geometry_before=geometry();
+    ui.invoke_catalogue_more();
+    settle("public journal continuation discovers omitted target",&||ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
+    assert_eq!(state.borrow().desk.sessions.len(),count);
+    ui.invoke_session_picked(target.clone().into());
+    settle("target selected and draft inspected",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()=="target draft preserved");
+    ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:" + new edit".into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:" + new edit".into()});
+    let target_draft=ui.get_draft().to_string();assert!(target_draft.contains(" + new edit"));
+    ui.invoke_reader_open_message("2".into());
+    let mut reconstructed=String::new();let mut display_ranges=Vec::new();let mut reader_requests=Vec::<String>::new();
+    loop {
+        // BodyReader's existing Debug surface exposes its bound ticket for
+        // evidence only. No reply is intercepted or replaced by the test.
+        let diagnostic=format!("{:?}",state.borrow().body_reader);
+        if let Some(ticket)=diagnostic.split("ticket: Some(Ticket { id: ").nth(1) {
+            let id:String=serde_json::from_str(ticket.split(',').next().unwrap()).unwrap();
+            if !reader_requests.contains(&id){reader_requests.push(id);}
+        }
+        settle("actual AppWindow history range",&||!state.borrow().body_reader.inflight());
+        let chunk=ui.get_reader_body().to_string();assert!(!chunk.is_empty() && chunk.len()<=reader::DISPLAY_BYTES);
+        assert_eq!(state.borrow().body_reader.byte_offset(),reconstructed.len());
+        assert_eq!(state.borrow().body_reader.session_id(),Some(target.as_str()));
+        display_ranges.push(serde_json::json!({"offset":reconstructed.len(),"bytes":chunk.len(),"can_next":ui.get_reader_can_next()}));
+        reconstructed.push_str(&chunk);
+        assert!(state.borrow().body_reader.storage_bytes()<=reader::WIRE_BYTES+96*1024);
+        assert_eq!(ui.get_draft().as_str(),target_draft);
+        if !ui.get_reader_can_next(){break;}
+        ui.invoke_reader_step(1);
+    }
+    assert_eq!(reconstructed,body,"every actual displayed UTF-8 byte, including all three markers");
+    assert!(reader_requests.len()>1);
+    std::fs::write(root.join("appwindow-tool.utf8"),&reconstructed).unwrap();
+    ui.invoke_reader_step(2);settle("adjacent actual assistant",&||!state.borrow().body_reader.inflight());
+    assert_eq!(ui.get_reader_body().as_str(),"TARGET-AFTER");
+    ui.invoke_reader_close();
+    // Independent real-IPC receipt transcript supplies exact fragment IDs,
+    // hashes and cursor refusals from the same host epoch as the UI path.
+    let mut receipts=Vec::new();let mut wire_body=String::new();let mut cursor=Value::Null;let mut first_cursor=None;
+    let call=|session:&str,payload:Value|client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-proof"),op:fractal_execution::protocol::OP_HISTORY.into(),target:serde_json::json!({"session_id":session}),payload,expected_seq:None,expected_epoch:Some(epoch)},Duration::from_secs(5)).unwrap();
+    for _ in 0..64 {
+        assert!(Instant::now()<deadline);
+        let reply=call(&target,if cursor.is_null(){serde_json::json!({"start_index":1})}else{serde_json::json!({"cursor":cursor})});
+        assert_eq!(reply.receipt.outcome,"accepted");
+        let page:fractal_execution::presentation::HistoryPage=serde_json::from_value(reply.receipt.result.clone()).unwrap();
+        assert_eq!(page.session_id,target);
+        for fragment in page.fragments.iter().filter(|fragment|fragment.index==1) {
+            assert_eq!(fragment.body_offset,wire_body.len());assert_eq!(fragment.body_total_bytes,body.len());wire_body.push_str(&fragment.body);
+        }
+        if first_cursor.is_none(){first_cursor=page.next.clone();}
+        let mut record=serde_json::to_value(&reply.receipt).unwrap();
+        for fragment in record["result"]["fragments"].as_array_mut().unwrap(){fragment.as_object_mut().unwrap().remove("body");}
+        receipts.push(record);
+        if page.complete{break;}
+        cursor=serde_json::to_value(page.next.unwrap()).unwrap();
+    }
+    assert_eq!(wire_body,body);std::fs::write(root.join("wire-tool.utf8"),&wire_body).unwrap();
+    let good=serde_json::to_value(first_cursor.unwrap()).unwrap();
+    let mut stale=good.clone();stale["body_sha256"]=serde_json::json!("0".repeat(64));
+    let mut wrong_id=good.clone();wrong_id["message_id"]=serde_json::json!("foreign-message");
+    let mut bad_boundary=good.clone();bad_boundary["offset"]=serde_json::json!("TOOL-START\n".len()+1);
+    for (session,payload,code) in [(&target,serde_json::json!({"cursor":stale}),"stale_cursor"),(&target,serde_json::json!({"cursor":wrong_id}),"stale_cursor"),(&target,serde_json::json!({"cursor":bad_boundary}),"invalid_argument"),(&anchor,serde_json::json!({"cursor":good}),"stale_cursor")] {
+        let reply=call(session,payload);assert_eq!(reply.receipt.outcome,"rejected");assert_eq!(reply.receipt.code,code);
+        assert_ne!(reply.receipt.result.get("complete"),Some(&Value::Bool(true)));receipts.push(serde_json::to_value(reply.receipt).unwrap());
+    }
+    ui.invoke_session_picked(anchor.clone().into());settle("anchor selection and draft restored",&||ui.get_selected_session().as_str()==anchor && ui.get_draft().as_str()=="anchor draft preserved");
+    ui.invoke_reader_open_message("1".into());settle("other session actual body",&||!state.borrow().body_reader.inflight());
+    assert_eq!(ui.get_reader_body().as_str(),"ANCHOR-ONLY-BODY");ui.invoke_reader_close();
+    ui.invoke_session_picked(target.clone().into());settle("new target draft survives history and selection",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()==target_draft);
+    let geometry_after=geometry();
+    let snapshot=client.snapshot().unwrap().snapshot.unwrap();assert_eq!(snapshot.host_epoch,epoch);
+    assert!(snapshot.runtime.values().all(|runtime|!runtime.busy && runtime.attempt_id.is_none()));
+    let final_inspect=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-final-inspect"),op:desk::OP_SESSION_INSPECT.into(),target:serde_json::json!({"session_id":target}),payload:Value::Null,expected_seq:None,expected_epoch:Some(epoch)},Duration::from_secs(5)).unwrap();
+    assert_eq!(final_inspect.receipt.result["draft"],target_draft);
+    ui.hide().unwrap();drop(ui);drop(state);
+    let final_exit=running.shutdown(&client);
+    let persisted:AppState=serde_json::from_slice(&std::fs::read(fractal_execution::store::state_path(&home)).unwrap()).unwrap();
+    assert!(persisted.clean_shutdown);assert_eq!(persisted.session(&target).unwrap().messages[1].body,body);
+    assert_eq!(persisted.session(&anchor).unwrap().draft,"anchor draft preserved");assert_eq!(persisted.session(&target).unwrap().draft,target_draft);
+    assert!(persisted.iter_sessions().all(|session|session.in_flight.is_none() && session.last_outcome.is_none()),"read/select produced no model attempt");
+    std::fs::write(root.join("proof.json"),serde_json::to_vec_pretty(&serde_json::json!({"scope":"real product host IPC/history + actual AppWindow public callbacks; synthetic offline history, no model/tool/memory claim",
+        "initial_exit":initial_exit,"final_exit":final_exit,"host_epoch":epoch,"anchor":anchor,"target":target,"session_count":count,"outside_initial_snapshot":true,"journal_pages":2,
+        "reader_request_ids":reader_requests,"display_ranges":display_ranges,"actual_host_history_receipts":receipts,"final_inspect":final_inspect.receipt,
+        "geometry_before":geometry_before,"geometry_after":geometry_after,"body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
+}
+
 struct Headless {
     window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
     start: std::time::Instant,
