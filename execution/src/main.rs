@@ -216,42 +216,47 @@ fn command_host(args: &[String]) -> Result<(), CliError> {
 fn command_status(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let json_out = has(args, "--json");
-    let live_attach = matches!(
-        store::classify(&home),
-        store::StateClass::Current | store::StateClass::Legacy(_)
-    );
-    if live_attach {
-        if let Ok(client) = Client::attach(&home, "cli-status") {
-            let snapshot = get_snapshot(&client)?;
+    match observe_status(&home)? {
+        StatusObservation::Live(snapshot) => {
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&snapshot).unwrap_or_default());
             } else {
                 print_snapshot_summary(&snapshot, false);
             }
-            return Ok(());
+        },
+        StatusObservation::Offline(value) => {
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+            } else {
+                let version = value.get("version").and_then(Value::as_u64).unwrap_or(0);
+                println!("HOST none");
+                println!("HOME {}", home.display());
+                println!("STATE_VERSION {version} read_only=true");
+                if version == 1 || version == 2 || version == 3 {
+                    println!("LEGACY state version{version}: inspection only; no migration/native resume");
+                }
+                let projects = value.get("projects").and_then(Value::as_array).map(|v| v.len()).unwrap_or(0);
+                let works = value.get("works").and_then(Value::as_array).map(|v| v.len()).unwrap_or(0);
+                println!("PROJECTS {projects} WORKS {works}");
+            }
         }
-    }
-    let value = store::inspect_read_only(&home).map_err(|e| {
-        CliError::code(
-            format!("no live host; offline read-only inspection refused/failed: {e}"),
-            3,
-        )
-    })?;
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
-    } else {
-        let version = value.get("version").and_then(Value::as_u64).unwrap_or(0);
-        println!("HOST none");
-        println!("HOME {}", home.display());
-        println!("STATE_VERSION {version} read_only=true");
-        if version == 1 || version == 2 {
-            println!("LEGACY state version{version}: inspection only; no migration/native resume");
-        }
-        let projects = value.get("projects").and_then(Value::as_array).map(|v| v.len()).unwrap_or(0);
-        let works = value.get("works").and_then(Value::as_array).map(|v| v.len()).unwrap_or(0);
-        println!("PROJECTS {projects} WORKS {works}");
     }
     Ok(())
+}
+
+enum StatusObservation { Live(Snapshot), Offline(Value) }
+
+fn observe_status(home:&Path) -> Result<StatusObservation,CliError> {
+    // The verified live owner is authoritative even if an atomic state save is
+    // between two inspector opens. Disk classification must not gate attach.
+    match Client::attach(home,"cli-status") {
+        Ok(client) => get_snapshot(&client).map(StatusObservation::Live),
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound => {
+            store::inspect_offline(home).map(StatusObservation::Offline).map_err(|e|
+                CliError::code(format!("offline read-only inspection refused/failed: {e}"),3))
+        },
+        Err(error) => Err(CliError::code(format!("live_status_unavailable: attach failed (kind={:?}, os_code={:?}); authority was not observed",error.kind(),error.raw_os_error()),3)),
+    }
 }
 
 fn print_snapshot_summary(snapshot: &Snapshot, json_out: bool) {
@@ -732,4 +737,61 @@ fn json_source(args: &[String], file: &str, inline: &str) -> Result<Option<Value
 #[allow(dead_code)]
 fn _unused(_: &AppState, _: HostEvent) {
     let _ = (now_ms(), OP_SNAPSHOT);
+}
+
+#[cfg(all(test,windows))]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_prefers_verified_live_ipc_even_when_disk_classification_fails() {
+        let dir=tempfile::tempdir().unwrap();let home=dir.path();
+        std::fs::create_dir(home.join("state")).unwrap();
+        std::fs::write(store::state_path(home),b"atomic-replacement-inspector-fault").unwrap();
+        assert!(matches!(store::classify(home),store::StateClass::Corrupt(_)));
+        let server=fractal_execution::ipc::start_server(home,91).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(3);
+        loop {
+            if let Ok(probe)=Client::attach(home,"fixture-listener-ready") {drop(probe);break;}
+            assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));
+        }
+        let snapshot=Snapshot{protocol:PROTOCOL,kind:"snapshot".into(),home:std::fs::canonicalize(home).unwrap().to_string_lossy().into_owned(),host_epoch:91,seq:4,
+            state:AppState::fresh(),catalogs:Default::default(),contexts:Default::default(),connected_sessions:vec![],permissions:vec![],status_line:String::new(),
+            process_label:String::new(),process_text:String::new(),notices:vec![],history_truncated:false,runtime:Default::default(),runtime_truncated:false};
+        let peer=std::thread::spawn(move || {
+            let deadline=Instant::now()+Duration::from_secs(4);
+            loop {
+                assert!(Instant::now()<deadline,"status never queried the live owner");
+                match server.incoming.recv_timeout(Duration::from_millis(100)) {
+                    Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply}) => {
+                        assert_eq!(command.op,OP_SNAPSHOT);
+                        reply.send(WireReply{protocol:PROTOCOL,kind:"reply".into(),receipt:fractal_execution::CommandReceipt::accepted(&command.request_id,&command.op,4,"fixture"),snapshot_seq:4,snapshot:Some(snapshot)}).unwrap();
+                        std::thread::sleep(Duration::from_millis(10));server.stop();break;
+                    },
+                    Ok(fractal_execution::ipc::ServerIncoming::Disconnected{..})|Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                    Err(_)=>panic!("fixture server closed"),
+                }
+            }
+        });
+        let observed=observe_status(home).unwrap_or_else(|e|panic!("{}",e.message));
+        let StatusObservation::Live(snapshot)=observed else {panic!("live owner was replaced by offline state")};
+        assert_eq!(snapshot.host_epoch,91);assert_eq!(snapshot.state.version,4);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn status_missing_endpoint_does_not_replace_a_held_owner_with_offline_state() {
+        let dir=tempfile::tempdir().unwrap();let home=dir.path();
+        let lease=store::claim_home(home).unwrap();store::save(home,&AppState::fresh()).unwrap();
+        let error=match observe_status(home) {Err(e)=>e,Ok(_)=>panic!("live lease was hidden by offline fallback")};
+        assert_eq!(error.code,3);assert!(error.message.contains("owner_unavailable"));
+        drop(lease);
+        assert!(matches!(observe_status(home),Ok(StatusObservation::Offline(_))));
+    }
+
+    #[test]
+    fn status_of_a_missing_home_is_read_only() {
+        let dir=tempfile::tempdir().unwrap();let home=dir.path().join("absent-home");
+        assert!(observe_status(&home).is_err());assert!(!home.exists());
+    }
 }

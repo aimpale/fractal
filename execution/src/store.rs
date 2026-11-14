@@ -257,6 +257,19 @@ pub fn inspect_read_only(home: &Path) -> std::io::Result<serde_json::Value> {
     }
 }
 
+/// An unavailable endpoint is not proof that its authority is absent. A live
+/// Windows owner holds this existing zero-byte lock without sharing; do not
+/// substitute a disk snapshot while that writer still owns the home. This
+/// never creates, acquires or truncates an owner lock.
+pub fn inspect_offline(home: &Path) -> std::io::Result<serde_json::Value> {
+    match crate::owned_io::read_snapshot(&lock_path(home),0) {
+        Ok(_) => {},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(std::io::Error::new(e.kind(),format!("owner_unavailable: offline inspection withheld (os_code={:?})",e.raw_os_error()))),
+    }
+    inspect_read_only(home)
+}
+
 const MAX_STATE_BYTES:usize=64*1024*1024;
 fn read_state(path:&Path)->std::io::Result<Vec<u8>> {crate::owned_io::read_snapshot(path,MAX_STATE_BYTES)}
 fn validate_home(home:&Path,state:&AppState)->Result<(),String> {

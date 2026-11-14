@@ -649,7 +649,9 @@ pub struct Client {
 
 impl Client {
     pub fn attach(home: &Path, role: &str) -> std::io::Result<Self> {
-        let home = canonical_home(home)?;
+        // Attaching is observational. Demand-start callers create/claim a home
+        // separately; status/inspect must not create a missing directory.
+        let home = std::fs::canonicalize(home)?;
         let name = pipe_name(&home);
         let pipe = open_pipe(&name)?;
         let mut server_pid = 0;
