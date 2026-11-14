@@ -184,10 +184,11 @@ fn listener_loop(
                 continue;
             }
         };
-        if !connect_pipe(&pipe, CONNECT_TIMEOUT) {
+        if !connect_pipe_stoppable(&pipe, CONNECT_TIMEOUT, Some(&stop)) {
             drop(pipe);
             continue;
         }
+        if stop.load(Ordering::SeqCst) { break; }
         if clients.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
             drop(pipe);
             continue;
@@ -292,6 +293,10 @@ fn create_pipe(name: &str, first_instance: bool) -> std::io::Result<Pipe> {
 }
 
 fn connect_pipe(pipe: &Pipe, timeout: Duration) -> bool {
+    connect_pipe_stoppable(pipe, timeout, None)
+}
+
+fn connect_pipe_stoppable(pipe: &Pipe, timeout: Duration, stop: Option<&AtomicBool>) -> bool {
     let mut op = match PendingIo::new(pipe, Vec::new()) {
         Ok(op) => op,
         Err(_) => return false,
@@ -300,7 +305,7 @@ fn connect_pipe(pipe: &Pipe, timeout: Duration) -> bool {
     if ok == 0 {
         let code = unsafe { GetLastError() };
         if code == ERROR_IO_PENDING {
-            return finish_io(op, timeout).is_ok();
+            return finish_io_stoppable(op, timeout, stop).is_ok();
         } else if code != ERROR_PIPE_CONNECTED {
             return false;
         }
@@ -370,10 +375,21 @@ fn reap_io() {
 }
 
 fn finish_io(op: PendingIo, timeout: Duration) -> std::io::Result<(PendingIo, usize)> {
-    if wait_event(op.overlapped.hEvent, timeout) {
-        if let Some(result) = op.completion() {
-            return result.map(|bytes| (op, bytes));
+    finish_io_stoppable(op, timeout, None)
+}
+
+fn finish_io_stoppable(op: PendingIo, timeout: Duration, stop: Option<&AtomicBool>) -> std::io::Result<(PendingIo, usize)> {
+    let wait_deadline = Instant::now() + timeout;
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) { break; }
+        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+        let wait = if stop.is_some() { remaining.min(Duration::from_millis(10)) } else { remaining };
+        if wait_event(op.overlapped.hEvent, wait) {
+            if let Some(result) = op.completion() {
+                return result.map(|bytes| (op, bytes));
+            }
         }
+        if Instant::now() >= wait_deadline { break; }
     }
     unsafe { CancelIoEx(op.pipe.handle, &*op.overlapped) };
     // Cancellation is only a request. Poll completion for a finite grace, then
@@ -963,6 +979,19 @@ pub fn pipe_sessions(pipe: HANDLE) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_a_listener_cancels_its_owned_pending_connect_promptly() {
+        let name = format!(r"\\.\pipe\fractal-io-test-{}", crate::model::new_id("stopped-connect"));
+        let pipe = create_pipe(&name, true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let cancel = thread::spawn(move || { thread::sleep(Duration::from_millis(20)); signal.store(true, Ordering::SeqCst); });
+        let started = Instant::now();
+        assert!(!connect_pipe_stoppable(&pipe, Duration::from_secs(30), Some(&stop)));
+        assert!(started.elapsed() < Duration::from_secs(1), "a stopped listener must not retain its 30s pending connect");
+        cancel.join().unwrap();
+    }
 
     #[test]
     fn shutdown_delivery_barrier_waits_for_the_exact_receipt_read_ack() {
