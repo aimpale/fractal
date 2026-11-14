@@ -34,8 +34,8 @@ pub fn plan_close(
     open: &[ChoiceEntry], closed: &[ChoiceEntry], project: &str, active: &str,
     id: &str, busy: bool, permission_pending: bool,
 ) -> Option<ClosePlan> {
-    if !open.iter().any(|tab| tab.id.as_str() == id)
-        || (id == active && (busy || permission_pending)) { return None; }
+    let _ = (busy, permission_pending); // Closing a view does not cancel its host-owned work.
+    if !open.iter().any(|tab| tab.id.as_str() == id) { return None; }
     if id == active && !open.iter().any(|tab| tab.id.as_str() != id) {
         return Some(ClosePlan { closed: closed.to_vec(), action: CloseAction::Empty });
     }
@@ -81,10 +81,10 @@ mod tests {
         assert_eq!(open[0].title.as_str(), "новая");
     }
     #[test]
-    fn active_turn_and_permission_keep_their_tab_open() {
+    fn active_turn_and_permission_do_not_turn_view_close_into_stop() {
         let all = sessions();
-        assert!(plan_close(&all, &[], "p", "opaque/A:1", "opaque/A:1", true, false).is_none());
-        assert!(plan_close(&all, &[], "p", "opaque/A:1", "opaque/A:1", false, true).is_none());
+        assert!(matches!(plan_close(&all, &[], "p", "opaque/A:1", "opaque/A:1", true, false).unwrap().action, CloseAction::Select(_)));
+        assert!(matches!(plan_close(&all, &[], "p", "opaque/A:1", "opaque/A:1", false, true).unwrap().action, CloseAction::Select(_)));
         let plan = plan_close(&all, &[], "p", "opaque/A:1", "opaque/B:2", true, true).unwrap();
         assert!(matches!(plan.action, CloseAction::Hide));
     }

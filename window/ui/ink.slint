@@ -68,12 +68,14 @@ export component TextButton inherits Rectangle {
     in property <bool> selected: false;
     in property <bool> available: true;
     in property <bool> filled: false;
+    in property <bool> multiline: false;
     callback activated();
-    height: 32px;
+    callback focus-entered();
+    height: root.multiline ? max(32px, measure.preferred-height + 12px) : 32px;
     min-width: 32px;
-    max-width: 180px;
-    preferred-width: min(180px, measure.preferred-width + 32px);
-    horizontal-stretch: 0;
+    max-width: root.multiline ? 100000px : 180px;
+    preferred-width: root.multiline ? 180px : min(180px, measure.preferred-width + 32px);
+    horizontal-stretch: root.multiline ? 1 : 0;
     border-radius: 8px;
     border-width: root.filled && !root.selected ? 1px : 0px;
     border-color: Palette.line;
@@ -84,15 +86,18 @@ export component TextButton inherits Rectangle {
     forward-focus: keyboard;
     keyboard := FocusScope {
         enabled: root.available;
+        changed has-focus => { if self.has-focus { root.focus-entered(); } }
         key-pressed(e) => {
             if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
             return reject;
         }
     }
     measure := Copy {
-        x: 16px; y: 0px; height: parent.height;
+        x: 16px; y: root.multiline ? 6px : 0px; height: root.multiline ? self.preferred-height : parent.height;
         width: max(0px, parent.width - 32px);
         text: root.label; font-size: 13px; font-weight: root.filled ? 530 : 450;
+        wrap: root.multiline ? word-wrap : no-wrap;
+        overflow: root.multiline ? clip : elide;
         color: root.selected || !root.filled ? Palette.fg : Palette.secondary;
     }
     if keyboard.has-focus: Rectangle {

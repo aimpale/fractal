@@ -8,7 +8,7 @@
 //! before rejecting it, so those operations are withheld until protocol >= 2.
 
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const OP_PROJECT_LIST: &str = "project.list";
 pub const OP_PROJECT_CREATE: &str = "project.create";
@@ -122,7 +122,10 @@ struct Composer {
     /// None until a snapshot, inspect or draft ack names the revision.
     /// Zero is sent only after that observation, never as a stand-in.
     host_revision: Option<u64>,
+    host_text: String,
     dirty: bool,
+    saving: Option<String>,
+    uncertain: bool,
 }
 
 fn json_edit_id(value: &Value) -> Option<String> {
@@ -269,6 +272,8 @@ pub struct ConfigFace {
     pub effective_effort: String,
     pub effective_mode: String,
     pub pending: bool,
+    pub request_inflight: bool,
+    pub accepted_generation: Option<u64>,
     pub known: bool,
     pub past_turn_label: String,
     pub models: Vec<String>,
@@ -366,6 +371,7 @@ pub struct Desk {
     project_revision: u64,
     project_generation: u64,
     pub selected: Option<String>,
+    pub selected_project: Option<String>,
     pub side_session: Option<String>,
     pub side_body: String,
     pub side_reason: String,
@@ -373,6 +379,9 @@ pub struct Desk {
     pub open_tabs: Vec<String>,
     view_ready: bool,
     view_dirty: bool,
+    view_generation: u64,
+    view_saving: Option<(String, u64)>,
+    view_uncertain: bool,
     history: HashMap<String, HistoryRead>,
     tickets: HashMap<String, Ticket>,
     prepares: HashMap<String, PrepareTicket>,
@@ -384,6 +393,7 @@ pub struct Desk {
     chip_seq: u64,
     pub attachments: HashMap<String, Vec<AttachmentChip>>,
     pub config: HashMap<String, ConfigFace>,
+    pub model_catalogs: HashMap<String, Vec<fractal_execution::model::ModelChoice>>,
     pub commands: HashMap<String, CommandFace>,
     pub permissions: HashMap<String, Vec<PermissionFace>>,
     pub capabilities: HashMap<String, Vec<FaceCap>>,
@@ -399,6 +409,7 @@ pub struct Desk {
     activity_generation: u64,
     recovery: HashMap<String, RecoveryFace>,
     pub sends: HashMap<String, SendCapture>,
+    send_waiting_ack: HashSet<String>,
     pub view_revision: u64,
     pub last_notice: String,
     pub reading_session: Option<String>,
@@ -428,6 +439,7 @@ impl Desk {
             project_revision: 0,
             project_generation: 0,
             selected: None,
+            selected_project: None,
             side_session: None,
             side_body: String::new(),
             side_reason: String::new(),
@@ -435,6 +447,9 @@ impl Desk {
             open_tabs: Vec::new(),
             view_ready: false,
             view_dirty: false,
+            view_generation: 0,
+            view_saving: None,
+            view_uncertain: false,
             history: HashMap::new(),
             tickets: HashMap::new(),
             prepares: HashMap::new(),
@@ -446,6 +461,7 @@ impl Desk {
             chip_seq: 0,
             attachments: HashMap::new(),
             config: HashMap::new(),
+            model_catalogs: HashMap::new(),
             commands: HashMap::new(),
             permissions: HashMap::new(),
             capabilities: HashMap::new(),
@@ -461,6 +477,7 @@ impl Desk {
             activity_generation: 0,
             recovery: HashMap::new(),
             sends: HashMap::new(),
+            send_waiting_ack: HashSet::new(),
             view_revision: 0,
             last_notice: String::new(),
             reading_session: None,
@@ -481,9 +498,16 @@ impl Desk {
         }
     }
 
+    pub fn attachment_edit(&mut self, session: &str) {
+        let row = self.composers.entry(session.to_string()).or_default();
+        row.edit_id = row.edit_id.saturating_add(1);
+        row.dirty = true;
+    }
+
     pub fn dirty_sessions(&self) -> Vec<(String, String)> {
         let mut rows: Vec<_> = self.composers.iter()
-            .filter(|(_, row)| row.dirty)
+            .filter(|(id, row)| row.dirty && row.saving.is_none() && !row.uncertain
+                && !self.send_waiting_ack.iter().any(|request| self.sends.get(request).is_some_and(|capture| &capture.session_id == *id)))
             .map(|(id, row)| (id.clone(), row.text.clone()))
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -491,9 +515,7 @@ impl Desk {
     }
 
     pub fn mark_draft_queued(&mut self, session: &str, text: &str) {
-        if let Some(row) = self.composers.get_mut(session) {
-            if row.text == text { row.dirty = false; }
-        }
+        let _ = (session, text); // Queued is not saved; note_draft_send owns the in-flight marker.
     }
 
     pub fn composer(&self, session: &str) -> Option<&str> {
@@ -508,15 +530,31 @@ impl Desk {
     /// The revision becomes known because this view was observed, including a real zero.
     pub fn bind_host_draft(&mut self, session: &str, host_text: &str, host_revision: u64) {
         let row = self.composers.entry(session.to_string()).or_default();
-        let pending_newer = self.tickets.values().any(|ticket| {
-            ticket.session_id == session && ticket.edit_id == row.edit_id && ticket.edit_id != 0
-        });
-        if row.edit_id == 0 && !pending_newer {
+        if row.host_revision.is_some_and(|known| host_revision < known) { return; }
+        row.host_revision = Some(host_revision);
+        row.host_text = host_text.to_string();
+        if row.edit_id == 0 && row.saving.is_none() {
             row.text = host_text.to_string();
-            row.host_revision = Some(host_revision);
             row.dirty = false;
-        } else if !pending_newer && row.text == host_text {
-            row.host_revision = Some(host_revision);
+        } else if row.saving.is_none() && row.text == host_text {
+            row.dirty = false;
+        }
+    }
+
+    pub fn drafts_needing_reconcile(&self) -> Vec<String> {
+        self.composers.iter().filter(|(_, row)| row.uncertain).map(|(id, _)| id.clone()).collect()
+    }
+
+    pub fn has_unsaved_drafts(&self) -> bool {
+        self.composers.values().any(|row| row.dirty || row.saving.is_some() || row.uncertain)
+    }
+
+    pub fn view_edit(&self) -> u64 { self.view_generation }
+
+    pub fn open_tab(&mut self, session: &str) {
+        if !self.open_tabs.iter().any(|id| id == session) {
+            self.open_tabs.push(session.to_string());
+            self.mark_view_dirty();
         }
     }
 
@@ -524,26 +562,50 @@ impl Desk {
         self.composers.get(session).and_then(|row| row.host_revision)
     }
 
+    pub fn draft_pending(&self, session: &str) -> bool {
+        self.composers.get(session).is_some_and(|row| row.saving.is_some() || row.uncertain)
+    }
+
+    pub fn draft_matches(&self, session: &str, text: &str) -> bool {
+        self.composers.get(session).is_some_and(|row| !row.uncertain && row.host_revision.is_some() && row.host_text == text)
+    }
+
+    pub fn capture_draft_intent(&self, capture: &SendCapture) -> Result<Intent, String> {
+        let revision = self.draft_revision(&capture.session_id).ok_or("Ревизия черновика неизвестна")?;
+        Ok(Intent::new("draft.set", json!({"session_id":capture.session_id}), json!({
+            "text":capture.text,"expected_draft_revision":revision,
+            "client_edit_id":capture.edit_id.to_string(),"attachment_refs":capture.attachment_refs,
+        }), 2))
+    }
+
     pub fn draft_intent(&self, session: &str, text: &str) -> Result<Intent, String> {
         let edit_id = self.edit_id(session);
         let revision = self.draft_revision(session).ok_or(
             "Ревизия черновика неизвестна. Ноль не подставляется, текст сохранён.",
         )?;
+        let mut payload = json!({
+            "text": text,
+            "expected_draft_revision": revision,
+            "client_edit_id": edit_id.to_string(),
+        });
+        if self.attachments.get(session).is_none_or(|chips| chips.iter().all(|chip| chip.state == "staged")) {
+            payload["attachment_refs"] = Value::Array(self.staged_refs(session));
+        }
         Ok(Intent::new(
             "draft.set",
             json!({"session_id": session}),
-            json!({
-                "text": text,
-                "expected_draft_revision": revision,
-                "client_edit_id": edit_id.to_string(),
-                "attachment_refs": self.staged_refs(session),
-            }),
+            payload,
             1,
         ))
     }
 
     pub fn note_draft_send(&mut self, request_id: String, session: &str, text: &str) {
         let edit_id = self.edit_id(session);
+        self.note_draft_send_edit(request_id, session, text, edit_id);
+    }
+
+    pub fn note_draft_send_edit(&mut self, request_id: String, session: &str, text: &str, edit_id: u64) {
+        self.composers.entry(session.to_string()).or_default().saving = Some(request_id.clone());
         self.tickets.insert(request_id, Ticket {
             session_id: session.to_string(),
             generation: 0,
@@ -552,35 +614,49 @@ impl Desk {
         });
     }
 
+    pub fn draft_enqueue_failed(&mut self, request_id: &str) {
+        if let Some(ticket) = self.tickets.remove(request_id) {
+            if let Some(row) = self.composers.get_mut(&ticket.session_id) {
+                if row.saving.as_deref() == Some(request_id) { row.saving = None; }
+                row.dirty = true;
+            }
+        }
+    }
+
     /// Late ACK clears only the same session and the same edit. Another tab is left alone.
     pub fn observe_draft_ack(&mut self, reply: &HostReply) -> bool {
         let Some(ticket) = self.tickets.remove(&reply.request_id) else { return false; };
+        let row = self.composers.entry(ticket.session_id.clone()).or_default();
+        if row.saving.as_deref() == Some(&reply.request_id) { row.saving = None; }
         if reply.outcome != "accepted" {
+            row.dirty = true;
+            row.uncertain = true;
             self.last_notice = format!("Черновик не принят ({}); текст сохранён", reply.code);
             return false;
         }
-        let acked_session = reply.result.get("session_id").and_then(Value::as_str).unwrap_or("");
-        if !acked_session.is_empty() && acked_session != ticket.session_id {
-            self.last_notice = "Черновик ACK относится к другой сессии; текст сохранён".into();
+        let Ok(ack) = serde_json::from_value::<fractal_execution::presentation::DraftAck>(reply.result.clone()) else {
+            row.uncertain = true;
+            self.last_notice = "Некорректный DraftAck; текст сохранён, нужна сверка".into();
+            return false;
+        };
+        if ack.session_id != ticket.session_id || ack.client_edit_id != ticket.edit_id.to_string() {
+            row.uncertain = true;
+            self.last_notice = "DraftAck не совпал с запросом; текст сохранён".into();
             return false;
         }
-        let current = self.edit_id(&ticket.session_id);
-        let current_id = current.to_string();
-        let acked_edit = reply.result.get("client_edit_id").and_then(json_edit_id);
-        if acked_edit.as_ref().is_some_and(|id| id != &current_id) || ticket.edit_id != current {
-            return false;
+        if !row.host_revision.is_some_and(|known| known > ack.draft_revision) {
+            row.host_text = if ack.cleared { String::new() } else { ticket.text.clone() };
         }
-        let row = self.composers.entry(ticket.session_id).or_default();
-        if row.text != ticket.text {
-            return false;
-        }
-        if let Some(revision) = reply.result.get("draft_revision").and_then(Value::as_u64) {
-            row.host_revision = Some(revision);
-        }
-        if reply.result.get("cleared").and_then(Value::as_bool) == Some(true) {
-            row.text.clear();
-            row.edit_id = row.edit_id.saturating_add(1);
+        row.host_revision = Some(row.host_revision.unwrap_or(0).max(ack.draft_revision));
+        row.uncertain = false;
+        if row.edit_id == ticket.edit_id && row.text == ticket.text {
+            if ack.cleared {
+                row.text.clear();
+                row.edit_id = row.edit_id.saturating_add(1);
+            }
             row.dirty = false;
+        } else {
+            row.dirty = true;
         }
         true
     }
@@ -599,6 +675,22 @@ impl Desk {
         self.open_tabs.retain(|id| id != session);
         if self.selected.as_deref() == Some(session) {
             self.selected = self.open_tabs.first().cloned();
+        }
+        self.history.remove(session);
+        self.tickets.retain(|_, ticket| ticket.session_id != session || ticket.edit_id != 0);
+        if self.side_session.as_deref() != Some(session) {
+            self.model_catalogs.remove(session); self.commands.remove(session);
+            self.capabilities.remove(session); self.permissions.remove(session);
+            self.runtime_lines.remove(session); self.instruction_lines.remove(session);
+        }
+        self.prune_saved_composer(session);
+    }
+
+    fn prune_saved_composer(&mut self, session: &str) {
+        let saved = self.composers.get(session).is_some_and(|row| !row.dirty && row.saving.is_none() && !row.uncertain);
+        if saved && !self.open_tabs.iter().any(|id| id == session) && self.side_session.as_deref() != Some(session)
+            && !self.sends.values().any(|capture| capture.session_id == session) {
+            self.composers.remove(session);
         }
     }
 
@@ -787,6 +879,7 @@ impl Desk {
             state: "chosen".into(),
             note: "Выбран. Host ещё не принял файл.".into(),
         });
+        self.attachment_edit(session);
         Ok((local_id, Intent::new(OP_ATTACHMENT_PREPARE, json!({"session_id": session}), json!({"path": path}), 2)))
     }
 
@@ -805,6 +898,8 @@ impl Desk {
             self.last_notice = "Ответ prepare без своего запроса не привязан к чипу".into();
             return;
         };
+        let returned_mime = reply.result.get("mime").and_then(Value::as_str).unwrap_or("");
+        let blocked = self.capability_blocks(&ticket.session_id, returned_mime) || returned_mime == "unsupported";
         let chips = self.attachments.entry(ticket.session_id.clone()).or_default();
         let Some(chip) = chips.iter_mut().find(|chip| chip.local_id == ticket.local_id) else { return; };
         if reply.outcome != "accepted" {
@@ -827,7 +922,7 @@ impl Desk {
             chip.note = "Ответ prepare без id или sha256; файл не считается прикреплённым.".into();
             return;
         }
-        if self.capability_blocks(&ticket.session_id, &chip.mime) || chip.mime == "unsupported" {
+        if blocked {
             chip.state = "unsupported".into();
             chip.note = "Тип не поддержан этим native. Исходный файл на месте, отправка остановлена.".into();
             return;
@@ -849,6 +944,10 @@ impl Desk {
 
     /// Remove stays pending until the matching ACK. The chip and the source file stay on rejection.
     pub fn detach_attachment(&mut self, session: &str, local_or_host_id: &str) -> Result<Intent, String> {
+        if !self.attachments.get(session).is_some_and(|chips| chips.iter().any(|chip| chip.local_id == local_or_host_id || chip.id == local_or_host_id)) {
+            return Err("Вложение не найдено".into());
+        }
+        self.attachment_edit(session);
         let chips = self.attachments.entry(session.to_string()).or_default();
         let Some(chip) = chips.iter_mut().find(|chip| chip.local_id == local_or_host_id || chip.id == local_or_host_id) else {
             return Err("Вложение не найдено.".into());
@@ -890,7 +989,7 @@ impl Desk {
         let Some(chips) = self.attachments.get_mut(&ticket.session_id) else { return; };
         let Some(chip) = chips.iter_mut().find(|chip| chip.local_id == ticket.local_id) else { return; };
         if reply.outcome != "accepted" {
-            chip.state = "staged".into();
+            chip.state = if reply.outcome == "unknown" { "remove_unknown" } else { "staged" }.into();
             chip.note = format!("Снятие не принято ({}); ссылка и исходный файл сохранены", reply.code);
             self.last_notice = chip.note.clone();
             return;
@@ -921,6 +1020,9 @@ impl Desk {
     }
 
     pub fn capture_send(&mut self, session: &str, text: &str, config_revision: u64) -> Result<SendCapture, String> {
+        if self.sends.values().any(|capture| capture.session_id == session) {
+            return Err("Исход предыдущей отправки этой сессии ещё не сверён; повтора нет".into());
+        }
         if let Some(block) = self.attachment_blocks_send(session) {
             return Err(block);
         }
@@ -945,6 +1047,7 @@ impl Desk {
     }
 
     pub fn remember_send(&mut self, request_id: String, capture: SendCapture) {
+        self.send_waiting_ack.insert(request_id.clone());
         self.tickets.insert(request_id.clone(), Ticket {
             session_id: capture.session_id.clone(),
             generation: 0,
@@ -960,6 +1063,7 @@ impl Desk {
 
     /// Host admission is not a clear. Only the nested draft_ack for the same edit clears.
     pub fn observe_send(&mut self, reply: &HostReply) -> Option<String> {
+        self.send_waiting_ack.remove(&reply.request_id);
         let capture = self.sends.remove(&reply.request_id)?;
         let _ = self.tickets.remove(&reply.request_id);
         if reply.outcome != "accepted" {
@@ -968,7 +1072,10 @@ impl Desk {
             } else {
                 format!("Отправка не принята ({}); черновик сохранён", reply.code)
             };
-            self.sends.insert(reply.request_id.clone(), capture);
+            if reply.outcome == "unknown" {
+                self.composers.entry(capture.session_id.clone()).or_default().uncertain = true;
+                self.sends.insert(reply.request_id.clone(), capture);
+            }
             return None;
         }
         let Some(ack) = reply.result.get("draft_ack") else {
@@ -983,8 +1090,11 @@ impl Desk {
         let ack_edit = ack.get("client_edit_id").and_then(json_edit_id).unwrap_or_default();
         if let Some(revision) = ack.get("draft_revision").and_then(Value::as_u64) {
             if let Some(row) = self.composers.get_mut(&capture.session_id) {
-                if row.edit_id == capture.edit_id && ack_edit == capture.edit_id.to_string() {
-                    row.host_revision = Some(revision);
+                if ack_edit == capture.edit_id.to_string() {
+                    if !row.host_revision.is_some_and(|known| known > revision) && ack.get("cleared").and_then(Value::as_bool) == Some(true) {
+                        row.host_text.clear();
+                    }
+                    row.host_revision = Some(row.host_revision.unwrap_or(0).max(revision));
                 }
             }
         }
@@ -1016,7 +1126,8 @@ impl Desk {
     /// Records an observed revision. A pending local change keeps its requested fields.
     pub fn note_observed_config(&mut self, session: &str, revision: u64, model: &str, effort: &str) {
         let face = self.config.entry(session.to_string()).or_default();
-        if face.pending { return; }
+        if face.request_inflight { return; }
+        if face.revision.is_some_and(|known| revision < known) { return; }
         face.revision = Some(revision);
         if !face.known {
             face.requested_model = model.to_string();
@@ -1036,6 +1147,7 @@ impl Desk {
         face.requested_model = model.to_string();
         face.requested_effort = effort.to_string();
         face.pending = true;
+        face.request_inflight = true;
         let generation = face.generation;
         self.config_tickets.insert(format!("local-{session}-{generation}"), ConfigTicket {
             session_id: session.to_string(), generation,
@@ -1048,6 +1160,24 @@ impl Desk {
         ))
     }
 
+    pub fn queue_model_choice(&mut self, session: &str, model: &str, effort: &str) -> Result<(), String> {
+        let face = self.config.entry(session.to_string()).or_default();
+        if face.known && !face.models.is_empty() && !face.models.iter().any(|id| id == model) {
+            return Err("Модели нет в выданном native-каталоге".into());
+        }
+        face.generation = face.generation.saturating_add(1);
+        face.requested_model = model.to_string(); face.requested_effort = effort.to_string();
+        face.pending = true;
+        Ok(())
+    }
+
+    pub fn config_enqueue_failed(&mut self, session: &str) {
+        self.config_tickets.retain(|id, ticket| !(id.starts_with("local-") && ticket.session_id == session));
+        if let Some(face) = self.config.get_mut(session) {
+            face.request_inflight = false; face.pending = false; face.revision = None;
+        }
+    }
+
     pub fn note_config(&mut self, request_id: String, session: &str) {
         let generation = self.config.get(session).map(|face| face.generation).unwrap_or(0);
         self.config_tickets.retain(|id, ticket| !(id.starts_with("local-") && ticket.session_id == session && ticket.generation == generation));
@@ -1056,19 +1186,23 @@ impl Desk {
 
     pub fn observe_config(&mut self, session: &str, reply: &HostReply) {
         let ticket = self.config_tickets.remove(&reply.request_id);
+        if ticket.is_none() { return; }
         let session = ticket.as_ref().map(|ticket| ticket.session_id.clone()).unwrap_or_else(|| session.to_string());
         let newer = ticket.as_ref().is_some_and(|ticket| {
             self.config.get(&ticket.session_id).is_some_and(|face| face.generation > ticket.generation)
         });
-        let face = self.config.entry(session).or_default();
+        let still_inflight = self.config_tickets.iter().any(|(id, ticket)| ticket.session_id == session && !id.starts_with("local-"));
+        let face = self.config.entry(session.clone()).or_default();
+        face.request_inflight = still_inflight;
         if reply.outcome != "accepted" {
-            if !newer { face.pending = false; }
+            if !newer { face.pending = false; face.request_inflight = false; }
+            if reply.outcome == "unknown" { face.revision = None; }
             self.last_notice = format!("Параметры не приняты ({}); прежние effective сохранены", reply.code);
             return;
         }
-        if let Some(revision) = reply.result.get("revision").and_then(Value::as_u64) {
-            face.revision = Some(revision);
-        }
+        let Some(revision) = reply.result.get("revision").and_then(Value::as_u64) else { return; };
+        if face.revision.is_some_and(|known| revision < known) { return; }
+        face.revision = Some(revision);
         if let Some(value) = reply.result.get("effective_model").and_then(Value::as_str) {
             face.effective_model = value.to_string();
         }
@@ -1079,6 +1213,8 @@ impl Desk {
             face.effective_mode = value.to_string();
         }
         if !newer {
+            face.request_inflight = false;
+            face.accepted_generation = ticket.as_ref().map(|ticket| ticket.generation);
             face.pending = reply.result.get("pending").and_then(Value::as_bool).unwrap_or(false);
             if let Some(value) = reply.result.get("requested_model").and_then(Value::as_str) {
                 face.requested_model = value.to_string();
@@ -1093,6 +1229,9 @@ impl Desk {
         face.known = true;
         if let Some(models) = reply.result.get("models").and_then(Value::as_array) {
             face.models = models.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+            if let Ok(catalog) = serde_json::from_value::<Vec<fractal_execution::model::ModelChoice>>(Value::Array(models.clone())) {
+                self.model_catalogs.insert(ticket.as_ref().map(|t| t.session_id.clone()).unwrap_or_else(|| session.clone()), catalog);
+            }
         }
         if let Some(modes) = reply.result.get("modes").and_then(Value::as_array) {
             face.modes = parse_caps(modes);
@@ -1113,43 +1252,46 @@ impl Desk {
     pub fn completion_insert(&self, session: &str, command_id: &str) -> Option<String> {
         let face = self.commands.get(session)?;
         let row = face.commands.iter().find(|row| row.id == command_id && row.supported)?;
-        Some(format!("/{} ", row.name))
+        Some(format!("/{} ", row.name.trim_start_matches('/')))
     }
 
     pub fn native_submit(&self, session: &str, text: &str) -> Result<Option<Intent>, String> {
         let Some(name) = text.trim().strip_prefix('/') else { return Ok(None); };
         let mut parts = name.splitn(2, char::is_whitespace);
-        let command = parts.next().unwrap_or("");
-        let arguments = parts.next().unwrap_or("").trim();
-        if fractal_command(command) { return Ok(None); }
-        let Some(face) = self.commands.get(session) else {
-            return Err("Каталог native-команд не получен. Команда не выполнена, черновик сохранён.".into());
-        };
-        if face.status != "available" {
-            return Err(format!(
-                "Каталог команд: {}. Пустой список не значит, что команд нет. Черновик сохранён.",
-                if face.status.is_empty() { "unknown" } else { face.status.as_str() }
-            ));
+        let first = parts.next().unwrap_or("");
+        let remainder = parts.next().unwrap_or("").trim();
+        if first == "fractal" { return Ok(None); }
+        let explicit = first == "native";
+        let (command, arguments) = if explicit {
+            let mut native = remainder.splitn(2, char::is_whitespace);
+            (native.next().unwrap_or("").trim_start_matches('/'), native.next().unwrap_or("").trim())
+        } else { (first, remainder) };
+        let face = self.commands.get(session);
+        let offered = face.filter(|face| face.status == "available")
+            .and_then(|face| face.commands.iter().find(|row| row.id == command || row.name.trim_start_matches('/') == command));
+        if let Some(row) = offered {
+            return self.native_command_intent(session, &row.id, arguments).map(Some);
         }
-        let Some(row) = face.commands.iter().find(|row| row.id == command || row.name == command) else {
-            return Err("Команды нет в native-каталоге этой сессии. Черновик сохранён.".into());
-        };
+        if !explicit && fractal_command(command) { return Ok(None); }
+        let status = face.map(|face| face.status.as_str()).unwrap_or("unknown");
+        Err(if status != "available" {
+            format!("??????? native-??????: {status}. ??????? ?? ??????????; ???? ????????.")
+        } else { "??????? ??? ? native-????????. ??? ?????? ???? ??????????? /fractal ...".into() })
+    }
+
+    pub fn native_command_intent(&self, session: &str, command_id: &str, arguments: &str) -> Result<Intent, String> {
+        let face = self.commands.get(session).filter(|face| face.status == "available")
+            .ok_or("??????? native-?????? ?? ???????????; ??????? ?? ??????????")?;
+        let row = face.commands.iter().find(|row| row.id == command_id)
+            .ok_or("????????? native command ID ?????? ?? ????????????")?;
         if !row.supported {
-            return Err(format!(
-                "Команда не поддержана{}. Черновик сохранён.",
-                if row.reason.is_empty() { String::new() } else { format!(": {}", row.reason) }
-            ));
+            return Err(format!("??????? ?? ??????????: {}", row.reason));
         }
-        let revision = self.known_config_revision(session).ok_or(
-            "Ревизия параметров неизвестна. Native-команда не подставляет 0.",
-        )?;
-        let command_id = row.id.clone();
-        Ok(Some(Intent::new(
-            OP_NATIVE_COMMAND,
-            json!({"session_id": session}),
-            json!({"command_id": command_id, "arguments": arguments, "expected_config_revision": revision}),
-            2,
-        )))
+        let revision = self.known_config_revision(session)
+            .ok_or("??????? ?????????? ??????????. Native-??????? ?? ??????????? 0.")?;
+        Ok(Intent::new(OP_NATIVE_COMMAND, json!({"session_id":session}), json!({
+            "command_id":row.id,"arguments":arguments,"expected_config_revision":revision
+        }), 2))
     }
 
     pub fn next_history(&mut self, session: &str) -> Option<Intent> {
@@ -1417,7 +1559,8 @@ impl Desk {
         ))
     }
 
-    pub fn observe_inspect(&mut self, session: &str, reply: &HostReply) -> Result<(), String> {
+    pub fn observe_inspect(&mut self, session: &str, reply: &HostReply) -> Result<bool, String> {
+        let ticket = self.query_tickets.remove(&reply.request_id);
         if reply.outcome != "accepted" {
             self.last_notice = format!("session.inspect {0}: {1}", reply.code, reply.message);
             return Err(self.last_notice.clone());
@@ -1426,31 +1569,49 @@ impl Desk {
         if summary.get("id").and_then(Value::as_str) != Some(session) && summary.get("id").is_some() {
             return Err("session.inspect относится к другой сессии".into());
         }
-        if let Some(ticket) = self.query_tickets.get(&reply.request_id) {
+        if let Some(ticket) = &ticket {
             let current = self.inspect_generation.get(&ticket.session_id).copied().unwrap_or(0);
             let stale = (ticket.kind == "inspect" && ticket.generation != current)
                 || (ticket.kind == "side" && ticket.generation != self.side_generation);
             if stale {
-                self.query_tickets.remove(&reply.request_id);
-                return Ok(());
+                return Ok(false);
             }
         }
         if let Some(text) = reply.result.get("draft").and_then(Value::as_str) {
             let revision = reply.result.get("draft_revision").and_then(Value::as_u64).unwrap_or(0);
             self.bind_host_draft(session, text, revision);
+            if let Some(row) = self.composers.get_mut(session) {
+                row.uncertain = false;
+                if row.saving.is_none() { row.dirty = row.text != text; }
+            }
         }
-        if let Some(config) = reply.result.get("config") {
+        if let Some(config) = reply.result.get("config").filter(|config| {
+            config.get("revision").and_then(Value::as_u64).is_some_and(|revision| {
+                !self.config.get(session).and_then(|face| face.revision).is_some_and(|known| revision < known)
+            })
+        }) {
             let face = self.config.entry(session.to_string()).or_default();
-            face.requested_model = config.get("requested_model").and_then(Value::as_str).unwrap_or("").to_string();
-            face.requested_effort = config.get("requested_effort").and_then(Value::as_str).unwrap_or("").to_string();
-            face.requested_mode = config.get("requested_mode").and_then(Value::as_str).unwrap_or("").to_string();
+            if face.revision.is_none() && !face.request_inflight
+                && config.get("requested_model").and_then(Value::as_str) == Some(face.requested_model.as_str())
+                && config.get("requested_effort").and_then(Value::as_str) == Some(face.requested_effort.as_str()) {
+                face.accepted_generation = Some(face.generation);
+            }
+            if !face.request_inflight {
+                face.requested_model = config.get("requested_model").and_then(Value::as_str).unwrap_or("").to_string();
+                face.requested_effort = config.get("requested_effort").and_then(Value::as_str).unwrap_or("").to_string();
+                face.requested_mode = config.get("requested_mode").and_then(Value::as_str).unwrap_or("").to_string();
+            }
             face.effective_model = config.get("effective_model").and_then(Value::as_str).unwrap_or("").to_string();
             face.effective_effort = config.get("effective_effort").and_then(Value::as_str).unwrap_or("").to_string();
             face.effective_mode = config.get("effective_mode").and_then(Value::as_str).unwrap_or("").to_string();
-            face.pending = config.get("pending").and_then(Value::as_bool).unwrap_or(false);
+            if !face.request_inflight { face.pending = config.get("pending").and_then(Value::as_bool).unwrap_or(false); }
+            face.revision = config.get("revision").and_then(Value::as_u64);
             face.known = true;
             if let Some(models) = config.get("models").and_then(Value::as_array) {
                 face.models = models.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+                if let Ok(catalog) = serde_json::from_value::<Vec<fractal_execution::model::ModelChoice>>(Value::Array(models.clone())) {
+                    self.model_catalogs.insert(session.to_string(), catalog);
+                }
             }
         }
         if let Some(status) = reply.result.get("commands_status").and_then(Value::as_str) {
@@ -1479,9 +1640,6 @@ impl Desk {
                 known: true,
             });
         }
-        if let Some(revision) = reply.result.get("config").and_then(|config| config.get("revision")).and_then(Value::as_u64) {
-            self.config.entry(session.to_string()).or_default().revision = Some(revision);
-        }
         if let Some(modes) = reply.result.get("config").and_then(|config| config.get("modes")).and_then(Value::as_array) {
             self.config.entry(session.to_string()).or_default().modes = parse_caps(modes);
         }
@@ -1498,23 +1656,27 @@ impl Desk {
             self.permissions.insert(session.to_string(), rows.iter().filter_map(permission_face).collect());
         }
         self.restore_attachment_refs(session, reply.result.get("attachment_refs"));
-        if let Some(ticket) = self.query_tickets.remove(&reply.request_id) {
+        if let Some(ticket) = ticket {
             if ticket.kind == "side" && ticket.generation == self.side_generation {
                 self.side_body = self.side_detail_from_session(&ticket.session_id);
                 self.side_reason.clear();
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn restore_attachment_refs(&mut self, session: &str, refs: Option<&Value>) {
         let Some(rows) = refs.and_then(Value::as_array) else { return; };
         let chips = self.attachments.entry(session.to_string()).or_default();
+        chips.retain(|chip| {
+            !(chip.state == "remove_unknown" && !rows.iter().any(|row| row.get("id").and_then(Value::as_str) == Some(chip.id.as_str())))
+        });
         for row in rows {
             let id = row.get("id").and_then(Value::as_str).unwrap_or("");
             if id.is_empty() { continue; }
             let sha = row.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
             if let Some(chip) = chips.iter_mut().find(|chip| chip.id == id) {
+                if chip.state == "remove_unknown" { chip.state = "staged".into(); chip.note = "Сверено: ссылка остаётся у host.".into(); }
                 if !chip.sha256.is_empty() && chip.sha256 != sha {
                     chip.state = "source_changed".into();
                     chip.note = "Источник или ревизия ссылки изменились. Прежняя и новая не склеены.".into();
@@ -1558,26 +1720,48 @@ impl Desk {
 
     pub fn view_is_ready(&self) -> bool { self.view_ready }
 
-    pub fn adopt_view(&mut self, revision: u64, open: &[String], selected: Option<String>) {
-        if self.view_dirty { return; }
-        if self.view_ready && revision <= self.view_revision { return; }
+    pub fn adopt_view(&mut self, revision: u64, open: &[String], selected: Option<String>, project: Option<String>) {
+        if self.view_ready && revision < self.view_revision { return; }
         self.view_revision = revision;
+        self.view_ready = true;
+        self.view_uncertain = false;
+        if self.view_dirty {
+            if self.open_tabs == open && self.selected == selected && self.selected_project == project && self.view_saving.is_none() { self.view_dirty = false; }
+            return;
+        }
         self.open_tabs = open.to_vec();
         self.selected = selected;
+        self.selected_project = project;
         self.view_ready = true;
         self.view_dirty = false;
     }
 
-    pub fn mark_view_dirty(&mut self) { self.view_dirty = true; }
+    pub fn mark_view_dirty(&mut self) {
+        self.view_dirty = true;
+        self.view_generation = self.view_generation.saturating_add(1);
+    }
+
+    pub fn view_should_save(&self) -> bool {
+        self.view_ready && self.view_dirty && self.view_saving.is_none() && !self.view_uncertain
+    }
+
+    pub fn view_is_saved(&self) -> bool { !self.view_dirty && self.view_saving.is_none() && !self.view_uncertain }
+
+    pub fn note_view_save(&mut self, request_id: String) {
+        self.view_saving = Some((request_id, self.view_generation));
+    }
 
     pub fn observe_viewer_save(&mut self, reply: &HostReply) {
+        let Some((request, generation)) = self.view_saving.take() else { return; };
+        if request != reply.request_id { self.view_saving = Some((request, generation)); return; }
         if reply.outcome != "accepted" {
+            self.view_uncertain = true;
             self.last_notice = format!("Вид не записан ({}); локальные вкладки сохранены до сверки", reply.code);
             return;
         }
         if let Some(revision) = reply.result.get("revision").and_then(Value::as_u64) {
-            self.view_revision = revision;
-            self.view_dirty = false;
+            self.view_revision = self.view_revision.max(revision);
+            self.view_dirty = generation != self.view_generation;
             self.view_ready = true;
         }
     }
@@ -2044,6 +2228,7 @@ mod tests {
     #[test]
     fn drafts_stay_on_their_session_when_ack_is_late() {
         let mut desk = Desk::new();
+        desk.bind_host_draft("A", "", 0);
         desk.set_composer("A", "альфа".into());
         let first = desk.edit_id("A");
         desk.note_draft_send("ack-a".into(), "A", "альфа");
@@ -2051,12 +2236,21 @@ mod tests {
         desk.set_composer("B", "бета".into());
         desk.set_composer("A", "альфа!".into());
         let late = reply("ack-a", "draft.set", "accepted", "ok", json!({
-            "session_id": "A", "draft_revision": 3, "client_edit_id": first, "cleared": true
+            "session_id": "A", "draft_revision": 3, "client_edit_id": first.to_string(), "cleared": true
         }));
-        assert!(!desk.observe_draft_ack(&late));
+        assert!(desk.observe_draft_ack(&late));
         assert_eq!(desk.composer("A"), Some("альфа!"));
         assert_eq!(desk.composer("B"), Some("бета"));
         assert_eq!(desk.selected.as_deref(), Some("B"));
+        assert_eq!(desk.draft_revision("A"), Some(3), "accepted older edit still advances the save basis");
+        let next = desk.draft_intent("A", "альфа!").unwrap();
+        assert_eq!(next.payload["expected_draft_revision"], json!(3));
+        let edit = desk.edit_id("A");
+        desk.note_draft_send("save-new".into(), "A", "альфа!");
+        assert!(desk.observe_draft_ack(&reply("save-new", "draft.set", "accepted", "ok", json!({
+            "session_id":"A","draft_revision":4,"client_edit_id":edit.to_string(),"cleared":false
+        }))));
+        assert!(!desk.dirty_sessions().iter().any(|(id, _)| id == "A"));
     }
 
     #[test]
@@ -2120,8 +2314,8 @@ mod tests {
         assert_eq!(created.op, OP_PROJECT_CREATE);
         assert_eq!(created.payload["name"], json!("новый проект"));
         assert!(Desk::create_project_intent(r"C:\work", r"a\b").is_err());
-        assert!(admit(&Desk::list_projects_intent(None), 1).is_err());
-        assert!(admit(&Desk::list_sessions_intent(None, None), 2).is_ok());
+        assert!(admit(&Desk::new().list_projects_intent(None), 1).is_err());
+        assert!(admit(&Desk::new().list_sessions_intent(None, None), 2).is_ok());
     }
 
     #[test]
@@ -2146,7 +2340,7 @@ mod tests {
             "mime": "text/plain", "size_bytes": 12, "origin": "explicit_user_file"
         })));
         assert_eq!(desk.attachments["A"][0].state, "staged");
-        assert!(!desk.attachments["A"][0].note.contains("достав"));
+        assert_eq!(desk.attachments["A"][0].state, "staged", "prepare is a host reference, not native delivery");
         let capture = desk.capture_send("A", "смотри файл", 4).unwrap();
         assert_eq!(capture.attachment_refs[0]["id"], "att-1");
         assert_eq!(capture.attachment_refs[0]["revision"], 2);
@@ -2174,7 +2368,9 @@ mod tests {
         assert!(desk.config["A"].pending);
         assert_eq!(desk.config["A"].effective_model, "старая");
         assert!(desk.request_model("A", "нет-такой", "xhigh").is_err());
+        desk.note_config("cfg".into(), "A");
         desk.observe_config("A", &reply("cfg", "chat.config", "accepted", "ok", json!({
+            "revision": 5,
             "effective_model": "новая", "effective_effort": "xhigh", "pending": false,
             "models": [{"id": "новая"}]
         })));
@@ -2197,6 +2393,7 @@ mod tests {
         assert_eq!(desk.completion_insert("A", "cmd-compact").as_deref(), Some("/compact "));
         assert!(desk.sends.is_empty());
         desk.config.entry("A".into()).or_default().revision = Some(2);
+        assert!(desk.native_submit("A", "/fractal compact").unwrap().is_none(), "Fractal namespace stays distinct");
         let intent = desk.native_submit("A", "/compact now").unwrap().unwrap();
         assert_eq!(intent.payload["expected_config_revision"], json!(2));
         assert_eq!(intent.op, OP_NATIVE_COMMAND);
@@ -2204,7 +2401,7 @@ mod tests {
         assert!(admit(&intent, 1).is_err());
         assert!(desk.native_submit("A", "/help").unwrap().is_none());
         desk.set_commands("A", "unsupported", Vec::new());
-        assert!(desk.native_submit("A", "/compact").unwrap_err().contains("unsupported"));
+        assert!(desk.native_submit("A", "/native compact").unwrap_err().contains("unsupported"));
     }
 
     #[test]

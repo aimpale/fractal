@@ -4,7 +4,18 @@ use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-struct ViewerFixture { ui: Ui, server: Option<fractal_execution::ipc::ServerHandle>, home: PathBuf }
+struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
+struct FixtureHome(PathBuf);
+struct FixtureServer(Option<fractal_execution::ipc::ServerHandle>);
+impl FixtureServer {
+    fn take(&mut self) -> Option<fractal_execution::ipc::ServerHandle> { self.0.take() }
+    fn stop(&self) { if let Some(server)=&self.0 { server.stop(); } }
+}
+impl Drop for FixtureServer { fn drop(&mut self) { self.stop(); } }
+impl std::ops::Deref for FixtureServer {
+    type Target=fractal_execution::ipc::ServerHandle;
+    fn deref(&self)->&Self::Target { self.0.as_ref().expect("owned fixture server") }
+}
 
 impl ViewerFixture {
     fn new() -> Self {
@@ -28,34 +39,247 @@ impl ViewerFixture {
         let snapshot = Snapshot { protocol:PROTOCOL, kind:"snapshot".into(), home:home.display().to_string(),
             host_epoch:1, seq:1, state, catalogs:Default::default(), contexts:Default::default(),
             connected_sessions:vec![session], permissions:Vec::new(), status_line:String::new(),
-            process_label:String::new(), process_text:String::new(), notices:Vec::new(), history_truncated:false };
+            process_label:String::new(), process_text:String::new(), notices:Vec::new(), history_truncated:false,
+            runtime:Default::default(), runtime_truncated:false };
         let mut ui = Ui::from_snapshot(home.clone(), Viewer::start(client).unwrap(), snapshot.clone(), None);
         ui.apply_snapshot(snapshot);
-        Self { ui, server:Some(server), home }
+        Self { ui, server:FixtureServer(Some(server)), home:home.clone(), commands:Default::default(), _cleanup:FixtureHome(home) }
     }
     fn respond(&mut self, op: &'static str, mut snapshot: Snapshot) -> std::thread::JoinHandle<()> {
+        self.respond_sequence(vec![op],snapshot)
+    }
+    fn respond_sequence(&mut self, expected:Vec<&'static str>, mut snapshot:Snapshot)->std::thread::JoinHandle<()> {
         let server = self.server.take().unwrap();
+        let commands=self.commands.clone();
         std::thread::spawn(move || {
-            loop {
-                let event = server.incoming.recv_timeout(Duration::from_secs(3)).unwrap();
-                if let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event {
-                    let wanted = command.op == op;
-                    snapshot.seq += 1;
-                    reply.send(fractal_execution::protocol::WireReply { protocol:PROTOCOL, kind:"reply".into(),
-                        receipt:fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, snapshot.seq, "owned fixture accepted"),
-                        snapshot_seq:snapshot.seq, snapshot:Some(snapshot.clone()) }).unwrap();
-                    if wanted { break; }
-                }
+            let server=FixtureServer(Some(server));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut observed = 0;
+            while Instant::now() < deadline {
+                let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(30)) else { continue; };
+                let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue; };
+                commands.lock().unwrap().push(command.clone());
+                let id = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
+                snapshot.seq += 1;
+                let result = match command.op.as_str() {
+                    "draft.set" => {
+                        let session = snapshot.state.session_mut(id).expect("owned draft target");
+                        session.draft = command.payload["text"].as_str().unwrap().to_string();
+                        session.draft_revision += 1;
+                        serde_json::to_value(fractal_execution::presentation::DraftAck {
+                            session_id:id.to_string(),draft_revision:session.draft_revision,
+                            client_edit_id:command.payload["client_edit_id"].as_str().unwrap().to_string(),
+                            cleared:false,
+                        }).unwrap()
+                    }
+                    OP_CHAT_SEND => {
+                        let session = snapshot.state.session_mut(id).expect("owned send target");
+                        let cleared = session.draft == command.payload["text"].as_str().unwrap();
+                        if cleared { session.draft.clear(); session.draft_revision += 1; }
+                        serde_json::to_value(fractal_execution::presentation::ChatSendResult {
+                            attempt_id:"owned-attempt".into(),config_revision:session.config_revision,
+                            draft_ack:fractal_execution::presentation::DraftAck {
+                                session_id:id.to_string(),draft_revision:session.draft_revision,
+                                client_edit_id:command.payload["client_edit_id"].as_str().unwrap().to_string(),
+                                cleared,
+                            },
+                        }).unwrap()
+                    }
+                    OP_SESSION_SELECT => {
+                        assert!(snapshot.state.select_session(id));
+                        serde_json::json!({"session_id":id})
+                    }
+                    OP_PROJECT_ENSURE => {
+                        let path=PathBuf::from(command.payload["path"].as_str().unwrap());
+                        let project=snapshot.state.ensure_project(&path);
+                        serde_json::json!({"project_id":project})
+                    }
+                    desk::OP_PROJECT_CREATE => {
+                        let target=PathBuf::from(command.payload["parent_path"].as_str().unwrap()).join(command.payload["name"].as_str().unwrap());
+                        std::fs::create_dir(&target).unwrap();
+                        let project=snapshot.state.ensure_project(&target);
+                        serde_json::json!({"project_id":project,"path":target})
+                    }
+                    OP_SESSION_CREATE => {
+                        let provider=command.payload["provider"].as_str().unwrap();
+                        let id=if let Some(project)=command.payload["project_id"].as_str() {
+                            snapshot.state.active_project=Some(project.to_string());
+                            snapshot.state.new_session(provider).unwrap()
+                        } else {snapshot.state.new_unbound_session(provider)};
+                        serde_json::json!({"session_id":id})
+                    }
+                    desk::OP_VIEWER_SAVE => {
+                        assert_eq!(command.payload["expected_revision"].as_u64(),Some(snapshot.state.presentation.revision));
+                        snapshot.state.presentation.open_sessions=serde_json::from_value(command.payload["open_sessions"].clone()).unwrap();
+                        snapshot.state.presentation.selected_session=serde_json::from_value(command.payload["selected_session"].clone()).unwrap();
+                        snapshot.state.presentation.selected_project=serde_json::from_value(command.payload["selected_project"].clone()).unwrap();
+                        snapshot.state.presentation.revision+=1;
+                        serde_json::json!({"revision":snapshot.state.presentation.revision})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let mut receipt = fractal_execution::CommandReceipt::accepted(
+                    &command.request_id,&command.op,snapshot.seq,"typed owned fixture");
+                receipt.result = result;
+                if command.op==expected[observed] { observed+=1; }
+                if reply.send(fractal_execution::protocol::WireReply {
+                    protocol:PROTOCOL,kind:"reply".into(),receipt,
+                    snapshot_seq:snapshot.seq,snapshot:Some(snapshot.clone()),
+                }).is_err() { break; }
+                if observed==expected.len() { break; }
             }
             server.stop();
+            assert_eq!(observed,expected.len(),"owned fixture did not observe the expected operations before its finite deadline");
         })
     }
 }
-impl Drop for ViewerFixture {
+impl Drop for FixtureHome {
     fn drop(&mut self) {
-        if let Some(server) = &self.server { server.stop(); }
-        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn inspect_value(id: &str, attempt: Option<&str>) -> Value {
+    serde_json::json!({
+        "summary":{"id":id,"project_id":null,"title":"Owned session","provider":"grok","updated_at":1,
+            "message_count":0,"draft_revision":0,"config_revision":0,"mode":"chat","work_id":null,
+            "recovery_state":if attempt.is_some(){"running"}else{"idle"}},
+        "draft":"","draft_revision":0,"attachment_refs":[],
+        "config":{"revision":0,"requested_model":"a-model","requested_effort":"high","requested_mode":null,
+            "effective_model":null,"effective_effort":null,"effective_mode":null,"pending":false,"models":[],"modes":[]},
+        "runtime":{"session_id":id,"actor_id":null,"attempt_id":attempt,"connection_epoch":1,"host_epoch":1,
+            "phase":if attempt.is_some(){"running"}else{"idle"},"busy":attempt.is_some(),"ready":true,
+            "observed_at":1,"cause":null,"timings":[]},
+        "permissions":[],"commands_status":"available","commands":[],"attachment_capabilities":[],
+        "recovery":{"state":if attempt.is_some(){"running"}else{"idle"},"reason":null,
+            "can_reattach":attempt.is_some(),"can_continue":false,"continuation_kind":null,"basis_revision":0},
+        "instructions":[]
+    })
+}
+
+fn inspect_wire(id: &str, request: &str, value: Value) -> (CommandEnvelope, fractal_execution::protocol::WireReply) {
+    let command = CommandEnvelope {protocol:PROTOCOL,kind:"command".into(),request_id:request.into(),
+        op:desk::OP_SESSION_INSPECT.into(),target:serde_json::json!({"session_id":id}),payload:serde_json::json!({}),
+        expected_seq:None,expected_epoch:Some(1)};
+    let mut receipt = fractal_execution::CommandReceipt::accepted(request,desk::OP_SESSION_INSPECT,2,"owned inspect");
+    receipt.result=value;
+    (command,fractal_execution::protocol::WireReply{protocol:PROTOCOL,kind:"reply".into(),receipt,snapshot_seq:2,snapshot:None})
+}
+
+#[test]
+fn stale_inspect_cannot_bypass_desk_and_replace_the_second_session_consumer() {
+    let mut fixture=ViewerFixture::new();
+    let id="outside-snapshot";
+    fixture.ui.desk.inspect_intent(id); fixture.ui.desk.note_inspect("old".into(),id,false);
+    fixture.ui.desk.inspect_intent(id); fixture.ui.desk.note_inspect("new".into(),id,false);
+    let (command,reply)=inspect_wire(id,"new",inspect_value(id,Some("attempt-current")));
+    fixture.ui.route_contract(&command,&reply);
+    assert_eq!(fixture.ui.inspected_sessions[id].in_flight.as_deref(),Some("attempt-current"));
+    let (command,reply)=inspect_wire(id,"old",inspect_value(id,None));
+    fixture.ui.inspect_inflight.insert(id.into(),"still-live".into());
+    fixture.ui.route_contract(&command,&reply);
+    assert_eq!(fixture.ui.inspected_sessions[id].in_flight.as_deref(),Some("attempt-current"));
+    assert_eq!(fixture.ui.inspect_inflight[id],"still-live");
+}
+
+#[test]
+fn inspected_session_cache_retains_thin_headers_and_evicts_closed_history() {
+    let mut fixture=ViewerFixture::new();
+    for index in 0..80 {
+        let id=fixture.ui.state.new_session("grok").unwrap();
+        fixture.ui.state.session_mut(&id).unwrap().messages.push(ChatMessage::new("tool","fixture",&"x".repeat(32_000)));
+        let request=format!("inspect-{index}");
+        fixture.ui.desk.inspect_intent(&id); fixture.ui.desk.note_inspect(request.clone(),&id,false);
+        let (command,reply)=inspect_wire(&id,&request,inspect_value(&id,None));
+        fixture.ui.route_contract(&command,&reply);
+    }
+    assert!(fixture.ui.inspected_sessions.len()<=64);
+    assert!(fixture.ui.inspected_sessions.values().all(|session|session.messages.is_empty()));
+    assert_eq!(fixture.ui.state.iter_sessions().filter(|session|!session.messages.is_empty()).count(),80);
+}
+
+#[test]
+fn close_before_debounce_waits_for_the_exact_draft_ack() {
+    let mut fixture=ViewerFixture::new();
+    fixture.ui.draft_changed("last edit before close".into());
+    let peer=fixture.respond(fractal_execution::protocol::OP_DRAFT_SET,fixture.ui.snapshot.clone());
+    fixture.ui.begin_close();
+    assert!(!fixture.ui.close_ready());
+    let deadline=Instant::now()+Duration::from_secs(3);
+    while fixture.ui.desk.has_unsaved_drafts() && Instant::now()<deadline {
+        fixture.ui.poll_host(); std::thread::sleep(Duration::from_millis(5));
+    }
+    peer.join().unwrap();
+    assert_eq!(fixture.ui.active().unwrap().draft,"last edit before close");
+    assert!(fixture.ui.close_ready());
+}
+
+#[test]
+fn selected_loading_session_keeps_actual_input_across_unrelated_snapshots() {
+    Headless::install();
+    let ui=AppWindow::new().unwrap();
+    let mut fixture=ViewerFixture::new();
+    fixture.ui.desk.accept_session_page(&serde_json::json!({"items":[{
+        "id":"loading-B","project_id":null,"title":"B","provider":"grok"}],"next":null,"complete":true,"revision":1}),false).unwrap();
+    fixture.ui.desk.select_local("loading-B"); fixture.ui.desk.mark_view_dirty();
+    let mut unrelated=fixture.ui.snapshot.clone(); unrelated.seq+=1;
+    let state=Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui);
+    assert_eq!(ui.get_selected_session().as_str(),"loading-B");
+    ui.set_draft("abc".into()); ui.invoke_draft_changed(ui.get_draft());
+    state.borrow_mut().apply_snapshot(unrelated); state.borrow_mut().sync(&ui);
+    assert_eq!(ui.get_draft().as_str(),"abc");
+    ui.set_draft("abcd".into()); ui.invoke_draft_changed(ui.get_draft());
+    assert_eq!(state.borrow().desk.composer("loading-B"),Some("abcd"));
+    assert_eq!(state.borrow().desk.known_config_revision("loading-B"),None,"loading does not invent revision zero");
+    fixture.server.stop();
+    drop(ui); drop(state);
+}
+
+#[test]
+fn project_callbacks_open_nongit_create_and_keep_empty_focus_bound_to_the_project() {
+    Headless::install();
+    let ui=AppWindow::new().unwrap();
+    let mut fixture=ViewerFixture::new();
+    let parent=std::env::temp_dir().join(new_id("fractal-window-projects"));
+    std::fs::create_dir(&parent).unwrap();
+    let _project_cleanup=FixtureHome(parent.clone());
+    let existing=parent.join("nongit"); std::fs::create_dir(&existing).unwrap();
+    let commands=fixture.commands.clone();
+    let peer=fixture.respond_sequence(vec![OP_PROJECT_ENSURE,OP_SESSION_CREATE,desk::OP_PROJECT_CREATE,desk::OP_VIEWER_SAVE],fixture.ui.snapshot.clone());
+    let state=Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui);
+    ui.invoke_open_existing(existing.display().to_string().into());
+    let deadline=Instant::now()+Duration::from_secs(4);
+    while ui.get_project_name().as_str()!="nongit" || ui.get_has_session() {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        assert!(Instant::now()<deadline,"existing directory must become the visible empty project context");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let project=state.borrow().selected_project_id().expect("empty project still has an exact identity");
+    assert!(state.borrow().active_id().is_none());
+    assert!(!existing.join(".git").exists());
+    ui.invoke_new_session();
+    while !ui.get_has_session() {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        assert!(Instant::now()<deadline,"explicit New creates a bound logical conversation");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let log=commands.lock().unwrap();
+    let created=log.iter().find(|command|command.op==OP_SESSION_CREATE).unwrap();
+    assert_eq!(created.payload["project_id"].as_str(),Some(project.as_str()));
+    drop(log);
+    ui.invoke_project_create(parent.display().to_string().into(),"created-child".into());
+    while ui.get_project_name().as_str()!="created-child" || !state.borrow().desk.view_is_saved() {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        assert!(Instant::now()<deadline,"create receipt must reach project/view consumers");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    peer.join().unwrap();
+    assert!(parent.join("created-child").is_dir());
+    assert!(!ui.get_has_session(),"opening a new directory does not manufacture an empty conversation");
+    assert!(commands.lock().unwrap().iter().all(|command|!matches!(command.op.as_str(),OP_CHAT_SEND|OP_WORK_START|desk::OP_NATIVE_COMMAND|OP_CHAT_STOP)));
+    drop(ui); drop(state);
 }
 
 #[test]
@@ -111,7 +335,8 @@ fn switching_view_during_background_turn_preserves_both_session_drafts() {
     let responder = f.respond(OP_SESSION_SELECT, selected);
     f.ui.select_session(&destination);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while f.ui.active_id().as_deref() != Some(destination.as_str()) && Instant::now() < deadline {
+    while !f.ui.active().is_some_and(|session| session.id == destination && session.draft == "destination draft")
+        && Instant::now() < deadline {
         f.ui.poll_host(); std::thread::sleep(Duration::from_millis(5));
     }
     responder.join().unwrap();
@@ -194,107 +419,309 @@ fn slint_reading_stays_available_while_a_session_is_busy() {
 
 #[test]
 fn appwindow_callbacks_keep_the_other_session_and_the_stop_target() {
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
     let _platform = Headless::install();
-    let ui = AppWindow::new().expect("headless AppWindow");
+    let ui = AppWindow::new().expect("real generated AppWindow");
+    ui.set_motion(false);
     let mut fixture = ViewerFixture::new();
     let origin = fixture.ui.active_id().unwrap();
     let destination = fixture.ui.state.new_session("grok").unwrap();
     fixture.ui.state.active_session = Some(origin.clone());
-    fixture.ui.snapshot.state = fixture.ui.state.clone();
-    let mut selected = fixture.ui.snapshot.clone();
-    selected.state.active_session = Some(destination.clone());
+    fixture.ui.state.presentation.selected_session = Some(origin.clone());
+    fixture.ui.state.presentation.open_sessions = vec![origin.clone(), destination.clone()];
+    fixture.ui.state.presentation.revision += 1;
+    let mut shot = fixture.ui.snapshot.clone();
+    shot.state = fixture.ui.state.clone();
+    for id in [&origin, &destination] {
+        let session=shot.state.session_mut(id).unwrap();
+        session.model="a-model".into(); session.effort="high".into();
+    }
+    let catalog: fractal_execution::protocol::CatalogView = serde_json::from_value(serde_json::json!({
+        "models":[
+            {"id":"a-model","label":"A","detail":"owned fixture","efforts":[{"id":"high","label":"High","detail":""},{"id":"low","label":"Low","detail":""}],"default_effort":"high"},
+            {"id":"b-model","label":"B","detail":"owned fixture","efforts":[{"id":"high","label":"High","detail":""},{"id":"low","label":"Low","detail":""}],"default_effort":"high"}
+        ]
+    })).unwrap();
+    shot.catalogs.insert(origin.clone(), catalog.clone());
+    shot.catalogs.insert(destination.clone(), catalog);
+    shot.seq += 1;
+    fixture.ui.apply_snapshot(shot.clone());
     let server = fixture.server.take().unwrap();
-    let home = fixture.home.clone();
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(30)) else { continue; };
+    let captured = Arc::new(Mutex::new(Vec::<CommandEnvelope>::new()));
+    let captured_worker = captured.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_worker = stopped.clone();
+    let (send_seen, send_received) = mpsc::channel();
+    let (release_send, send_gate) = mpsc::channel();
+    let (config_seen, config_received) = mpsc::channel();
+    let (release_config, config_gate) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+            let server=FixtureServer(Some(server));
+        let mut seq = 10u64;
+        let mut view_revision = shot.state.presentation.revision;
+        let mut first_send=true;
+        let mut config_revision=0u64;
+        while !stopped_worker.load(Ordering::SeqCst) {
+            let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
             let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
-            let mut shot = selected.clone();
-            shot.seq = shot.seq.saturating_add(1);
+            captured_worker.lock().unwrap().push(command.clone());
+            seq += 1;
+            let id = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let result = match command.op.as_str() {
+                OP_CHAT_SEND => {
+                    send_seen.send(command.clone()).unwrap();
+                    if first_send {
+                        first_send=false;
+                        send_gate.recv_timeout(Duration::from_secs(3)).expect("test releases the real send ACK");
+                    }
+                    let session=shot.state.session_mut(id).unwrap();
+                    assert_eq!(command.payload["expected_draft_revision"].as_u64(),Some(session.draft_revision));
+                    assert_eq!(command.payload["expected_config_revision"].as_u64(),Some(session.config_revision));
+                    let cleared=session.draft==command.payload["text"].as_str().unwrap();
+                    if cleared { session.draft.clear(); session.draft_revision+=1; }
+                    serde_json::to_value(fractal_execution::presentation::ChatSendResult {
+                        attempt_id: format!("attempt-{id}"),
+                        config_revision: command.payload["expected_config_revision"].as_u64().unwrap(),
+                        draft_ack: fractal_execution::presentation::DraftAck {
+                            session_id: id.to_string(), draft_revision: session.draft_revision,
+                            client_edit_id: command.payload["client_edit_id"].as_str().unwrap().to_string(),
+                            cleared,
+                        },
+                    }).unwrap()
+                }
+                "draft.set" => {
+                    let session=shot.state.session_mut(id).unwrap();
+                    assert_eq!(command.payload["expected_draft_revision"].as_u64(),Some(session.draft_revision));
+                    let text=command.payload["text"].as_str().unwrap();
+                    if session.draft!=text { session.draft=text.to_string(); session.draft_revision+=1; }
+                    serde_json::json!({"session_id":id,"draft_revision":session.draft_revision,
+                        "client_edit_id":command.payload["client_edit_id"],"cleared":false})
+                },
+                OP_CHAT_CONFIG => {
+                    let session=shot.state.session_mut(id).unwrap();
+                    assert_eq!(command.payload["expected_config_revision"].as_u64(),Some(session.config_revision));
+                    config_revision+=1;
+                    session.config_revision=config_revision;
+                    session.model=command.payload["model"].as_str().unwrap().into();
+                    session.effort=command.payload["effort"].as_str().unwrap().into();
+                    if config_revision==1 {
+                        config_seen.send(command.clone()).unwrap();
+                        config_gate.recv_timeout(Duration::from_secs(3)).expect("test releases the real config ACK");
+                    }
+                    serde_json::json!({
+                        "revision": config_revision, "requested_model": command.payload["model"],
+                        "requested_effort": command.payload["effort"], "requested_mode": null,
+                        "effective_model": null, "effective_effort": null, "effective_mode": null,
+                        "pending": true, "models": shot.catalogs.get(id).unwrap().models, "modes": []
+                    })
+                },
+                desk::OP_VIEWER_SAVE => { view_revision += 1; serde_json::json!({"revision": view_revision}) }
+                desk::OP_SESSION_INSPECT => {
+                    let session=shot.state.session(id).unwrap();
+                    let mut view=inspect_value(id,session.in_flight.as_deref());
+                    view["draft"]=serde_json::json!(session.draft);
+                    view["draft_revision"]=serde_json::json!(session.draft_revision);
+                    view["summary"]["draft_revision"]=serde_json::json!(session.draft_revision);
+                    view["config"]["revision"]=serde_json::json!(session.config_revision);
+                    view["config"]["requested_model"]=serde_json::json!(session.model);
+                    view["config"]["requested_effort"]=serde_json::json!(session.effort);
+                    view["config"]["models"]=serde_json::json!(shot.catalogs.get(id).unwrap().models);
+                    view
+                },
+                fractal_execution::protocol::OP_HISTORY => serde_json::json!({
+                    "session_id":id,"fragments":[],"next":null,"complete":true
+                }),
+                desk::OP_SESSION_LIST | desk::OP_PROJECT_LIST | desk::OP_ACTIVITY_PAGE =>
+                    serde_json::json!({"items":[],"next":null,"complete":true,"revision":1}),
+                _ => serde_json::json!({}),
+            };
+            let mut receipt = fractal_execution::CommandReceipt::accepted(
+                &command.request_id, &command.op, seq, "scripted owned peer");
+            receipt.result = result;
+            let snapshot = if command.op == "snapshot" {
+                let mut next = shot.clone(); next.seq = seq; Some(next)
+            } else { None };
             let _ = reply.send(fractal_execution::protocol::WireReply {
-                protocol: PROTOCOL, kind: "reply".into(),
-                receipt: fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, shot.seq, "headless accepted"),
-                snapshot_seq: shot.seq, snapshot: Some(shot),
+                protocol: PROTOCOL, kind: "reply".into(), receipt,
+                snapshot_seq: seq, snapshot,
             });
         }
         server.stop();
     });
-    let log: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let state = Rc::new(RefCell::new(fixture.ui));
-    {
-        let state = state.clone();
-        let log = log.clone();
-        ui.on_draft_changed(move |text| {
-            log.borrow_mut().push(("draft".into(), text.to_string()));
-            state.borrow_mut().draft_changed(text.to_string());
-        });
-    }
-    {
-        let state = state.clone();
-        let log = log.clone();
-        ui.on_submit(move |text| {
-            log.borrow_mut().push(("submit".into(), text.to_string()));
-            state.borrow_mut().submit(text.to_string());
-        });
-    }
-    {
-        let state = state.clone();
-        ui.on_session_picked(move |id| { state.borrow_mut().select_session(id.as_str()); });
-    }
-    {
-        let state = state.clone();
-        let log = log.clone();
-        ui.on_stop(move || {
-            let target = state.borrow().active_id().unwrap_or_default();
-            log.borrow_mut().push(("stop".into(), target));
-            state.borrow_mut().stop();
-        });
-    }
-    {
-        let state = state.clone();
-        ui.on_model_picked(move |id| {
-            let mut st = state.borrow_mut();
-            let effort = st.active().map(|session| session.effort.clone()).unwrap_or_default();
-            st.set_config(id.to_string(), effort);
-        });
-    }
-    ui.invoke_draft_changed("ход A".into());
-    ui.invoke_submit("ход A".into());
-    ui.invoke_draft_changed("новый A".into());
-    state.borrow_mut().state.session_mut(&origin).unwrap().in_flight = Some("attempt-A".into());
-    ui.invoke_stop();
-    let stop_target = log.borrow().iter().find(|(kind, _)| kind == "stop").map(|(_, value)| value.clone()).unwrap_or_default();
-    let pending = state.borrow().desk.sends.keys().next().cloned();
-    if let Some(request_id) = pending {
-        let edit = state.borrow().desk.sends.get(&request_id).map(|capture| capture.edit_id.to_string()).unwrap_or_default();
-        let late = desk::HostReply {
-            request_id, op: "chat.send".into(), outcome: "accepted".into(), code: "ok".into(), message: String::new(),
-            result: serde_json::json!({"attempt_id": "attempt-A", "config_revision": 0, "draft_ack": {"session_id": origin, "draft_revision": 2, "client_edit_id": edit, "cleared": true}}),
-        };
-        state.borrow_mut().desk.observe_send(&late);
-    }
-    ui.invoke_session_picked(destination.clone().into());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while state.borrow().active_id().as_deref() != Some(destination.as_str()) && Instant::now() < deadline {
+    bind_callbacks(&ui, state.clone());
+    state.borrow_mut().sync(&ui);
+    ui.set_draft("send A".into());
+    ui.invoke_draft_changed(ui.get_draft());
+    ui.invoke_submit(ui.get_draft());
+    let send_deadline = Instant::now() + Duration::from_secs(2);
+    let sent = loop {
         state.borrow_mut().poll_host();
-        std::thread::sleep(Duration::from_millis(10));
+        if let Ok(sent) = send_received.try_recv() { break sent; }
+        assert!(Instant::now() < send_deadline, "mandatory real chat.send after exact draft save");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(sent.target["session_id"].as_str(), Some(origin.as_str()));
+    assert!(sent.payload["client_edit_id"].is_string());
+    assert!(state.borrow().desk.sends.contains_key(&sent.request_id));
+    ui.set_draft("new A".into());
+    ui.invoke_draft_changed(ui.get_draft());
+    ui.invoke_stop();
+    ui.invoke_session_picked(destination.clone().into());
+    assert_eq!(ui.get_selected_session().as_str(), destination);
+    assert_eq!(ui.get_draft().as_str(), "", "production sync changes actual composer to B");
+    ui.set_draft("draft B".into());
+    ui.invoke_draft_changed(ui.get_draft());
+    ui.invoke_effort_picked("low".into());
+    ui.invoke_model_picked("b-model".into());
+    assert_eq!(ui.get_selected_model().as_str(),"b-model");
+    assert_eq!(ui.get_selected_effort().as_str(),"low");
+    ui.invoke_submit(ui.get_draft());
+    assert!(ui.get_available_models().row_count() >= 2, "the real picker has offered models");
+    assert_eq!(state.borrow().desk.composer(&origin), Some("new A"));
+    release_send.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut first_config=None;
+    loop {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        if first_config.is_none() { first_config=config_received.try_recv().ok(); }
+        let got_stop=captured.lock().unwrap().iter().any(|request|request.op==OP_CHAT_STOP);
+        if !state.borrow().desk.sends.contains_key(&sent.request_id) && got_stop && first_config.is_some() { break; }
+        assert!(Instant::now()<deadline,"real A ACK, Stop and first B config must traverse the peer");
+        std::thread::sleep(Duration::from_millis(5));
     }
-    ui.invoke_draft_changed("ход B".into());
-    ui.invoke_model_picked("другая-модель".into());
-    let controller = state.borrow();
-    assert_eq!(stop_target, origin, "Stop снят с вкладки A до перехода");
-    assert_eq!(controller.desk.composer(&origin).unwrap_or(""), "новый A");
-    assert_eq!(controller.desk.composer(&destination).unwrap_or(""), "ход B");
-    assert_eq!(controller.desk.config.get(&destination).map(|face| face.requested_model.as_str()), Some("другая-модель"));
-    assert!(!controller.desk.stop_pending(&destination));
-    assert_eq!(controller.active_id().as_deref(), Some(destination.as_str()));
-    drop(controller);
-    assert_eq!(state.borrow().desk.composer(&origin).unwrap_or(""), "новый A");
-    assert_eq!(state.borrow().desk.composer(&destination).unwrap_or(""), "ход B");
-    assert!(log.borrow().iter().any(|(kind, text)| kind == "submit" && text == "ход A"));
+    assert_eq!(ui.get_draft().as_str(),"draft B","late A reply leaves actual B input while config waits");
+    assert_eq!(state.borrow().desk.composer(&origin),Some("new A"));
+    let first_config=first_config.unwrap();
+    assert_eq!(first_config.payload["model"],"a-model");
+    assert_eq!(first_config.payload["effort"],"low");
+    release_config.send(()).unwrap();
+    loop {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        let sent_b=captured.lock().unwrap().iter().any(|request|request.op==OP_CHAT_SEND && request.target["session_id"]==destination);
+        let pending_b=state.borrow().desk.sends.values().any(|capture|capture.session_id==destination)
+            || state.borrow().queued_submits.contains_key(&destination);
+        if sent_b && !pending_b { break; }
+        assert!(Instant::now()<deadline,"coalesced config ACK and B send must finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ui.get_draft().as_str(),"","confirmed B ACK clears only its captured edit");
+    let log=captured.lock().unwrap();
+    let stop=log.iter().find(|request|request.op==OP_CHAT_STOP).expect("actual Stop on wire");
+    assert_eq!(stop.target["session_id"].as_str(),Some(origin.as_str()));
+    let configs:Vec<_>=log.iter().filter(|request|request.op==OP_CHAT_CONFIG).collect();
+    assert_eq!(configs.len(),2);
+    assert_eq!(configs[0].payload["expected_config_revision"],0);
+    assert_eq!(configs[1].payload["model"],"b-model");
+    assert_eq!(configs[1].payload["effort"],"low","companion effort is the newer user intent");
+    assert_eq!(configs[1].payload["expected_config_revision"],1);
+    let sent_b=log.iter().find(|request|request.op==OP_CHAT_SEND && request.target["session_id"]==destination).unwrap();
+    assert_eq!(sent_b.payload["expected_config_revision"],2,"Send waits for the accepted requested configuration");
+    assert_eq!(sent_b.payload["text"],"draft B");
+    assert_eq!(state.borrow().desk.composer(&origin),Some("new A"));
+    drop(log);
+    stopped.store(true, Ordering::SeqCst);
+    worker.join().expect("owned scripted peer joined");
     drop(ui);
-    let _ = home;
+    drop(state);
+}
+
+#[test]
+fn real_window_reader_reaches_a_large_middle_tool_through_history_wire() {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    Headless::install();
+    let ui = AppWindow::new().unwrap();
+    ui.set_motion(false);
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    // Exercise the required >2MB boundary without turning this UI contract
+    // test into an unrelated throughput benchmark of the old pager's SHA loop.
+    let body = "Юникод🙂 инструмент\n".repeat(60_000);
+    assert!(body.len() > 2_000_000);
+    let mut durable = fixture.ui.state.clone();
+    durable.session_mut(&session).unwrap().messages = vec![
+        ChatMessage::new("tool", "owned fixture", &body),
+        ChatMessage::new("assistant", "owned fixture", "trailing assistant"),
+    ];
+    // The live snapshot deliberately has only a tiny preview. Durable pages
+    // come from the real production history handler in the scripted peer.
+    fixture.ui.state.session_mut(&session).unwrap().messages = vec![
+        ChatMessage::new("tool", "owned fixture", "bounded preview"),
+        ChatMessage::new("assistant", "owned fixture", "trailing assistant"),
+    ];
+    let mut shot = fixture.ui.snapshot.clone();
+    shot.state = fixture.ui.state.clone(); shot.history_truncated = true; shot.seq += 1;
+    fixture.ui.apply_snapshot(shot.clone());
+    let server = fixture.server.take().unwrap();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_worker = stopped.clone();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let effects_worker = effects.clone();
+    let history_calls=Arc::new(AtomicUsize::new(0));
+    let history_calls_worker=history_calls.clone();
+    let worker = std::thread::spawn(move || {
+            let server=FixtureServer(Some(server));
+        let mut seq = 10;
+        let worker_deadline=Instant::now()+Duration::from_secs(45);
+        while !stopped_worker.load(Ordering::SeqCst) && Instant::now()<worker_deadline {
+            let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
+            seq += 1;
+            let receipt = if command.op == fractal_execution::protocol::OP_HISTORY {
+                history_calls_worker.fetch_add(1,Ordering::SeqCst);
+                fractal_execution::history::handle(&durable, &command, seq)
+            } else {
+                if matches!(command.op.as_str(), OP_CHAT_SEND | OP_WORK_START | desk::OP_NATIVE_COMMAND) {
+                    effects_worker.fetch_add(1, Ordering::SeqCst);
+                }
+                fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, seq, "owned reader peer")
+            };
+            let snapshot = if command.op == "snapshot" { let mut next = shot.clone(); next.seq = seq; Some(next) } else { None };
+            let _ = reply.send(fractal_execution::protocol::WireReply {
+                protocol:PROTOCOL, kind:"reply".into(), receipt, snapshot_seq:seq, snapshot,
+            });
+        }
+        server.stop();
+    });
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui, state.clone());
+    state.borrow_mut().sync(&ui);
+    ui.invoke_reader_open_message("1".into());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut collected = String::new();
+    loop {
+        while state.borrow().body_reader.inflight() {
+            state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+            assert!(Instant::now() < deadline, "real UI reader must finish a bounded history page: calls={} collected={} offset={} closed={} note={} status={}",
+                history_calls.load(Ordering::SeqCst),collected.len(),state.borrow().body_reader.byte_offset(),state.borrow().client.is_closed(),
+                state.borrow().body_reader.note(),state.borrow().status);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.get_reader_open());
+        let chunk = ui.get_reader_body().to_string();
+        assert!(!chunk.is_empty(), "no absent-body skip may pass this test");
+        assert!(chunk.len() <= reader::DISPLAY_BYTES);
+        assert_eq!(state.borrow().body_reader.byte_offset(), collected.len());
+        collected.push_str(&chunk);
+        assert!(state.borrow().body_reader.storage_bytes() <= reader::WIRE_BYTES + 96 * 1024);
+        if !ui.get_reader_can_next() { break; }
+        ui.invoke_reader_step(1);
+    }
+    assert_eq!(collected, body, "every byte of the middle tool is visible through actual Slint properties");
+    assert!(ui.get_reader_can_next_message());
+    ui.invoke_reader_step(2);
+    while state.borrow().body_reader.inflight() {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(ui.get_reader_body().as_str(), "trailing assistant");
+    assert_eq!(effects.load(Ordering::SeqCst), 0, "reading does not dispatch a model or work");
+    ui.invoke_reader_close();
+    assert!(!ui.get_reader_open());
+    stopped.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    drop(ui); drop(state);
 }
 
 struct Headless {
@@ -303,15 +730,16 @@ struct Headless {
 }
 
 impl Headless {
-    fn install() -> &'static std::sync::Once {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
+    fn install() {
+        thread_local! { static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        INSTALLED.with(|installed| {
+            if installed.get() { return; }
             let window = slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default());
             let platform = Headless { window: window.clone(), start: std::time::Instant::now() };
             slint::platform::set_platform(Box::new(platform)).expect("slint platform");
             window.set_size(slint::PhysicalSize::new(900, 740));
+            installed.set(true);
         });
-        &ONCE
     }
 }
 
@@ -322,6 +750,7 @@ impl slint::platform::Platform for Headless {
     fn duration_since_start(&self) -> std::time::Duration { self.start.elapsed() }
 }
 
+#[test]
 fn provider_mapping_is_opaque_and_stable() {
     assert_eq!(provider_index("codex"), 0);
     assert_eq!(provider_index("grok"), 1);
