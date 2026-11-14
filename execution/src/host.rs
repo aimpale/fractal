@@ -464,6 +464,9 @@ impl Host {
         self.state.clean_shutdown = !active_work;
         self.state.host_epoch_last = self.epoch;
         store::save(&self.home, &self.state).map_err(|e| format!("state save failed: {e}"))?;
+        if !self.server.drain_shutdown_replies() {
+            eprintln!("fractal host: shutdown receipt delivery unconfirmed; no command replay");
+        }
         eprintln!(
             "fractal host: shutdown home={} epoch={} clean={} active_work={}",
             self.home.display(),
