@@ -85,7 +85,7 @@ export component TextButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
     accessible-description: root.description;
-    if root.description != "": Tooltip { text: root.description; }
+    if root.description != "": Tooltip { text: @markdown("\{root.description}"); }
     forward-focus: keyboard;
     keyboard := FocusScope {
         enabled: root.available;
