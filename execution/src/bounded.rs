@@ -5,8 +5,6 @@
 //! other IO error on an existing required source fails before a dependent
 //! effect. This is a cooperating same-user check, not an OS sandbox.
 
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -34,72 +32,26 @@ pub fn safe_component(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+        && !reserved_name(name)
         && !name.ends_with(' ')
         && !name.ends_with('.')
 }
 
-#[cfg(windows)]
-fn is_reparse(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+fn reserved_name(name: &str) -> bool {
+    let stem=name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(stem.as_str(),"con"|"prn"|"aux"|"nul"|"clock$")
+        || (stem.len()==4 && (stem.starts_with("com")||stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3],b'1'..=b'9'))
 }
 
-#[cfg(not(windows))]
-fn is_reparse(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
-
-fn open_nofollow(path: &Path) -> std::io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options.open(path)
-}
-
-/// Read at most `limit` bytes. One extra byte detects overflow without
-/// consuming the rest of a growing file.
+/// The byte cap and opened identity are checked by the same handle reader.
 pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, ReadFault> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(ReadFault::NotFound),
-        Err(error) => return Err(ReadFault::Failed(format!("metadata: {error}"))),
-    };
-    if is_reparse(&meta) || meta.file_type().is_symlink() {
-        return Err(ReadFault::Failed("path is a link or reparse point".into()));
+    match crate::owned_io::read(path, limit) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ReadFault::NotFound),
+        Err(error) => Err(ReadFault::Failed(error.to_string())),
     }
-    if !meta.is_file() {
-        return Err(ReadFault::Failed("path is not a regular file".into()));
-    }
-    let mut file = match open_nofollow(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(ReadFault::NotFound),
-        Err(error) => return Err(ReadFault::Failed(format!("open: {error}"))),
-    };
-    let handle = file.metadata().map_err(|error| ReadFault::Failed(format!("handle metadata: {error}")))?;
-    if is_reparse(&handle) || handle.file_type().is_symlink() || !handle.is_file() {
-        return Err(ReadFault::Failed("opened handle is not a regular file".into()));
-    }
-    let mut buf = vec![0u8; limit.saturating_add(1)];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(ReadFault::Failed(format!("read: {error}"))),
-        }
-    }
-    if filled > limit {
-        return Err(ReadFault::Failed(format!("read exceeded {limit} bytes")));
-    }
-    buf.truncate(filled);
-    Ok(buf)
 }
 
 pub fn read_utf8_limited(path: &Path, limit: usize) -> Result<String, ReadFault> {
@@ -128,63 +80,35 @@ pub fn stage_file(home: &Path, session_id: &str, staged_rel: &str) -> Result<Pat
 }
 
 pub fn owned_scratch(home: &Path, session_id: &str) -> Result<PathBuf, String> {
-    if !safe_component(session_id) {
-        return Err("session id is not an owned path component".into());
-    }
-    let parent = home.parent().ok_or_else(|| "authority home has no parent for a neutral scratch".to_string())?;
-    Ok(parent.join("fractal-noproject-scratch").join(session_id))
+    use sha2::{Digest, Sha256};
+    if !safe_component(session_id) { return Err("session id is not an owned path component".into()); }
+    let home = crate::owned_io::directory(home, false).map_err(|e| format!("authority home identity: {e}"))?;
+    let parent = home.parent().ok_or_else(|| "authority home has no scratch parent".to_string())?;
+    let key = format!("{:x}", Sha256::digest(normal_text(&home).as_bytes()));
+    Ok(parent.join("fractal-noproject-scratch").join(key).join(session_id))
 }
-
 fn normal_text(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    let stripped = text.trim_start_matches(r"\\?\UNC\").trim_start_matches(r"\\?\");
-    stripped.to_ascii_lowercase()
+    path.to_string_lossy().replace('/', "\\").trim_start_matches(r"\\?\").to_ascii_lowercase()
 }
-
-/// The stored scratch must be the neutral per-session directory owned beside
-/// the authority home. A matching shape elsewhere, `..`, or a reparse is refused
-/// before any read or delete.
+/// Compare the complete home-bound namespace before touching the stored path.
 pub fn scratch_matches(home: &Path, session_id: &str, scratch: &str) -> Result<PathBuf, String> {
     let expected = owned_scratch(home, session_id)?;
-    let given = PathBuf::from(scratch);
-    if scratch.is_empty() {
-        return Err("no-project session has no scratch directory".into());
+    let given = Path::new(scratch);
+    if !scratch_shape_ok(session_id, scratch) || normal_text(given) != normal_text(&expected) {
+        return Err("scratch path is not the home-owned no-project directory".into());
     }
-    if !given.is_absolute() || given.components().any(|component| matches!(component, Component::ParentDir | Component::CurDir)) {
-        return Err("scratch path is not an owned absolute directory".into());
-    }
-    if given.exists() {
-        let meta = fs::symlink_metadata(&given).map_err(|error| format!("scratch metadata: {error}"))?;
-        if is_reparse(&meta) || meta.file_type().is_symlink() {
-            return Err("scratch path is a link or reparse point".into());
-        }
-        let found = fs::canonicalize(&given).map_err(|error| format!("scratch canonical: {error}"))?;
-        if expected.exists() {
-            let want = fs::canonicalize(&expected).map_err(|error| format!("owned scratch canonical: {error}"))?;
-            if found != want {
-                return Err("scratch path is not the owned no-project directory".into());
-            }
-        } else if normal_text(&found) != normal_text(&expected) {
-            return Err("scratch path is not the owned no-project directory".into());
-        }
-        return Ok(found);
-    }
-    if normal_text(&given) != normal_text(&expected) {
-        return Err("scratch path is not the owned no-project directory".into());
-    }
-    Ok(expected)
+    crate::owned_io::directory(&expected, false).map_err(|e| format!("owned scratch unavailable: {e}"))
 }
-
 pub fn scratch_shape_ok(session_id: &str, scratch: &str) -> bool {
-    let path = Path::new(scratch);
-    if !path.is_absolute() || path.components().any(|component| matches!(component, Component::ParentDir | Component::CurDir)) {
-        return false;
-    }
-    let mut parts = path.components().rev();
-    match (parts.next(), parts.next()) {
-        (Some(Component::Normal(file)), Some(Component::Normal(dir))) => {
-            file == session_id && dir == "fractal-noproject-scratch" && safe_component(session_id)
+    let path=Path::new(scratch);
+    if !path.is_absolute() || path.components().any(|c| matches!(c,Component::ParentDir|Component::CurDir)) { return false; }
+    let mut parts=path.components().rev();
+    match (parts.next(),parts.next(),parts.next()) {
+        (Some(Component::Normal(id)),Some(Component::Normal(key)),Some(Component::Normal(dir))) => {
+            let key=key.to_string_lossy();
+            id==session_id && safe_component(session_id) && dir=="fractal-noproject-scratch"
+                && key.len()==64 && key.bytes().all(|b| b.is_ascii_hexdigit())
         }
-        _ => false,
+        _=>false,
     }
 }

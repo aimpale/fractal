@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROVIDERS: [&str; 3] = ["codex", "grok", "dsh"];
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 pub const MODE_CHAT: &str = "chat";
 pub const MODE_CODEX_DSH_PRIVATE_V1: &str = "codex-dsh-private-v1";
 
@@ -41,6 +41,8 @@ pub struct AppState {
     pub presentation: PresentationState,
     /// Changes when project/session membership or visible headers change, not per token.
     pub index_revision: u64,
+    /// Restrictive only: an opaque native approval may persist beyond a session.
+    pub native_scope_restrictions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -66,6 +68,42 @@ pub struct StoredAttachment {
     pub staged_rel: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkedContext {
+    pub origin: String,
+    pub source_session_id: String,
+    pub source_attempt_id: Option<String>,
+    pub source_recovery_basis: u64,
+    pub text: String,
+    pub sha256: String,
+    pub truncated: bool,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DraftRestoreGuard {
+    pub attempt_id: String,
+    pub source_revision: u64,
+    pub cleared_revision: u64,
+    pub client_edit_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all="snake_case")]
+pub enum OutcomeSource { NativeTerminal, AdapterRejection, TransportFailure, HostPreDispatchStop, Recovery }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObservedOutcome {
+    pub attempt_id: String,
+    pub state: String,
+    pub source: OutcomeSource,
+    pub observed_at: u64,
+    pub connection_epoch: Option<u64>,
+    pub native_session_id: Option<String>,
+    pub native_turn_id: Option<String>,
+    pub cause: Option<crate::presentation::SafeCause>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Project {
@@ -88,6 +126,12 @@ pub struct Session {
     pub messages: Vec<ChatMessage>,
     pub draft: String,
     pub draft_revision: u64,
+    pub draft_edit_id: String,
+    pub draft_restore_guard: Option<DraftRestoreGuard>,
+    pub linked_context: Option<LinkedContext>,
+    pub last_outcome: Option<ObservedOutcome>,
+    /// A native session-wide approval may outlive this process binding.
+    pub permission_scope_expanded: bool,
     pub config_revision: u64,
     pub requested_mode: String,
     pub attachments: Vec<StoredAttachment>,
@@ -158,6 +202,7 @@ impl AppState {
             receipts: Vec::new(),
             presentation: PresentationState::default(),
             index_revision: 0,
+            native_scope_restrictions: Vec::new(),
         }
     }
 
@@ -352,6 +397,11 @@ impl Session {
             messages: Vec::new(),
             draft: String::new(),
             draft_revision: 0,
+            draft_edit_id: String::new(),
+            draft_restore_guard: None,
+            linked_context: None,
+            last_outcome: None,
+            permission_scope_expanded: false,
             config_revision: 0,
             requested_mode: String::new(),
             attachments: Vec::new(),

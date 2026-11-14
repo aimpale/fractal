@@ -8,6 +8,7 @@ use crate::bounded::{self, ReadFault};
 use crate::model::StoredAttachment;
 use crate::presentation::AttachmentRef;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -52,10 +53,7 @@ pub fn stage(home: &Path, session_id: &str, source: &Path, revision: u64) -> Res
     let rel = PathBuf::from("attachments").join(session_id).join(format!("{id}-{revision}.txt"));
     let rel_text = rel.to_string_lossy().replace('\\', "/");
     let dest = bounded::stage_file(home, session_id, &rel_text)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("attachment stage: {error}"))?;
-    }
-    fs::write(&dest, text.as_bytes()).map_err(|error| format!("attachment stage write: {error}"))?;
+    crate::owned_io::create_new(&dest, text.as_bytes()).map_err(|error| format!("attachment stage write: {error}"))?;
     Ok(StoredAttachment {
         id,
         revision,
@@ -97,6 +95,7 @@ pub fn verify_source(att: &StoredAttachment) -> Result<(), String> {
 }
 
 pub fn read_staged(home: &Path, att: &StoredAttachment) -> Result<String, String> {
+    validate_record(&stage_session(att)?, att)?;
     let session = stage_session(att)?;
     let path = bounded::stage_file(home, &session, &att.staged_rel)?;
     let bytes = match bounded::read_limited(&path, MAX_TEXT_BYTES) {
@@ -125,23 +124,25 @@ fn stage_session(att: &StoredAttachment) -> Result<String, String> {
 
 pub fn delete_staged(home: &Path, att: &StoredAttachment) -> Result<(), String> {
     let session = stage_session(att)?;
+    validate_record(&session, att)?;
     let path = bounded::stage_file(home, &session, &att.staged_rel)?;
-    if path == Path::new(&att.source_path) {
-        return Err("refusing to delete the selected source".into());
-    }
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err("staged attachment is a link; it was not deleted".into());
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("attachment cleanup: {error}")),
-    }
-    match fs::remove_file(&path) {
+    match crate::owned_io::delete(&path, Path::new(&att.source_path)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("attachment cleanup: {error}")),
     }
+}
+
+pub fn validate_record(session_id: &str, att: &StoredAttachment) -> Result<(), String> {
+    let expected=format!("attachments/{session_id}/{}-{}.txt",att.id,att.revision);
+    if !bounded::safe_component(session_id) || !bounded::safe_component(&att.id)
+        || att.revision==0 || att.sha256.len()!=64 || !att.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || att.size_bytes>MAX_TEXT_BYTES as u64 || att.origin!="explicit_user_file"
+        || att.mime!="text/plain" || !bounded::safe_component(&att.name)
+        || att.staged_rel.replace('\\',"/")!=expected || !Path::new(&att.source_path).is_absolute() {
+        return Err("attachment identity is not the exact owned session/file revision".into());
+    }
+    Ok(())
 }
 
 pub fn reference_block(name: &str, sha: &str, body: &str) -> String {

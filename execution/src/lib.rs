@@ -7,6 +7,7 @@
 pub mod admission;
 pub mod attachments;
 pub mod bounded;
+mod owned_io;
 pub mod backend;
 pub mod queue;
 pub mod journal;
@@ -31,6 +32,7 @@ pub use presentation::{
     Cursor, HistoryFragment, HistoryHead, HistoryPage, InstructionDelivery, NativeCommand, Page,
     PermissionView, ProjectSummary, RecoveryView, RuntimeView, SessionSummary, SessionView,
     TimingView,
+    DraftSetRequest, ChatSendRequest, ChatConfigRequest, NativeCommandRequest, ContinueRequest,
 };
 
 pub use model::{

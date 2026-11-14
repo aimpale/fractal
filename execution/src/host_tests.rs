@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 struct Fixture {
     host: Host,
     native: Receiver<NativeCommand>,
+    spawned: Arc<std::sync::Mutex<Vec<Receiver<NativeCommand>>>>,
     bridge_commands: Receiver<BridgeCommand>,
     _bridge_events: Sender<BridgeEvent>,
     _dir: tempfile::TempDir,
@@ -38,13 +39,22 @@ impl Fixture {
         live.backend_started = true;
         live.connected = true;
         live.connection_epoch = 11;
+        live.owned_active=Some(1);live.owned_baseline=Some(1);
         live.binding_provider = "codex".into();
         live.binding_policy = "unspecified".into();
         live.binding_cwd = state.project_of_session(&session).unwrap().path.clone();
         let mut lives = HashMap::new();
         lives.insert(session, live);
+        let spawned=Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_receivers=spawned.clone();
+        let factory=Arc::new(move |_:PathBuf,_:crate::queue::Sender<NativeEvent>| {
+            let (backend,commands)=Backend::test_channel();
+            factory_receivers.lock().unwrap().push(commands);
+            backend
+        });
         Self {
             host: Host {
+                backend_factory: factory,
                 home,
                 _lease: lease,
                 epoch: 7,
@@ -53,6 +63,7 @@ impl Fixture {
                 journal,
                 diagnostics,
                 live: lives,
+                warm: HashMap::new(),
                 bridge: Bridge { tx: bridge_tx, rx: bridge_rx },
                 observer,
                 pending_inspect: None,
@@ -71,6 +82,7 @@ impl Fixture {
                 no_clients_since: None,
             },
             native,
+            spawned,
             bridge_commands,
             _bridge_events: bridge_events,
             _dir: dir,
@@ -433,6 +445,7 @@ fn stop_before_handshake_cancels_the_local_queue_and_cannot_later_send_prompt() 
     let mut f = Fixture::new();
     let session = f.session();
     f.host.live.get_mut(&session).unwrap().connected = false;
+    {let source=f.host.state.session_mut(&session).unwrap();source.draft="keep my queued draft".into();source.draft_edit_id="q".into();}
     let request = f.command("queued-before-handshake", OP_CHAT_SEND,
         serde_json::json!({"session_id":session}), serde_json::json!({"text":"keep my queued draft","expected_draft_revision":0,"expected_config_revision":0,"client_edit_id":"q","attachment_refs":[]}));
     assert_eq!(f.host.handle_command(request).receipt.outcome, "accepted");
@@ -490,7 +503,7 @@ fn diagnostic_cause_survives_service_and_unknown_but_not_confirmed_recovery_or_s
     push(&mut f, &session, cause("attempt-a", Kind::ServiceOutput, 0));
     push(&mut f, &session, cause("attempt-a", Kind::Eof, 0));
     assert_eq!(f.host.live.get(&session).unwrap().diagnostic.as_ref().unwrap().kind, Kind::AuthError);
-    f.host.apply_native(&session, NativeEvent::TurnDone { attempt_id:"attempt-a".into(), status:"completed".into(), detail:String::new() });
+    f.host.apply_native(&session, NativeEvent::NativeTerminal { attempt_id:"attempt-a".into(), status:"completed".into(), native_turn_id:Some("native-a".into()) });
     assert!(f.host.live.get(&session).unwrap().diagnostic.is_none());
     push(&mut f, &session, cause("attempt-a", Kind::AuthError, 401));
     assert!(f.host.live.get(&session).unwrap().diagnostic.is_none(), "late cause resurrected a recovered turn alarm");
@@ -513,6 +526,7 @@ fn diagnostic_cause_survives_service_and_unknown_but_not_confirmed_recovery_or_s
     }
     assert!(f.host.diagnostics.history.iter().any(|event| event.kind==Kind::AuthError));
     assert!(!f.host.diagnostics.history.iter().any(|event| event.epoch==0));
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Retire{attempt_id} if attempt_id=="attempt-b"));
     f.no_effect();
 }
 
@@ -678,20 +692,20 @@ fn advertised_command_is_sent_as_a_typed_prompt_and_an_unknown_name_is_not() {
     let mut f = Fixture::new();
     let session = f.session();
     let live = f.host.live.get_mut(&session).unwrap();
-    live.commands_status = "advertised".into();
+    live.commands_status = "available".into();
     live.commands.push(crate::presentation::NativeCommand {
         id: "review".into(), name: "review".into(), description: "Review".into(), input_hint: None, supported: true, reason: None,
     });
     live.catalog.models.push(crate::model::ModelChoice { id: "fixture-model".into(), label: "Fixture".into(), detail: String::new(), efforts: vec![], default_effort: String::new() });
     live.effective_model = "fixture-model".into();
     let refused = f.host.handle_command(f.command("bad", OP_CHAT_NATIVE, serde_json::json!({"session_id": session}),
-        serde_json::json!({"name": "shell", "arguments": "rm", "expected_config_revision": 0})));
+        serde_json::json!({"command_id": "shell", "arguments": "rm", "expected_config_revision": 0})));
     assert_eq!(refused.receipt.code, "unsupported");
     let accepted = f.host.handle_command(f.command("ok", OP_CHAT_NATIVE, serde_json::json!({"session_id": session}),
-        serde_json::json!({"name": "review", "arguments": "src", "expected_config_revision": 0})));
+        serde_json::json!({"command_id": "review", "arguments": "src", "expected_config_revision": 0})));
     assert_eq!(accepted.receipt.outcome, "accepted", "{}", accepted.receipt.message);
     match f.native.try_recv().unwrap() {
-        NativeCommand::Prompt { text, .. } => assert!(text.contains("/review src")),
+        NativeCommand::SlashPrompt { text, reference, .. } => {assert_eq!(text,"/review src");assert!(reference.contains("Fractal reference"));},
         other => panic!("expected the offered command, got {other:?}"),
     }
 }
@@ -731,6 +745,7 @@ fn newer_draft_survives_source_failure_and_a_late_clear_ack() {
     let mut f = Fixture::new();
     let session = f.session();
     f.host.state.session_mut(&session).unwrap().draft = "original".into();
+    f.host.state.session_mut(&session).unwrap().draft_edit_id = "case".into();
     f.host.live.get_mut(&session).unwrap().connected = false;
     let mut payload = send_payload("original");
     payload["expected_draft_revision"] = serde_json::json!(0);
@@ -769,7 +784,11 @@ fn prepare_does_not_skip_other_providers_as_missing_sessions() {
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let omitted = reply.receipt.result["omitted"].to_string();
     assert!(!omitted.contains("no-session"));
-    assert!(omitted.contains("prepare-only"));
+    assert_eq!(f.host.warm.len(),2,"installed providers receive actual prepare slots");
+    let receivers=f.spawned.lock().unwrap();
+    assert_eq!(receivers.len(),2);
+    for receiver in receivers.iter(){assert!(matches!(receiver.try_recv().unwrap(),NativeCommand::Prepare{..}));assert!(receiver.try_recv().is_err());}
+    drop(receivers);
     assert_eq!(f.host.state.iter_sessions().count(), 1);
     f.no_effect();
 }
@@ -788,3 +807,5 @@ fn unknown_ordinary_writer_blocks_work_in_another_directory() {
     assert_eq!(reply.receipt.code, "busy", "{}", reply.receipt.message);
     f.no_effect();
 }
+
+include!("host_direct_tests.rs");

@@ -4,7 +4,7 @@ use fractal_execution::client::ensure_host;
 use fractal_execution::ipc::Client;
 use fractal_execution::model::{new_id, now_ms, AppState, WorkRecord};
 use fractal_execution::protocol::{
-    CommandEnvelope, HostEvent, Snapshot, WireReply, OP_CHAT_SEND, OP_PROJECT_ENSURE, OP_HISTORY,
+    CommandEnvelope, HostEvent, Snapshot, WireReply, OP_CHAT_SEND, OP_CHAT_CONFIG, OP_SESSION_PREPARE, OP_SESSION_INSPECT, OP_PROJECT_ENSURE, OP_HISTORY,
     OP_SESSION_CREATE, OP_SHUTDOWN, OP_SNAPSHOT, OP_WORK_INSPECT, OP_WORK_REVOKE,
     OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
@@ -121,15 +121,9 @@ fn required(args: &[String], name: &str) -> Result<String, CliError> {
 }
 
 fn read_bounded(path: &str, limit: usize, label: &str) -> Result<String, CliError> {
-    let meta = std::fs::metadata(path).map_err(|e| CliError::new(format!("{label} metadata failed: {e}")))?;
-    if meta.len() as usize > limit {
-        return Err(CliError::new(format!("{label} exceeds {limit} bytes")));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| CliError::new(format!("{label} read failed: {e}")))?;
-    if text.len() > limit {
-        return Err(CliError::new(format!("{label} exceeds {limit} bytes after read")));
-    }
-    Ok(text)
+    let named=Path::new(path);
+    let path=if named.is_absolute(){named.to_path_buf()}else{std::env::current_dir().map_err(|e|CliError::new(e.to_string()))?.join(named)};
+    fractal_execution::bounded::read_utf8_limited(&path,limit).map_err(|e|CliError::new(format!("{label}: {}",e.message())))
 }
 
 fn home_arg(args: &[String]) -> Result<PathBuf, CliError> {
@@ -391,23 +385,30 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
         None, Duration::from_secs(10))?;
     let before_messages = head.receipt.result.get("message_count").and_then(Value::as_u64)
         .ok_or_else(|| CliError::new("history head unavailable; send refused"))?;
+    let target=json!({"session_id":session.id});
+    let mut view:fractal_execution::presentation::SessionView=serde_json::from_value(request(&client,OP_SESSION_INSPECT,target.clone(),json!({}),None,Duration::from_secs(10))?.receipt.result)
+        .map_err(|e|CliError::new(format!("session inspect: {e}")))?;
+    if value(args,"--model").is_some() || value(args,"--effort").is_some() {
+        request(&client,OP_SESSION_PREPARE,target.clone(),json!({"prewarm_others":false}),None,Duration::from_secs(10))?;
+        let ready_by=Instant::now()+Duration::from_secs(20);
+        while view.config.models.is_empty() && Instant::now()<ready_by {
+            std::thread::sleep(Duration::from_millis(50));
+            view=serde_json::from_value(request(&client,OP_SESSION_INSPECT,target.clone(),json!({}),None,Duration::from_secs(10))?.receipt.result).map_err(|e|CliError::new(e.to_string()))?;
+        }
+        if view.config.models.is_empty(){return Err(CliError::new("native catalogue was not confirmed; no model turn sent"));}
+        let config=fractal_execution::presentation::ChatConfigRequest{model:value(args,"--model"),effort:value(args,"--effort"),mode:None,expected_config_revision:view.config.revision};
+        let applied=request(&client,OP_CHAT_CONFIG,target.clone(),serde_json::to_value(config).unwrap(),None,Duration::from_secs(10))?;
+        view.config=serde_json::from_value(applied.receipt.result).map_err(|e|CliError::new(e.to_string()))?;
+    }
     let request_id = value(args, "--request-id");
     let reply = request(
         &client,
         OP_CHAT_SEND,
         json!({"session_id": session.id}),
-        json!({
-            "text": text,
-            "model": value(args, "--model").unwrap_or_default(),
-            "effort": value(args, "--effort").unwrap_or_default(),
-            "expected_draft_revision": session.draft_revision,
-            "expected_config_revision": session.config_revision,
-            "client_edit_id": new_id("edit"),
-            "attachment_refs": session.attachments.iter().map(|item| json!({
-                "id": item.id, "revision": item.revision, "sha256": item.sha256,
-                "name": item.name, "mime": item.mime, "size_bytes": item.size_bytes, "origin": item.origin
-            })).collect::<Vec<_>>()
-        }),
+        serde_json::to_value(fractal_execution::presentation::ChatSendRequest{
+            text,expected_draft_revision:view.draft_revision,expected_config_revision:view.config.revision,
+            client_edit_id:new_id("cli-message"),attachment_refs:Vec::new(),
+        }).unwrap(),
         request_id.clone(),
         Duration::from_secs(30),
     )?;

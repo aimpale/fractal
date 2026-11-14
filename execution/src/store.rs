@@ -29,11 +29,9 @@ pub enum StateClass {
 
 pub fn classify(home: &Path) -> StateClass {
     let path = state_path(home);
-    if !path.exists() {
-        return StateClass::Fresh;
-    }
-    let bytes = match fs::read(&path) {
+    let bytes = match read_state(&path) {
         Ok(bytes) => bytes,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return StateClass::Fresh,
         Err(e) => return StateClass::Corrupt(format!("state read failed: {e}")),
     };
     let value: serde_json::Value = match serde_json::from_slice(&bytes) {
@@ -42,15 +40,15 @@ pub fn classify(home: &Path) -> StateClass {
     };
     let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
     if version == STATE_VERSION as u64 {
-        if !["projects", "unbound_sessions", "works", "receipts", "host_epoch_last", "clean_shutdown", "last_provider", "presentation", "index_revision"]
+        if !["projects", "unbound_sessions", "works", "receipts", "host_epoch_last", "clean_shutdown", "last_provider", "presentation", "index_revision", "native_scope_restrictions"]
             .iter().all(|key| value.get(*key).is_some()) {
-            return StateClass::Corrupt("state3 required identity fields are missing".into());
+            return StateClass::Corrupt("state4 required identity fields are missing".into());
         }
         match serde_json::from_value::<AppState>(value) {
-            Ok(state) => match validate(&state) { Ok(()) => StateClass::Current, Err(e) => StateClass::Corrupt(e) },
-            Err(e) => StateClass::Corrupt(format!("invalid state3 structure: {e}")),
+            Ok(state) => match validate(&state).and_then(|_|validate_home(home,&state)) { Ok(()) => StateClass::Current, Err(e) => StateClass::Corrupt(e) },
+            Err(e) => StateClass::Corrupt(format!("invalid state4 structure: {e}")),
         }
-    } else if version == 1 || version == 2 {
+    } else if version == 1 || version == 2 || version == 3 {
         StateClass::Legacy(version)
     } else if version == 0 {
         StateClass::Corrupt("state has no supported version marker".into())
@@ -61,7 +59,7 @@ pub fn classify(home: &Path) -> StateClass {
 
 fn validate_sessions<'a>(sessions: &'a [crate::model::Session], seen: &mut std::collections::HashSet<&'a str>) -> Result<(), String> {
     for session in sessions {
-        if session.id.is_empty() || !seen.insert(session.id.as_str()) || !crate::model::PROVIDERS.contains(&session.provider.as_str()) {
+        if !crate::bounded::safe_component(&session.id) || !seen.insert(session.id.as_str()) || !crate::model::PROVIDERS.contains(&session.provider.as_str()) {
             return Err("invalid/duplicate native session owner/provider".into());
         }
         if !matches!(session.mode.as_str(), crate::model::MODE_CHAT | crate::model::MODE_CODEX_DSH_PRIVATE_V1) {
@@ -79,6 +77,30 @@ fn validate_sessions<'a>(sessions: &'a [crate::model::Session], seen: &mut std::
             if crate::bounded::stage_file(Path::new("."), &session.id, &attachment.staged_rel).is_err() {
                 return Err("attachment stage is outside the owned namespace".into());
             }
+            crate::attachments::validate_record(&session.id, attachment)?;
+        }
+        if let Some(guard)=&session.draft_restore_guard {
+            if guard.attempt_id.is_empty() || guard.attempt_id.len()>160
+                || guard.client_edit_id.is_empty() || guard.client_edit_id.len()>160
+                || guard.cleared_revision<=guard.source_revision || guard.cleared_revision>session.draft_revision {
+                return Err("invalid draft restore ownership".into());
+            }
+        }
+        if let Some(link)=&session.linked_context {
+            use sha2::{Digest,Sha256};
+            if session.is_work() || link.origin!="linked_history" || link.source_session_id==session.id
+                || !crate::bounded::safe_component(&link.source_session_id)
+                || link.text.len()>32*1024 || link.sha256!=format!("{:x}",Sha256::digest(link.text.as_bytes())) {
+                return Err("invalid linked reference origin, identity, or bounds".into());
+            }
+        }
+        if let Some(outcome)=&session.last_outcome {
+            if outcome.attempt_id.is_empty() || outcome.attempt_id.len()>160
+                || !matches!(outcome.state.as_str(),"completed"|"cancelled"|"failed"|"refused"|"max_tokens"|"unknown")
+                || outcome.native_session_id.as_ref().is_some_and(|v|v.len()>1024)
+                || outcome.native_turn_id.as_ref().is_some_and(|v|v.len()>1024) {
+                return Err("invalid bounded observed outcome".into());
+            }
         }
     }
     Ok(())
@@ -87,6 +109,9 @@ fn validate_sessions<'a>(sessions: &'a [crate::model::Session], seen: &mut std::
 fn validate(state: &AppState) -> Result<(), String> {
     if state.host_epoch_last == u64::MAX { return Err("host epoch allocation is exhausted; no writer may reuse it".into()); }
     if !crate::model::PROVIDERS.contains(&state.last_provider.as_str()) { return Err("unknown last provider; no automatic native switch".into()); }
+    if state.native_scope_restrictions.len()>3 || state.native_scope_restrictions.iter().any(|p|!crate::model::PROVIDERS.contains(&p.as_str())) {
+        return Err("invalid bounded native permission restriction facts".into());
+    }
     use std::collections::HashSet;
     let mut projects = HashSet::new();
     let mut sessions = HashSet::new();
@@ -186,14 +211,14 @@ pub fn load_writer(home: &Path, default_cwd: &Path) -> std::io::Result<LoadedSta
         let _ = default_cwd;
         return Ok(LoadedState {
             state: AppState::fresh(),
-            note: Some("Новый authority home создан в version3".into()),
+            note: Some("Новый authority home создан в version4".into()),
         });
     }
-    let bytes = fs::read(state_path(home))?;
+    let bytes = read_state(&state_path(home))?;
     let state: AppState = serde_json::from_slice(&bytes).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("version3 state did not deserialize: {e}"),
+            format!("version4 state did not deserialize: {e}"),
         )
     })?;
     if state.version != STATE_VERSION {
@@ -202,7 +227,7 @@ pub fn load_writer(home: &Path, default_cwd: &Path) -> std::io::Result<LoadedSta
             format!("state version {} changed during load", state.version),
         ));
     }
-    validate(&state).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    validate(&state).and_then(|_|validate_home(home,&state)).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(LoadedState { state, note: None })
 }
 
@@ -212,7 +237,7 @@ pub fn inspect_read_only(home: &Path) -> std::io::Result<serde_json::Value> {
     let class = classify(home);
     match class {
         StateClass::Current | StateClass::Legacy(_) => {
-            let bytes = fs::read(state_path(home))?;
+            let bytes = read_state(&state_path(home))?;
             serde_json::from_slice(&bytes).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, format!("state read failed: {e}"))
             })
@@ -232,20 +257,34 @@ pub fn inspect_read_only(home: &Path) -> std::io::Result<serde_json::Value> {
     }
 }
 
-pub fn save(home: &Path, state: &AppState) -> std::io::Result<()> {
-    let path = state_path(home);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+const MAX_STATE_BYTES:usize=64*1024*1024;
+fn read_state(path:&Path)->std::io::Result<Vec<u8>> {crate::owned_io::read_snapshot(path,MAX_STATE_BYTES)}
+fn validate_home(home:&Path,state:&AppState)->Result<(),String> {
+    for session in &state.unbound_sessions {
+        if !session.scratch_path.is_empty() {crate::bounded::scratch_matches(home,&session.id,&session.scratch_path)?;}
     }
-    let text = serde_json::to_string_pretty(state)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    use std::io::Write;
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &path)
+    for session in state.iter_sessions() {
+        if let Some(link)=&session.linked_context {
+            let source=state.session(&link.source_session_id).ok_or("linked reference source is missing")?;
+            if source.is_work() || state.project_of_session(&source.id).map(|p|&p.id)!=state.project_of_session(&session.id).map(|p|&p.id) {
+                return Err("linked reference crosses its ordinary project scope".into());
+            }
+        }
+    }
+    Ok(())
+}
+pub fn save(home: &Path, state: &AppState) -> std::io::Result<()> {
+    validate(state).and_then(|_|validate_home(home,state)).map_err(|e|std::io::Error::new(std::io::ErrorKind::InvalidData,e))?;
+    let path=state_path(home);
+    let parent=path.parent().unwrap();
+    crate::owned_io::directory(parent,true)?;
+    let text=serde_json::to_vec_pretty(state).map_err(|e|std::io::Error::new(std::io::ErrorKind::InvalidData,e))?;
+    if text.len()>MAX_STATE_BYTES {return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"state exceeds64MiB; no truncated save"));}
+    let tmp=parent.join(format!("{}.json.tmp",crate::model::new_id("state")));
+    crate::owned_io::create_new(&tmp,&text)?;
+    let result=fs::rename(&tmp,&path);
+    if result.is_err() {let _=crate::owned_io::delete(&tmp,&path);}
+    result
 }
 
 /// Conservative restart classification. A coordinated work and every direct
@@ -264,10 +303,7 @@ fn recover_session(session: &mut crate::model::Session, now: u64) -> bool {
         }
     }
     if let Some(original) = original {
-        if session.draft.is_empty() && session.draft != original {
-            session.draft = original;
-            session.draft_revision = session.draft_revision.saturating_add(1);
-        }
+        restore_draft(session, &attempt, &original);
     }
     let notice = if session.is_work() {
         "Предыдущий host завершился до terminal coordinated work; native recovery/resume/return не выполняются. Исход неизвестен, частичные факты сохранены для inspect."
@@ -275,6 +311,7 @@ fn recover_session(session: &mut crate::model::Session, now: u64) -> bool {
         "Предыдущий host завершился во время хода; исход неизвестен. Частичный результат сохранён, автоматического повтора нет."
     };
     session.messages.push(ChatMessage::new("notice", "СИСТЕМА", notice));
+    session.last_outcome=Some(crate::model::ObservedOutcome{attempt_id:attempt,state:"unknown".into(),source:crate::model::OutcomeSource::Recovery,observed_at:now,connection_epoch:None,native_session_id:session.native_session_id.clone(),native_turn_id:None,cause:None});
     session.recovery_state = "unknown".into();
     session.recovery_basis = session.recovery_basis.saturating_add(1);
     session.updated_at = now;
@@ -321,7 +358,7 @@ pub fn recover_interrupted(state: &mut AppState) -> usize {
 pub fn import_state2_copy(bytes: &[u8]) -> Result<AppState, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("state2 copy is not JSON: {e}"))?;
     let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
-    if version != 2 { return Err(format!("import expects state version 2, found {version}")); }
+    if version != 2 && version != 3 { return Err(format!("import expects a state2/3 copy, found {version}")); }
     let mut value = value;
     value["version"] = serde_json::json!(STATE_VERSION);
     if value.get("unbound_sessions").is_none() { value["unbound_sessions"] = serde_json::json!([]); }
@@ -334,9 +371,34 @@ pub fn import_state2_copy(bytes: &[u8]) -> Result<AppState, String> {
         });
     }
     if value.get("index_revision").is_none() { value["index_revision"] = serde_json::json!(0); }
-    let state: AppState = serde_json::from_value(value).map_err(|e| format!("state2 copy does not map to state3: {e}"))?;
+    value["native_scope_restrictions"]=serde_json::json!([]);
+    let mut state: AppState = serde_json::from_value(value).map_err(|e| format!("legacy copy does not map to state4: {e}"))?;
+    for session in state.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).chain(state.unbound_sessions.iter_mut()) {
+        // Old ownership and pseudo-link labels are not evidence for new guards.
+        session.draft_restore_guard=None;
+        session.draft_edit_id=String::new();
+        session.linked_context=None;
+        session.permission_scope_expanded=session.native_session_id.is_some();
+        session.continuation_linked.clear();
+        session.continuation_outcome.clear();
+    }
+    let unknown=state.iter_sessions().filter(|s|s.native_session_id.is_some()&&s.provider!="codex").map(|s|s.provider.clone()).collect::<std::collections::HashSet<_>>();
+    state.native_scope_restrictions.extend(unknown);
     validate(&state)?;
     Ok(state)
+}
+
+pub fn restore_draft(session: &mut crate::model::Session, attempt: &str, original: &str) -> bool {
+    let owned=session.draft_restore_guard.as_ref().is_some_and(|g|
+        g.attempt_id==attempt && g.cleared_revision==session.draft_revision
+        && g.client_edit_id==session.draft_edit_id && session.draft.is_empty());
+    if !owned { return false; }
+    session.draft_restore_guard=None;
+    if session.draft==original { return false; }
+    session.draft=original.to_string();
+    session.draft_revision=session.draft_revision.saturating_add(1);
+    session.draft_edit_id=crate::model::new_id("restored-edit");
+    true
 }
 
 #[cfg(test)]
@@ -451,6 +513,8 @@ mod tests {
         state.new_session("codex");
         let s = state.active_session_mut().unwrap();
         s.in_flight = Some("attempt-1".into());
+        s.draft_revision=1;s.draft_edit_id="owned-edit".into();
+        s.draft_restore_guard=Some(crate::model::DraftRestoreGuard{attempt_id:"attempt-1".into(),source_revision:0,cleared_revision:1,client_edit_id:"owned-edit".into()});
         let mut user = ChatMessage::new("you", "you", "unfinished request");
         user.id = "user-attempt-1".into();
         user.status = "done".into();

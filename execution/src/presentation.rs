@@ -8,6 +8,46 @@ use crate::backend::PermissionRequest;
 use crate::model::{Choice, ModelChoice};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftSetRequest {
+    pub text: String,
+    pub expected_draft_revision: u64,
+    pub client_edit_id: String,
+    #[serde(default)]
+    pub attachment_refs: Option<Vec<AttachmentRef>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSendRequest {
+    pub text: String,
+    pub expected_draft_revision: u64,
+    pub expected_config_revision: u64,
+    pub client_edit_id: String,
+    pub attachment_refs: Vec<AttachmentRef>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatConfigRequest {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub mode: Option<String>,
+    pub expected_config_revision: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCommandRequest {
+    pub command_id: String,
+    pub arguments: String,
+    pub expected_config_revision: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueRequest { pub basis_revision: u64, pub kind: String }
+
 /// Count encoded bytes without allocating an unbounded JSON buffer.
 pub fn encoded_len(value: &impl Serialize, limit: usize) -> Result<usize, String> {
     struct Budget { used: usize, limit: usize }
@@ -122,6 +162,14 @@ pub struct TimingView {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeView {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub outcome: Option<crate::model::ObservedOutcome>,
+    #[serde(default)]
+    pub native_background_pending: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub owned_active_processes: Option<u32>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub owned_baseline_processes: Option<u32>,
     pub session_id: String,
     pub actor_id: Option<String>,
     pub attempt_id: Option<String>,

@@ -23,7 +23,8 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Environment::{GetEnvironmentStringsW, FreeEnvironmentStringsW};
 use windows_sys::Win32::System::JobObjects::{CreateJobObjectW, SetInformationJobObject,
     AssignProcessToJobObject, TerminateJobObject, JobObjectExtendedLimitInformation,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    QueryInformationJobObject, JobObjectBasicAccountingInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{CreateProcessW,
@@ -385,6 +386,18 @@ impl OwnedProcess {
         }
         Ok(())
     }
+    /// Snapshot of this private job only. Failure is unknown, never zero.
+    pub fn active_process_count(&self) -> Result<u32, ProcessError> {
+        // SAFETY: this C record contains only integer fields. The owned job
+        // handle and correctly-sized writable output remain live for the call.
+        let mut info:JOBOBJECT_BASIC_ACCOUNTING_INFORMATION=unsafe {std::mem::zeroed()};
+        if unsafe {QueryInformationJobObject(raw(&self.job),JobObjectBasicAccountingInformation,
+            (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,null_mut())}==0 {
+            return Err(os_error("QueryInformationJobObject"));
+        }
+        Ok(info.ActiveProcesses)
+    }
 }
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
@@ -482,6 +495,23 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(5);
         while !path.exists() && Instant::now() < end { std::thread::sleep(Duration::from_millis(10)); }
         assert!(path.exists(), "owned test helper did not become ready");
+    }
+
+    #[test]
+    fn owned_job_count_observes_a_survivor_after_primary_exit_and_confirmed_cleanup() {
+        let dir=tempfile::tempdir().unwrap();
+        let mut child=OwnedProcess::spawn(&child_spec(dir.path(),"spawn_then_exit"),"job-count-fixture").unwrap();
+        wait_marker(&dir.path().join("marker"));
+        assert!(child.wait_timeout(Duration::from_secs(5)).unwrap().is_some());
+        assert!(child.active_process_count().unwrap()>0,"a surviving owned child is not an idle/empty job");
+        child.kill_tree().unwrap();
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop {
+            let active=child.active_process_count().unwrap();
+            if active==0 {break;}
+            assert!(Instant::now()<deadline,"owned descendants did not retire");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

@@ -39,9 +39,13 @@ pub fn handle(state: &AppState, command: &CommandEnvelope, seq: u64) -> CommandR
     };
     let (mut index, mut offset) = cursor.as_ref().map(|c| (c.index, c.offset)).unwrap_or((start, 0));
     if index > session.messages.len() { return reject("stale_cursor", "message index no longer exists"); }
+    // The owner does not mutate this borrowed state while one page is built.
+    // At most32 fragment messages plus the next cursor need a digest here.
+    let mut hashes=std::collections::HashMap::with_capacity(MAX_FRAGMENTS+1);
+    let mut body_hash=|index:usize|hashes.entry(index).or_insert_with(||digest(&session.messages[index].body)).clone();
     if let Some(cursor) = &cursor {
         let Some(message) = session.messages.get(index) else { return reject("stale_cursor", "cursor points past current history"); };
-        if cursor.message_id != message.id || cursor.body_sha256 != digest(&message.body) {
+        if cursor.message_id != message.id || cursor.body_sha256 != body_hash(index) {
             return reject("stale_cursor", "message changed; restart this message with a fresh page");
         }
     }
@@ -59,7 +63,7 @@ pub fn handle(state: &AppState, command: &CommandEnvelope, seq: u64) -> CommandR
         }
         let mut end = offset.saturating_add(FRAGMENT_BYTES).min(message.body.len());
         while !message.body.is_char_boundary(end) { end -= 1; }
-        let hash = digest(&message.body);
+        let hash = body_hash(index);
         let fragment = HistoryFragment { index, message_id: message.id.clone(), role: message.role.clone(),
             author: message.author.clone(), status: message.status.clone(), meta: message.meta.clone(),
             updated_at: message.updated_at, body_sha256: hash, body_offset: offset,
@@ -73,7 +77,7 @@ pub fn handle(state: &AppState, command: &CommandEnvelope, seq: u64) -> CommandR
     page.complete = index == session.messages.len();
     if !page.complete {
         let message = &session.messages[index];
-        page.next = Some(Cursor { index, offset, message_id: message.id.clone(), body_sha256: digest(&message.body) });
+        page.next = Some(Cursor { index, offset, message_id: message.id.clone(), body_sha256: body_hash(index) });
     }
     if !page.complete && page.fragments.is_empty() {
         return reject("too_large", "history fragment cannot fit; no cursor progress claimed");

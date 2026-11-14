@@ -169,6 +169,9 @@ mod unsupported {
         pub fn kill_tree(&mut self) -> Result<(), ProcessError> {
             Err(ProcessError::Os("owned native process is unavailable".into()))
         }
+        pub fn active_process_count(&self) -> Result<u32, ProcessError> {
+            Err(ProcessError::Os("owned job observation is unsupported".into()))
+        }
     }
 }
 #[cfg(not(windows))]
