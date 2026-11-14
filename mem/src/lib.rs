@@ -3,6 +3,7 @@ pub mod host;
 pub mod legacy;
 pub mod lifecycle;
 pub mod model;
+mod procedure;
 mod provenance;
 pub mod schema;
 pub mod search;
@@ -13,6 +14,7 @@ pub use error::{MemError, Result};
 pub use host::HostSession;
 pub use legacy::inspect_legacy;
 pub use model::*;
+pub use procedure::{observed_terminal, ObservedTerminal};
 pub use snapshot::SnapshotInfo;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -658,8 +660,8 @@ impl Memory {
                 }
             }
 
-            // Observed tool sequence: a failure followed by a different successful
-            // action. The record states the sequence, not a proven causal remedy.
+            // Observed tool sequence: a loose lesson, or one conditional procedure
+            // when the commands normalize. Neither is a proven causal remedy.
             if completion.outcome != Outcome::Unknown && !suppress_capture && !stored_suppressed && !user_cancelled {
                 for lesson in tool_lessons(&completion.tool_results, &turn_id, &tool_uids) {
                     if event_cancelled(tx, &lesson.source_event_uid)? {
@@ -672,7 +674,7 @@ impl Memory {
                         title: lesson.title,
                         body: lesson.body,
                         conditions: lesson.conditions,
-                        tags: "tool,recovery,failure".into(),
+                        tags: lesson.tags,
                         source_kind: "tool_result".into(),
                         source_event_id: lesson.source_event_id,
                         source_event_uid: lesson.source_event_uid,
@@ -689,6 +691,10 @@ impl Memory {
                         }
                     }
                 }
+            }
+
+            if !suppress_raw {
+                record_procedure_applications(tx, &turn_id, &project_id, &completion.tool_results)?;
             }
 
             if fail_after_memory {
@@ -746,53 +752,7 @@ impl Memory {
         let evidence = safe_text(evidence, 400);
         let now = now_ms();
         self.write_tx(move |tx| {
-            let item: Option<(i64, String, i64)> = tx
-                .query_row(
-                    "SELECT d.delivered, m.status, d.revision_at_delivery \
-                     FROM delivery_items d JOIN memories m ON m.id=d.memory_id \
-                     WHERE d.turn_id=?1 AND d.memory_id=?2",
-                    params![turn_id, memory_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let Some((delivered, status, rev)) = item else {
-                return Err(MemError::NotFound {
-                    entity: "delivery item",
-                    id: format!("{turn_id}/{memory_id}"),
-                });
-            };
-            if delivered != 1 {
-                return Err(MemError::NotDelivered);
-            }
-            if status != "active" {
-                return Err(MemError::Invalid(format!(
-                    "memory {memory_id} is {status}; not applied"
-                )));
-            }
-            let current: i64 =
-                tx.query_row("SELECT revision FROM memories WHERE id=?1", [&memory_id], |r| {
-                    r.get(0)
-                })?;
-            if current != rev {
-                return Err(MemError::Conflict {
-                    entity: "memory",
-                    id: memory_id.clone(),
-                    expected: rev,
-                    found: Some(current),
-                });
-            }
-            tx.execute(
-                "UPDATE delivery_items SET applied=1, applied_at=?1, application_evidence=?2,\
-                 useful=?3 WHERE turn_id=?4 AND memory_id=?5",
-                params![
-                    now,
-                    evidence,
-                    useful.map(|b| if b { 1i64 } else { 0i64 }),
-                    turn_id,
-                    memory_id
-                ],
-            )?;
-            Ok(())
+            apply_delivery_tx(tx, &turn_id, &memory_id, &evidence, useful, now)
         })
     }
 
@@ -844,6 +804,166 @@ impl Memory {
     }
 
 
+}
+
+fn apply_delivery_tx(
+    tx: &Transaction<'_>,
+    turn_id: &str,
+    memory_id: &str,
+    evidence: &str,
+    useful: Option<bool>,
+    now: i64,
+) -> Result<()> {
+    let item: Option<(i64, String, i64, String, Option<String>)> = tx
+        .query_row(
+            "SELECT d.delivered, m.status, d.revision_at_delivery, m.scope, m.project_id \
+             FROM delivery_items d JOIN memories m ON m.id=d.memory_id \
+             WHERE d.turn_id=?1 AND d.memory_id=?2",
+            params![turn_id, memory_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((delivered, status, rev, scope, project_id)) = item else {
+        return Err(MemError::NotFound {
+            entity: "delivery item",
+            id: format!("{turn_id}/{memory_id}"),
+        });
+    };
+    if delivered != 1 {
+        return Err(MemError::NotDelivered);
+    }
+    if status != "active" {
+        return Err(MemError::Invalid(format!(
+            "memory {memory_id} is {status}; not applied"
+        )));
+    }
+    let current: i64 = tx.query_row("SELECT revision FROM memories WHERE id=?1", [memory_id], |r| r.get(0))?;
+    if current != rev {
+        return Err(MemError::Conflict {
+            entity: "memory",
+            id: memory_id.to_string(),
+            expected: rev,
+            found: Some(current),
+        });
+    }
+    let (turn_project, global_allowed): (String, i64) = tx.query_row(
+        "SELECT project_id, global_allowed FROM turns WHERE id=?1",
+        [turn_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if scope == "project" && project_id.as_deref() != Some(turn_project.as_str()) {
+        return Err(MemError::Invalid(format!("memory {memory_id} is outside this project")));
+    }
+    if scope == "global" && global_allowed == 0 {
+        return Err(MemError::Invalid(format!("memory {memory_id} is outside this turn scope")));
+    }
+    let tomb: Option<i64> = tx
+        .query_row("SELECT 1 FROM guard.tombstones WHERE memory_id=?1", [memory_id], |r| r.get(0))
+        .optional()?;
+    if tomb.is_some() {
+        return Err(MemError::Invalid(format!("memory {memory_id} is revoked")));
+    }
+    let valid: Option<i64> = tx
+        .query_row(
+            &format!(
+                "SELECT 1 FROM memories m WHERE m.id=?1 AND m.status='active' AND m.revision=?2 AND {}",
+                provenance::valid_memory("m")
+            ),
+            params![memory_id, rev],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if valid.is_none() {
+        return Err(MemError::Invalid(format!("memory {memory_id} has no current basis")));
+    }
+    tx.execute(
+        "UPDATE delivery_items SET applied=1, applied_at=?1, application_evidence=?2,\
+         useful=?3 WHERE turn_id=?4 AND memory_id=?5",
+        params![
+            now,
+            evidence,
+            useful.map(|value| if value { 1i64 } else { 0i64 }),
+            turn_id,
+            memory_id
+        ],
+    )?;
+    Ok(())
+}
+
+fn record_procedure_applications(
+    tx: &Transaction<'_>,
+    turn_id: &str,
+    project_id: &str,
+    tools: &[ToolObservation],
+) -> Result<()> {
+    let mut pending = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT d.memory_id, d.revision_at_delivery, m.conditions, m.evidence, m.source_kind, \
+             m.scope, m.project_id, m.status, m.revision \
+             FROM delivery_items d JOIN memories m ON m.id=d.memory_id \
+             WHERE d.turn_id=?1 AND d.delivered=1 AND d.applied=0",
+        )?;
+        let mut rows = stmt.query([turn_id])?;
+        while let Some(row) = rows.next()? {
+            pending.push((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+            ));
+        }
+    }
+    let now = now_ms();
+    for (memory_id, delivered_revision, conditions, evidence, source_kind, scope, memory_project, status, revision) in pending {
+        if !conditions.starts_with("proc:v1|") || evidence != "verified_tool" || source_kind != "tool_result" || scope != "project" {
+            continue;
+        }
+        if status != "active" || revision != delivered_revision || memory_project.as_deref() != Some(project_id) {
+            continue;
+        }
+        if procedure::parse_procedure(&conditions).is_none() {
+            continue;
+        }
+        let valid: Option<i64> = tx
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM memories m WHERE m.id=?1 AND m.status='active' AND m.revision=?2 AND {}",
+                    provenance::valid_memory("m")
+                ),
+                params![memory_id, delivered_revision],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if valid.is_none() {
+            continue;
+        }
+        let Some(tool) = tools.iter().find(|tool| {
+            procedure::command_applies(&conditions, &tool.command)
+                && observed_terminal(tool) == ObservedTerminal::Success
+                && procedure::application_evidence(tool).is_some()
+        }) else {
+            continue;
+        };
+        let event_id = clean_text(&tool.source_event_id, 300);
+        if event_id.is_empty() || event_cancelled(tx, &hash_event_uid(project_id, &event_id))? {
+            continue;
+        }
+        let Some(evidence) = procedure::application_evidence(tool) else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE delivery_items SET applied=1, applied_at=?1, application_evidence=?2, useful=NULL \
+             WHERE turn_id=?3 AND memory_id=?4 AND delivered=1 AND applied=0",
+            params![now, evidence, turn_id, memory_id],
+        )?;
+    }
+    Ok(())
 }
 
 fn version_or_state(
@@ -1428,6 +1548,7 @@ struct Lesson {
     title: String,
     body: String,
     conditions: String,
+    tags: String,
     source_event_id: String,
     source_event_uid: String,
     roots: Vec<String>,
@@ -1437,51 +1558,66 @@ fn tool_lessons(tools: &[ToolObservation], turn_id: &str, uids: &[String]) -> Ve
     let mut out = Vec::new();
     let mut failure: Option<(usize, &ToolObservation)> = None;
     for (i, t) in tools.iter().enumerate() {
-        let failed = !t.success || t.exit_code.map(|c| c != 0).unwrap_or(false);
-        if failed {
-            failure = Some((i, t));
-            continue;
-        }
-        if let Some((fi, f)) = failure {
-            let f_uid = uids.get(fi).cloned().unwrap_or_default();
-            let later_uid = uids.get(i).cloned().unwrap_or_default();
-            if f_uid.is_empty() || later_uid.is_empty() || later_uid == f_uid {
-                failure = None;
-                continue;
+        match observed_terminal(t) {
+            ObservedTerminal::Failure => failure = Some((i, t)),
+            ObservedTerminal::Partial | ObservedTerminal::Unknown => failure = None,
+            ObservedTerminal::Success => {
+                let Some((fi, f)) = failure.take() else { continue; };
+                let f_uid = uids.get(fi).cloned().unwrap_or_default();
+                let later_uid = uids.get(i).cloned().unwrap_or_default();
+                if f_uid.is_empty() || later_uid.is_empty() || later_uid == f_uid {
+                    continue;
+                }
+                let source_event_id = if f.source_event_id.trim().is_empty() {
+                    format!("{turn_id}/tool/{fi}")
+                } else {
+                    f.source_event_id.clone()
+                };
+                match procedure::pair_capture(f, t) {
+                    procedure::PairCapture::Reject => {}
+                    procedure::PairCapture::Procedure(procedure) => out.push(Lesson {
+                        title: procedure.title,
+                        body: procedure.body,
+                        conditions: procedure.conditions,
+                        tags: procedure.tags,
+                        source_event_id,
+                        source_event_uid: f_uid.clone(),
+                        roots: vec![f_uid, later_uid],
+                    }),
+                    procedure::PairCapture::Loose => {
+                        if f.command.trim() == t.command.trim() || f.command.trim().is_empty() {
+                            continue;
+                        }
+                        let sig = if !t_error_sig(f).is_empty() {
+                            t_error_sig(f)
+                        } else {
+                            derive_signature(&f.output)
+                        };
+                        let sig = if sig.is_empty() {
+                            format!("{}:nonzero-exit", f.tool)
+                        } else {
+                            sig
+                        };
+                        let body = format!(
+                            "Observed sequence: command `{}` failed ({}); later command `{}` exited successfully. \
+                             This is an observed sequence in the project, not a proven causal remedy.",
+                            f.command.trim(),
+                            sig,
+                            t.command.trim()
+                        );
+                        let title = format!("Recovery observed: {} — {}", f.tool, sig);
+                        out.push(Lesson {
+                            title: clean_text(&title, MAX_TITLE_CHARS),
+                            body: clean_text(&body, MAX_BODY_CHARS),
+                            conditions: format!("tool={}; failure={}", clean_text(&f.tool, 60), sig),
+                            tags: "tool,recovery,failure".into(),
+                            source_event_id,
+                            source_event_uid: f_uid.clone(),
+                            roots: vec![f_uid, later_uid],
+                        });
+                    }
+                }
             }
-            let sig = if !t_error_sig(f).is_empty() {
-                t_error_sig(f)
-            } else {
-                derive_signature(&f.output)
-            };
-            let sig = if sig.is_empty() {
-                format!("{}:nonzero-exit", f.tool)
-            } else {
-                sig
-            };
-            if f.command.trim() != t.command.trim() && !f.command.trim().is_empty() {
-                let body = format!(
-                    "Observed sequence: command `{}` failed ({}); later command `{}` exited successfully. \
-                     This is an observed sequence in the project, not a proven causal remedy.",
-                    f.command.trim(),
-                    sig,
-                    t.command.trim()
-                );
-                let title = format!("Recovery observed: {} — {}", f.tool, sig);
-                out.push(Lesson {
-                    title: clean_text(&title, MAX_TITLE_CHARS),
-                    body: clean_text(&body, MAX_BODY_CHARS),
-                    conditions: format!("tool={}; failure={}", clean_text(&f.tool, 60), sig),
-                    source_event_id: if f.source_event_id.trim().is_empty() {
-                        format!("{turn_id}/tool/{fi}")
-                    } else {
-                        f.source_event_id.clone()
-                    },
-                    source_event_uid: f_uid.clone(),
-                    roots: vec![f_uid, later_uid],
-                });
-            }
-            failure = None;
         }
     }
     out
@@ -1564,11 +1700,12 @@ fn insert_event(
 
 fn tool_event_text(t: &ToolObservation) -> String {
     format!(
-        "tool={} command={} success={} exit={:?} output={}",
+        "tool={} command={} success={} exit={:?} terminal={} output={}",
         clean_text(&t.tool, 100),
         clean_text(&t.command, 600),
         t.success,
         t.exit_code,
+        observed_terminal(t).as_str(),
         clean_text(&t.output, MAX_OUTPUT_CHARS)
     )
 }
@@ -1629,11 +1766,34 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
     } else {
         clean_text(&title_raw, MAX_TITLE_CHARS)
     };
-    let conditions = safe_text(&m.conditions, 600);
+    if m.conditions.starts_with("proc:v1|")
+        && (m.evidence != Evidence::VerifiedTool
+            || m.source_kind != "tool_result"
+            || m.scope != Scope::Project
+            || m.conditions.chars().count() > 600
+            || safe_text(&m.conditions, 600) != m.conditions
+            || procedure::parse_procedure(&m.conditions).is_none()
+            || clean_text(&body, MAX_BODY_CHARS) != body)
+    {
+        return Ok(InsertOutcome {
+            skipped: Some("procedure conditions are incomplete".into()),
+            ..Default::default()
+        });
+    }
+    let conditions = if m.conditions.starts_with("proc:v1|") {
+        m.conditions.clone()
+    } else {
+        safe_text(&m.conditions, 600)
+    };
     let tags = safe_text(&m.tags, 400);
     // The retained ID has no input from the remembered text. Matching text is
     // an erasable payload projection, not an identity or a permanent blacklist.
-    let dedup_text = search::normalize_text(&body);
+    // A procedure dedups on its conditions so a later path example is not a new law.
+    let dedup_text = if conditions.starts_with("proc:v1|") {
+        search::normalize_text(&conditions)
+    } else {
+        search::normalize_text(&body)
+    };
     let existing: Option<(String,String)> = if m.supersedes_id.is_some() { None } else { tx.query_row(
         "SELECT id,status FROM memories WHERE scope=?1 AND project_id IS ?2 AND kind=?3 AND dedup_text=?4 \
          ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'retracted' THEN 1 WHEN 'stale' THEN 2 ELSE 3 END,rowid DESC LIMIT 1",
@@ -1808,14 +1968,25 @@ fn correct_tx(
             [&old.id], |row| row.get(0))?;
         if valid { return Ok(old.id.clone()); }
     }
+    let procedure = old.conditions.starts_with("proc:v1|");
+    let tags = if procedure {
+        old.tags
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty() && *tag != "procedure")
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        old.tags.clone()
+    };
     let m = NewMemory {
         project_id: old.project_id.clone(),
         scope,
         kind,
         title: String::new(),
         body,
-        conditions: old.conditions.clone(),
-        tags: old.tags.clone(),
+        conditions: if procedure { String::new() } else { old.conditions.clone() },
+        tags,
         source_kind: "user_correction".into(),
         source_event_id: old.source_event_id.clone(),
         source_event_uid: source_event_uid.to_string(),
@@ -1933,6 +2104,9 @@ fn recall_items(
         if tomb.is_some() {
             continue;
         }
+        if !procedure::deliver_item(&item, query) {
+            continue;
+        }
         out.push(item);
     }
     Ok(out)
@@ -1949,19 +2123,31 @@ fn render_block(items: &[MemoryItem], max_chars: usize) -> Option<RecallBlock> {
     );
     let mut used = Vec::new();
     for item in items {
-        let header = format!(
-            "\n[{} v{} | {} | {} | evidence={}]\n",
-            item.id, item.revision, item.scope, item.kind, item.evidence
-        );
-        let title = item.title.trim();
-        let body = item.body.trim();
-        let body_excerpt: String = body.chars().take(650).collect();
-        let mut entry = format!("{header}{title}\n{body_excerpt}");
-        if !item.conditions.trim().is_empty() {
-            entry.push_str("\napplies when: ");
-            entry.push_str(&item.conditions.trim().chars().take(240).collect::<String>());
-        }
+        let procedure = item.conditions.starts_with("proc:v1|");
+        let mut entry = if procedure {
+            match procedure::render_procedure(item) {
+                Some(entry) => entry,
+                None => continue,
+            }
+        } else {
+            let header = format!(
+                "\n[{} v{} | {} | {} | evidence={}]\n",
+                item.id, item.revision, item.scope, item.kind, item.evidence
+            );
+            let title = item.title.trim();
+            let body = item.body.trim();
+            let body_excerpt: String = body.chars().take(650).collect();
+            let mut entry = format!("{header}{title}\n{body_excerpt}");
+            if !item.conditions.trim().is_empty() {
+                entry.push_str("\napplies when: ");
+                entry.push_str(&item.conditions.trim().chars().take(240).collect::<String>());
+            }
+            entry
+        };
         if text.chars().count() + entry.chars().count() > max_chars {
+            if procedure {
+                continue;
+            }
             let room = max_chars.saturating_sub(text.chars().count() + 40);
             if room < 80 {
                 break;

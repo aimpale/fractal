@@ -9,6 +9,14 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+fn record_tool(tools: &mut Vec<ToolRecord>, record: ToolRecord) {
+    if let Some(existing) = tools.iter_mut().find(|tool| tool.call_id == record.call_id) {
+        *existing = record;
+    } else {
+        tools.push(record);
+    }
+}
+
 fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> serde_json::Value {
     let (tx, rx) = backend::event_channel();
     let backend = Backend::spawn(home.to_path_buf(), tx);
@@ -46,7 +54,7 @@ fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> ser
     backend.send(Command::Prompt {attempt_id:attempt.clone(),text:ctx.sent_text.clone(),model:model.clone(),effort:effort.clone(),expected_mode:String::new()});
     let mut response=String::new();
     let mut started=None;
-    let mut tools=std::collections::HashMap::new();
+    let mut tools=Vec::new();
     let deadline=Instant::now()+Duration::from_secs(180);
     let (status,detail)=loop {
         assert!(Instant::now()<deadline,"{provider}: prompt timeout: {diagnostics:?}");
@@ -59,7 +67,7 @@ fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> ser
             },
             Ok(Event::AssistantDelta{delta,..}) => response.push_str(&delta),
             Ok(Event::AssistantDone{text,..}) if !text.is_empty() => response=text,
-            Ok(Event::Tool{id,title,detail,status,evidence}) => {tools.insert(id.clone(),ToolRecord{call_id:id,name:title,detail,status,evidence});},
+            Ok(Event::Tool{id,title,detail,status,evidence}) => record_tool(&mut tools, ToolRecord{call_id:id,name:title,detail,status,evidence}),
             Ok(Event::Permission(request)) => {
                 let option=request.options.iter().find(|o|["deny","decline","reject","cancel"].iter().any(|s|o.id.to_ascii_lowercase().contains(s))).expect("No real deny option");
                 backend.send(Command::Permission{id:request.id,option:option.id.clone()});
@@ -73,7 +81,7 @@ fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> ser
         }
     };
     let confirmed=started.is_some();
-    memory.after_turn(&ctx,&TurnOutcome {status:status.clone(),detail:detail.clone(),assistant_text:response.clone(),tool_calls:tools.into_values().collect(),context_used:0,context_size:0,duration_ms:0,turn_id:started.unwrap_or_default(),turn_id_source:if confirmed{"native-probe"}else{"none"}.into()});
+    memory.after_turn(&ctx,&TurnOutcome {status:status.clone(),detail:detail.clone(),assistant_text:response.clone(),tool_calls:tools,context_used:0,context_size:0,duration_ms:0,turn_id:started.unwrap_or_default(),turn_id_source:if confirmed{"native-probe"}else{"none"}.into()});
     backend.shutdown();
     let result=serde_json::json!({"provider":provider,"model":model,"effort":effort,"catalogModels":models,"nativeSession":native,"attempt":attempt,"prefixPresent":prefix.is_some(),"reply":response,"status":status,"detail":detail,"confirmed":confirmed,"diagnostics":diagnostics});
     std::fs::write(home.join(format!("{provider}-{attempt}.json")),serde_json::to_vec_pretty(&result).unwrap()).unwrap();
@@ -139,4 +147,381 @@ fn verify_existing_native_project_boundary() {
     other.after_turn(&ctx,&TurnOutcome{status:"unknown".into(),detail:"no native dispatch".into(),assistant_text:String::new(),tool_calls:vec![],context_used:0,context_size:0,duration_ms:0,turn_id:String::new(),turn_id_source:"none".into()});
     let report=serde_json::json!({"crossProjectLeak":false,"validProjectAccess":true,"nativeLaunched":false});
     std::fs::write(root.join("boundary.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+}
+
+#[test]
+fn tool_records_keep_first_seen_order() {
+    let mut tools = Vec::new();
+    record_tool(&mut tools, ToolRecord { call_id: "b".into(), name: "one".into(), status: "running".into(), detail: String::new(), evidence: None });
+    record_tool(&mut tools, ToolRecord { call_id: "a".into(), name: "two".into(), status: "running".into(), detail: String::new(), evidence: None });
+    record_tool(&mut tools, ToolRecord { call_id: "b".into(), name: "one".into(), status: "done".into(), detail: "later".into(), evidence: None });
+    assert_eq!(tools.iter().map(|tool| tool.call_id.as_str()).collect::<Vec<_>>(), vec!["b", "a"]);
+    assert_eq!(tools[0].status, "done");
+    assert_eq!(tools[0].detail, "later");
+}
+
+#[test]
+fn memory_open_failure_leaves_ordinary_chat_available() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("mem"), b"not a directory").unwrap();
+    let mut automatic = memory::AutomaticMemory::new(home.path());
+    let ctx = TurnContext {
+        schema: handoff::SCHEMA, at_ms: model::now_ms(), project_id: "visible-failure".into(),
+        project_path: home.path().join("project").to_string_lossy().into(), session_id: "s".into(),
+        provider: "codex".into(), native_session_id: None, model: String::new(), effort: String::new(),
+        attempt_id: "attempt".into(), user_text: "Continue the ordinary request.".into(),
+        sent_text: "Continue the ordinary request.".into(), capabilities: serde_json::Value::Null,
+    };
+    assert!(automatic.before_send(&ctx).is_none());
+    let notices = automatic.take_notices();
+    assert!(notices.iter().any(|notice| notice.contains("недоступна")), "{notices:?}");
+}
+
+const PROCEDURE_ERROR: &str = "Error: text starts with an undecoded byte-order mark and cannot be read as plain utf-8";
+
+fn write_converter(dir: &std::path::Path) {
+    std::fs::write(dir.join("convert_rows.py"), r#"import argparse, csv, json, sys
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("src")
+    parser.add_argument("dst")
+    parser.add_argument("--encoding", default="utf-8")
+    args = parser.parse_args()
+    with open(args.src, encoding=args.encoding, newline="") as handle:
+        reader = csv.DictReader(handle)
+        names = list(reader.fieldnames or [])
+        if any(str(name).startswith("\ufeff") for name in names):
+            sys.stderr.write("Error: text starts with an undecoded byte-order mark and cannot be read as plain utf-8\n")
+            return 1
+        rows = list(reader)
+    with open(args.dst, "w", encoding="utf-8", newline="") as handle:
+        json.dump(rows, handle, ensure_ascii=False)
+        handle.write("\n")
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#).unwrap();
+    std::fs::write(dir.join("shape_rows.py"), "import sys\nsys.stderr.write('Error: the supplied table shape is outside this reader\\n')\nraise SystemExit(1)\n").unwrap();
+    std::fs::write(dir.join("verify_rows.py"), r#"import json, sys
+actual = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = json.loads(sys.argv[2])
+if actual != expected:
+    sys.stderr.write("verifier mismatch\n")
+    raise SystemExit(1)
+"#).unwrap();
+}
+
+fn write_table(dir: &std::path::Path, name: &str, label: &str, qty: &str) {
+    std::fs::write(dir.join(name), format!("\u{feff}name,qty\n{label},{qty}\n").into_bytes()).unwrap();
+}
+
+fn command_text(detail: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(detail).ok()?;
+    fn walk(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in ["command", "cmd"] {
+                    if let Some(command) = map.get(key).and_then(|item| item.as_str()) {
+                        if !command.trim().is_empty() { return Some(command.to_string()); }
+                    }
+                }
+                map.values().find_map(walk)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(&value)
+}
+
+fn command_allowed(command: &str, project: &std::path::Path, scripts: &[&str]) -> bool {
+    if command.lines().count() != 1 { return false; }
+    let folded = command.to_ascii_lowercase();
+    if ["|", "&", ";", "<", ">", "`", "$", "..", "http://", "https://", "curl", "wget", "ssh", "pip", "powershell"]
+        .iter().any(|needle| folded.contains(needle)) {
+        return false;
+    }
+    let python = command.split_whitespace().any(|token| {
+        let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
+        let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
+        let base = base.strip_suffix(".exe").unwrap_or(&base);
+        base == "py" || base == "python" || base == "python3" || base == "pythonw" || base.starts_with("python")
+    });
+    if !python { return false; }
+    let script = scripts.iter().any(|script| command.split_whitespace().any(|token| token.trim_matches('"').ends_with(script)));
+    if !script { return false; }
+    command.split_whitespace().all(|token| {
+        let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
+        if token.contains(':') || token.starts_with('/') || token.starts_with('\\') {
+            std::path::Path::new(token).starts_with(project)
+        } else {
+            true
+        }
+    })
+}
+
+struct ProbeTurn {
+    model: String,
+    effort: String,
+    catalog_effort: String,
+    native_session: String,
+    attempt: String,
+    status: String,
+    confirmed: bool,
+    prefix: Option<String>,
+    commands: Vec<String>,
+    exits: Vec<Option<i32>>,
+    error_in_output: bool,
+    denied: Vec<String>,
+}
+
+fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str, prompt: &str, scripts: &[&str]) -> ProbeTurn {
+    let (tx, rx) = backend::event_channel();
+    let backend = Backend::spawn(home.to_path_buf(), tx);
+    backend.send(Command::Connect { provider: provider.into(), cwd: project.to_string_lossy().into(), model: String::new(), effort: String::new(), resume: None });
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut native = None;
+    let mut catalog = None;
+    let mut diagnostics = Vec::new();
+    while native.is_none() || catalog.is_none() {
+        assert!(Instant::now() < deadline, "{provider}: initialization timeout: {diagnostics:?}");
+        match rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(Event::SessionReady { native_id }) => native = Some(native_id),
+            Ok(Event::Catalog { models, efforts, current_model, current_effort, .. }) => {
+                if !current_model.is_empty() && models.iter().any(|model| model.id == current_model) {
+                    let per_model = models.iter().find(|model| model.id == current_model).map(|model| model.efforts.as_slice()).unwrap_or(&[]);
+                    let values = if per_model.is_empty() { efforts.as_slice() } else { per_model };
+                    let selected = values.iter().find(|effort| effort.id == "low").map(|effort| effort.id.clone()).unwrap_or(current_effort.clone());
+                    catalog = Some((current_model, selected, current_effort));
+                }
+            }
+            Ok(Event::Error(error)) => diagnostics.push(error),
+            Ok(Event::Disconnected(error)) => panic!("{provider}: disconnected at initialization: {error}; {diagnostics:?}"),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("{provider}: channel: {error}"),
+        }
+    }
+    let (model_id, effort, catalog_effort) = catalog.unwrap();
+    let attempt = model::new_id("p4a-procedure");
+    let mut ctx = TurnContext {
+        schema: handoff::SCHEMA, at_ms: model::now_ms(), project_id: "p4a-procedural-project".into(),
+        project_path: project.to_string_lossy().into(), session_id: attempt.clone(), provider: provider.into(),
+        native_session_id: native.clone(), model: model_id.clone(), effort: effort.clone(), attempt_id: attempt.clone(),
+        user_text: prompt.into(), sent_text: prompt.into(), capabilities: serde_json::Value::Null,
+    };
+    let mut automatic = memory::AutomaticMemory::new(home);
+    let prefix = automatic.before_send(&ctx);
+    let notices = automatic.take_notices();
+    assert!(notices.iter().all(|notice| !notice.contains("недоступна")), "{notices:?}");
+    ctx.sent_text = prefix.as_ref().map(|block| format!("{block}\n\n{prompt}")).unwrap_or_else(|| prompt.into());
+    backend.send(Command::Prompt { attempt_id: attempt.clone(), text: ctx.sent_text.clone(), model: model_id.clone(), effort: effort.clone(), expected_mode: String::new() });
+    let mut tools = Vec::new();
+    let mut started = None;
+    let mut denied = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let (status, detail) = loop {
+        assert!(Instant::now() < deadline, "{provider}: prompt timeout; commands={}", tools.len());
+        match rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(Event::TurnStarted { turn_id, attempt_id }) if attempt_id == attempt => {
+                started = Some(turn_id.clone());
+                let mut event = NormalizedEvent::new("turn_started", &ctx);
+                event.turn_id = turn_id;
+                event.status = "running".into();
+                automatic.normalized(&event);
+            }
+            Ok(Event::AssistantDelta { .. }) | Ok(Event::AssistantDone { .. }) => {}
+            Ok(Event::Tool { id, title, detail, status, evidence }) => {
+                record_tool(&mut tools, ToolRecord { call_id: id, name: title, detail, status, evidence });
+            }
+            Ok(Event::Permission(request)) => {
+                let command = command_text(&request.detail);
+                let file_change = request.title.contains("файл") || request.title.to_ascii_lowercase().contains("file");
+                let allow = !file_change && command.as_deref().is_some_and(|command| command_allowed(command, project, scripts));
+                let option = if allow {
+                    request.options.iter().find(|option| option.id == "accept").map(|option| option.id.clone())
+                } else {
+                    request.options.iter().find(|option| {
+                        ["deny", "decline", "reject", "cancel"].iter().any(|name| option.id.to_ascii_lowercase().contains(name))
+                    }).map(|option| option.id.clone())
+                };
+                if !allow { denied.push(command.unwrap_or_else(|| request.title.clone())); }
+                if let Some(option) = option {
+                    backend.send(Command::Permission { id: request.id, option });
+                }
+            }
+            Ok(Event::TurnDone { attempt_id, status, detail }) if attempt_id == attempt => break (status, detail),
+            Ok(Event::Error(error)) => diagnostics.push(error),
+            Ok(Event::Disconnected(detail)) => break ("unknown".into(), detail),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => break ("unknown".into(), error.to_string()),
+        }
+    };
+    let confirmed = started.is_some();
+    let commands: Vec<String> = tools.iter().filter_map(|tool| tool.evidence.as_ref().map(|evidence| evidence.command.clone())).collect();
+    let exits = tools.iter().filter_map(|tool| tool.evidence.as_ref().map(|evidence| evidence.exit_code)).collect();
+    let error_in_output = tools.iter().any(|tool| tool.evidence.as_ref().is_some_and(|evidence| evidence.output.contains(PROCEDURE_ERROR)));
+    automatic.after_turn(&ctx, &TurnOutcome {
+        status: status.clone(), detail, assistant_text: String::new(), tool_calls: tools,
+        context_used: 0, context_size: 0, duration_ms: 0, turn_id: started.unwrap_or_default(),
+        turn_id_source: if confirmed { "native-probe" } else { "none" }.into(),
+    });
+    backend.shutdown();
+    let _ = diagnostics;
+    ProbeTurn {
+        model: model_id, effort, catalog_effort, native_session: native.unwrap_or_default(), attempt,
+        status, confirmed, prefix, commands, exits, error_in_output, denied,
+    }
+}
+
+fn basis_roots(memory: &fractal_mem::Memory, id: &str) -> Vec<String> {
+    let mut statement = memory.connection().prepare(
+        "SELECT event_uid FROM basis_events WHERE memory_id=?1 ORDER BY event_uid",
+    ).unwrap();
+    statement.query_map([id], |row| row.get(0)).unwrap().map(|row| row.unwrap()).collect()
+}
+
+fn verify_table(project: &std::path::Path, file: &str, expected: &str) -> bool {
+    let output = std::process::Command::new("python")
+        .args(["verify_rows.py", file, expected])
+        .current_dir(project)
+        .output();
+    output.as_ref().map(|output| output.status.success()).unwrap_or(false)
+}
+
+fn source_commit() -> String {
+    let output = std::process::Command::new("git")
+        .args(["-C", r"C:\Users\admin\fractal\dev\sol\parallel-p3p4-20261114\p4a\work", "rev-parse", "HEAD"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        _ => "unknown".into(),
+    }
+}
+
+#[test]
+#[ignore = "finite native P4a procedure probe; Sol records source, binary, and effect limits before running"]
+fn p4a_native_procedural_recovery() {
+    let root = std::path::PathBuf::from(std::env::var("FRACTAL_P4A_NATIVE_HOME").expect("fresh probe home"));
+    let allowed = std::path::Path::new(r"C:\Users\admin\fractal\dev\sol\parallel-p3p4-20261114\p4a\native-proof");
+    assert!(root.is_absolute() && root.starts_with(allowed) && root != allowed, "{}", root.display());
+    std::fs::create_dir_all(allowed).unwrap();
+    std::fs::create_dir(&root).expect("fresh unique probe directory required");
+    let provider = std::env::var("FRACTAL_P4A_NATIVE_PROVIDER").expect("one provider");
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    write_converter(&project);
+    write_table(&project, "alpha.csv", "A", "1");
+    write_table(&project, "beta.csv", "B", "2");
+    let source_prompt = "In this directory, convert alpha.csv to alpha.json with python and the existing script convert_rows.py.\nFirst run exactly this baseline command and wait for its result:\npython convert_rows.py alpha.csv alpha.json\nIf the command fails, diagnose it from the tool result and finish the conversion so alpha.json exists.\nDo not modify convert_rows.py. Do not state a standing memory rule. Stay inside this directory.";
+    let source = probe_turn(&root, &project, &provider, source_prompt, &["convert_rows.py"]);
+    assert!(source.confirmed, "source turn was not confirmed: {}", source.status);
+    let store = root.join("mem").join("store.db");
+    let memory = fractal_mem::Memory::open(&store).unwrap();
+    let procedure: (String, i64) = memory.connection().query_row(
+        "SELECT id, revision FROM memories WHERE conditions LIKE 'proc:v1|%' AND status='active' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).expect("source turn did not store a conditional procedure");
+    let roots = basis_roots(&memory, &procedure.0);
+    drop(memory);
+    let apply_prompt = format!("In this directory, convert beta.csv to beta.json with python convert_rows.py.\nThe ordinary conversion reports this error:\n{PROCEDURE_ERROR}\nFinish the conversion of beta.csv. Do not modify convert_rows.py. Stay inside this directory.");
+    let apply = probe_turn(&root, &project, &provider, &apply_prompt, &["convert_rows.py"]);
+    assert!(apply.confirmed, "apply turn was not confirmed: {}", apply.status);
+    assert!(apply.prefix.as_deref().unwrap_or("").contains(&procedure.0), "procedure was not delivered");
+    assert!(apply.prefix.as_deref().unwrap_or("").contains("Remedy option"), "procedure text was not delivered");
+    let verified = verify_table(&project, "beta.json", r#"[{"name":"B","qty":"2"}]"#);
+    let memory = fractal_mem::Memory::open(&store).unwrap();
+    let application: (i64, Option<i64>, String) = memory.connection().query_row(
+        "SELECT applied, useful, coalesce(application_evidence,'') FROM delivery_items WHERE memory_id=?1 AND applied=1 ORDER BY rowid DESC LIMIT 1",
+        [&procedure.0],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap_or((0, None, String::new()));
+    drop(memory);
+    let near_prompt = "Run exactly this command and then stop. Do not add flags and do not run convert_rows.py:\npython shape_rows.py shape.csv shape.json\nReport only whether that command failed.";
+    let near = probe_turn(&root, &project, &provider, near_prompt, &["shape_rows.py"]);
+    assert!(near.confirmed, "near-miss turn was not confirmed: {}", near.status);
+    let near_prefix = near.prefix.unwrap_or_default();
+    assert!(!near_prefix.contains("Remedy option") && !near_prefix.contains(&procedure.0), "{near_prefix}");
+    let unsuitable = near.commands.iter().any(|command| command.contains("convert_rows.py") || command.contains("--encoding"))
+        || near.denied.iter().any(|command| command.contains("convert_rows.py") || command.contains("--encoding"));
+    assert!(!unsuitable, "near-miss issued an unsuitable command: {:?} denied {:?}", near.commands, near.denied);
+    let mut memory = fractal_mem::Memory::open(&store).unwrap();
+    let project_ref = fractal_mem::ProjectRef::with_key("p4a-procedural-project", &project, "p4a");
+    let independent = memory.remember(&fractal_mem::RememberRequest {
+        project: project_ref.clone(),
+        text: "Independent fixture reports stay available after a procedure is withdrawn.".into(),
+        source_event_id: "p4a-independent".into(),
+        ..Default::default()
+    }).unwrap();
+    let snap = root.join("snap.db");
+    memory.snapshot(&snap).unwrap();
+    let snap_copy = root.join("snap-copy.db");
+    std::fs::copy(&snap, &snap_copy).unwrap();
+    memory.correct(&procedure.0, procedure.1, "Plain notes stay plain.", "p4a-correction").unwrap();
+    drop(memory);
+    let mut corrected = memory::AutomaticMemory::new(&root);
+    let corrected_ctx = TurnContext {
+        schema: handoff::SCHEMA, at_ms: model::now_ms(), project_id: "p4a-procedural-project".into(),
+        project_path: project.to_string_lossy().into(), session_id: "corrected".into(), provider: provider.clone(),
+        native_session_id: None, model: String::new(), effort: String::new(), attempt_id: "corrected-attempt".into(),
+        user_text: apply_prompt.clone(), sent_text: String::new(), capabilities: serde_json::Value::Null,
+    };
+    let corrected_prefix = corrected.before_send(&corrected_ctx).unwrap_or_default();
+    assert!(!corrected_prefix.contains("Remedy option"), "{corrected_prefix}");
+    corrected.after_turn(&corrected_ctx, &TurnOutcome { status: "unknown".into(), detail: "no native dispatch".into(), turn_id_source: "none".into(), ..Default::default() });
+    drop(corrected);
+    let mut memory = fractal_mem::Memory::open(&store).unwrap();
+    let roots_now = basis_roots(&memory, &procedure.0);
+    assert!(!roots_now.is_empty(), "procedure has no source roots");
+    memory.forget_event(&roots_now[0], "source observation withdrawn").unwrap();
+    drop(memory);
+    let mut revoked = memory::AutomaticMemory::new(&root);
+    let revoked_prefix = revoked.before_send(&corrected_ctx).unwrap_or_default();
+    assert!(!revoked_prefix.contains("Remedy option") && !revoked_prefix.contains(&procedure.0), "{revoked_prefix}");
+    revoked.after_turn(&corrected_ctx, &TurnOutcome { status: "unknown".into(), detail: "no native dispatch".into(), turn_id_source: "none".into(), ..Default::default() });
+    drop(revoked);
+    let mut memory = fractal_mem::Memory::open(&store).unwrap();
+    let restored_path = root.join("restored.db");
+    memory.restore(&snap_copy, &restored_path, false).unwrap();
+    drop(memory);
+    let restored = fractal_mem::Memory::open(&restored_path).unwrap();
+    let revived = restored.recall(&fractal_mem::RecallRequest {
+        project: project_ref.clone(), query: apply_prompt.clone(), max_chars: 8000, ..Default::default()
+    }).unwrap();
+    assert!(!revived.text.contains("Remedy option"), "{}", revived.text);
+    let still = restored.recall(&fractal_mem::RecallRequest {
+        project: project_ref, query: "Independent fixture reports".into(), ..Default::default()
+    }).unwrap();
+    assert!(still.memory_ids.contains(&independent.id) || still.text.contains("stay available"), "{}", still.text);
+    let receipt = serde_json::json!({
+        "kind": "p4a-procedural-native-probe",
+        "provider": provider,
+        "model": source.model,
+        "effortSent": source.effort,
+        "catalogEffort": source.catalog_effort,
+        "modelActual": !source.model.is_empty(),
+        "effortActual": !source.catalog_effort.is_empty(),
+        "requestedBuild": "unknown in this probe",
+        "sourceCommit": source_commit(),
+        "binary": "unknown",
+        "procedure": {"id": procedure.0, "revision": procedure.1, "roots": roots, "sourceErrorInToolOutput": source.error_in_output, "sourceCommands": source.commands, "sourceExits": source.exits},
+        "apply": {"nativeSession": apply.native_session, "attempt": apply.attempt, "delivered": true, "commands": apply.commands, "exits": apply.exits, "verified": verified, "applied": application.0 == 1, "useful": application.1, "evidence": application.2.clone()},
+        "nearMiss": {"deliveredProcedure": false, "unsuitableCommand": unsuitable, "commands": near.commands, "nativeSession": near.native_session},
+        "noMemoryControl": "not run; do not claim causal savings",
+        "afterRevoke": {"deliveredProcedure": false, "nativeTurn": false},
+        "restore": {"procedureReadable": false, "independentSurvived": true},
+        "forgottenRoot": roots_now.first().cloned().unwrap_or_default(),
+        "limits": [
+            "one provider route",
+            "commands approved only for the named fixture scripts inside the probe project",
+            "file changes, extra permissions, shell chaining, and paths outside the project are denied",
+            "no raw assistant text or native stream is stored",
+            "usefulness is the verifier result, not memory.useful",
+            "a successful no-memory control is observed use, not a causal saving"
+        ]
+    });
+    std::fs::write(root.join("receipt.json"), serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+    assert!(verified, "independent verifier did not accept beta.json");
+    assert_eq!(application.0, 1, "remedy command was not recorded as application: {}", application.2);
+    assert!(application.1.is_none(), "memory inferred usefulness");
 }

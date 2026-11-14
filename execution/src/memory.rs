@@ -3,6 +3,13 @@
 //! No transcript spool or extra model loop. Only host-confirmed delivery and
 //! structured tool outcomes enter the core; display lifecycle labels do not
 //! manufacture an exit code or a verified result.
+//!
+//! Wrapper `success` and `exit_code` stay what the provider put on the tool
+//! event. Nested rc, isError, partial, and unknown are judged from that
+//! observation inside fractal_mem; this module does not promote them. Procedure
+//! application is recorded when `HostSession::finish` completes the turn, from
+//! the delivered revision plus the actual remedy command. Assistant text, a
+//! shared tool name, or the next unrelated exit 0 is not application evidence.
 
 use crate::handoff::{MemoryHooks, NormalizedEvent, TurnContext, TurnOutcome};
 use fractal_mem::{HostSession, Memory, Outcome, ProjectRef, ToolObservation};

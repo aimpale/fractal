@@ -153,6 +153,7 @@ pub(crate) fn sanitize(tx: &Transaction<'_>) -> Result<Vec<String>> {
         tx.execute("UPDATE memories SET title='',body='',conditions='',tags='',search_text='',dedup_text='',retracted_reason=NULL,\
             status=CASE WHEN status='active' THEN 'stale' ELSE status END, \
             revision=revision+CASE WHEN status='active' THEN 1 ELSE 0 END,updated_at=?2 WHERE id=?1", params![id,now_ms()])?;
+        tx.execute("UPDATE delivery_items SET application_evidence='', applied=0, useful=NULL WHERE memory_id=?1", [id])?;
     }
     tx.execute("DELETE FROM memories WHERE id IN (SELECT memory_id FROM guard.tombstones)", [])?;
     Ok(ids)
