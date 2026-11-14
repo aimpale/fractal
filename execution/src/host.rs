@@ -3217,7 +3217,7 @@ fn validate_work_start_fields(payload: &serde_json::Value) -> Result<(), (&'stat
             "from_session" => value.is_null() || value.is_string(),
             "authorize" => value.is_boolean(),
             "zones" => value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
-            _ => return Err(("unsupported_argument", format!("unsupported work.start field {key}; route/cwd/profile/rights are frozen"))),
+            _ => return Err(("unsupported_argument", "unsupported work.start field; route/cwd/profile/rights are frozen".into())),
         };
         if !valid { return Err(("invalid_argument", format!("work.start field {key} has an invalid JSON type"))); }
     }
@@ -3234,7 +3234,7 @@ fn validate_config_fields(payload: &serde_json::Value) -> Result<(), (&'static s
             "model" | "effort" | "mode" => value.is_string(),
             "session_trust" => value.is_boolean(),
             "expected_config_revision" => value.as_u64().is_some(),
-            _ => return Err(("invalid_argument", format!("unsupported chat.config field {key}"))),
+            _ => return Err(("invalid_argument", "unsupported chat.config field".into())),
         };
         if !valid { return Err(("invalid_argument", format!("chat.config field {key} has an invalid JSON type"))); }
     }
