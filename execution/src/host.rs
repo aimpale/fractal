@@ -3334,7 +3334,7 @@ impl Host {
                     old.kind == Kind::AuthError && old.code == Some(401)
                     && old.stage == Stage::Turn && event.stage == Stage::Turn
                     && old.epoch == event.epoch && old.provider == event.provider
-                    && old.attempt.is_some() && old.attempt == event.attempt
+                    && old.attempt.as_ref().is_some_and(|id| !id.is_empty()) && old.attempt == event.attempt
                     && event.kind == Kind::RpcError && event.code.is_none()
                     && event.source == crate::diagnostics::Source::NativeEvent);
                 if current && !recovered && !preserve && !auth_summary { live.diagnostic = Some(event); }
@@ -3346,7 +3346,7 @@ impl Host {
         if live.turn.attempt_id.is_none() && live.turn.pending_attempt.is_none() && live.queued.is_none() {
             if let Some(diagnostic) = live.diagnostic.as_ref().filter(|d|
                 d.kind == Kind::AuthError && d.code == Some(401) && d.stage == Stage::Turn
-                && !d.history_only && d.attempt.is_some()) {
+                && !d.history_only && d.attempt.as_ref().is_some_and(|id| !id.is_empty())) {
                 if let Some(session) = self.state.session_mut(session_id) {
                     let native_session_id = session.native_session_id.as_deref();
                     if let Some(outcome) = session.last_outcome.as_mut().filter(|outcome|
