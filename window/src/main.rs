@@ -101,9 +101,21 @@ fn reasoning_card(title: impl Into<String>, body: impl Into<String>) -> EventExa
     card("reasoning", title, body, "")
 }
 fn permission_card(p: &PermissionRequest) -> EventExample {
-    let choices = p.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>().join(" · ");
-    let detail = if choices.is_empty() { p.detail.clone() } else { format!("{}\nCLI предлагает: {}", p.detail, choices) };
-    card("permission", p.title.clone(), detail, "")
+    card("permission", p.title.clone(), permission_summary(p), p.detail.clone())
+}
+fn permission_summary(p: &PermissionRequest) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(&p.detail) else { return p.detail.clone(); };
+    let mut parts = Vec::new();
+    for key in ["command", "reason", "cwd"] {
+        let text = match value.get(key) {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(items)) if key == "command" => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+            _ => String::new(),
+        };
+        if !text.is_empty() { parts.push(text); }
+    }
+    if parts.is_empty() { "CLI запрашивает решение. Откройте подробности перед ответом.".into() }
+    else { parts.join("\n") }
 }
 fn tool_state_label(status: &str) -> &'static str {
     match status {
@@ -165,6 +177,28 @@ fn pick_permission_option(p: &PermissionRequest, action: &str) -> Option<String>
 }
 fn empty_dash(text: &str) -> &str { if text.is_empty() { "—" } else { text } }
 
+// Compact presentation of observed CLI facts. Requested values stay in the
+// pickers and never become an effective value merely because they were picked.
+fn configuration_summary(config: Option<&desk::ConfigFace>) -> String {
+    let Some(config) = config.filter(|face| face.known) else {
+        return "Параметры CLI ещё не подтверждены".into();
+    };
+    let observed = if config.effective_model.is_empty() {
+        "CLI не сообщил действующую модель".into()
+    } else if config.effective_effort.is_empty() {
+        format!("CLI: {} · усилие не сообщено", config.effective_model)
+    } else {
+        format!("CLI: {} · {}", config.effective_model, config.effective_effort)
+    };
+    if config.request_inflight {
+        format!("Выбор отправляется · {observed}")
+    } else if config.pending {
+        format!("Новый выбор ждёт подтверждения · {observed}")
+    } else {
+        observed
+    }
+}
+
 fn contract_reply(reply: &fractal_execution::protocol::WireReply) -> desk::HostReply {
     desk::HostReply {
         request_id: reply.receipt.request_id.clone(),
@@ -202,6 +236,7 @@ struct Ui {
     context_used: u64,
     context_size: u64,
     expanded_work: HashSet<String>,
+    navigation_collapsed: HashSet<String>,
     last_session: Option<String>,
     draft_dirty: bool,
     pending: HashMap<String, Option<(String, String)>>,
@@ -228,7 +263,7 @@ struct Ui {
     project_requests: HashMap<String, u64>,
     project_selection_wait: Option<(String, u64, u64)>,
     draft_save_at: Instant,
-    last_snapshot_req: Instant,
+    last_history_refresh: Instant,
     last_feed_sig: u64,
     suggested_page: Option<i32>,
     force_help: bool,
@@ -292,6 +327,7 @@ impl Ui {
             context_used: 0,
             context_size: 0,
             expanded_work: HashSet::new(),
+            navigation_collapsed: HashSet::new(),
             last_session: None,
             draft_dirty: false,
             pending: HashMap::new(),
@@ -318,7 +354,7 @@ impl Ui {
             project_requests: HashMap::new(),
             project_selection_wait: None,
             draft_save_at: Instant::now(),
-            last_snapshot_req: Instant::now(),
+            last_history_refresh: Instant::now(),
             last_feed_sig: 0,
             suggested_page: None,
             force_help: false,
@@ -401,6 +437,18 @@ impl Ui {
                 self.desk.mark_view_dirty();
                 self.project_selection_wait = None;
                 self.status = "Проект открыт. Разговор можно выбрать в журнале или создать кнопкой +.".into();
+            }
+        }
+        for session in snapshot.state.iter_sessions() {
+            let previous = self.snapshot.state.session(&session.id);
+            let terminal = session.last_outcome.as_ref().map(|outcome| (&outcome.attempt_id, &outcome.state));
+            let previous_terminal = previous.and_then(|item| item.last_outcome.as_ref()).map(|outcome| (&outcome.attempt_id, &outcome.state));
+            if previous.is_some_and(|item| item.in_flight != session.in_flight) || terminal != previous_terminal {
+                self.desk.refresh_history_tail(&session.id);
+                if terminal != previous_terminal && terminal.is_some() && self.active_id().as_deref() == Some(session.id.as_str())
+                    && self.status.starts_with("Сохраняю точный черновик перед отправкой") {
+                    self.status.clear();
+                }
             }
         }
         self.snapshot = snapshot;
@@ -689,6 +737,10 @@ impl Ui {
     fn pump_history(&mut self) {
         let Some(session_id) = self.active_id() else { return; };
         if self.body_reader.session_id() == Some(session_id.as_str()) { return; }
+        if self.session_is_busy(&session_id) && self.last_history_refresh.elapsed() >= Duration::from_millis(400) {
+            self.last_history_refresh = Instant::now();
+            self.desk.refresh_history_tail(&session_id);
+        }
         let Some(intent) = self.desk.next_history(&session_id) else { return; };
         let request_id = new_id("hist");
         let req = CommandEnvelope {
@@ -1358,7 +1410,7 @@ impl Ui {
         }
         let project = self.selected_project_id();
         match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": self.provider(), "project_id": project})) {
-            Ok(_) => self.status = "Новая logical session создана".into(),
+            Ok(_) => self.status = "Разговор создан".into(),
             Err(e) => { eprintln!("fractal-window new session: {e}"); self.status = short_chars(&e, 300); }
         }
     }
@@ -1385,7 +1437,7 @@ impl Ui {
         self.inspect_inflight.remove(id);
         self.desk.runtime_lines.remove(id);
         match self.command(OP_SESSION_SELECT, serde_json::json!({"session_id": id}), Value::Null) {
-            Ok(_) => self.status = "Сессия выбрана. Это не Prompt и не Stop.".into(),
+            Ok(_) => self.status = "Разговор открыт".into(),
             Err(e) => { eprintln!("fractal-window select session: {e}"); self.status = short_chars(&e, 300); }
         }
         self.save_view();
@@ -1834,8 +1886,8 @@ impl Ui {
             };
             page1.push(self.message_card(&session.id, &message));
         }
-        let history_note = self.desk.history_note(&session.id);
-        if !history_note.is_empty() { page1.push(meta_card(history_note)); }
+        // Paging offsets, message IDs and hashes belong to Svedeniya/reader.
+        // Ordinary replies remain ordinary conversation entries.
         if self.snapshot.history_truncated {
             page1.push(meta_card("Снимок истории неполный. Недостающие сообщения дочитываются через history.page."));
         }
@@ -1882,7 +1934,47 @@ impl Ui {
         (page1, page2, page3)
     }
 
+    fn navigation_rows(&self, query: &str) -> Vec<NavigationEntry> {
+        let query = query.trim().to_lowercase();
+        let projects: Vec<(String, String, String)> = if self.desk.project_catalogue_loaded() {
+            self.desk.projects.iter().map(|p| (p.id.clone(), p.path.clone(), if p.name.is_empty() {p.path.clone()} else {p.name.clone()})).collect()
+        } else {
+            self.state.projects.iter().map(|p| (p.id.clone(), p.path.clone(), p.name.clone())).collect()
+        };
+        let sessions: Vec<(String, Option<String>, String, String)> = if self.desk.session_catalogue_loaded() {
+            self.desk.sessions.iter().map(|s| (s.id.clone(), s.project_id.clone(), s.title.clone(), s.provider.clone())).collect()
+        } else {
+            self.state.iter_sessions().map(|s| (s.id.clone(), self.state.project_of_session(&s.id).map(|p| p.id.clone()), s.display_title(), s.provider.clone())).collect()
+        };
+        let mut rows = Vec::new();
+        let groups = std::iter::once((None, String::new(), "Без проекта".to_string()))
+            .chain(projects.iter().map(|(id,path,name)| (Some(id.clone()), path.clone(), name.clone())));
+        for (project, path, name) in groups {
+            let children: Vec<_> = sessions.iter().filter(|(_,owner,title,provider)|
+                *owner == project && (query.is_empty() || format!("{title} {provider} {name}").to_lowercase().contains(&query))).collect();
+            if !query.is_empty() && children.is_empty() { continue; }
+            let expanded = !self.navigation_collapsed.contains(&path) || !query.is_empty();
+            rows.push(NavigationEntry {id:path.clone().into(),title:name.into(),detail:path.clone().into(),kind:"project".into(),depth:0,expanded,busy:false});
+            if expanded {
+                rows.extend(children.into_iter().map(|(id,_,title,provider)| NavigationEntry {
+                    id:id.clone().into(),title:if title.is_empty(){"Без названия".into()}else{title.clone().into()},detail:provider.clone().into(),kind:"session".into(),depth:1,expanded:false,busy:self.session_is_busy(id),
+                }));
+            }
+        }
+        // A paged project catalogue may not yet contain a session's owner. Keep
+        // that real conversation reachable without inventing a directory.
+        rows.extend(sessions.iter().filter(|(_,owner,title,provider)| owner.as_ref().is_some_and(|owner| !projects.iter().any(|(id,_,_)|id==owner))
+            && (query.is_empty() || format!("{title} {provider}").to_lowercase().contains(&query)))
+            .map(|(id,_,title,provider)|NavigationEntry{id:id.clone().into(),title:title.clone().into(),detail:provider.clone().into(),kind:"session".into(),depth:0,expanded:false,busy:self.session_is_busy(id)}));
+        rows
+    }
+
     fn sync(&mut self, ui: &AppWindow) {
+        let nav_rows = self.navigation_rows(ui.get_search_query().as_str());
+        let current = ui.get_navigation_entries();
+        if current.row_count() != nav_rows.len() || current.iter().zip(nav_rows.iter()).any(|(a,b)| a != *b) {
+            ui.set_navigation_entries(ModelRc::new(VecModel::from(nav_rows)));
+        }
         self.ensure_selected_header();
         ui.set_reader_open(self.body_reader.is_open());
         ui.set_has_session(self.active_id().is_some());
@@ -1905,7 +1997,10 @@ impl Ui {
         self.models = selected.as_ref().and_then(|id| self.desk.model_catalogs.get(id).cloned()
             .or_else(|| self.snapshot.catalogs.get(id).map(|catalog| catalog.models.clone()))).unwrap_or_default();
         let requested_model = selected.as_ref().and_then(|id| self.desk.config.get(id)).map(|face| face.requested_model.as_str()).unwrap_or("");
-        self.efforts = self.models.iter().find(|model| model.id == requested_model).map(|model| {
+        let effort_model = if requested_model.is_empty() {
+            selected.as_ref().and_then(|id| self.desk.config.get(id)).map(|face| face.effective_model.as_str()).unwrap_or("")
+        } else { requested_model };
+        self.efforts = self.models.iter().find(|model| model.id == effort_model).map(|model| {
             model.efforts.iter().map(|effort| ChoiceEntryModel { id:effort.id.clone(),label:effort.label.clone(),detail:effort.detail.clone() }).collect()
         }).unwrap_or_default();
         ui.set_available_models(ui_choices(ui.get_available_models(), self.models.iter().map(|m| ChoiceEntry {
@@ -1983,15 +2078,21 @@ impl Ui {
         ui.set_can_allow_once(self.current_permission().is_some_and(|p| pick_permission_option(&p, "allow-once").is_some()));
         ui.set_can_deny(self.current_permission().is_some_and(|p| pick_permission_option(&p, "deny").is_some()));
         if let Some(permission) = self.current_permission() {
+            ui.set_permission_title(permission.title.clone().into());
+            ui.set_permission_body(permission_summary(&permission).into());
+            ui.set_permission_detail(permission.detail.clone().into());
             ui.set_permission_options(ui_choices(ui.get_permission_options(), permission.options.iter().map(|option| ChoiceEntry {
                 id: option.id.clone().into(),
                 title: if option.label.is_empty() { option.id.clone().into() } else { option.label.clone().into() },
                 detail: option.kind.clone().into(),
             }).collect()));
         } else {
+            ui.set_permission_title("".into()); ui.set_permission_body("".into()); ui.set_permission_detail("".into());
             ui.set_permission_options(ui_choices(ui.get_permission_options(), Vec::new()));
         }
         ui.set_session_title(session.display_title().into());
+        ui.set_conversation_empty(session.messages.is_empty() && self.desk.history_entries(&session.id).is_empty()
+            && !self.state.works.iter().any(|work| work.session_id == session.id) && !self.busy);
         ui.set_session_title_short(short_chars(&session.display_title(), 26).into());
         ui.set_status_short(short_chars(&self.status, 28).into());
         let config = self.desk.config.get(&session.id);
@@ -2053,10 +2154,12 @@ impl Ui {
         ui.set_pinned_stop_available(false);
         ui.set_connected(false);
         ui.set_permission_pending(false);
+        ui.set_permission_title("".into()); ui.set_permission_body("".into()); ui.set_permission_detail("".into());
         ui.set_can_allow_once(false);
         ui.set_can_deny(false);
         ui.set_permission_options(ui_choices(ui.get_permission_options(), Vec::new()));
         ui.set_session_title("".into());
+        ui.set_conversation_empty(true);
         ui.set_session_title_short("".into());
         ui.set_project_name("".into());
         ui.set_project_name_short("".into());
@@ -2073,6 +2176,7 @@ impl Ui {
         ui.set_recovery_note("".into());
         ui.set_recovery_can_continue(false);
         ui.set_effective_line("".into());
+        ui.set_config_summary("".into());
         ui.set_modes_line("".into());
         ui.set_capability_line("".into());
         ui.set_runtime_line("".into());
@@ -2123,6 +2227,7 @@ impl Ui {
         ui.set_catalogue_note(self.catalogue_note().into());
         ui.set_catalogue_can_more(self.desk.sessions_can_continue() || self.desk.projects_can_continue() || self.desk.activity_can_continue());
         let config = self.desk.config.get(&session.id);
+        ui.set_config_summary(configuration_summary(config).into());
         let effective = if let Some(config) = config {
             if config.known {
                 format!(
@@ -2273,6 +2378,29 @@ fn parse_arg(args: &[String], name: &str) -> Option<String> {
 
 fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
     {
+        let weak = ui.as_weak();
+        ui.on_navigation_picked(move |kind,id| { if let Some(ui)=weak.upgrade() {
+            if kind == "session" { ui.invoke_session_picked(id); }
+            else if kind == "project" {
+                if id.is_empty() { ui.invoke_no_project(); }
+                else { ui.invoke_project_open(id); }
+            }
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_navigation_toggled(move |id| { if let Some(ui)=weak.upgrade() {
+            let mut st=state.borrow_mut();
+            if !st.navigation_collapsed.remove(id.as_str()) { st.navigation_collapsed.insert(id.to_string()); }
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_search_changed(move |_| { if let Some(ui)=weak.upgrade() { state.borrow_mut().sync(&ui); }});
+    }
+
+    {
         let weak=ui.as_weak();let state=state.clone();
         ui.on_mode_picked(move|mode|{if let Some(ui)=weak.upgrade(){
             state.borrow_mut().set_mode_selected(mode.to_string());state.borrow_mut().sync(&ui);
@@ -2289,7 +2417,12 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_effort_picked(move |id| { if let Some(ui) = weak.upgrade() {
             let mut st = state.borrow_mut();
+            // An explicit effort gesture may choose the observed default model.
+            // Keep that distinct from the unchanged requested basis of Send.
             let model = st.requested_model();
+            let model = if model.is_empty() {
+                st.active_id().as_ref().and_then(|sid| st.desk.config.get(sid)).map(|face| face.effective_model.clone()).unwrap_or_default()
+            } else { model };
             st.set_config(model, id.to_string()); st.sync(&ui);
         }});
     }

@@ -255,6 +255,7 @@ struct HistoryRead {
     started: bool,
     /// Host said this page walk reached the durable end. Distinct from one body window being whole.
     complete: bool,
+    refresh_requested: bool,
     /// User opened an earlier range. Automatic forward reads and tail-follow pause.
     pinned: bool,
     inflight: Option<String>,
@@ -1313,12 +1314,19 @@ impl Desk {
 
     pub fn next_history(&mut self, session: &str) -> Option<Intent> {
         let read = self.history.entry(session.to_string()).or_default();
+        let tail_start = if read.complete && read.refresh_requested && !read.pinned && !read.hold && read.inflight.is_none() {
+            read.complete = false;
+            read.refresh_requested = false;
+            read.next = None;
+            Some(read.messages.keys().next_back().copied().unwrap_or(0))
+        } else { None };
         if read.inflight.is_some() || read.complete || read.hold || read.pinned {
             return None;
         }
         let cursor = read.next.clone();
         let generation = read.generation;
         let mut payload = json!({});
+        if let Some(index) = tail_start { payload["start_index"] = json!(index); }
         if let Some(cursor) = cursor {
             payload["cursor"] = cursor;
         }
@@ -1326,6 +1334,14 @@ impl Desk {
         read.started = true;
         read.inflight = Some(request_hint);
         Some(Intent::new("history.page", json!({"session_id": session}), payload, 1))
+    }
+
+    /// A completed walk is a point-in-time observation, not a permanent end.
+    /// Re-read only the last known message and any appended messages. Never
+    /// move an explicitly pinned reader or overwrite an independent read error.
+    pub fn refresh_history_tail(&mut self, session: &str) {
+        let read = self.history.entry(session.to_string()).or_default();
+        if !read.pinned && !read.hold { read.refresh_requested = true; }
     }
 
     pub fn clear_history_inflight(&mut self, session: &str) {
