@@ -2,6 +2,7 @@
 //! No model, live profile or user database is opened by this fixture.
 
 use super::*;
+use crate::model::MODE_CHAT;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
