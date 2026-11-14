@@ -106,6 +106,15 @@ pub fn assess(q: &RouteQuery) -> RouteKind {
             "private mode opens a new Codex thread and cannot adopt the selected ordinary conversation",
         );
     }
+    if !q.worker.is_empty() && q.worker != "dsh" {
+        return refused(
+            "worker_unsupported",
+            &format!("{} is not a supported worker; only official dsh is implemented; no grant and no process", q.worker),
+        );
+    }
+    if !selected && q.primary_provider != "codex" {
+        return refused("unsupported_primary", "the legacy private route requires Codex; the requested provider is not replaced");
+    }
     if mode == MODE_PRIVATE || (mode.is_empty() && !selected) {
         return RouteKind::LegacyPrivate;
     }
@@ -135,12 +144,6 @@ pub fn assess(q: &RouteQuery) -> RouteKind {
                 "the selected provider has no return route; no grant and no process",
             );
         }
-    }
-    if !q.worker.is_empty() && q.worker != "dsh" {
-        return refused(
-            "worker_unsupported",
-            &format!("{} is not a supported worker; only official dsh is implemented; no grant and no process", q.worker),
-        );
     }
     if q.session_mode != MODE_CHAT {
         return refused("unsupported", "the selected session is not an ordinary chat; no nested coordinated primary");
@@ -335,6 +338,18 @@ mod tests {
             RouteKind::Addressed(route) => assert!(route.explicit_worker),
             other => panic!("expected addressed route, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_does_not_silently_replace_an_explicit_provider_choice() {
+        let mut query = ready();
+        query.logical_session_id.clear();
+        query.worker = "grok".into();
+        assert!(matches!(assess(&query), RouteKind::Refused { code, .. } if code == "worker_unsupported"));
+        query.worker.clear();
+        query.requested_mode = MODE_PRIVATE.into();
+        query.primary_provider = "grok".into();
+        assert!(matches!(assess(&query), RouteKind::Refused { code, .. } if code == "unsupported_primary"));
     }
 
     #[test]

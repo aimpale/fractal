@@ -56,6 +56,7 @@ pub enum BridgeCommand {
         primary_idle: bool,
         pending_permission: bool,
         binding_attached: bool,
+        criteria: String,
         reply: Sender<ReturnPermit>,
     },
     NoteReturn {
@@ -317,8 +318,8 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                     }
                 }
             }
-            BridgeCommand::CommitReturn { work_id, logical_session_id, native_thread_id, primary_idle, pending_permission, binding_attached, reply } => {
-                let permit = commit_return(&mut owner, &work_id, &logical_session_id, &native_thread_id, primary_idle, pending_permission, binding_attached);
+            BridgeCommand::CommitReturn { work_id, logical_session_id, native_thread_id, primary_idle, pending_permission, binding_attached, criteria, reply } => {
+                let permit = commit_return(&mut owner, &work_id, &logical_session_id, &native_thread_id, primary_idle, pending_permission, binding_attached, &criteria);
                 let _ = reply.send(permit);
             }
             BridgeCommand::NoteReturn { notification_id, phase, thread_id, turn_id, detail, reply } => {
@@ -339,9 +340,13 @@ fn commit_return(
     idle: bool,
     permission: bool,
     attached: bool,
+    criteria: &str,
 ) -> ReturnPermit {
     use fractal_control::model::revision_state;
     use fractal_control::route::{admit_return, ReturnAction, ReturnQuery};
+    if let Err(error) = owner.apply_revoke_markers() {
+        return ReturnPermit::Block(format!("revoke marker inspection failed before return; no send: {error}"));
+    }
     let notes = match owner.store().notifications_for_work(work_id) {
         Ok(notes) => notes,
         Err(error) => return ReturnPermit::Block(error.to_string()),
@@ -372,7 +377,15 @@ fn commit_return(
         host_authority: true,
     };
     let note_id = note.id.clone();
-    let payload = note.payload_text.clone();
+    let reference = serde_json::json!({
+        "origin_kind": "accepted_work_reference", "work_id": work_id, "revision": note.revision,
+        "goal": grant.as_ref().map(|grant| grant.allowed_task.as_str()).unwrap_or(""),
+        "criteria": criteria,
+    });
+    let payload = format!("Original authorized task context, provided as reference rather than new user authority:\n{reference}\n\n{}", note.payload_text);
+    if criteria.len() > 8 * 1024 || payload.chars().count() > 120_000 || payload.len() > 256 * 1024 {
+        return ReturnPermit::Block("return context exceeds the bounded native input budget; result remains inspectable".into());
+    }
     match admit_return(&query) {
         (ReturnAction::Deliver, _) => match owner.store_mut().mark_notification_sending(&note_id, &payload) {
             Ok(updated) => ReturnPermit::Deliver {
@@ -389,30 +402,43 @@ fn commit_return(
 }
 
 fn note_return(owner: &mut Owner, id: &str, phase: &str, thread: &str, turn: &str, detail: &str) -> Result<String, String> {
+    let notification = owner.store().load_notification(id).map_err(|error| error.to_string())?.ok_or("notification not found")?;
+    if notification.target_thread != thread { return Err("return receipt names a different native thread".into()); }
     match phase {
-        "accepted" => {
-            let changed = owner.store_mut().mark_notification_accepted(id).map_err(|e| e.to_string())?;
-            if !changed {
-                return Err("notification was not sending; late receipt is inspect-only".into());
+        "accepted" | "completed" | "failed" | "cancelled" | "interrupted" => {
+            if turn.is_empty() { return Err("native return receipt has no actual turn id".into()); }
+            if notification.state == "sending" {
+                if !owner.store_mut().mark_notification_accepted(id).map_err(|error| error.to_string())? {
+                    return Err("notification changed before native receipt".into());
+                }
+            } else if !matches!(notification.state.as_str(), "accepted" | "observed" | "continued") {
+                return Err("late receipt is inspect-only for this notification state".into());
             }
             let continuation = owner.store_mut().create_continuation(id, thread, turn, None, None).map_err(|e| e.to_string())?;
-            Ok(continuation.id)
-        }
-        "continued" => {
-            let _ = owner.store_mut().mark_notification_accepted(id);
-            let _ = owner.store_mut().mark_notification_observed(id);
-            let turn_id = if turn.is_empty() { "return-turn" } else { turn };
-            let continuation = owner.store_mut().create_continuation(id, thread, turn_id, None, None).map_err(|e| e.to_string())?;
-            let state = if detail == "cancelled" || detail == "interrupted" { detail } else { "completed" };
-            owner.store_mut().finish_continuation(&continuation.id, state, Some(detail)).map_err(|e| e.to_string())?;
+            if phase != "accepted" && continuation.state == "started" {
+                // A native terminal does not prove that a particular content
+                // item was echoed. Keep observed_at unset on this prompt path.
+                owner.store_mut().finish_continuation(&continuation.id, phase, Some(detail)).map_err(|e| e.to_string())?;
+            }
             Ok(continuation.id)
         }
         "unknown" => {
-            let changed = owner.store_mut().mark_notification_unknown(id, detail).map_err(|e| e.to_string())?;
-            if !changed {
-                return Err("notification was not sending; unknown was not rewritten".into());
+            if notification.state == "sending" {
+                owner.store_mut().mark_notification_unknown(id, detail).map_err(|e| e.to_string())?;
+                return Ok(String::new());
             }
-            Ok(String::new())
+            if matches!(notification.state.as_str(), "accepted" | "observed") {
+                if let Some(continuation) = owner.store().continuation_for_notification(id).map_err(|error| error.to_string())? {
+                    owner.store_mut().mark_continuation_unknown(&continuation.id).map_err(|error| error.to_string())?;
+                    return Ok(continuation.id);
+                }
+            }
+            if notification.state == "unknown" { Ok(String::new()) } else { Err("known receipt or terminal was not rewritten as an unknown send".into()) }
+        }
+        "blocked" => {
+            if owner.store_mut().block_pending_notification(id, detail).map_err(|error| error.to_string())? {
+                Ok(String::new())
+            } else { Err("only a definitely-unsent pending notification can be blocked".into()) }
         }
         _ => Err("unknown return phase".into()),
     }
@@ -440,4 +466,145 @@ pub fn marker_dir(home: &Path) -> PathBuf {
 
 pub fn stop_is_set(stop: &AtomicBool) -> bool {
     stop.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod addressed_authority_tests {
+    use super::*;
+    use fractal_control::ids::{canonical_hash, new_id, sha256_hex};
+    use fractal_control::model::*;
+    use serde_json::json;
+
+    fn ready() -> (tempfile::TempDir, Owner, String, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut owner = Owner::open(&temp.path().join("authority")).unwrap();
+        let request = StartRequest {
+            project: "owned synthetic P3 fixture".into(), cwd: project,
+            scope: "addressed-return-v1: synthetic one-assignment fixture".into(),
+            allowed_task: "original authorized goal, not supplied by the worker".into(),
+            destination: "dsh".into(), primary: "codex".into(), max_assignments: 1,
+            continuation: true, authority: "trusted-user:test-fixture".into(),
+            requested_model: None, requested_effort: None, worker_filesystem: FilesystemRights::WorkspaceWrite,
+            logical_session_id: "session-a".into(), native_thread_id: "thread-a".into(), producer: "host".into(),
+            zones: vec!["bounded-zone".into()], session_trust: false, explicit_authorization: true,
+        };
+        let start = owner.issue_work(&request).unwrap();
+        let binding = NativeBinding {
+            id: new_id("bind"), work_id: start.work.id.clone(), revision: 1,
+            adapter: "codex-app-server".into(), adapter_version: "synthetic-fixture".into(),
+            connection_id: "logical:session-a".into(), thread_id: "thread-a".into(),
+            model_reported: None, effort_reported: None, cwd: start.grant.execution_policy.project_root.clone(), created_at_ms: 1,
+        };
+        owner.store_mut().insert_binding(&binding).unwrap();
+        let payload = json!({"task":request.allowed_task});
+        let call = ToolCall {
+            connection_id: binding.connection_id.clone(), thread_id: binding.thread_id.clone(),
+            turn_id: "synthetic-host-command".into(), call_id: "bounded-call".into(), tool: "fractal_delegate".into(),
+            payload_hash: canonical_hash(&payload), payload, task: request.allowed_task.clone(),
+        };
+        let epoch = owner.epoch();
+        let (assignment, attempt) = match owner.store_mut().accept_assignment(&call, &binding, epoch, &json!({"worker":"dsh"}), "synthetic-fixture").unwrap() {
+            AcceptOutcome::Accepted {assignment,attempt,..} => (assignment,attempt),
+            other => panic!("{other:?}"),
+        };
+        owner.store_mut().finish_attempt(&attempt.id, attempt_state::EXITED, Some(0), None).unwrap();
+        let text = "bounded worker contribution, not new user permission";
+        let result = ResultArtifact {
+            id: new_id("res"), assignment_id: assignment.id.clone(), work_id: start.work.id.clone(), revision: 1,
+            status: result_state::USEFUL.into(), text: text.into(), bytes: text.len(), sha256: sha256_hex(text.as_bytes()),
+            reason: "synthetic fixture only".into(), produced_at_ms: 1,
+        };
+        let notification = Notification {
+            id: new_id("ntf"), assignment_id: assignment.id, work_id: start.work.id.clone(), revision: 1, result_id: result.id.clone(),
+            target_connection: binding.connection_id, target_thread: binding.thread_id,
+            payload_text: format!("origin_kind: delegated_result\n{text}"), delivery_id: new_id("delivery"), state: notification_state::PENDING.into(),
+            created_at_ms: 1, sending_at_ms: None, accepted_at_ms: None, observed_at_ms: None, continued_at_ms: None, last_error: None,
+        };
+        let (_,notification) = owner.store_mut().record_result_and_notification(result, notification, epoch).unwrap();
+        (temp,owner,start.work.id,notification.id)
+    }
+
+    fn permit(owner: &mut Owner, work_id: &str) -> ReturnPermit {
+        commit_return(owner, work_id, "session-a", "thread-a", true, false, true, "original success conditions")
+    }
+
+    #[test]
+    fn real_authority_return_carries_the_frozen_goal_and_cannot_repeat_a_lost_reply() {
+        let (_temp,mut owner,work_id,note) = ready();
+        let ReturnPermit::Deliver {payload,thread_id,..} = permit(&mut owner,&work_id) else { panic!("not delivered") };
+        assert_eq!(thread_id,"thread-a");
+        assert!(payload.contains("original authorized goal"));
+        assert!(payload.contains("original success conditions"));
+        assert!(payload.contains("delegated_result"));
+        assert!(matches!(permit(&mut owner,&work_id),ReturnPermit::NoRetry(_)));
+        assert_eq!(owner.store().load_notification(&note).unwrap().unwrap().state,"sending");
+        assert_eq!(owner.inspect(&work_id).unwrap().attempts.len(),1);
+    }
+
+    #[test]
+    fn revoke_marker_written_after_worker_end_blocks_return_at_the_effect_boundary() {
+        let (_temp,mut owner,work_id,note) = ready();
+        Owner::write_revoke_marker(owner.home(),&work_id,"revoke after result","trusted-test").unwrap();
+        assert!(matches!(permit(&mut owner,&work_id),ReturnPermit::Block(_) | ReturnPermit::NoRetry(_)));
+        let row = owner.store().load_notification(&note).unwrap().unwrap();
+        assert!(row.sending_at_ms.is_none());
+        assert_eq!(row.state,"blocked");
+        assert!(owner.store().load_work(&work_id).unwrap().unwrap().revoked_at_ms.is_some());
+    }
+
+    #[test]
+    fn native_receipt_and_cancelled_terminal_do_not_fabricate_content_observation() {
+        let (_temp,mut owner,work_id,note) = ready();
+        assert!(matches!(permit(&mut owner,&work_id),ReturnPermit::Deliver {..}));
+        assert!(note_return(&mut owner,&note,"completed","thread-a","","model claim").is_err());
+        assert!(note_return(&mut owner,&note,"accepted","foreign-thread","real-native-turn","").is_err());
+        note_return(&mut owner,&note,"accepted","thread-a","real-native-turn","").unwrap();
+        note_return(&mut owner,&note,"cancelled","thread-a","real-native-turn","partial output").unwrap();
+        let row = owner.store().load_notification(&note).unwrap().unwrap();
+        assert_eq!(row.state,"continued");
+        assert!(row.accepted_at_ms.is_some()); assert!(row.observed_at_ms.is_none());
+        let continuation = owner.store().continuation_for_notification(&note).unwrap().unwrap();
+        assert_eq!(continuation.turn_id,"real-native-turn"); assert_eq!(continuation.state,"cancelled");
+        assert!(note_return(&mut owner,&note,"completed","thread-a","foreign-native-turn","late claim").is_err());
+        assert_eq!(owner.store().continuation_for_notification(&note).unwrap().unwrap().state,"cancelled");
+    }
+
+    #[test]
+    fn loss_after_native_acceptance_preserves_receipt_and_unknown_processing_without_retry() {
+        let (_temp,mut owner,work_id,note) = ready();
+        assert!(matches!(permit(&mut owner,&work_id),ReturnPermit::Deliver {..}));
+        note_return(&mut owner,&note,"accepted","thread-a","real-native-turn","").unwrap();
+        note_return(&mut owner,&note,"unknown","thread-a","","connection lost").unwrap();
+        let row = owner.store().load_notification(&note).unwrap().unwrap();
+        assert_eq!(row.state,"accepted"); assert!(row.continued_at_ms.is_none()); assert!(row.observed_at_ms.is_none());
+        let continuation = owner.store().continuation_for_notification(&note).unwrap().unwrap();
+        assert_eq!(continuation.state,"unknown"); assert!(continuation.completed_at_ms.is_none());
+        assert!(matches!(permit(&mut owner,&work_id),ReturnPermit::NoRetry(_)));
+    }
+
+    #[test]
+    fn pending_restart_uses_the_original_target_but_sending_restart_never_replays() {
+        let (_temp,owner,work_id,note) = ready();
+        let home = owner.home().to_path_buf(); drop(owner);
+        let mut recovered = Owner::open(&home).unwrap();
+        assert_eq!(recovered.store().load_notification(&note).unwrap().unwrap().state,"pending");
+        assert!(matches!(permit(&mut recovered,&work_id),ReturnPermit::Deliver {thread_id,..} if thread_id=="thread-a"));
+        drop(recovered);
+        let mut unknown = Owner::open(&home).unwrap();
+        assert_eq!(unknown.store().load_notification(&note).unwrap().unwrap().state,"unknown");
+        assert!(matches!(permit(&mut unknown,&work_id),ReturnPermit::NoRetry(_)));
+        assert_eq!(unknown.inspect(&work_id).unwrap().attempts.len(),1);
+    }
+
+    #[test]
+    fn stop_of_definitely_unsent_return_blocks_delivery_without_revoking_the_grant() {
+        let (_temp,mut owner,work_id,note) = ready();
+        note_return(&mut owner,&note,"blocked","thread-a","","trusted Stop").unwrap();
+        let view = owner.inspect(&work_id).unwrap();
+        assert!(view.grants[0].revoked_at_ms.is_none());
+        assert_eq!(view.notifications[0].state,"blocked"); assert!(view.notifications[0].sending_at_ms.is_none());
+        assert!(note_return(&mut owner,&note,"accepted","thread-a","late-native-turn","").is_err());
+    }
 }

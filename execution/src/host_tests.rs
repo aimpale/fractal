@@ -93,6 +93,41 @@ impl Fixture {
         self.host.state.active_session.clone().unwrap()
     }
 
+    fn attached_primary(&mut self) -> String {
+        let id = self.session();
+        let root = PathBuf::from(&self.host.state.project_of_session(&id).unwrap().path);
+        let session = self.host.state.session_mut(&id).unwrap();
+        session.native_session_id = Some("thread-a".into());
+        session.model = "fixture-model".into();
+        session.effort = "low".into();
+        let live = self.host.live.get_mut(&id).unwrap();
+        live.binding_native = "thread-a".into();
+        live.effective_model = "fixture-model".into();
+        live.effective_effort = "low".into();
+        live.scope_confirmed = true;
+        live.scope_kind = ScopeKind::ReadOnly { root };
+        id
+    }
+
+    fn pending_addressed_return(&mut self) -> (String, String) {
+        let id = self.attached_primary();
+        let project = self.host.state.project_of_session(&id).unwrap().clone();
+        let work_id = "addressed-work".to_string();
+        self.host.state.works.push(WorkRecord {
+            work_id: work_id.clone(), revision: 1, session_id: id.clone(), project_id: project.id,
+            project_root: project.path, mode: MODE_ADDRESSED_RETURN_V1.into(),
+            primary_provider: "codex".into(), worker_provider: "dsh".into(), producer: "host".into(),
+            native_thread_id: "thread-a".into(), native_connection_id: format!("logical:{id}"),
+            return_kind: "existing_thread".into(), goal: "bounded delegated task".into(),
+            criteria: "preserve task conditions".into(), delivery_state: "pending".into(),
+            result_id: "res-1".into(), notification_id: "ntf-1".into(), attempt_id: "child-attempt".into(),
+            stage: "return_deferred".into(), can_stop: true, can_revoke: true,
+            ..Default::default()
+        });
+        self.host.work_session = Some(id.clone());
+        (id, work_id)
+    }
+
     fn command(&self, id: &str, op: &str, target: serde_json::Value, payload: serde_json::Value) -> CommandEnvelope {
         CommandEnvelope {
             protocol: PROTOCOL,
@@ -813,6 +848,138 @@ fn unknown_ordinary_writer_blocks_work_in_another_directory() {
     let reply = f.host.handle_command(f.command("work-b", OP_WORK_START, serde_json::Value::Null,
         serde_json::json!({"project_id": project, "goal": "do not start a worker"})));
     assert_eq!(reply.receipt.code, "busy", "{}", reply.receipt.message);
+    f.no_effect();
+}
+
+#[test]
+fn session_trust_is_typed_local_and_does_not_send_native_config_or_copy_to_new_session() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    let command = f.command("trust-on", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":0,"session_trust":true}));
+    let receipt = f.host.handle_command(command);
+    assert_eq!(receipt.receipt.outcome, "accepted", "{}", receipt.receipt.message);
+    assert!(f.host.state.session(&id).unwrap().session_trust);
+    let fresh = f.host.state.new_session("codex").unwrap();
+    assert!(!f.host.state.session(&fresh).unwrap().session_trust);
+    f.no_effect();
+    let bad = f.command("trust-bad-type", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":1,"session_trust":"true"}));
+    assert_eq!(f.host.handle_command(bad).receipt.code, "invalid_argument");
+    let forged = f.command("trust-forged", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":1,"session_trust":true,"user_authority":true}));
+    assert_eq!(f.host.handle_command(forged).receipt.code, "fake_authority");
+    f.no_effect();
+}
+
+#[test]
+fn addressed_trust_off_and_explicit_unsupported_choices_fail_before_control_or_native_effects() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    let project = f.host.state.active_project.clone().unwrap();
+    let make = |name: &str, extra: serde_json::Value, f: &Fixture| {
+        let mut payload = serde_json::json!({"project_id":project,"from_session":id,"goal":"bounded task"});
+        for (key,value) in extra.as_object().unwrap() { payload[key.as_str()] = value.clone(); }
+        f.command(name, OP_WORK_START, serde_json::Value::Null, payload)
+    };
+    let request = make("trust-off", serde_json::json!({}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "explicit_authorization_required");
+    let request = make("unsupported-worker", serde_json::json!({"authorize":true,"executor":"grok"}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "worker_unsupported");
+    let request = make("wrong-model", serde_json::json!({"authorize":true,"model":"different-model"}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "config_mismatch");
+    let request = make("forged-work", serde_json::json!({"authorize":true,"user_authority":true}), &f);
+    assert_eq!(f.host.handle_command(request).receipt.code, "fake_authority");
+    assert!(f.host.state.works.is_empty());
+    f.no_effect();
+}
+
+#[test]
+fn trust_change_while_control_issue_is_pending_revokes_the_unused_grant_without_dispatch() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    f.host.state.session_mut(&id).unwrap().session_trust = true;
+    let project = f.host.state.active_project.clone().unwrap();
+    let config = f.command("race-trust-off", OP_CHAT_CONFIG, serde_json::json!({"session_id":id}),
+        serde_json::json!({"expected_config_revision":0,"session_trust":false}));
+    let home = f.host.home.clone();
+    let events = f._bridge_events.clone();
+    let concurrent = std::thread::spawn(move || {
+        let client = ipc::Client::attach(&home, "p3-admission-race").unwrap();
+        let reply = client.call(config, Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.receipt.outcome, "accepted");
+        events.send(BridgeEvent::Issued {request_id:"race-work".into(),work_id:"unused-work".into(),revision:1,grant_id:"unused-grant".into()}).unwrap();
+    });
+    let request = f.command("race-work", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_id":project,"from_session":id,"goal":"bounded goal"}));
+    let response = f.host.handle_command(request);
+    concurrent.join().unwrap();
+    assert_eq!(response.receipt.code, "stale_admission");
+    assert!(!f.host.state.session(&id).unwrap().session_trust);
+    assert!(f.host.state.works.is_empty());
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Issue(_)));
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Revoke {work_id,..} if work_id=="unused-work"));
+    f.no_effect();
+}
+
+#[test]
+fn addressed_child_retains_a_distinct_write_claim_when_its_primary_is_read_only() {
+    let mut f = Fixture::new();
+    let (id, _) = f.pending_addressed_return();
+    f.host.work_stop = Some(Arc::new(AtomicBool::new(false)));
+    let root = PathBuf::from(&f.host.state.project_of_session(&id).unwrap().path);
+    let writers = f.host.active_writers(&id).unwrap();
+    assert!(writers.iter().any(|writer| writer.session_id.starts_with("child:")));
+    let other = admission::scope_limited("other-session", vec![root]);
+    assert!(admission::conflicts(&other, &writers).unwrap().is_some());
+    assert!(f.host.admit_ordinary(&id).is_err());
+    f.no_effect();
+}
+
+#[test]
+fn addressed_return_defers_busy_then_uses_the_original_primary_once_after_viewer_switch() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    f.host.live.get_mut(&id).unwrap().turn.attempt_id = Some("busy-turn".into());
+    f.host.state.session_mut(&id).unwrap().in_flight = Some("busy-turn".into());
+    assert!(!f.host.drive_addressed_return());
+    assert_eq!(f.host.state.work(&work_id).unwrap().delivery_state, "pending");
+    f.no_effect();
+    f.host.live.get_mut(&id).unwrap().turn.attempt_id = None;
+    f.host.state.session_mut(&id).unwrap().in_flight = None;
+    let viewer = f.host.state.new_session("codex").unwrap();
+    let commands = std::mem::replace(&mut f.bridge_commands, mpsc::channel().1);
+    let expected = id.clone();
+    let responder = std::thread::spawn(move || match commands.recv_timeout(Duration::from_secs(3)).unwrap() {
+        BridgeCommand::CommitReturn {logical_session_id,native_thread_id,criteria,reply,..} => {
+            assert_eq!(logical_session_id, expected); assert_eq!(native_thread_id,"thread-a");
+            assert_eq!(criteria,"preserve task conditions");
+            reply.send(ReturnPermit::Deliver {notification_id:"ntf-1".into(),payload:"delegated_result fixture".into(),thread_id:"thread-a".into()}).unwrap();
+        },
+        other => panic!("unexpected control command {other:?}"),
+    });
+    assert!(f.host.drive_addressed_return());
+    responder.join().unwrap();
+    assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt {attempt_id,..} if attempt_id=="return-ntf-1"));
+    assert!(f.host.live.get(&id).unwrap().turn.ctx.is_none());
+    assert!(f.host.live.get(&id).unwrap().turn.native_command);
+    assert_eq!(f.host.state.session(&id).unwrap().native_session_id.as_deref(),Some("thread-a"));
+    assert!(f.host.state.session(&id).unwrap().messages.iter().any(|message| message.meta=="delegated_result"));
+    assert!(f.host.state.session(&viewer).unwrap().messages.is_empty());
+    assert!(!f.host.drive_addressed_return());
+    assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn changed_primary_thread_blocks_return_without_opening_a_replacement() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    f.host.state.session_mut(&id).unwrap().native_session_id = Some("different-thread".into());
+    f.host.live.get_mut(&id).unwrap().binding_native = "different-thread".into();
+    assert!(f.host.drive_addressed_return());
+    assert_eq!(f.host.state.work(&work_id).unwrap().terminal_status,"return_blocked");
+    assert_eq!(f.host.state.work(&work_id).unwrap().native_thread_id,"thread-a");
+    assert!(f.spawned.lock().unwrap().is_empty());
     f.no_effect();
 }
 

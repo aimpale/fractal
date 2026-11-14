@@ -2024,12 +2024,15 @@ fn confirm_acp_prompt(a: &mut Acp, tx: &crate::queue::Sender<Event>) {
 }
 
 fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
-    command_evidence(item)
+    if item.get("type").and_then(Value::as_str) != Some("commandExecution") { return None; }
+    command_evidence(item, "codex/commandExecution/exitCode", true)
 }
 
 /// Success is only a top-level exit code of 0 with no nested failure.
 /// Nested `rc` / `isError` / partial / unknown never promote `success`.
-fn command_evidence(item: &Value) -> Option<ToolEvidence> {
+fn command_evidence(item: &Value, source: &str, terminal: bool) -> Option<ToolEvidence> {
+    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+    if !terminal || matches!(status, "pending" | "running" | "in_progress" | "inProgress") { return None; }
     let typ = item.get("type").and_then(Value::as_str).unwrap_or("");
     if typ != "commandExecution" && typ != "" && typ != "tool_call" {
         return None;
@@ -2041,13 +2044,13 @@ fn command_evidence(item: &Value) -> Option<ToolEvidence> {
     if command.is_empty() { return None; }
     let code = i32::try_from(item.get("exitCode").and_then(Value::as_i64)
         .or_else(|| item.get("exit_code").and_then(Value::as_i64))?).ok()?;
-    let success = code == 0 && !nested_problem(item);
+    let success = code == 0 && (status.is_empty() || matches!(status, "completed" | "done" | "success" | "succeeded")) && !nested_problem(item);
     Some(ToolEvidence {
         command: command.to_string(),
         success,
         exit_code: Some(code),
         output: truncate(item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or(""), 8000),
-        source: "codex/commandExecution/exitCode".into(),
+        source: source.into(),
     })
 }
 
@@ -2056,16 +2059,16 @@ fn nested_problem(value: &Value) -> bool {
         return items.iter().any(nested_problem);
     }
     let Some(map) = value.as_object() else { return false; };
-    if map.get("isError").and_then(Value::as_bool) == Some(true)
-        || map.get("is_error").and_then(Value::as_bool) == Some(true) {
+    if map.get("isError").is_some_and(|value| value.as_bool() != Some(false))
+        || map.get("is_error").is_some_and(|value| value.as_bool() != Some(false)) {
         return true;
     }
     if let Some(status) = map.get("status").and_then(Value::as_str) {
-        if matches!(status, "failed" | "error" | "partial" | "unknown" | "cancelled" | "rejected" | "denied") {
+        if matches!(status, "failed" | "error" | "partial" | "unknown" | "cancelled" | "rejected" | "denied" | "pending" | "running" | "in_progress" | "inProgress") {
             return true;
         }
     }
-    if map.get("rc").and_then(Value::as_i64).is_some_and(|n| n != 0) { return true; }
+    if map.get("rc").is_some_and(|value| value.as_i64() != Some(0)) { return true; }
     for (key, child) in map {
         if key == "rc" || key == "status" || key == "isError" || key == "is_error" { continue; }
         if key != "exitCode" && key != "exit_code" && child.as_i64().is_none() && nested_problem(child) {
@@ -2074,7 +2077,7 @@ fn nested_problem(value: &Value) -> bool {
         if (key == "exitCode" || key == "exit_code") && map.len() > 0 {
             // A nested object's own non-zero exit is a failure. The top-level
             // command exit is also visited; zero is not a problem, non-zero is.
-            if child.as_i64().is_some_and(|n| n != 0) { return true; }
+            if child.as_i64() != Some(0) { return true; }
         }
     }
     false
@@ -3677,7 +3680,7 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
                 .unwrap_or_default();
             a.tool_titles.insert(id.to_string(), title.clone());
             let _ = tx.send(Event::Tool {
-                evidence: command_evidence(&call),
+                evidence: command_evidence(&call, &format!("{}/tool_call/exitCode", a.provider), !pending),
                 id: id.into(),
                 title,
                 detail: truncate(&detail, 1600),

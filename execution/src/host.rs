@@ -1221,7 +1221,19 @@ impl Host {
     }
 
     fn command_config(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        let request:presentation::ChatConfigRequest=match serde_json::from_value(command.payload.clone()) {
+        if ["user_authority", "authority", "grant_id"].iter().any(|key| command.payload.get(*key).is_some()) {
+            return self.reject(command, "fake_authority", "a client authority flag does not change session trust");
+        }
+        let trust_update = match command.payload.get("session_trust") {
+            Some(value) => match value.as_bool() {
+                Some(value) => Some(value),
+                None => return self.reject(command, "invalid_argument", "session_trust must be a boolean"),
+            },
+            None => None,
+        };
+        let mut native_payload = command.payload.clone();
+        if let Some(fields) = native_payload.as_object_mut() { fields.remove("session_trust"); }
+        let request:presentation::ChatConfigRequest=match serde_json::from_value(native_payload) {
             Ok(v)=>v,Err(_)=>return self.reject(command,"invalid_argument","config payload types/fields are invalid"),
         };
         let Some(id) = session_id_from(command) else {
@@ -1230,10 +1242,6 @@ impl Host {
         if self.state.session(&id).map(Session::is_work).unwrap_or(false) {
             return self.reject(command, "unsupported", "coordinated work mode has frozen primary/worker config");
         }
-        if command.payload.get("user_authority").is_some() || command.payload.get("authority").is_some() || command.payload.get("grant_id").is_some() {
-            return self.reject(command, "fake_authority", "a client authority flag does not change session trust");
-        }
-        let trust_update = command.payload.get("session_trust").and_then(|v| v.as_bool());
         let Some(expected) = command.payload.get("expected_config_revision").and_then(|v| v.as_u64()) else {
             return self.reject(command, "invalid_argument", "expected_config_revision is required");
         };
@@ -1297,7 +1305,7 @@ impl Host {
             }
             return self.reject(command,"storage_failed",e);
         }
-        if let Some(live) = self.live.get_mut(&id) {
+        if let Some(live) = self.live.get_mut(&id).filter(|_| request.model.is_some() || request.effort.is_some() || request.mode.is_some()) {
             live.config_pending = true;
             if !mode.is_empty()&&mode==live.effective_mode {live.binding_policy=mode.clone();}
             if let Some(backend)=&live.backend {
@@ -1653,6 +1661,12 @@ impl Host {
         for session in self.state.iter_sessions() {
             if session.id == except || !self.writer_active(&session.id) { continue; }
             others.push(self.scope_of(&session.id)?);
+        }
+        if let Some(work) = self.state.live_work().filter(|work| work.mode == MODE_ADDRESSED_RETURN_V1 && self.work_stop.is_some()) {
+            // A child write claim remains distinct from its idle or read-only
+            // primary, even though both belong to the same logical session.
+            others.push(admission::scope_limited(&format!("child:{}", work.work_id), vec![PathBuf::from(&work.project_root)]));
+            return Ok(others);
         }
         let work = self.state.live_work().map(|work| (work.session_id.clone(), work.project_id.clone()));
         if let Some((work_session, project_id)) = work {
@@ -2539,15 +2553,22 @@ impl Host {
                 return self.reject(command, "target_mismatch", "source session does not belong to the exact work project");
             }
         }
-        let zones = command.payload.get("zones").and_then(|v| v.as_array()).map(|items| {
-            items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()
-        }).unwrap_or_default();
+        let zones = match command.payload.get("zones") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(items)) if items.iter().all(|item| item.is_string()) =>
+                items.iter().map(|item| item.as_str().unwrap().to_string()).collect::<Vec<_>>(),
+            Some(_) => return self.reject(command, "invalid_argument", "zones must be an array of strings"),
+        };
+        if command.payload.get("authorize").is_some_and(|value| !value.is_boolean()) {
+            return self.reject(command, "invalid_argument", "authorize must be a boolean");
+        }
         let executor = command.payload.get("executor").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let authorize = command.payload.get("authorize").and_then(|v| v.as_bool()).unwrap_or(false);
         let requested_mode = command.payload.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let selected = from_session.as_ref().and_then(|id| self.state.session(id));
         let attached = selected.and_then(|session| self.live.get(&session.id).map(|live| {
             live.connected && live.backend.is_some() && !live.binding_native.is_empty()
+                && live.binding_provider == session.provider
                 && session.native_session_id.as_deref() == Some(live.binding_native.as_str())
         })).unwrap_or(false);
         let decision = fractal_control::route::assess(&fractal_control::route::RouteQuery {
@@ -2558,9 +2579,7 @@ impl Host {
             session_mode: selected.map(|s| s.mode.clone()).unwrap_or_else(|| crate::model::MODE_CHAT.into()),
             native_thread_id: selected.and_then(|s| s.native_session_id.clone()).unwrap_or_default(),
             session_trust: selected.is_some_and(|s| s.session_trust),
-            // work.start is the explicit user selection. Trust still does not
-            // inherit, and a payload flag alone is not what admits the route.
-            explicit_authorization: true,
+            explicit_authorization: authorize,
             fake_authority: false,
             primary_in_flight: selected.is_some_and(|s| s.in_flight.is_some()) || selected.is_some_and(|s| self.live.get(&s.id).is_some_and(|l| l.busy())),
             recovery_state: selected.map(|s| s.observed_recovery(false).to_string()).unwrap_or_else(|| "idle".into()),
@@ -2869,14 +2888,21 @@ impl Host {
         let requested_model = command.payload.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let requested_effort = command.payload.get("effort").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let session_id = route.logical_session_id.clone();
+        let source = self.state.session(&session_id).cloned().unwrap();
+        let source_config_revision = source.config_revision;
+        let model = if source.model.is_empty() { self.live.get(&session_id).map(|live| live.effective_model.clone()).unwrap_or_default() } else { source.model.clone() };
+        let effort = if source.effort.is_empty() { self.live.get(&session_id).map(|live| live.effective_effort.clone()).unwrap_or_default() } else { source.effort.clone() };
+        if (!requested_model.is_empty() && requested_model != model) || (!requested_effort.is_empty() && requested_effort != effort) {
+            return self.reject(command, "config_mismatch", "configure the existing primary with chat.config before delegation; work.start cannot silently replace its model or effort");
+        }
         let request = GeneralWorkRequest {
             request_id: command.request_id.clone(),
             project_label: project.name.clone(),
             project_root: project_root.clone(),
             goal: goal.to_string(),
             criteria: criteria.clone(),
-            requested_model: requested_model.clone(),
-            requested_effort: requested_effort.clone(),
+            requested_model: model.clone(),
+            requested_effort: effort.clone(),
             timeout: WORK_TIMEOUT,
             zones: zones.to_vec(),
             session_trust,
@@ -2898,6 +2924,23 @@ impl Host {
             Ok(issued) => issued,
             Err((code, message)) => return self.reject(command, &code, message),
         };
+        let current = self.state.session(&session_id);
+        let current_binding = self.live.get(&session_id);
+        let current_source = current.is_some_and(|session| {
+            session.provider == route.provider && session.config_revision == source_config_revision
+                && session.native_session_id.as_deref() == Some(route.native_thread_id.as_str())
+                && session.in_flight.is_none() && session.observed_recovery(false) == "idle"
+                && (session.session_trust || authorize)
+                && self.state.project_of_session(&session_id).is_some_and(|value| value.id == project.id)
+        }) && current_binding.is_some_and(|live| {
+            live.connected && live.backend.is_some() && live.binding_provider == route.provider
+                && live.binding_native == route.native_thread_id && !live.busy()
+        });
+        let scopes_current = self.active_writers("").ok().is_some_and(|writers| matches!(admission::conflicts(&coordinated, &writers), Ok(None)));
+        if !current_source || !scopes_current {
+            let _ = self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.clone(), reason: "addressed admission facts changed before dispatch; no worker started".into() });
+            return self.reject(command, "stale_admission", "primary, config, trust or writable-scope facts changed during admission; no worker was dispatched");
+        }
         let previous_session = self.state.session(&session_id).cloned();
         let mut notice = ChatMessage::new(
             "notice",
@@ -2928,8 +2971,8 @@ impl Host {
             stage_label: "выдано".into(),
             can_inspect: true,
             can_revoke: true,
-            primary_model_requested: requested_model,
-            primary_effort_requested: requested_effort,
+            primary_model_requested: model,
+            primary_effort_requested: effort,
             primary_provider: route.provider.clone(),
             worker_provider: route.worker.clone(),
             producer: "host".into(),
@@ -3084,13 +3127,31 @@ impl Host {
             return self.reject(command, "stale_target", "Stop revision/attempt is not current");
         }
         if self.work_stop.is_none() && current.mode == MODE_ADDRESSED_RETURN_V1 {
+            if current.return_attempt.is_empty() {
+                if let Err(error) = self.note_return(&current.notification_id, "blocked", &current.native_thread_id, "", "trusted Stop before return; no native send") {
+                    return self.reject(command, "control_unavailable", format!("pending return Stop outcome requires inspection: {error}"));
+                }
+                if let Some(record) = self.state.work_mut(&work_id) {
+                    record.delivery_state = "blocked".into();
+                    record.stage = "stopped".into();
+                    record.stage_label = "остановлено до отправки".into();
+                    record.terminal_at_ms = Some(now_ms());
+                    record.terminal_status = "stopped_before_return".into();
+                    record.can_stop = false;
+                    record.needs_human = false;
+                }
+                self.work_session = None;
+                self.dirty = true;
+                return CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "pending return stopped before any send; grant was not revoked");
+            }
             if let Some(record) = self.state.work_mut(&work_id) {
                 record.stage = "stop-requested".into();
                 record.stage_label = "остановка запрошена; native terminal не подтверждён".into();
                 record.needs_human = true;
                 record.updated_at_ms = now_ms();
             }
-            if let Some(attempt) = current.return_attempt.clone().filter(|id| !id.is_empty()) {
+            if !current.return_attempt.is_empty() {
+                let attempt = current.return_attempt.clone();
                 if let Some(live) = self.live.get(&current.session_id) {
                     if let Some(backend) = &live.backend { let _ = backend.send(NativeCommand::Cancel { attempt_id: attempt }); }
                 }
@@ -3778,22 +3839,33 @@ impl Host {
             let attempt_id = attempt.clone().unwrap_or_default();
             let notification_id = attempt_id.trim_start_matches("return-").to_string();
             let thread = observed.native_session_id.clone().unwrap_or_default();
-            let phase = if status == "unknown" { "unknown" } else { "continued" };
-            let note = if status == "unknown" { detail.clone() } else { outcome.assistant_text.clone() };
-            if let Ok(continuation_id) = self.note_return(&notification_id, phase, &thread, "", &note) {
-                if let Some(record) = self.state.works.iter_mut().rev().find(|w| w.return_attempt == attempt_id) {
-                    if !continuation_id.is_empty() { record.continuation_id = continuation_id; }
-                    record.delivery_state = if phase == "unknown" { "unknown".into() } else { "continued".into() };
-                    record.stage = if phase == "unknown" { "unknown".into() } else { "continuation_terminal".into() };
-                    record.stage_label = stage_label(&record.stage).into();
-                    record.terminal_at_ms = Some(now_ms());
-                    record.terminal_status = if phase == "unknown" { "return_unknown".into() } else { "continuation_terminal".into() };
-                    record.primary_final_text = short_chars(&outcome.assistant_text, 12_000);
-                    record.can_stop = false;
-                    record.can_revoke = false;
+            let real_terminal = confirmed && observed.source == crate::model::OutcomeSource::NativeTerminal
+                && observed.native_turn_id.as_ref().is_some_and(|id| !id.is_empty());
+            let phase = if real_terminal {
+                match normalized_terminal(&status) { "completed" => "completed", "cancelled" => "cancelled", "failed" | "refused" | "max_tokens" => "failed", _ => "unknown" }
+            } else { "unknown" };
+            let note = if phase == "unknown" { detail.clone() } else { outcome.assistant_text.clone() };
+            let evidence = self.note_return(&notification_id, phase, &thread, observed.native_turn_id.as_deref().unwrap_or(""), &note);
+            if let Some(record) = self.state.works.iter_mut().rev().find(|w| w.return_attempt == attempt_id) {
+                let known_terminal = phase != "unknown" && evidence.is_ok();
+                match evidence {
+                    Ok(id) if !id.is_empty() => record.continuation_id = id,
+                    Err(error) => record.last_error = short_chars(&error, 300),
+                    _ => {}
                 }
-                self.work_session = None;
+                record.delivery_state = if known_terminal { "continued".into() }
+                    else if !record.continuation_id.is_empty() { "accepted".into() } else { "unknown".into() };
+                record.continuation_state = if known_terminal { phase.into() } else { "unknown".into() };
+                record.stage = if known_terminal { "continuation_terminal".into() } else { "unknown".into() };
+                record.stage_label = stage_label(&record.stage).into();
+                record.terminal_at_ms = Some(now_ms());
+                record.terminal_status = if known_terminal { format!("return_{phase}") } else { "return_unknown".into() };
+                record.primary_final_text = short_chars(&outcome.assistant_text, 12_000);
+                record.needs_human = !known_terminal || phase != "completed";
+                record.can_stop = false;
+                record.can_revoke = false;
             }
+            self.work_session = None;
         }
         if let Some(target) = self.state.session_mut(session_id) {
             target.in_flight = None;
@@ -4089,7 +4161,7 @@ impl Host {
         }
         let idle = session.in_flight.is_none() && !self.live.get(&session_id).is_some_and(|live| live.busy());
         let permission = self.live.get(&session_id).is_some_and(|live| !live.permissions.is_empty());
-        let (action, _) = fractal_control::route::admit_return(&fractal_control::route::ReturnQuery {
+        let (action, reason) = fractal_control::route::admit_return(&fractal_control::route::ReturnQuery {
             notification_state: work.delivery_state.clone(),
             target_session: session_id.clone(),
             target_thread: work.native_thread_id.clone(),
@@ -4106,6 +4178,21 @@ impl Host {
             continuation_right: true,
             host_authority: true,
         });
+        if action == fractal_control::route::ReturnAction::Block {
+            if let Some(record) = self.state.work_mut(&work.work_id) {
+                record.stage = "return_deferred".into();
+                record.stage_label = stage_label("return_deferred").into();
+                record.terminal_at_ms = Some(now_ms());
+                record.terminal_status = "return_blocked".into();
+                record.last_error = short_chars(&reason, 300);
+                record.needs_human = true;
+                record.can_stop = false;
+            }
+            self.work_session = None;
+            self.dirty = true;
+            let _ = self.save_state();
+            return true;
+        }
         if action != fractal_control::route::ReturnAction::Deliver { return false; }
         let model = if !session.model.is_empty() {
             session.model.clone()
@@ -4121,6 +4208,7 @@ impl Host {
             primary_idle: idle,
             pending_permission: permission,
             binding_attached: true,
+            criteria: work.criteria.clone(),
             reply: tx,
         }).is_err() { return false; }
         let Ok(permit) = rx.recv_timeout(Duration::from_secs(5)) else { return false; };

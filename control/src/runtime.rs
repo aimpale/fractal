@@ -232,6 +232,31 @@ impl<'a> Runtime<'a> {
         if grant.destination != "dsh" || grant.execution_policy.filesystem != FilesystemRights::WorkspaceWrite {
             return Err(RuntimeError::Preflight("unsupported_native_worker_rights; no native process launched".into()));
         }
+        let frozen_route = owner.store().events_for_work(work_id, 256)
+            .map_err(|error| RuntimeError::Preflight(error.to_string()))?
+            .into_iter().find_map(|event| {
+                if event.kind != "config.route" || event.producer != "control/cli" || !event.observed { return None; }
+                let refs: Value = serde_json::from_str(&event.refs_json).ok()?;
+                if refs.get("grant_id").and_then(Value::as_str) != Some(grant.id.as_str()) { return None; }
+                serde_json::from_str::<Value>(&event.payload_json).ok()
+            });
+        let frozen_addressed = frozen_route.as_ref().and_then(|route| route.get("logical_session_id")).and_then(Value::as_str).is_some_and(|value| !value.is_empty());
+        match (&config.addressed, frozen_route.as_ref()) {
+            (Some(primary), Some(route)) if frozen_addressed => {
+                if route.get("logical_session_id").and_then(Value::as_str) != Some(primary.logical_session_id.as_str())
+                    || route.get("native_thread_id").and_then(Value::as_str) != Some(primary.native_thread_id.as_str())
+                    || route.get("primary").and_then(Value::as_str) != Some(primary.provider.as_str())
+                    || route.get("producer").and_then(Value::as_str) != Some(primary.producer.as_str())
+                    || !(route.get("session_trust").and_then(Value::as_bool) == Some(true)
+                        || route.get("explicit_authorization").and_then(Value::as_bool) == Some(true)) {
+                    return Err(RuntimeError::Preflight("addressed runtime does not match the frozen authorized primary; no process".into()));
+                }
+            }
+            (Some(_), _) => return Err(RuntimeError::Preflight("addressed runtime has no frozen authorized primary; no process".into())),
+            (None, _) if frozen_addressed || grant.scope.starts_with("addressed-return-v1:") =>
+                return Err(RuntimeError::Preflight("addressed grant cannot be routed into a fresh private primary; no process".into())),
+            _ => {}
+        }
         if config.addressed.is_some() {
             let addressed = config.addressed.as_ref().unwrap();
             if config.dsh.permission_mode != "workspace-write" || config.dsh.approval_policy != "never" {
@@ -441,7 +466,8 @@ impl<'a> Runtime<'a> {
             "native_thread": binding.thread_id,
             "fresh_thread": false,
         });
-        match self.owner.store_mut().accept_assignment(&call, &binding, self.owner.epoch(), &route, dsh::ADAPTER_VERSION) {
+        let epoch = self.owner.epoch();
+        match self.owner.store_mut().accept_assignment(&call, &binding, epoch, &route, dsh::ADAPTER_VERSION) {
             Ok(AcceptOutcome::Accepted { assignment, attempt, .. }) => {
                 self.state.assignment_id = Some(assignment.id);
                 self.state.attempt_id = Some(attempt.id);
@@ -2225,7 +2251,10 @@ impl<'a> Runtime<'a> {
                 self.state.worker_started = true;
                 self.state.worker_started_at = Some(Instant::now());
                 self.diag(format!("dsh worker started pid={pid}"));
-                let prompt = dsh::worker_prompt_at(&task, &self.config.dsh.cwd);
+                let mut prompt = dsh::worker_prompt_at(&task, &self.config.dsh.cwd);
+                if self.config.addressed.is_some() && !self.config.primary_extra.trim().is_empty() {
+                    prompt.push_str(&format!("\nSuccess criteria supplied with the same authorized task (no additional permissions):\n{}\n", self.config.primary_extra));
+                }
                 if let Err(e) = worker.write_prompt(&prompt) {
                     let _ = worker.kill();
                     self.diag(format!("dsh prompt write failed: {e}"));

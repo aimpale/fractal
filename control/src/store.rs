@@ -1989,6 +1989,26 @@ impl Store {
         Ok(changed > 0)
     }
 
+    pub fn continuation_for_notification(&self, notification_id: &str) -> Result<Option<Continuation>> {
+        Ok(self.conn.query_row(
+            "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE notification_id=?1",
+            params![notification_id], map_continuation,
+        ).optional()?)
+    }
+
+    pub fn block_pending_notification(&mut self, id: &str, reason: &str) -> Result<bool> {
+        self.require_writer()?;
+        Ok(self.conn.execute("UPDATE notification SET state=?1,last_error=?2 WHERE id=?3 AND state=?4",
+            params![notification_state::BLOCKED, truncate_utf8(reason, 1024), id, notification_state::PENDING])? > 0)
+    }
+
+    /// Receipt remains accepted when processing outcome is unknown. This is
+    /// not a native terminal and must not mark a notification continued.
+    pub fn mark_continuation_unknown(&mut self, id: &str) -> Result<bool> {
+        self.require_writer()?;
+        Ok(self.conn.execute("UPDATE continuation SET state='unknown' WHERE id=?1 AND state='started'", params![id])? > 0)
+    }
+
     pub fn create_continuation(
         &mut self,
         notification_id: &str,
@@ -1998,6 +2018,7 @@ impl Store {
         root_turn: Option<&str>,
     ) -> Result<Continuation> {
         self.require_writer()?;
+        if turn_id.is_empty() { return Err(ControlError::Authority("native continuation requires a real turn id".into())); }
         let notification = self
             .load_notification(notification_id)?
             .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
@@ -2010,6 +2031,9 @@ impl Store {
             params![notification_id],
             map_continuation,
         ).optional()? {
+            if existing.native_thread != thread_id || existing.turn_id != turn_id {
+                return Err(ControlError::Conflict("continuation native identity does not match its receipt".into()));
+            }
             return Ok(existing);
         }
         let continuation = Continuation {
