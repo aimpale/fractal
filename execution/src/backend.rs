@@ -85,6 +85,34 @@ pub enum Event {
         efforts: Vec<Choice>,
         current_model: String,
         current_effort: String,
+        /// `current_*` came from a native current value, not from the request.
+        observed: bool,
+    },
+    /// Advertised ACP commands for this binding. `unknown` is not an empty menu.
+    Commands {
+        status: String,
+        commands: Vec<OfferedCommand>,
+    },
+    /// Advertised session modes. An empty route means set_mode is not supported.
+    Modes {
+        current_id: String,
+        available: Vec<OfferedMode>,
+        route: String,
+    },
+    ModeCurrent {
+        id: String,
+    },
+    /// Cooperative writable scope observed from a native response. A label
+    /// without `confirmed_limited` stays an unknown writer.
+    Scope {
+        policy: String,
+        roots: Vec<String>,
+        confirmed_limited: bool,
+        read_only: bool,
+    },
+    Binding {
+        executable: String,
+        profile: String,
     },
     Efforts {
         model: String,
@@ -177,7 +205,25 @@ pub enum Command {
         id: String,
         option: String,
     },
+    SetMode {
+        mode_id: String,
+    },
     Disconnect,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OfferedCommand {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OfferedMode {
+    pub id: String,
+    pub name: String,
+    pub description: String,
 }
 
 pub fn event_channel() -> (crate::queue::Sender<Event>, crate::queue::Receiver<Event>) {
@@ -472,6 +518,7 @@ enum Pending {
     AcpResume,
     AcpPrompt,
     AcpSetConfig,
+    AcpSetMode,
 }
 
 /// Diagnostic identity is captured in the existing pending RPC entry before
@@ -519,6 +566,8 @@ struct Codex {
     cancel_deadline: Option<Instant>,
     selected_model: String,
     selected_effort: String,
+    actual_model: String,
+    actual_effort: String,
     resume: Option<String>,
     resume_attempted: bool,
     resume_fallback_done: bool,
@@ -551,6 +600,7 @@ struct Acp {
     effort_config_id: String,
     pending_prompt: Option<String>,
     pending_configs: VecDeque<(String, String)>,
+    inflight_config: Option<(String, String)>,
     permissions: HashMap<String, PermissionEntry>,
     assistant_counter: u64,
     current_assistant: Option<String>,
@@ -957,6 +1007,8 @@ fn start_live(
                 } else {
                     effort.to_string()
                 },
+                actual_model: String::new(),
+                actual_effort: String::new(),
                 resume,
                 resume_attempted: false,
                 resume_fallback_done: false,
@@ -1008,6 +1060,7 @@ fn start_live(
                 effort_config_id: "reasoning_effort".into(),
                 pending_prompt: None,
                 pending_configs: VecDeque::new(),
+                inflight_config: None,
                 permissions: HashMap::new(),
                 assistant_counter: 0,
                 current_assistant: None,
@@ -1060,6 +1113,44 @@ fn configure_codex_home(
     if let Some(home) = home.filter(|home| !home.is_empty()) {
         cmd.env("CODEX_HOME", home);
     }
+}
+
+/// Executable path and profile selector for this host lifetime. The profile
+/// value is the selector string, never profile or auth contents.
+pub fn provider_identity(provider: &str) -> (String, String) {
+    match provider {
+        "codex" => {
+            let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
+                r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
+            });
+            let profile = std::env::var("FRACTAL_CODEX_HOME").unwrap_or_else(|_| "default".into());
+            (exe, profile)
+        }
+        "grok" => {
+            let exe = std::env::var("FRACTAL_GROK_EXE").unwrap_or_else(|_| r"C:\Users\admin\.grok\bin\grok.exe".into());
+            (exe, "none".into())
+        }
+        "dsh" => {
+            let exe = std::env::var("FRACTAL_DSH_CMD").unwrap_or_else(|_| {
+                r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd".into()
+            });
+            (exe, "acp".into())
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// Prepare-only fact for a provider that has no independent warm stage.
+/// Checking the executable does not spawn it and does not create a session.
+pub fn prepare_only_cause(provider: &str) -> String {
+    if !crate::model::PROVIDERS.contains(&provider) {
+        return format!("{provider}:unsupported-provider");
+    }
+    let (exe, profile) = provider_identity(provider);
+    if exe.is_empty() || !Path::new(&exe).is_file() {
+        return "prepare-only: executable missing; no session created; auth unknown".into();
+    }
+    format!("prepare-only-unsupported: connect would create a native session; executable present; profile {profile}; no model turn; auth unknown")
 }
 
 fn spawn_proc(
@@ -1793,6 +1884,19 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         (Live::Acp(a), Command::Permission { id, option }) => {
             respond_acp_permission(a, &id, &option, tx);
         }
+        (Live::Acp(a), Command::SetMode { mode_id }) => {
+            let Some(session_id) = a.session_id.clone() else {
+                let _ = tx.send(Event::Error("session/set_mode refused: ACP session is not ready".into()));
+                return;
+            };
+            let params = json!({"sessionId": session_id, "modeId": mode_id});
+            if let Err(error) = send_acp_request(a, "session/set_mode", params, Pending::AcpSetMode) {
+                let _ = tx.send(Event::Error(format!("session/set_mode: {error}")));
+            }
+        }
+        (Live::Codex(_), Command::SetMode { .. }) => {
+            let _ = tx.send(Event::Error("codex mode change has no verified set_mode path; nothing was sent".into()));
+        }
         _ => {}
     }
 }
@@ -1838,11 +1942,13 @@ fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagE
             "configId": config_id,
             "value": value
         });
+        a.inflight_config = Some((config_id.clone(), value.clone()));
         if let Err(e) = send_acp_request(a, "session/set_config_option", params, Pending::AcpSetConfig)
         {
             let attempt = a.current_attempt.take().unwrap_or_default();
             a.pending_prompt = None;
             a.pending_configs.clear();
+            a.inflight_config = None;
             emit_write_failed(tx, diag, &a.provider, a.proc.epoch, DiagStage::Turn,
                 Some(attempt.clone()));
             turn_failed(tx, &attempt, format!("set_config_option: {e}"));
@@ -1983,6 +2089,7 @@ fn pending_label(p: &Pending) -> String {
         Pending::AcpResume => "session/load|resume",
         Pending::AcpPrompt => "session/prompt",
         Pending::AcpSetConfig => "session/set_config_option",
+        Pending::AcpSetMode => "session/set_mode",
     }
     .into()
 }
@@ -1991,7 +2098,7 @@ fn pending_stage(p: &Pending) -> DiagStage {
     match p {
         Pending::CodexInit | Pending::AcpInit => DiagStage::Handshake,
         Pending::CodexModels => DiagStage::Catalog,
-        Pending::CodexThread | Pending::AcpNew | Pending::AcpResume => DiagStage::Session,
+        Pending::CodexThread | Pending::AcpNew | Pending::AcpResume | Pending::AcpSetMode => DiagStage::Session,
         Pending::CodexTurn | Pending::CodexInterrupt | Pending::AcpPrompt | Pending::AcpSetConfig => {
             DiagStage::Turn
         }
@@ -2141,8 +2248,14 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                         Some(attempt.clone()), false);
                     a.pending_prompt = None;
                     a.pending_configs.clear();
-                    turn_failed(tx, &attempt, safe_text);
+                    a.inflight_config = None;
+                    // A transport error after the request was written is not
+                    // proof the option was never submitted. Do not replay it.
+                    turn_failed(tx, &attempt, format!("{safe_text}; possibly sent, no retry"));
                 }
+            }
+            Pending::AcpSetMode => {
+                let _ = tx.send(Event::Error(format!("{safe_text}; mode outcome unknown, no replay")));
             }
             Pending::CodexThread => {
                 if let Live::Codex(c) = l {
@@ -2206,18 +2319,6 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                     let _ = tx.send(Event::Error(e));
                 }
             } else {
-                if !c.models.iter().any(|m| m.id == c.selected_model) {
-                    if let Some(first) = c.models.first() {
-                        c.selected_model = first.id.clone();
-                    }
-                }
-                let efforts = c
-                    .models
-                    .iter()
-                    .find(|m| m.id == c.selected_model)
-                    .map(|m| m.efforts.clone())
-                    .unwrap_or_default();
-                c.selected_effort = choose_effort(&efforts, &c.selected_effort);
                 emit_codex_catalog(c, tx);
                 if let Some(started) = c.timing.init_at {
                     diag.stage(tx, "codex", c.proc.epoch, DiagStage::Catalog,
@@ -2230,7 +2331,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                     "sandbox": "workspace-write",
                     "approvalPolicy": "on-request"
                 });
-                if !c.selected_model.is_empty() {
+                if !c.selected_model.is_empty() && c.models.iter().any(|m| m.id == c.selected_model) {
                     params["model"] = json!(c.selected_model);
                 }
                 let method = if let Some(thread_id) = resume {
@@ -2258,12 +2359,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 diag.stage(tx, "codex", c.proc.epoch, DiagStage::Session,
                     started.elapsed(), None, true);
             }
-            if let Some(m) = result.get("model").and_then(|v| v.as_str()) {
-                c.selected_model = m.to_string();
-            }
-            if let Some(e) = result.get("reasoningEffort").and_then(|v| v.as_str()) {
-                c.selected_effort = e.to_string();
-            }
+            observe_codex_thread(c, &result, tx);
             let _ = tx.send(Event::SessionReady {
                 native_id: id.to_string(),
             });
@@ -2373,6 +2469,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                     started.elapsed(), None, true);
             }
             apply_acp_config(a, &result);
+            emit_acp_modes(a, &result, tx);
             let _ = tx.send(Event::SessionReady {
                 native_id: session_id.to_string(),
             });
@@ -2380,13 +2477,33 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             let _ = tx.send(Event::Status("ACP готов".into()));
         }
         (Live::Acp(a), Pending::AcpSetConfig) => {
+            let requested = a.inflight_config.take();
             apply_acp_config(a, &result);
+            emit_acp_catalog(a, tx);
+            let confirmed = match &requested {
+                Some((id, value)) => option_current(&result, id).as_deref() == Some(value.as_str()),
+                None => false,
+            };
+            if !confirmed {
+                let attempt = a.current_attempt.take().unwrap_or_default();
+                a.pending_prompt = None;
+                a.pending_configs.clear();
+                turn_failed(tx, &attempt, "config currentValue missing or mismatched; prompt was not sent");
+                return;
+            }
             let _ = tx.send(Event::Notice(format!(
                 "параметры: {} / {}",
                 a.actual_model, a.actual_effort
             )));
-            emit_acp_catalog(a, tx);
             acp_send_next(a, tx, diag);
+        }
+        (Live::Acp(_), Pending::AcpSetMode) => {
+            let current = result.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
+            if current.is_empty() {
+                let _ = tx.send(Event::Error("mode response omitted currentModeId; effective mode stays unknown".into()));
+                return;
+            }
+            let _ = tx.send(Event::ModeCurrent { id: current.to_string() });
         }
         (Live::Acp(a), Pending::AcpPrompt) => {
             confirm_acp_prompt(a, tx);
@@ -2495,21 +2612,77 @@ fn parse_codex_models_page(c: &mut Codex, result: &Value) {
     }
 }
 
+fn codex_str<'a>(result: &'a Value, key: &str) -> Option<&'a str> {
+    result.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+        .or_else(|| result.get("thread").and_then(|thread| thread.get(key)).and_then(Value::as_str).filter(|text| !text.is_empty()))
+}
+
+fn codex_value<'a>(result: &'a Value, key: &str) -> Option<&'a Value> {
+    result.get(key).or_else(|| result.get("thread").and_then(|thread| thread.get(key)))
+}
+
+/// Thread start/resume echoes are actual state. A missing sandbox object, or a
+/// workspace-write label without the temp carve-out flags, stays unbounded:
+/// extra writable roots must not disappear behind the label.
+fn observe_codex_thread(c: &mut Codex, result: &Value, tx: &crate::queue::Sender<Event>) {
+    if let Some(model) = codex_str(result, "model") {
+        c.actual_model = model.to_string();
+    }
+    if let Some(effort) = codex_str(result, "reasoningEffort") {
+        c.actual_effort = effort.to_string();
+    }
+    let Some(sandbox) = codex_value(result, "sandbox") else {
+        let _ = tx.send(Event::Scope {
+            policy: "unknown".into(),
+            roots: Vec::new(),
+            confirmed_limited: false,
+            read_only: false,
+        });
+        return;
+    };
+    let (policy, confirmed_limited, read_only, extra) = match sandbox {
+        Value::String(text) if text == "read-only" => ("read-only", true, true, Vec::new()),
+        Value::String(text) if text == "workspace-write" => ("workspace-write", false, false, Vec::new()),
+        Value::String(text) => (text.as_str(), false, false, Vec::new()),
+        Value::Object(_) => {
+            let typ = sandbox.get("type").or_else(|| sandbox.get("mode")).and_then(Value::as_str).unwrap_or("");
+            let read_only = typ == "readOnly" || typ == "read-only";
+            let workspace = typ == "workspaceWrite" || typ == "workspace-write";
+            let roots = sandbox.get("writable_roots").or_else(|| sandbox.get("writableRoots")).and_then(Value::as_array);
+            let exclude_tmp = sandbox.get("exclude_tmpdir_env_var").and_then(Value::as_bool) == Some(true)
+                && sandbox.get("exclude_slash_tmp").and_then(Value::as_bool) == Some(true);
+            let extra = roots.map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let confirmed = workspace && roots.is_some() && exclude_tmp;
+            let policy = if read_only { "read-only" } else if workspace { "workspace-write" } else { "unknown" };
+            (policy, confirmed || read_only, read_only, extra)
+        }
+        _ => ("unknown", false, false, Vec::new()),
+    };
+    let mut roots = Vec::new();
+    if confirmed_limited {
+        if !c.cwd.is_empty() { roots.push(c.cwd.clone()); }
+        roots.extend(extra);
+    }
+    let _ = tx.send(Event::Scope {
+        policy: policy.to_string(),
+        roots,
+        confirmed_limited: confirmed_limited && !read_only,
+        read_only,
+    });
+}
+
 fn emit_codex_catalog(c: &Codex, tx: &crate::queue::Sender<Event>) {
-    let current = c
-        .models
-        .iter()
-        .find(|m| m.id == c.selected_model)
-        .or_else(|| c.models.first());
-    let efforts = current.map(|m| m.efforts.clone()).unwrap_or_default();
-    let current_model = current.map(|m| m.id.clone()).unwrap_or_default();
-    let current_effort = choose_effort(&efforts, &c.selected_effort);
+    let efforts = c.models.iter().find(|model| model.id == c.actual_model)
+        .or_else(|| c.models.iter().find(|model| model.id == c.selected_model))
+        .map(|model| model.efforts.clone())
+        .unwrap_or_default();
     let _ = tx.send(Event::Catalog {
         provider: "codex".into(),
         models: c.models.clone(),
         efforts,
-        current_model,
-        current_effort,
+        current_model: c.actual_model.clone(),
+        current_effort: c.actual_effort.clone(),
+        observed: !c.actual_model.is_empty() || !c.actual_effort.is_empty(),
     });
 }
 
@@ -2690,11 +2863,13 @@ fn apply_acp_config(a: &mut Acp, result: &Value) {
         let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let category = o.get("category").and_then(|v| v.as_str()).unwrap_or("");
         let current = o.get("currentValue").map(value_to_string);
-        if id == "model" || category == "model" {
+        if id == a.model_config_id || id == "model" || (a.model_config_id == "model" && category == "model") {
+            if !id.is_empty() { a.model_config_id = id.to_string(); }
             model_values = parse_options(o.get("options").unwrap_or(&Value::Null));
             current_model = current.clone();
         }
-        if id == "reasoning_effort" || category == "thought_level" {
+        if id == a.effort_config_id || id == "reasoning_effort" || (a.effort_config_id == "reasoning_effort" && category == "thought_level") {
+            if !id.is_empty() { a.effort_config_id = id.to_string(); }
             efforts = parse_options(o.get("options").unwrap_or(&Value::Null));
             current_effort = current.clone();
         }
@@ -2715,12 +2890,8 @@ fn apply_acp_config(a: &mut Acp, result: &Value) {
         if let Some(current) = current_model.filter(|v| !v.is_empty()) {
             a.actual_model = current;
         }
-        if a.selected_model.is_empty()
-            || !a.models.iter().any(|m| m.id == a.selected_model)
-        {
-            if let Some(m) = a.models.first() {
-                a.selected_model = m.id.clone();
-            }
+        if a.selected_model.is_empty() && !a.actual_model.is_empty() {
+            a.selected_model = a.actual_model.clone();
         }
     }
     if !efforts.is_empty() {
@@ -2728,11 +2899,58 @@ fn apply_acp_config(a: &mut Acp, result: &Value) {
         if let Some(current) = current_effort.filter(|v| !v.is_empty()) {
             a.actual_effort = current;
         }
-        let selected_ok = a.efforts.iter().any(|e| e.id == a.selected_effort);
-        if a.selected_effort.is_empty() || !selected_ok {
-            a.selected_effort = choose_effort(&a.efforts, &a.actual_effort);
+        if a.selected_effort.is_empty() && !a.actual_effort.is_empty() {
+            a.selected_effort = a.actual_effort.clone();
         }
     }
+}
+
+fn option_current(result: &Value, config_id: &str) -> Option<String> {
+    let options = result.get("configOptions").and_then(Value::as_array)
+        .or_else(|| result.pointer("/_meta/x.ai/sessionConfig/options").and_then(Value::as_array))?;
+    let option = options.iter().find(|option| option.get("id").and_then(Value::as_str) == Some(config_id))?;
+    option.get("currentValue").map(value_to_string)
+}
+
+fn emit_acp_commands(update: &Value, tx: &crate::queue::Sender<Event>) {
+    let Some(list) = update.get("availableCommands").and_then(Value::as_array) else {
+        let _ = tx.send(Event::Commands { status: "unknown".into(), commands: Vec::new() });
+        return;
+    };
+    let mut commands = Vec::new();
+    for item in list {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() || name.contains(['/', '\\', '\n', '\r', ' ']) {
+            continue;
+        }
+        commands.push(OfferedCommand {
+            id: name.to_string(),
+            name: name.to_string(),
+            description: item.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+            input_hint: item.pointer("/input/hint").and_then(Value::as_str).map(str::to_string),
+        });
+    }
+    let _ = tx.send(Event::Commands { status: "advertised".into(), commands });
+}
+
+fn emit_acp_modes(a: &Acp, result: &Value, tx: &crate::queue::Sender<Event>) {
+    let Some(modes) = result.get("modes") else { return; };
+    let current_id = modes.get("currentModeId").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut available = Vec::new();
+    if let Some(list) = modes.get("availableModes").and_then(Value::as_array) {
+        for item in list {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() { continue; }
+            available.push(OfferedMode {
+                id: id.to_string(),
+                name: item.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
+                description: item.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+            });
+        }
+    }
+    let config_present = result.get("configOptions").is_some() || !a.models.is_empty();
+    let route = if config_present || available.is_empty() { String::new() } else { "session/set_mode".into() };
+    let _ = tx.send(Event::Modes { current_id, available, route });
 }
 
 fn emit_acp_catalog(a: &Acp, tx: &crate::queue::Sender<Event>) {
@@ -2740,8 +2958,9 @@ fn emit_acp_catalog(a: &Acp, tx: &crate::queue::Sender<Event>) {
         provider: a.provider.clone(),
         models: a.models.clone(),
         efforts: a.efforts.clone(),
-        current_model: a.selected_model.clone(),
-        current_effort: a.selected_effort.clone(),
+        current_model: a.actual_model.clone(),
+        current_effort: a.actual_effort.clone(),
+        observed: !a.actual_model.is_empty() || !a.actual_effort.is_empty(),
     });
 }
 
@@ -3055,6 +3274,11 @@ fn handle_codex_notification(
                 c.busy = true;
             }
         }
+        "thread/settings/updated" => {
+            let settings = p.get("threadSettings").cloned().unwrap_or_else(|| p.clone());
+            observe_codex_thread(c, &settings, tx);
+            emit_codex_catalog(c, tx);
+        }
         "thread/tokenUsage/updated" => {
             let usage = p.get("tokenUsage").cloned().unwrap_or(Value::Null);
             let used = usage
@@ -3120,12 +3344,8 @@ fn handle_acp_notification(a: &mut Acp, method: &str, p: &Value, tx: &crate::que
             }
             if !models.is_empty() {
                 a.models = models;
-                if !a.models.iter().any(|m| m.id == a.selected_model) {
-                    a.selected_model = a
-                        .models
-                        .first()
-                        .map(|m| m.id.clone())
-                        .unwrap_or_default();
+                if a.selected_model.is_empty() && !a.actual_model.is_empty() {
+                    a.selected_model = a.actual_model.clone();
                 }
                 emit_acp_catalog(a, tx);
             }
@@ -3242,7 +3462,16 @@ fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
                 let _ = tx.send(Event::Notice(format!("сессия: {title}")));
             }
         }
-        "available_commands_update" | "current_mode_update" | "user_message_chunk" => {}
+        "available_commands_update" => emit_acp_commands(u, tx),
+        "current_mode_update" => {
+            let id = u.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                let _ = tx.send(Event::ModeCurrent { id: String::new() });
+            } else {
+                let _ = tx.send(Event::ModeCurrent { id: id.to_string() });
+            }
+        }
+        "user_message_chunk" => {}
         "plan" => {
             let entries = u
                 .get("entries")
@@ -3533,6 +3762,8 @@ pub(crate) mod test_support {
             cancel_deadline: None,
             selected_model: "test-model".into(),
             selected_effort: "low".into(),
+            actual_model: String::new(),
+            actual_effort: String::new(),
             resume: None,
             resume_attempted: false,
             resume_fallback_done: false,
@@ -3835,6 +4066,8 @@ mod tests {
             cancel_deadline: None,
             selected_model: "m1".into(),
             selected_effort: "high".into(),
+            actual_model: String::new(),
+            actual_effort: String::new(),
             resume: None,
             resume_attempted: false,
             resume_fallback_done: false,
@@ -3876,6 +4109,7 @@ mod tests {
             effort_config_id: "reasoning_effort".into(),
             pending_prompt: None,
             pending_configs: VecDeque::new(),
+            inflight_config: None,
             permissions: HashMap::new(),
             assistant_counter: 0,
             current_assistant: None,
@@ -3906,6 +4140,55 @@ mod tests {
         assert_eq!(a.models[0].label, "G / one");
         assert_eq!(a.models[0].efforts.len(), 2);
         assert_eq!(a.selected_effort, "high");
+    }
+
+    #[test]
+    fn codex_catalog_keeps_requested_model_out_of_effective_until_observed() {
+        let c = super::test_support::test_codex(unreachable_proc());
+        let (tx, rx) = event_channel();
+        emit_codex_catalog(&c, &tx);
+        match rx.try_recv().unwrap() {
+            Event::Catalog { current_model, current_effort, observed, .. } => {
+                assert!(current_model.is_empty());
+                assert!(current_effort.is_empty());
+                assert!(!observed);
+            }
+            other => panic!("catalog event missing: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_config_mismatch_does_not_send_the_queued_prompt() {
+        let mut actor = test_acp();
+        actor.pending_prompt = Some("please".into());
+        actor.current_attempt = Some("attempt-1".into());
+        actor.inflight_config = Some(("model".into(), "g2".into()));
+        actor.pending.insert(4, PendingRequest::capture(Pending::AcpSetConfig, actor.proc.epoch, Some("attempt-1".into())));
+        let mut live = Live::Acp(actor);
+        let (tx, rx) = event_channel();
+        let (diag_tx, _diag_rx) = crate::diagnostics::diag_bus(4);
+        let mut diag = DiagEmitter::from_bus(diag_tx);
+        handle_response(&mut live, 4, json!({"id":4,"result":{"configOptions":[
+            {"id":"model","currentValue":"g1","options":[{"value":"g1","name":"one"},{"value":"g2","name":"two"}]}
+        ]}}), &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnDone { status, detail, .. } if status == "failed" && detail.contains("mismatched"))));
+        let Live::Acp(actor) = live else { panic!("acp"); };
+        assert!(actor.pending_prompt.is_none());
+        assert_eq!(actor.actual_model, "g1");
+    }
+
+    #[test]
+    fn advertised_commands_and_modes_reach_events() {
+        let mut actor = test_acp();
+        let (tx, rx) = event_channel();
+        handle_acp_update(&mut actor, &json!({"sessionUpdate":"available_commands_update","availableCommands":[
+            {"name":"review","description":"Review","input":{"hint":"path"}}
+        ]}), &tx);
+        handle_acp_update(&mut actor, &json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}), &tx);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::Commands { status, commands } if status == "advertised" && commands.iter().any(|c| c.name == "review"))));
+        assert!(events.iter().any(|event| matches!(event, Event::ModeCurrent { id } if id == "ask")));
     }
 
     #[test]

@@ -157,6 +157,13 @@ pub struct RecoveryView {
     pub can_continue: bool,
     pub continuation_kind: Option<String>,
     pub basis_revision: u64,
+    /// Concrete continue/inspect result. Empty when the user has not chosen.
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub linked_id: String,
+    #[serde(default)]
+    pub source_attempt: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,7 +219,7 @@ pub struct ActivityView {
     pub details_available: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
     pub index: usize,

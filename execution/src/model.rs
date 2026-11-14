@@ -103,6 +103,15 @@ pub struct Session {
     pub mode: String,
     /// Authority work record linked to this logical session, if any.
     pub work_id: Option<String>,
+    /// Last explicit continue/inspect outcome. Not a second primary session.
+    #[serde(default)]
+    pub continuation_kind: String,
+    #[serde(default)]
+    pub continuation_outcome: String,
+    #[serde(default)]
+    pub continuation_attempt: String,
+    #[serde(default)]
+    pub continuation_linked: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -353,6 +362,10 @@ impl Session {
             in_flight: None,
             mode: MODE_CHAT.into(),
             work_id: None,
+            continuation_kind: String::new(),
+            continuation_outcome: String::new(),
+            continuation_attempt: String::new(),
+            continuation_linked: String::new(),
         }
     }
 

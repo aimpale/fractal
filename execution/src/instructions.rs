@@ -4,9 +4,9 @@
 //! Delivery is a tagged reference on the native prompt. It is not a user turn,
 //! not a memory-control command, and not evidence that the model applied it.
 
+use crate::bounded::{self, ReadFault};
 use crate::presentation::InstructionDelivery;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::Path;
 
 pub const GLOBAL_SOURCE_ID: &str = "fractal.global-instructions.v1";
@@ -53,13 +53,17 @@ fn delivery(
 
 fn read_project(path: &Path) -> Result<Option<(String, String)>, String> {
     let file = path.join(PROJECT_FILE);
-    if !file.exists() { return Ok(None); }
-    let meta = fs::symlink_metadata(&file).map_err(|e| format!("project passport metadata: {e}"))?;
-    if !meta.is_file() { return Err("project passport is not a regular file".into()); }
-    if meta.len() as usize > PROJECT_LIMIT { return Err("project passport exceeds 32KiB".into()); }
-    let bytes = fs::read(&file).map_err(|e| format!("project passport unreadable: {e}"))?;
-    if bytes.len() > PROJECT_LIMIT { return Err("project passport exceeds 32KiB".into()); }
-    let text = String::from_utf8(bytes).map_err(|_| "project passport is not UTF-8".to_string())?;
+    let text = match bounded::read_utf8_limited(&file, PROJECT_LIMIT) {
+        Ok(text) => text,
+        Err(ReadFault::NotFound) => return Ok(None),
+        Err(ReadFault::Failed(error)) if error.contains("exceeded") => {
+            return Err("project passport exceeds 32KiB".into());
+        }
+        Err(ReadFault::Failed(error)) if error.contains("not UTF-8") => {
+            return Err("project passport is not UTF-8".into());
+        }
+        Err(ReadFault::Failed(error)) => return Err(format!("project passport unreadable: {error}")),
+    };
     let sha = digest(text.as_bytes());
     Ok(Some((text, sha)))
 }
@@ -122,10 +126,21 @@ pub fn recheck(snapshot: &InstructionSnapshot, project: Option<&Path>) -> Result
     }
 }
 
-pub fn mark_delivered(snapshot: &InstructionSnapshot) -> Vec<InstructionDelivery> {
+/// Local adapter enqueue. This is not native acceptance.
+pub fn mark_submitted(snapshot: &InstructionSnapshot) -> Vec<InstructionDelivery> {
     snapshot.deliveries.iter().map(|item| {
         let mut item = item.clone();
-        if item.status == "staged" { item.status = "delivered".into(); }
+        if item.status == "staged" { item.status = "submitted".into(); }
+        item
+    }).collect()
+}
+
+/// Adapter accepted the prompt that carried the reference. Applied and
+/// accepted remain distinct and are not inferred here.
+pub fn mark_delivered(deliveries: &[InstructionDelivery]) -> Vec<InstructionDelivery> {
+    deliveries.iter().map(|item| {
+        let mut item = item.clone();
+        if item.status == "submitted" { item.status = "delivered".into(); }
         item
     }).collect()
 }

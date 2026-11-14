@@ -76,6 +76,9 @@ fn validate_sessions<'a>(sessions: &'a [crate::model::Session], seen: &mut std::
             if attachment.id.is_empty() || !attachments.insert(attachment.id.as_str()) || attachment.sha256.len() != 64 {
                 return Err("invalid attachment identity".into());
             }
+            if crate::bounded::stage_file(Path::new("."), &session.id, &attachment.staged_rel).is_err() {
+                return Err("attachment stage is outside the owned namespace".into());
+            }
         }
     }
     Ok(())
@@ -98,8 +101,8 @@ fn validate(state: &AppState) -> Result<(), String> {
         }
     }
     validate_sessions(&state.unbound_sessions, &mut sessions)?;
-    if state.unbound_sessions.iter().any(|s| s.is_work() || !s.scratch_path.is_empty() && !Path::new(&s.scratch_path).is_absolute()) {
-        return Err("unbound session has a work binding or a non-absolute scratch path".into());
+    if state.unbound_sessions.iter().any(|s| s.is_work() || !s.scratch_path.is_empty() && !crate::bounded::scratch_shape_ok(&s.id, &s.scratch_path)) {
+        return Err("unbound session has a work binding or a scratch path outside the owned namespace".into());
     }
     if state.active_project.as_ref().is_some_and(|id| !projects.contains(id.as_str())) {
         return Err("active project is unknown".into());
@@ -261,7 +264,10 @@ fn recover_session(session: &mut crate::model::Session, now: u64) -> bool {
         }
     }
     if let Some(original) = original {
-        if session.draft.is_empty() { session.draft = original; }
+        if session.draft.is_empty() && session.draft != original {
+            session.draft = original;
+            session.draft_revision = session.draft_revision.saturating_add(1);
+        }
     }
     let notice = if session.is_work() {
         "Предыдущий host завершился до terminal coordinated work; native recovery/resume/return не выполняются. Исход неизвестен, частичные факты сохранены для inspect."

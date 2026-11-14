@@ -6,6 +6,7 @@
 
 pub mod admission;
 pub mod attachments;
+pub mod bounded;
 pub mod backend;
 pub mod queue;
 pub mod journal;
@@ -27,7 +28,7 @@ pub mod work;
 
 pub use presentation::{
     ActivityView, AttachmentRef, CapabilityView, ChatSendResult, ConfigView, DraftAck,
-    HistoryFragment, HistoryHead, HistoryPage, InstructionDelivery, NativeCommand, Page,
+    Cursor, HistoryFragment, HistoryHead, HistoryPage, InstructionDelivery, NativeCommand, Page,
     PermissionView, ProjectSummary, RecoveryView, RuntimeView, SessionSummary, SessionView,
     TimingView,
 };
