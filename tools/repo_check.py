@@ -103,7 +103,7 @@ MODULE_READMES = (
     ("control/examples", "control/examples/README.md"),
 )
 # Tooling instructions join coverage once written; older worktrees need no copy.
-OPTIONAL_ACTIVE_DOCS = ("tools/README.md",)
+OPTIONAL_ACTIVE_DOCS = ("tools/README.md", "PROJECT.md")
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -528,6 +528,32 @@ def check_hashes(root: str, result: Result, manifests=None) -> None:
                 result.error(f"{rel}:{number}", "hash record has no path")
 
 
+def check_project_truth(root: str, result: Result) -> None:
+    """Enforce the adopted source/view relation without running data as code.
+
+    Older checkouts and minimal fixtures without adoption remain supported.
+    Once a generated entry exists, removing its canonical data is a violation.
+    The generator is a trusted sibling of this checker, never a path from JSON.
+    """
+    present = inspect_input(root, "project.json", result)
+    if present is None:
+        entry = read_text(root, "NEXT.md", result, "active card is missing")
+        if entry and "<!-- GENERATED from repo/project.json;" in entry:
+            result.error("project.json", "canonical source missing from adopted generated project")
+        return
+    try:
+        path = os.path.join(os.path.dirname(__file__), "project_truth.py")
+        spec = importlib.util.spec_from_file_location("_repo_check_project_truth", path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        checked = module.run(root)
+        if not checked["ok"]:
+            result.error("project.json", "generated publication drift: " + str(checked))
+    except (OSError, ValueError, TypeError, UnicodeError) as exc:
+        result.error("project.json", "canonical validation failed: " + str(exc))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cheap formal check of the Fractal repo")
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -566,6 +592,7 @@ def main() -> int:
     check_required(root, result)
     check_module_readmes(root, result)
     check_hashes(root, result, args.hash_manifest)
+    check_project_truth(root, result)
 
     if result.errors:
         print(f"repo-check: {len(result.errors)} violation(s)")

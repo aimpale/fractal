@@ -66,6 +66,18 @@ BASE_FILES = {
 
 
 class RepoCheckTests(unittest.TestCase):
+    def test_adopted_generated_project_cannot_lose_canonical_source(self) -> None:
+        self.append("NEXT.md", "\n<!-- GENERATED from repo/project.json; edit canonical data -->\n")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("canonical source missing", result.stdout)
+
+    def test_present_canonical_is_validated_by_local_gate(self) -> None:
+        self.write("project.json", '{"schema":"false-satisfied-project"}')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unsupported project schema", result.stdout)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="repo-check-test-")
         self.root = Path(self._tmp.name)

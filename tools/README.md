@@ -1,9 +1,43 @@
+<!-- GENERATED from repo/project.json; edit canonical data, then run python tools/project_truth.py --write. Check: python tools/project_truth.py --check. -->
+
 # Локальные проверки и передача оснований
 
 Это dev-инструменты на Python stdlib. Они не являются общим продуктовым CLI,
 не запускают модели, не выдают полномочия и не управляют настоящими stores.
 Смысловые правила остаются в [методике](../method/README.md), текущая работа —
-[NEXT](../NEXT.md). JSON выбирает источники и описывает факты, не дублирует нормы.
+[NEXT](../NEXT.md). Единственная редактируемая запись определений, требований, текущих фактов и долгов — project.json; эти документы являются производными представлениями.
+
+## Каноническая запись и публикация
+
+Из repo изменить project.json и выполнить:
+
+```powershell
+python -B tools/project_truth.py --write
+python -B tools/project_truth.py --check
+python -B tools/repo_check.py
+```
+
+Generated Markdown/coverage не редактируются отдельно. Manifest хранит хеши
+прошлой публикации и accepted semantic fields: смена текущего факта допустима;
+изменение критерия/definition/invariant/phase intent требует causal change record
+exact before→after hash, reason→change→dependencies/affected IDs/consumers→effect→verification/evidence и authority/source. Goal/mandatory property/rights требуют записанного решения пользователя по действующей методике; editorial/same-intent остаются в уже выданном scope. Это исполняет принятое правило
+сохранения свойств, не добавляет согласования каждой routine правки. Удаление
+49 baseline ID/13 этапов, неверные refs/циклы, overclaim и ручная правка view
+дают отказ. Первый --adopt применим только при начальной конверсии; прежние
+точные входы сохраняются до неё. Checker не доказывает смысловую полноту.
+
+## Адресный consumer contract
+
+delegation_contract.py использует проверку handoff.py и отдельно закреплённые
+issuer/contract/current canonical SHA. Различает notice/received/started/completed
+и independent verdict. Фиксированный CLI consumer читает выбранные критерии и
+invariants; receipts подтверждают это ограниченное программное потребление.
+Они не аутентифицируют враждебного same-user editor и не доказывают LLM
+понимание/подчинение, полезность или пользовательскую приёмку. Callback —
+доверенный локальный код, declared paths не являются OS confinement.
+Native-launch отказан до эффекта, пока input/effect boundary не проверен.
+Started без completed — unknown: сначала сверить, автоматического replay нет.
+Изменённый canonical/packet/contract требует новой сверки и нового attempt.
 
 ## Проверка бумаги
 
@@ -89,7 +123,7 @@ policy-отказ. Полный цикл остаётся обязанность
 
 Для следующей совместимой серии проверок всех Rust modules использовать один
 явный target C:\Users\admin\fractal\dev\build-cache\rust, назначив одного
-Cargo writer в текущем поручении/STATE. Фактические consumer, writer и событие
+Cargo writer в canonical current/действующем ledger. Фактические consumer, writer и событие
 окончания хранения указываются там; путь в справке сам не разрешает создавать
 или сохранять кэш без потребности. Новый worktree не получает полный отдельный
 target автоматически. При несовместимости сначала объяснить
@@ -99,4 +133,14 @@ target автоматически. При несовместимости сна�
 и достаточным свидетельством, проверить отсутствие процессов и consumers,
 удалить закрытый cache в выданных правах и проверить результат. Runtime data,
 native private cache/auth и чужие файлы этим правилом disposable не становятся.
-Последняя фактическая уборка и незакрытый внешний отказ — NEXT/OBLIGATIONS.
+Фактическая уборка, неизвестный старый отказ и текущие consumers различаются в canonical records; NEXT/OBLIGATIONS — их проекции.
+
+## Scoped acceptance и следующий ход
+
+`--accept-receipt PATH --receipt-sha256 SHA` проверяет выданный exact-scope Root verdict/proof pins, применяет названные acceptance/debt effects и сразу публикует/checks views. Новый norm/right/code или whole-phase closure из receipt не выводятся. `--admit dependent-assignment|delivery` проверяет mandatory outputs, hypothesis verification/conclusion/decision/effect-or-reasoned-retain/consumer acceptance и current source pin. Open stage допускается как честный факт, но не как основание новой зависимой выдачи. `repair|review|verify` допускаются только по отдельно закреплённому issuer purpose, не model payload. Controlled issue API вызывает тот же gate до callback/effect. Это не глобальный запрет обхода через все collaboration/host tools.
+
+## Actual production и named preview
+
+Root-reviewed immutable `fractal.production-footprint.v1` перечисляет точные production consumers/package pins. Known text hashes normalize CRLF→LF; binary hashes stream exact bytes. External test/docs files не являются production footprint. Actual managed changes без нового Root baseline блокируют dependent/delivery в CLI/controlled issuer и дают finding repo_check; repair/review остаются допустимыми. Это проверка named consumers, не global collaboration/OS fence.
+
+`--admit delivery --delivery-id DEL-READY` проверяет точный Root-accepted technical preview, required scoped results/outputs/current defect closure и actual source/package footprint. Оно не ждёт будущей user trial/whole P2 и не закрывает фазу. Issuer binds delivery_id; model payload не выбирает цель. Default dependent/whole-phase допуск остаётся отдельным. Machine verification paths хешируются отдельно и не загружаются в model snapshot/не расширяют старый handoff256KiB cap.

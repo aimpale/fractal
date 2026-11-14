@@ -1,69 +1,439 @@
-# Реестр зависимостей Fractal
+<!-- GENERATED from repo/project.json; edit canonical data, then run python tools/project_truth.py --write. Check: python tools/project_truth.py --check. -->
 
-Владелец целого — архитектор. Реестр используется при каждой редакции по [циклу гигиены](method/README.md#замкнутый-цикл-гигиены-и-зависимости). В строке указаны источник, зависимые поверхности, ответственный, триггер и достаточная проверка. Связи читаются в обе стороны; изменение потребителя может потребовать уточнения источника. Новые связи добавляются до закрытия изменения.
+# Зависимости Fractal
 
-## Действующие связи
+[Каноническая запись](project.json) · [Проект](PROJECT.md) · `dev/DEBTS.md` · `dev/sol/PLAN-architecture-20261114.md` · `dev/sol/architecture-plan-20261114/COVERAGE.md`
 
-| ID / источник | Зависимые поверхности | Ответственный / триггер | Проверка и условие закрытия |
-|---|---|---|---|
-| D01 — прямое решение Юрия | [PRODUCT](PRODUCT.md), [method](method/README.md), [AGENTS](AGENTS.md), [NEXT](NEXT.md), относящееся задание и приёмка | Sol / новое решение или обнаруженное противоречие | Смысл, права и текущие указатели согласованы; прежняя редакция историческая |
-| D02 — [основа продукта](PRODUCT.md) | [README](README.md), [память](MEMORY.md), [каталог](design/README.md), [NEXT](NEXT.md), [AGENTS](AGENTS.md), [Sol](method/sol.md), проектирование памяти и окна, критерии реализации | Sol / изменение полезного исхода или границы | Сохранены относящиеся требования, отрицательные случаи и признаки результата; неутверждённое не стало обязательным |
-| D03 — [общая методика](method/README.md) | [README](README.md), [AGENTS](AGENTS.md), [функции](PARTICIPANTS.md), [этот реестр](DEPENDENCIES.md), [source-маршруты](SOURCES.md), [сдача](method/submission.md), [интеграция](method/local-acceptance.md), [Sol](method/sol.md), задания и проверки | Sol / изменение процесса | Вход, самостоятельность, полномочия, приёмка, передача и гигиена согласованы |
-| D04 — [функции](PARTICIPANTS.md) и [AGENTS](AGENTS.md) | [NEXT](NEXT.md), [Sol](method/sol.md), конкретные задания и владение территориями | Sol / смена исполнителя, прав или среды | Новый участник получает относящиеся цель, доступ и границы; права помощников не шире |
-| D05 — [интеграция](method/local-acceptance.md) | [NEXT](NEXT.md), Git dev/main/candidate, индексы результата и приёмки | Интегратор / сдача, принятие, перенос или сбой | Точный состав и ожидаемое состояние проверены; принятие отдельно от выпуска; main по конкретному решению |
-| D06 — [сессии](method/session-policy.md) | [Sol](method/sol.md), [NEXT](NEXT.md), передача контекста и контроль design | Sol / завершение хода, порог, автосжатие, новый участник | Ход сохранён; правила перехода и существенное состояние не потеряны; закрытые хранилища не читаются |
-| D07 — [каталог](design/README.md), [источники](SOURCES.md), [исторический перенос](MIGRATION-REVIEW.md), точные Git-исследования | [PRODUCT](PRODUCT.md), [MEMORY](MEMORY.md), решения и относящиеся проверки | Sol / использование основания или новая первичка | Статус, версия, область и ограничение сохранены; новый выбор опирается на достаточный источник. Совместимые CONTEXT/PROPOSAL/RECON закрыты, история в Git |
-| D08 — технический checker [repo_check.py](tools/repo_check.py) | Активные документы, [шаблон](method/submission.md), [NEXT](NEXT.md), действующее задание и [регрессии](tools/test_repo_check.py); дополнительная сверка dev/sol/verify-paper-20261112.py | Техническое исполнение; приёмка Sol / изменение маршрута или формальной нормы | Локальные адреса и текущий вход проверяются. Закрытые выдачи сверяются по точному Git commit/path и SHA, полученные исследовательские брифы — по исходному ZIP. Физическая копия закрытого задания не обязательна; формальная проверка не заменяет смысловую |
-| D09 — [текущий ход](NEXT.md) | [README](README.md), [AGENTS](AGENTS.md), холодный вход участников, действующее задание, [отложенное](OBLIGATIONS.md) | Sol / выдача, запуск, результат, приёмка, отмена | Один актуальный адрес перечисляет действующие фронты, границы и писателей; состояние запуска подтверждено отдельно от выдачи |
-| D10 — [отложенное](OBLIGATIONS.md) | [NEXT](NEXT.md), план и относящиеся будущие задания | Названный владелец / наступление условия или отмена | Зависимость имеет влияние и условие; закрытое убрано из активного маршрута |
-| D11 — [этот реестр](DEPENDENCIES.md) | Любое изменяемое основание, потребитель, проверка и текущий указатель | Автор изменения и Sol / любая редакция | Проверены входящие, исходящие и транзитивно затронутые связи; существенное незакрытое не объявлено готовым |
-| D12 — [договор памяти](MEMORY.md) | [mem](mem/README.md), mem/src/tests, execution memory consumer, host origin/session contexts, schema/guard/provenance/FTS/snapshots | Sol / capture/recall/rights/schema/подача/исправление/удаление | M1–M6 repair09d0aa принят в9028:100tests/1optionalignored, Root12storage/correction/forget и4final sanitizer checks. Ordinary-chat отделён от ещё не подключённой coordinated memory. Direct/reference/delegated/system origin проверяется до controls и на finish/store; source/derived/независимые copies различимы |
-| D13 — [окно](window/README.md) и execution owner | GUI/common CLI, native adapters/catalogue/permissions/Stop, state/journal/control/mem, history projection | Sol / контракт/adapter/версия/права/проект/клиент | Один владелец home и stdin. Команда адресует exact project/session/work/attempt/epoch; выбор viewer не меняет адресата. Request presend/dedup и Unknown не разрешают replay. Typed finite queues/pages/IO, late permission/Stop и origin проверяются по итоговому дереву |
-| D14 — manifests/locks принятых Rust modules | Release exe, source/tree/artifact manifests, Desktop shortcuts, явные runtime homes и rollback | Sol / сборка/поставка/совместимость | Fractal-common-20261113 и отдельный Fractal Preview поставлены side-by-side/fresh home; старые Fractal.lnk/данные сохранены. Четыре source/SHA/PE связаны с приёмкой; после удаления cache/WT package smoke прошёл. Будущий target/единственный writer/удаление — tools/README |
-| D15 — [договор представления](window/README.md#договор-для-следующей-редакции-дизайна) | Slint feed/DTO/callbacks, window Rust projector, UI reference и реальные host facts | Sol / UI/projection/capability/поставка | Grok20b100d: три Slint файла/ABI сохранён, входят в9028; Root увидел actual light/dark/compact/expanded без binding loop, packaged smoke прошёл. Композер/окружение сохранены. Unknown/partial/stale/failed и received/delivered/continued/accepted/useful различимы; disclosure viewer-local, quote не user input. Полные GUI history pages не подключены |
-| D16 — [graph](graph/README.md) | Source/policy snapshot, extractor/schema, Rust/Slint/manifest/docs/этот реестр, standalone CLI и производный index.db | Sol / bytes/policy/scope/rules/schema/reader change | Принят6f47191/merge9fdf1c3:97tests/release+Root11checks, ACCEPTANCE-graph. Foreign/future DB/WAL/SHM сохраняются; private frozen reader и warm build fence явны. FRESH не semantic completeness; unknown/partial/fallback сохраняются. JSON error/status проверять независимо exit0. Graph не control/mem writer |
-| D17 — [обязанность гигиены](PRODUCT.md#гигиена-и-зависимости) | [общий цикл](method/README.md#замкнутый-цикл-гигиены-и-зависимости), [Sol](method/sol.md), временные worktrees/build caches/test evidence, фактический диск и текущие consumers | Sol / закрытие, отмена, передача и существенный рост производных | Первичка/свидетельство/кэш различены; повторное производное без действующего потребителя убрано. Оставленное имеет конкретную работу и событие очистки. Фактические объёмы/свободное место и сохранность проверены; ROOT «для воспроизводимости» не бессрочное исключение |
-| D18 — native Codex profile override | --codex-home/FRACTAL_CODEX_HOME → host child configuration → CODEX_HOME только Codex child; launch manifest | Sol / launch/profile/environment change | Нативный CLI сам использует профиль; parent/Grok/dsh не получают override, private files не читать/копировать. Final packaged smoke без parent override прошёл. Fresh empty-profile negative ответил успешно: причина native auth неизвестна, нового authentication-failure E2E нет; старый401proof остаётся версионным |
-| D19 — [разрешённый фон](PRODUCT.md#пользовательский-результат) | Execution host/Jobs/leases/IPC clients, viewer detach/reattach, stop/revoke/deadline/crash | Sol / lifetime/recovery/ownership change | Demand-started owner принят, daemon не канон. Реальные detach/reattach и три active Stop проверены; viewer exit не cancellation bounded work. Owner crash Unknown/inspect-only без replay. Inherited stdio закрыты: packaged receipt0,187s/обаEOF0,188s, не benchmark модели |
-| D20 — завершённая оценка Relax | [AGENTS](AGENTS.md), [SOURCES](SOURCES.md), dev/sol/relax-study-20261112 и D23 | Sol / новая относящаяся первичка | Полезен принцип bounded наблюдения; JIT/код recorder не перенесены. Исходный182d8a5 был отклонён; доведение закрыто цепью Grok/Sol/Root1fa8a64,139tests и поставкой. Исторический отказ не открывает закрытый фронт заново |
-| D21 — [control](control/README.md), общий вход и frozen grants | Execution WorkRequest/bridge/store/native binding/reflex/outbox, window work facts, memory origin | Sol / assign/task/rights/result/return/attempt/cancel/issue correlation | General mode принят9028: два разных goals и отдельный native execution goal прошли accepted/observed/same-binding continuation. Fresh private Codex→officialdsh, exact whole-task/max1assignment, immutable target. Late issue ACK не меняет goal/grant; result+outbox atomic, receipt/observed/continued/приёмка раздельны; Stop/revoke/requested/adopted не склеивать |
-| D22 — исследование полного замысла памяти | [MEMORY](MEMORY.md), [каталог](design/README.md), [источники](SOURCES.md), dev/sol/memory-architecture-20261112, D12/D21 и будущие приращения | Отдельная Sol исследовательская функция / новая первичка или существенная связь с текущим MVP | Слои/труды/масштабы/нейросетевая гипотеза и реализация различаются; происхождение, статус и покрытие явны. Изучение не разрешает внедрение всех гипотез. Существенный gap даёт Desktop brief с уведомлением Юрия |
-| D23 — доведение системной диагностики | window backend/main/diagnostics, native протокол и UI process surface, safe snapshot; dev/sol/diagnostics-grok-20261112 | Sol/Grok CLI техническое исполнение / candidate/очередь/I/O/liveness/attribution change | Протокольные события не теряются ради ограниченного diagnostic потока; stderr EOF не доказывает смерть CLI. Snapshot не блокирует UI, отказ виден; новый diagnostic backlog конечен. Safe причины изолированы от prompt/memory, epoch/attempt не перепутаны. Shared Windows Cargo target один writer, Root принимает exactSHA |
-| D24 — [общий вход и доставка](PRODUCT.md#общий-вход-и-доставка) | [методика](method/README.md#доставка-и-полномочия), [инструменты](tools/README.md), [текущий ход](NEXT.md), future control/window/memory consumers | Sol / смена входа, источника, версии, адресата или origin | Принят1d82e2a/mergece64537, Root61tests и15probes. Один источник норм; snapshot не новая норма. Exact refs/consumer проверяются до использования; verified export не reader ACK/model-use/приёмка, reference не direct-user. Dev tooling не общий product CLI |
-| D25 — полный цикл кэшей и отказы среды | D17, [гигиена](method/README.md#замкнутый-цикл-гигиены-и-зависимости), dev/sol/CACHE-retirement-result-20261113.json и incident | Sol / reuse/устаревание/окончание consumer/отказ/рост | Прежний config-fix cleanup1,216GB и закрытый общий Windows target23,34GB удалены, восемь WT убраны; package SHA сохранены. Два generated schema каталога8405711B остаются: auto-review отверг literal delete до запуска, подробная причина из усечённого результата неизвестна, обхода нет. Logical/freed bytes и ручное/автоматическое закрытие различаются |
-| D26 — UI/recovery recon входы | [источники](SOURCES.md), D15/D21/D24, dev/sol/native-recon-20261113 и ui-reference-20261113 | Sol / новая сдача/первичка/решение Юрия | RecoveryZIP89e72332… прочитан и проверен; negative-history retry, genericRPCerror=NotSubmitted и root/newturn=atomicStarted отвергнуты. UI ZIP13f08a28… принят как reference, не patch. Получение входа и реализация/полезность различимы; общий новый research не требуется без существенного gap |
-| D27 — [dev tooling](tools/README.md) | handoff/repo_check/tests, docs/task/module/anchor/hash readers, packets/retention и cold handoff | Sol / schema/reader/path/source/Git/limits/exception | Принятaa3fb4c/merge374372a,Root75tests. Guarded path/handle identity до content всех объявленных readers; protected/reparse/hardlink отказ. Verified export не применение/приёмка, consumer ID не OS auth. Доступный отказ сохранять до усечения; retention inspect не auto deletion |
-| D28 — План14.11 и ответы пользователя | NEXT/AGENTS/PARTICIPANTS/OBLIGATIONS/SOURCES/method, будущие P0–P12 consumers и поставки; dev/sol/PLAN-architecture-20261114.md | Sol / новое решение/изменение контракта/этапа/зависимости | Source→требование→producer/consumer→поставка→сценарий→остаток. Нативная доставка, применение памяти, права/rollback и lifecycle проверяются по реальным consumers. Карта39+10 не доказательство внедрения; предполагаемое не стало каноном |
-| D29 — контрольная точка после крупного шага | [общая методика](method/README.md), [Sol](method/sol.md), [NEXT](NEXT.md), dev/sol/STATE.md, RESUME.md и manifest; следующий исполнитель | Sol / решение, приёмка, сведение, поставка, закрытие фронта, существенный отказ или переход сессии | Одна актуальная передача: смысл/права/версии/остаток/владельцы/следующий шаг; доступность и целостность источников. На границе этапа независимое чтение без истории проверяет смысловое восстановление; hash не замена этому и не гарантия всей переписки |
+## D01
 
-## Внешние входы, эффекты и ограничения
+Источник: прямое решение Юрия
 
-Текущие основания и ограничения — PRODUCT, NEXT и принятые результаты по SOURCES.
-`dev/sol/PRODUCT-notes-20261111.md`, ROADMAP-foundation и PROPOSAL-work-cycle —
-снимки прежних этапов. Их статус не обновляется как второй план и не отменяет
-последующее решение или приёмку; адресный возврат сохраняет время и границы снимка.
+Потребители: [PRODUCT](PRODUCT.md), [method](method/README.md), [AGENTS](AGENTS.md), [NEXT](NEXT.md), относящееся задание и приёмка
 
-| Связь | Дом / владелец | Влияние и проверка |
-|---|---|---|
-| Moon Silver и рабочий прототип | `dev/design/moon-silver-pack.zip`, [договор окна](window/README.md#договор-для-следующей-редакции-дизайна), Desktop design handoff и source203c55d/approved0eb1a6f | Исходный референс и исправленный backend переданы Grok Bot. Сдача принимается отдельно на Windows, затем пробует Юрий. Исходные demo-данные не означают нынешний runtime |
-| R3 `f0fe3a41cd2d94b1a8bc6db689b21ebad09ede46` | Точные Git-отчёты и `dev/sol/ACCEPTANCE-master-20261111.md`; Sol | Основание доступно без нового полного круга. При выборе кода проверяется только зависимое неизвестное; прежние механизмы остаются предложениями |
-| Сдачи и приёмки в `dev/sol` и `dev/dsh` | Точная выдача и кандидат, вердикт и достаточные свидетельства; мастер / приёмщик | После события обновляется NEXT. Исторические выдачи адресуются по Git commit/path в SOURCES; физические копии, трассы и промежуточное без потребителя убираются |
-| Windows runtime и эстетика событий | window/execution, отдельные source/exe/launch manifests и fresh preview home; прежние Fractal.lnk/данные сохраняются | Модель/effort из native capability, permissions — native. UI меняет Grok по принятому reference, Root проверяет actual compile/visual/producer. Style-multiset не доказательство pixel equality; source identity и реальное поведение отдельно |
-| Rust/SQL память и текущий consumer | [модуль](mem/README.md), mem, execution memory и per-session host; схема/FTS/guard/lockfile, D12 | Старый ordinary3CLI capture/recall — датированное основание. Новый safety scope и origin seam проверяются отдельно; подготовленное/поданное/применённое/полезное и controlled/independent copies различаются. Coordinated memory пока не объявляется подключённой |
-| Текущий backend-срез и последующие части | [отложенное](OBLIGATIONS.md), [текущий ход](NEXT.md), control/execution и принятые исследования | Сейчас разрешены общий CLI/host, general work и принятые UI поверхности. Code mode/кэши/полная память/расширение стека — открытые отдельные гипотезы по конкретной пользе, не автоматический объём этой реализации |
-| Реестр исполнения долгов | `dev/DEBTS.md`; Sol, источники из NEXT/приёмок/прямых решений | При выдаче/приёмке/отмене сверяется с фактом; старый статус не отменяет новое решение. OBLIGATIONS хранит условия отложенного, а не конкурирующую текущую сдачу |
-| Рабочие копии, временные результаты, refs, архивные доказательства | Существующие дома и их владельцы | Не удалять по одному имени/возрасту. Перед уборкой проверяются уникальное и живые consumers; защищённые данные и чужие копии остаются в прежних правах |
-| GitHub Fractal: сохранён для дальнейших ходов | Последнее прямое решение Юрия, [AGENTS](AGENTS.md), локальные refs/снимок; Sol | Аккаунты/remote не подключать, ничего не менять/не удалять. Узкие исключения чтения — AGENTS: publicRelax и относящаяся первичка памяти при нехватке локального. Старый план очистки отменён; private доступ не разрешён |
-| Медиа и mini-obs | Последнее решение Юрия; вне активного фронта | Намеренно удалённые медиа не восстанавливаются; mini-obs не запускается и не дорабатывается. Новое возвращение — только прямым решением |
-| Context7, installed CLI и внешний исследователь | Проектный AGENTS и конкретный бриф; исполнитель / Sol | Документная сверка версии при зависимом вопросе; новое исследование только по существенному неизвестному. Изменение среды не выполняется молча |
+Условие: Sol / новое решение или обнаруженное противоречие
 
-Граница: это реестр нынешней бумаги и рабочих зависимостей. Внутренние связи ещё не выбранной реализации не объявляются уже спроектированными. Перед реализацией соответствующие контракты, данные, конфигурация, проверки и жизненный цикл регистрируются здесь либо в связанном реестре модуля с явной обратной связью. Смысловую полноту проверяет архитектор; формальный checker не доказывает отсутствие неизвестных связей.
+Проверка: Смысл, права и текущие указатели согласованы; прежняя редакция историческая
 
+Требования: C01; H09
 
-Общий execution вход, named-pipe authority и новый UI приняты в9028 и
-адресуются по NEXT; прежняя standalone приёмка control их автоматически не принимала.
-Граница регистрации дополнительно включает command journal, IPC/home/logon/epoch,
-source origin, bounded history и viewer lifetime. Алгоритм bounded private SQLite
-copy используется отдельными schema-specific реализациями graph/mem/control:
-при изменении сохранности/предела/Windows identity сверить все три варианта и их
-собственные validators/tests; существование одного helper не аттестует остальные.
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D02
+
+Источник: [основа продукта](PRODUCT.md)
+
+Потребители: [README](README.md), [память](MEMORY.md), [каталог](design/README.md), [NEXT](NEXT.md), [AGENTS](AGENTS.md), [Sol](method/sol.md), проектирование памяти и окна, критерии реализации
+
+Условие: Sol / изменение полезного исхода или границы
+
+Проверка: Сохранены относящиеся требования, отрицательные случаи и признаки результата; неутверждённое не стало обязательным
+
+Требования: C05; C23
+
+Текущее evidence: E-BASE-TECH; E-P4
+
+## D03
+
+Источник: [общая методика](method/README.md)
+
+Потребители: [README](README.md), [AGENTS](AGENTS.md), [функции](PARTICIPANTS.md), [этот реестр](DEPENDENCIES.md), [source-маршруты](SOURCES.md), [сдача](method/submission.md), [интеграция](method/local-acceptance.md), [Sol](method/sol.md), задания и проверки
+
+Условие: Sol / изменение процесса
+
+Проверка: Вход, самостоятельность, полномочия, приёмка, передача и гигиена согласованы
+
+Требования: H07; H08; H09
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH-INDEPENDENT
+
+## D04
+
+Источник: [функции](PARTICIPANTS.md) и [AGENTS](AGENTS.md)
+
+Потребители: [NEXT](NEXT.md), [Sol](method/sol.md), конкретные задания и владение территориями
+
+Условие: Sol / смена исполнителя, прав или среды
+
+Проверка: Новый участник получает относящиеся цель, доступ и границы; права помощников не шире
+
+Требования: H07
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN
+
+## D05
+
+Источник: [интеграция](method/local-acceptance.md)
+
+Потребители: [NEXT](NEXT.md), Git dev/main/candidate, индексы результата и приёмки
+
+Условие: Интегратор / сдача, принятие, перенос или сбой
+
+Проверка: Точный состав и ожидаемое состояние проверены; принятие отдельно от выпуска; main по конкретному решению
+
+Требования: C04
+
+Текущее evidence: E-PLAN
+
+## D06
+
+Источник: [сессии](method/session-policy.md)
+
+Потребители: [Sol](method/sol.md), [NEXT](NEXT.md), передача контекста и контроль design
+
+Условие: Sol / завершение хода, порог, автосжатие, новый участник
+
+Проверка: Ход сохранён; правила перехода и существенное состояние не потеряны; закрытые хранилища не читаются
+
+Требования: H06; H07
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-P0-COMPACTIONDEFAULT; E-PLAN
+
+## D07
+
+Источник: [каталог](design/README.md), [источники](SOURCES.md), [исторический перенос](MIGRATION-REVIEW.md), точные Git-исследования
+
+Потребители: [PRODUCT](PRODUCT.md), [MEMORY](MEMORY.md), решения и относящиеся проверки
+
+Условие: Sol / использование основания или новая первичка
+
+Проверка: Источник имеет происхождение/версию/границу и статус; old corpus не канон и не нынешняя приёмка.
+
+Требования: H08; C38
+
+Текущее evidence: E-PLAN
+
+## D08
+
+Источник: технический checker [repo_check.py](tools/repo_check.py)
+
+Потребители: Активные документы, [шаблон](method/submission.md), [NEXT](NEXT.md), действующее задание и [регрессии](tools/test_repo_check.py); дополнительная сверка dev/sol/verify-paper-20261112.py
+
+Условие: Техническое исполнение; приёмка Sol / изменение маршрута или формальной нормы
+
+Проверка: Локальные адреса и текущий вход проверяются. Закрытые выдачи сверяются по точному Git commit/path и SHA, полученные исследовательские брифы — по исходному ZIP. Физическая копия закрытого задания не обязательна; формальная проверка не заменяет смысловую
+
+Требования: C01
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D09
+
+Источник: [текущий ход](NEXT.md)
+
+Потребители: [README](README.md), [AGENTS](AGENTS.md), холодный вход участников, действующее задание, [отложенное](OBLIGATIONS.md)
+
+Условие: Sol / выдача, запуск, результат, приёмка, отмена
+
+Проверка: Один актуальный адрес перечисляет действующие фронты, границы и писателей; состояние запуска подтверждено отдельно от выдачи
+
+Требования: C01; C22
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D10
+
+Источник: [отложенное](OBLIGATIONS.md)
+
+Потребители: [NEXT](NEXT.md), план и относящиеся будущие задания
+
+Условие: Названный владелец / наступление условия или отмена
+
+Проверка: Зависимость имеет влияние и условие; закрытое убрано из активного маршрута
+
+Требования: C01
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D11
+
+Источник: [этот реестр](DEPENDENCIES.md)
+
+Потребители: Любое изменяемое основание, потребитель, проверка и текущий указатель
+
+Условие: Автор изменения и Sol / любая редакция
+
+Проверка: Проверены входящие, исходящие и транзитивно затронутые связи; существенное незакрытое не объявлено готовым
+
+Требования: C01; H09
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D12
+
+Источник: [договор памяти](MEMORY.md)
+
+Потребители: [mem](mem/README.md), mem/src/tests, execution memory consumer, host origin/session contexts, schema/guard/provenance/FTS/snapshots
+
+Условие: Sol / capture/recall/rights/schema/подача/исправление/удаление
+
+Проверка: Ordinary/coordinated origins, currentness/critical conditions, capture→revision→action→independent outcome и corrected/forgotten/restore lineage проверяются раздельно.
+
+Требования: C23
+
+Текущее evidence: E-P4
+
+## D13
+
+Источник: [окно](window/README.md) и execution owner
+
+Потребители: GUI/common CLI, native adapters/catalogue/permissions/Stop, state/journal/control/mem, history projection
+
+Условие: Sol / контракт/adapter/версия/права/проект/клиент
+
+Проверка: Один владелец home и stdin. Команда адресует exact project/session/work/attempt/epoch; выбор viewer не меняет адресата. Request presend/dedup и Unknown не разрешают replay. Typed finite queues/pages/IO, late permission/Stop и origin проверяются по итоговому дереву
+
+Требования: C08; C09; C14
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED
+
+## D14
+
+Источник: manifests/locks принятых Rust modules
+
+Потребители: Release exe, source/tree/artifact manifests, Desktop shortcuts, явные runtime homes и rollback
+
+Условие: Sol / сборка/поставка/совместимость
+
+Проверка: Exact source/binary/package/home/shortcut связаны с приёмкой; candidate отдельно от delivery; rollback/user trial и install полнота явны.
+
+Требования: C04; C35
+
+Текущее evidence: E-PLAN
+
+## D15
+
+Источник: [договор представления](window/README.md#договор-для-следующей-редакции-дизайна)
+
+Потребители: Slint feed/DTO/callbacks, window Rust projector, UI reference и реальные host facts
+
+Условие: Sol / UI/projection/capability/поставка
+
+Проверка: Production reader/history/callback state, не только статическая сценка; compositor controls остаются видимыми при unknown; current UX acceptance выводится из requirement/evidence records.
+
+Требования: C10; C17
+
+Текущее evidence: E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED; E-PLAN
+
+## D16
+
+Источник: [graph](graph/README.md)
+
+Потребители: Source/policy snapshot, extractor/schema, Rust/Slint/manifest/docs/этот реестр, standalone CLI и производный index.db
+
+Условие: Sol / bytes/policy/scope/rules/schema/reader change
+
+Проверка: Graph index fresh не означает semantic completeness; foreign/future DB/WAL/private read сохраняются; standalone CLI отдельно от product consumer.
+
+Требования: C24
+
+Текущее evidence: E-GRAPH; E-PLAN
+
+## D17
+
+Источник: [обязанность гигиены](PRODUCT.md#гигиена-и-зависимости)
+
+Потребители: [общий цикл](method/README.md#замкнутый-цикл-гигиены-и-зависимости), [Sol](method/sol.md), временные worktrees/build caches/test evidence, фактический диск и текущие consumers
+
+Условие: Sol / закрытие, отмена, передача и существенный рост производных
+
+Проверка: Первичка/свидетельство/кэш различены; повторное производное без действующего потребителя убрано. Оставленное имеет конкретную работу и событие очистки. Фактические объёмы/свободное место и сохранность проверены; ROOT «для воспроизводимости» не бессрочное исключение
+
+Требования: C02; C34
+
+Текущее evidence: E-HYGIENE
+
+## D18
+
+Источник: native Codex profile override
+
+Потребители: --codex-home/FRACTAL_CODEX_HOME → host child configuration → CODEX_HOME только Codex child; launch manifest
+
+Условие: Sol / launch/profile/environment change
+
+Проверка: Override profile только Codex child, не parent/Grok/dsh; auth/profile не читаются оператором; requested/effective/unknown и непроверенный auth failure честны.
+
+Требования: C05; C14
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED
+
+## D19
+
+Источник: [разрешённый фон](PRODUCT.md#пользовательский-результат)
+
+Потребители: Execution host/Jobs/leases/IPC clients, viewer detach/reattach, stop/revoke/deadline/crash
+
+Условие: Sol / lifetime/recovery/ownership change
+
+Проверка: Viewer detach не cancellation/active deadline; idle cleanup отдельно; correlated unknown не replay; I-LIFETIME соблюдён.
+
+Требования: C08; C09
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED
+
+## D20
+
+Источник: завершённая оценка Relax
+
+Потребители: [AGENTS](AGENTS.md), [SOURCES](SOURCES.md), dev/sol/relax-study-20261112 и D23
+
+Условие: Sol / новая относящаяся первичка
+
+Проверка: Bounded diagnostic принцип и полезный исход проверяются по фактической версии; прежний отказ не открывает закрытый scope автоматически.
+
+Требования: C27
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-DOCTOR
+
+## D21
+
+Источник: [control](control/README.md), общий вход и frozen grants
+
+Потребители: Execution WorkRequest/bridge/store/native binding/reflex/outbox, window work facts, memory origin
+
+Условие: Sol / assign/task/rights/result/return/attempt/cancel/issue correlation
+
+Проверка: Typed supplied route/config/criteria до Issue; frozen session/provider/grant; exact child writer; durable result/outbox/possibly-sent; truthful admitted mode; unsupported pair отказан до эффекта.
+
+Требования: C18; C19; C20; C21
+
+Текущее evidence: E-BASE-TECH; E-P3
+
+## D22
+
+Источник: исследование полного замысла памяти
+
+Потребители: [MEMORY](MEMORY.md), [каталог](design/README.md), [источники](SOURCES.md), dev/sol/memory-architecture-20261112, D12/D21 и будущие приращения
+
+Условие: Отдельная Sol исследовательская функция / новая первичка или существенная связь с текущим MVP
+
+Проверка: Исследование полного замысла памяти не внедрение гипотез; родственный native consumer/negative/correction/transfer имеют свои пределы.
+
+Требования: C23
+
+Текущее evidence: E-P4
+
+## D23
+
+Источник: доведение системной диагностики
+
+Потребители: window backend/main/diagnostics, native протокол и UI process surface, safe snapshot; dev/sol/diagnostics-grok-20261112
+
+Условие: Sol/Grok CLI техническое исполнение / candidate/очередь/I/O/liveness/attribution change
+
+Проверка: Protocol IO не теряется ради diagnostic tail; stderrEOF не native смерть; async snapshot/late/Stop/queue и реальные причины имеют точные идентичности.
+
+Требования: C27; C09
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED; E-DOCTOR
+
+## D24
+
+Источник: [общий вход и доставка](PRODUCT.md#общий-вход-и-доставка)
+
+Потребители: [методика](method/README.md#доставка-и-полномочия), [инструменты](tools/README.md), [текущий ход](NEXT.md), future control/window/memory consumers
+
+Условие: Sol / смена входа, источника, версии, адресата или origin
+
+Проверка: Dev export не product reader; пакет/ACK не применение; native rules реально влияют на action и обновление/изоляция подтверждаются по scope.
+
+Требования: C05; C20
+
+Текущее evidence: E-BASE-TECH; E-P3
+
+## D25
+
+Источник: полный цикл кэшей и отказы среды
+
+Потребители: D17, [гигиена](method/README.md#замкнутый-цикл-гигиены-и-зависимости), dev/sol/CACHE-retirement-result-20261113.json и incident
+
+Условие: Sol / reuse/устаревание/окончание consumer/отказ/рост
+
+Проверка: Не повторять закрытый schema delete. Новый cache имеет current consumer/ключ/лимит/owner/окончание, после consumer измерить actual cleanup. Прежняя неизвестная причина refusal не устанавливается новой догадкой.
+
+Требования: C02; C34
+
+Текущее evidence: E-HYGIENE
+
+## D26
+
+Источник: UI/recovery recon входы
+
+Потребители: [источники](SOURCES.md), D15/D21/D24, dev/sol/native-recon-20261113 и ui-reference-20261113
+
+Условие: Sol / новая сдача/первичка/решение Юрия
+
+Проверка: Получение reference/recon отдельно от usability/runtime; negative history/RPC error не разрешают retry unknown; original composer preserved.
+
+Требования: C08; C17
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED; E-PLAN
+
+## D27
+
+Источник: [dev tooling](tools/README.md)
+
+Потребители: handoff/repo_check/tests, docs/task/module/anchor/hash readers, packets/retention и cold handoff
+
+Условие: Sol / schema/reader/path/source/Git/limits/exception
+
+Проверка: Path/handle identity до content; protected/reparse/hardlink refusal; verify export не reader ACK/применение/acceptance; error evidence сохраняется безопасно.
+
+Требования: C01; C05
+
+Текущее evidence: E-BASE-TECH; E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D28
+
+Источник: План14.11 и ответы пользователя
+
+Потребители: NEXT/AGENTS/PARTICIPANTS/OBLIGATIONS/SOURCES/method, будущие P0–P12 consumers и поставки; dev/sol/PLAN-architecture-20261114.md
+
+Условие: Sol / новое решение/изменение контракта/этапа/зависимости
+
+Проверка: Source→ID/criterion→real producer/consumer→exact accepted scope/evidence/delivery→debt; plan не whole-phase completion.
+
+Требования: C01; C02; C03; C04; C05; C06; C07; C08; C09; C10; C11; C12; C13; C14; C15; C16; C17; C18; C19; C20; C21; C22; C23; C24; C25; C26; C27; C28; C29; C30; C31; C32; C33; C34; C35; C36; C37; C38; C39; H01; H02; H03; H04; H05; H06; H07; H08; H09; H10
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-BOUNDED-MXC; E-COMBINED-R6; E-COMPOSER-RESTORED; E-DELEGATION; E-DOCTOR; E-GRAPH; E-HYGIENE; E-P0-CLEANUPFINAL; E-P0-COMPACTIONDEFAULT; E-P0-CONDA-RESIDUAL; E-P0-PATH315; E-P0-PRESERVE313; E-P3; E-P4; E-PLAN; E-TRANSPORT-DECISION; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D29
+
+Источник: контрольная точка после крупного шага
+
+Потребители: [общая методика](method/README.md), [Sol](method/sol.md), [NEXT](NEXT.md), dev/sol/STATE.md, RESUME.md и manifest; следующий исполнитель
+
+Условие: Sol / решение, приёмка, сведение, поставка, закрытие фронта, существенный отказ или переход сессии
+
+Проверка: Обновить canonical once, generate/check views; manifest last; отдельный cold read восстанавливает права/версии/остаток без старого чата и protected history.
+
+Требования: C01; H09
+
+Текущее evidence: E-BOUNDED-MXC; E-DELEGATION; E-PLAN; E-TRUTH; E-TRUTH-INDEPENDENT
+
+## D30-GITHUB
+
+Источник: I-BOUNDARIES / direct decisions14.11
+
+Потребители: Root source reading; future P12 release
+
+Условие: Новая первичка или конкретная подготовка public objects
+
+Проверка: Related primary reading allowed through available tools; no new accounts/remotes/mutations now; exact release decision later.
+
+Требования: C37; C38
+
+Текущее evidence: —
+
+## D31-MINIOBS
+
+Источник: SRC-PLAN / C15
+
+Потребители: P2 observation surface; P3 work/attempt tree
+
+Условие: Новая work/actor projection или UX layout
+
+Проверка: Mini-obs возвращён вP2; real observed identities/status/opening, no fake opaque children and no D5/session monitor.
+
+Требования: C15; C17
+
+Текущее evidence: E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED; E-PLAN

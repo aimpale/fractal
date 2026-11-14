@@ -5,3 +5,25 @@
 
 # This embedded resource has an intentional byte-level SHA256 contract.
 execution/resources/GLOBAL-INSTRUCTIONS-v1.md text eol=lf
+
+# Canonical publication has a byte-level LF/hash contract.
+# Keep source, manifest and generated repo views stable across Windows checkouts.
+/.gitattributes text eol=lf
+/project.json text eol=lf
+/project.outputs.json text eol=lf
+/PROJECT.md text eol=lf
+/PRODUCT.md text eol=lf
+/MEMORY.md text eol=lf
+/method/README.md text eol=lf
+/method/sol.md text eol=lf
+/method/local-acceptance.md text eol=lf
+/method/session-policy.md text eol=lf
+/AGENTS.md text eol=lf
+/PARTICIPANTS.md text eol=lf
+/NEXT.md text eol=lf
+/OBLIGATIONS.md text eol=lf
+/DEPENDENCIES.md text eol=lf
+/README.md text eol=lf
+/SOURCES.md text eol=lf
+/tools/README.md text eol=lf
+/tasks/SOL-PROJECT-TRUTH-20261114.md text eol=lf

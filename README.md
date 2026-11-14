@@ -1,3 +1,5 @@
+<!-- GENERATED from repo/project.json; edit canonical data, then run python tools/project_truth.py --write. Check: python tools/project_truth.py --check. -->
+
 # Fractal
 
 Fractal сохраняет работу, знания и полезный опыт при смене проекта, сессии и
@@ -7,11 +9,7 @@ Fractal сохраняет работу, знания и полезный опы
 Вход — [NEXT](NEXT.md) и
 [восстановление по условию](method/README.md#обязательный-вход-по-условию).
 
-Локальная поставка запускается отдельным ярлыком **Fractal Preview** на рабочем
-столе. Четыре executable — dev/window-prototype/Fractal-common-20261113,
-данные — в новом отдельном home. Старые Fractal.lnk и данные сохранены.
-Пользовательская проба ещё не подтверждена; приёмка и ограничения —
-dev/sol/ACCEPTANCE-common-cli-ui-20261113.md.
+Текущая поставка, её source, пределы и остаток — в [PROJECT](PROJECT.md) и [NEXT](NEXT.md), построенных из project.json.
 
 - [Execution](execution/README.md) — общий CLI/окно, один host, доставка, права, история и recovery.
 - [Окно](window/README.md) — запуск, native providers, представление и UI-договор.
@@ -24,4 +22,4 @@ dev/sol/ACCEPTANCE-common-cli-ui-20261113.md.
 
 Разработка ведётся локально в dev. Main — только по отдельному «да» Юрия на
 точный commit. GitHub Fractal сохраняется без изменений/удаления и подключения
-аккаунтов/remote; узкие исключения чтения — в AGENTS.
+аккаунтов/remote; действующие границы чтения/действий — в AGENTS.
