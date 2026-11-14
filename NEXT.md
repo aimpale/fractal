@@ -7,14 +7,14 @@
 | Поле | Состояние |
 |---|---|
 | Активное поручение | [Первое ежедневное окно P1/P2](tasks/SOL-P1P2-20261114.md) |
-| Текущий результат | Grok correction1 завершены: backend5c2b6a64/frontendd0f6a5ad целиком не приняты; window Slint прошёл, Rustcheck выявил10ошибок. Ultra Sol владельцы сами доводят сложные связи/тесты; isolated helpers только по выделенным файлам. State4/wire2 поправка Root, native/Windows приёмка и поставка впереди |
+| Приёмка и поставка | Product sourcef25fe9e принят как локальный MVP и сведён в dev.146+3 backend,53 window и адресный effort consumer прошли; native Codex/Grok/DSH, exact artifacts, Windows package/render/catalogue проверены. Новый Desktop Fractal P1P2.lnk запускает отдельные пакет и State4 home. Вердикт/пределы: dev/sol/ACCEPTANCE-P1P2-20261114.md; фактическая поставка: dev/sol/p1p2-20261114/integration/DELIVERY.json |
 | План | dev/sol/PLAN-architecture-20261114.md обновлён по принятому whole-plan audit (ACCEPTANCE-whole-plan-review-20261114.md): lifetime/P3return/causal gate и fidelity карты.13фаз/49IDs сохранены. Исходный Desktop Word экспорт сохранён как историческая пользовательская копия |
 | Первые рубежи | P0 минимальная правдивая бумага/гигиена и отдельная Python-миграция; P1/P2 ежедневное окно; затем P3/P4 делегация/применение памяти. Независимые работы не ждут всех ветвейP0 |
 | Принятые уточнения | Session trust; running→reattach, interrupted→предложить продолжение, unknown→сверить исход. Без автостарта после входаWindows. Ассистент — поддержкаПК/системы, не разработка; свою нейросеть сейчас не делаем |
-| Продуктовая база | Source9028bf20e263ba1c673236de6b52a5598e6e1482 принят в ограниченном объёме; отдельный Fractal Preview/Fractal-common-data. Пользовательская проба не подтверждена, прежние ярлык/данные сохранены |
-| Существенный остаток | P1/P2 закрывает whole correction1, далее общий router/полезная память и остальные этапы. Прежние8,4MBschemas удалены14.11 (P0-HYGIENE); Python-миграция ещё не выполнена. P7 browser study (Servo/Blitz/Taffy+Vello+media) отложен до внедрения браузера |
+| Продуктовая база | Fractal-p1p2-20261114 и Fractal-p1p2-data-20261114. Обычный запуск нового ярлыка/live State4 подтверждён; пользовательская проба ещё не подтверждена. Прежние Fractal/Fractal Preview и их данные сохранены |
+| Существенный остаток | Сначала пользовательская проба MVP и адресные найденные дефекты; затем отдельный P3/P4 и остальные этапы, без автоматического старта. Полный native/DPI Cartesian не заявлен. P0 Python-миграция ещё не выполнена;8,4MBschemas удалены14.11. P7 browser study (Servo/Blitz/Taffy+Vello+media) отложен до внедрения браузера |
 | Основания | Desktop/План.docx; PLAN-reply-decisions-20261114.md; plan-foundation-review-20261114/ROOT.md и поимённое покрытие. Исходники не стали каноном по факту наличия |
-| Исполнение | Sol backend и Sol frontend ведут отдельные Grok CLI masters; Root — общий контракт/приёмка/сведение, P0 — отдельная гигиена. Истина о launch — dev/sol/p1p2-20261114/COORDINATION.json и свежие receipts. Пока нет receipt+живого PID — master не объявляется запущенным |
+| Исполнение | Зоны backend/window завершили назначенный код; Grok masters терминальны, не перезапускать по старым launch-файлам. Root принял/свёл/поставил MVP; текущие источники и ресурсное состояние — dev/sol/p1p2-20261114/COORDINATION.json. Бумага и P0 не объявлены закрытыми за счёт этой поставки |
 | Границы | Maincf70bf4adfde6e465b5330455da9cbb9477ba251 без изменения, remotes0. GitHub только чтение, публикация/очистка позже по конкретному составу. Desktop/не удалять и native auth/history/live data сохранны |
 
 План не подтверждает внедрение. При следующем исполнении назначить владельца
