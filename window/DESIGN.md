@@ -54,11 +54,12 @@ does not override Fractal's accepted source design or familiar navigation.
 | Conversation | Centre | Selected session/tab |
 | Files | Composer attachment purpose | + button, attachment popup |
 | CLI, model, effort | Accepted composer pickers | Their own picker |
-| CLI mode, commands, effective settings | Assistant pane | Right bot button |
+| Current CLI mode, commands, effective settings | Conversation parameters popup | Sliders button in the conversation header |
 | Background work | Observation pane | Right activity button |
 | Theme and motion | Left bottom settings | Settings button |
 | Help | Left bottom | Help button |
-| Error/preparation/permission/recovery | Visible status + action | Details in assistant pane |
+| Error/preparation/permission/recovery | Visible status + action | Details in the conversation parameters popup |
+| System assistant P6 | Not implemented | No active imitation in the right rail |
 | Multimedia and future modules | Not yet implemented | No active imitation |
 
 Responsive: full sidebar at >=1200px, compact left rail below. Opening the
@@ -76,8 +77,30 @@ the narrow reading column. State is independent from layout visibility.
   Lucide 18px in 40px targets, source radius7.
 - Popups: focused choice/task surface; source surface above canvas, line edge;
   13px title/12px detail; 16px inset; native popup close/focus restoration.
-- Assistant/observation: supporting facts by request; 13px labels/12px detail;
+- Conversation inspector/observation: supporting facts by request; 13px labels/12px detail;
   20px section separation and standard ScrollView; no fake module state.
+
+## Addressed Root review
+
+The original provider/model/effort controls always remain in the accepted
+composer row. A small down chevron marks the ready choice; unknown/loading and
+known empty catalogues keep a disabled labelled control and an explicit reason.
+No model/effort ID is generated for an empty catalogue. Native Slint Tooltip
+and accessible description expose each disabled reason on its own control. The full reasons are
+also readable in conversation parameters. QA render catalogues include the
+selected IDs and the public input proof opens all three real pickers.
+
+The right rail contains the implemented observation home only. Current CLI
+inspection is a native popup opened from the conversation header, named
+“Параметры разговора”. It does not claim to be the future system assistant.
+
+Recovery inspection stores the RuntimeView basis from the same response.
+An older or foreign host inspection cannot overwrite newer runtime/recovery.
+With no active attempt, a current outcome must match host/connection/time and
+native terminal source before it supersedes cached running. Failed remains
+Failed, unknown/unrecognized remains Reconcile, and a fresh explicit interrupted
+continuation keeps its exact kind and basis revision. This is window projection,
+without a new backend API or automatic retry.
 
 Before showing: inspect whole wide/narrow light/dark render for overlap,
 contrast, focal hierarchy, signature preservation, consistent tokens, accessible

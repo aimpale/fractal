@@ -1017,6 +1017,20 @@ impl Headless {
 /// Production AppWindow rendered by Slint's software backend. This test never
 /// creates a desktop window or sends OS mouse/keyboard events. All scene data
 /// are explicitly synthetic; the separate wire tests exercise the controller.
+fn qa_picker_catalogue(ui:&AppWindow) {
+    ui.set_available_models(ModelRc::new(VecModel::from(vec![
+        ChoiceEntry{id:"qa-balanced".into(),title:"QA balanced".into(),detail:"Synthetic offered model".into()},
+        ChoiceEntry{id:"qa-detailed".into(),title:"QA detailed".into(),detail:"Synthetic offered model".into()},
+    ])));
+    ui.set_available_efforts(ModelRc::new(VecModel::from(vec![
+        ChoiceEntry{id:"medium".into(),title:"medium".into(),detail:"Synthetic offered effort".into()},
+        ChoiceEntry{id:"high".into(),title:"high".into(),detail:"Synthetic offered effort".into()},
+    ])));
+    ui.set_selected_model("qa-balanced".into());ui.set_selected_effort("high".into());
+    ui.set_model_choice_state("ready".into());ui.set_effort_choice_state("ready".into());
+    ui.set_model_choice_reason("".into());ui.set_effort_choice_reason("".into());
+}
+
 #[test]
 #[ignore = "finite design evidence, explicit output directory"]
 fn design_frames() {
@@ -1031,8 +1045,7 @@ fn design_frames() {
     ui.set_session_title("QA · Схема памяти и перенос данных".into());
     ui.set_selected_session("qa-conversation".into());
     ui.set_project_name("Fractal".into()); ui.set_project_path("QA/Fractal".into());
-    ui.set_provider("codex".into()); ui.set_selected_model("QA balanced".into());
-    ui.set_selected_effort("high".into());
+    ui.set_provider("codex".into());qa_picker_catalogue(&ui);
     ui.set_config_summary("QA: синтетический исполнитель для композиции".into());
     ui.set_process_label("Codex".into()); ui.set_process_text("Ответ получен".into());
     ui.set_status("Синтетические QA-данные. Не рабочая сессия пользователя.".into());
@@ -1065,13 +1078,24 @@ fn design_frames() {
         ("narrow-light",900,false,"",false), ("narrow-dark",900,true,"",false),
         ("wide-observation",1600,false,"observation",false),
         ("narrow-navigation",900,false,"",true),
-        ("narrow-assistant",900,true,"assistant",false),
+        ("narrow-conversation",900,true,"conversation",false),
+        ("narrow-loading",900,false,"loading",false),
+        ("narrow-unavailable",900,false,"unavailable",false),
     ] {
         ui.set_dark(dark); ui.global::<Palette>().set_phase(if dark {1.0} else {0.0});
-        ui.set_right_panel(panel.into()); ui.set_sidebar_expanded(drawer);
+        ui.set_menu("".into());qa_picker_catalogue(&ui);
+        ui.set_right_panel(if panel=="observation" {"observation"}else{""}.into()); ui.set_sidebar_expanded(drawer);
         adapter.set_size(slint::PhysicalSize::new(width,1000));
+        if panel=="loading" || panel=="unavailable" {
+            ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+            ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+            ui.set_model_choice_state(panel.into());ui.set_effort_choice_state(panel.into());
+            ui.set_model_choice_reason(if panel=="loading"{"Каталог моделей ещё не получен от CLI"}else{"CLI не предложил варианты выбора модели"}.into());
+            ui.set_effort_choice_reason(if panel=="loading"{"Каталог усилий ещё не получен от CLI"}else{"CLI не предложил выбор усилия"}.into());
+        }
+        if panel=="conversation" {ui.set_menu("conversation".into());}
         slint::platform::update_timers_and_animations();
-        ui.invoke_focus_composer();
+        if panel!="conversation" {ui.invoke_focus_composer();}
         ui.window().request_redraw();
         let mut pixels=vec![Rgb8Pixel::default();width as usize*1000];
         adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,width as usize); });
@@ -1092,6 +1116,7 @@ fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
     adapter.set_size(slint::PhysicalSize::new(900,1000));
     let ui=AppWindow::new().unwrap();
     ui.set_motion(false); ui.set_has_session(true); ui.set_provider("codex".into());
+    qa_picker_catalogue(&ui);
     ui.set_live(true); ui.set_event_demo(false); ui.show().unwrap();
     let click=|x:f32,y:f32| {
         let position=slint::LogicalPosition::new(x,y);
@@ -1099,9 +1124,13 @@ fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
         ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
     };
     click(878.0,76.0);
-    assert_eq!(ui.get_right_panel().as_str(),"assistant","real right rail opens its own home");
+    assert_eq!(ui.get_right_panel().as_str(),"observation","right rail opens the implemented observation home");
     click(878.0,76.0);
     assert_eq!(ui.get_right_panel().as_str(),"");
+    click(ui.get_conversation_context_x(),76.0);
+    assert_eq!(ui.get_menu().as_str(),"conversation","current CLI inspector has its own conversation-header home");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     click(28.0,76.0);
     assert!(ui.get_sidebar_expanded());
     click(110.0,126.0);
@@ -1115,7 +1144,7 @@ fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
     assert!(!ui.get_sidebar_expanded());
     let picked=Rc::new(RefCell::new(String::new()));
     let captured=picked.clone(); ui.on_provider_picked(move|id|*captured.borrow_mut()=id.to_string());
-    click(146.0,919.0);
+    click(ui.get_provider_picker_x(),ui.get_picker_y());
     assert_eq!(ui.get_menu().as_str(),"providers","accepted CLI picker has its native popup");
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
@@ -1123,12 +1152,26 @@ fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
     assert_eq!(picked.borrow().as_str(),"grok","arrow/return chooses exact offered native id");
     assert_eq!(ui.get_menu().as_str(),"");
+    let model=Rc::new(RefCell::new(String::new()));let captured=model.clone();
+    ui.on_model_picked(move|id|*captured.borrow_mut()=id.to_string());
+    let effort=Rc::new(RefCell::new(String::new()));let captured=effort.clone();
+    ui.on_effort_picked(move|id|*captured.borrow_mut()=id.to_string());
+    assert!(ui.get_model_picker_enabled() && ui.get_effort_picker_enabled());
+    for (x,menu) in [(ui.get_model_picker_x(),"models"),(ui.get_effort_picker_x(),"efforts")] {
+        click(x,ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),menu,"each accepted native picker opens through public input");
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
+        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+        assert_eq!(ui.get_menu().as_str(),"");
+    }
+    assert_eq!(model.borrow().as_str(),"qa-detailed");assert_eq!(effort.borrow().as_str(),"high");
     click(88.0,860.0);
     assert_eq!(ui.get_menu().as_str(),"attach","composer + remains attachment-specific");
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     assert_eq!(ui.get_menu().as_str(),"","Escape closes native popup");
-    click(146.0,919.0); assert_eq!(ui.get_menu().as_str(),"providers");
+    click(ui.get_provider_picker_x(),ui.get_picker_y()); assert_eq!(ui.get_menu().as_str(),"providers");
     click(420.0,500.0); assert_eq!(ui.get_menu().as_str(),"","native outside click closes popup");
     let navigation=Rc::new(RefCell::new(String::new()));
     let captured=navigation.clone();ui.on_navigation_picked(move|_,id|*captured.borrow_mut()=id.to_string());
@@ -1154,7 +1197,65 @@ fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
     assert_eq!(navigation.borrow().as_str(),"filtered","filtered list clamps its old cursor before activation");
+    ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+    ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
+    ui.set_model_choice_state("unavailable".into());ui.set_effort_choice_state("unavailable".into());
+    ui.set_model_choice_reason("CLI не предложил выбор модели".into());
+    ui.set_effort_choice_reason("CLI не предложил выбор усилия".into());
+    assert!(ui.get_model_picker_x()>ui.get_provider_picker_x() && ui.get_effort_picker_x()>ui.get_model_picker_x(),"all three controls remain laid out when catalogues are unavailable");
+    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
+    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
     ui.hide().unwrap();
+}
+
+#[test]
+fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_ids() {
+    Headless::install();
+    let ui=AppWindow::new().unwrap();let mut fixture=ViewerFixture::new();
+    let session=fixture.ui.active_id().unwrap();
+    fixture.ui.sync(&ui);
+    assert_eq!(ui.get_model_choice_state().as_str(),"loading");
+    assert_eq!(ui.get_effort_choice_state().as_str(),"loading");
+    assert!(!ui.get_model_choice_reason().is_empty() && !ui.get_effort_choice_reason().is_empty());
+    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    let mut unsupported=inspect_value(&session,None)["runtime"].clone();
+    unsupported["cause"]=serde_json::json!({"code":"unsupported","message":"CLI reports that model selection is unsupported","next_action":null});
+    fixture.ui.desk.observe_runtime(&session,serde_json::from_value(unsupported).unwrap());fixture.ui.sync(&ui);
+    assert_eq!(ui.get_model_choice_state().as_str(),"unavailable");
+    assert_eq!(ui.get_model_choice_reason().as_str(),"CLI reports that model selection is unsupported");
+    fixture.ui.snapshot.catalogs.insert(session,serde_json::from_value(serde_json::json!({"models":[],"efforts":[]})).unwrap());
+    fixture.ui.sync(&ui);
+    assert_eq!(ui.get_model_choice_state().as_str(),"unavailable");
+    assert_eq!(ui.get_effort_choice_state().as_str(),"unavailable");
+    assert!(ui.get_model_choice_reason().contains("не предложил") && ui.get_effort_choice_reason().contains("не предложил"));
+    assert_eq!(ui.get_available_models().row_count(),0);assert_eq!(ui.get_available_efforts().row_count(),0);
+    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+}
+
+#[test]
+fn terminal_runtime_rejects_late_inspect_before_the_session_header_consumer() {
+    Headless::install();let ui=AppWindow::new().unwrap();let mut fixture=ViewerFixture::new();
+    let id=fixture.ui.active_id().unwrap();let running=inspect_value(&id,Some("attempt-A"));
+    fixture.ui.desk.inspect_intent(&id);fixture.ui.desk.note_inspect("early".into(),&id,false);
+    let (early,reply)=inspect_wire(&id,"early",running.clone());
+    fixture.ui.desk.observe_inspect(&id,&contract_reply(&reply)).unwrap();
+    fixture.ui.desk.inspect_intent(&id);fixture.ui.desk.note_inspect("late".into(),&id,false);
+    fixture.ui.inspect_inflight.insert(id.clone(),"late".into());
+    let mut terminal=running["runtime"].clone();
+    terminal["attempt_id"]=Value::Null;terminal["busy"]=serde_json::json!(false);terminal["phase"]=serde_json::json!("idle");
+    terminal["observed_at"]=serde_json::json!(20);
+    terminal["outcome"]=serde_json::json!({"attempt_id":"attempt-A","state":"failed","source":"native_terminal",
+        "observed_at":20,"connection_epoch":1,"native_session_id":null,"native_turn_id":null,"cause":null});
+    fixture.ui.desk.observe_runtime(&id,serde_json::from_value(terminal).unwrap());
+    let (command,reply)=inspect_wire(&id,"late",running);
+    fixture.ui.route_contract(&command,&reply);
+    assert!(!fixture.ui.inspected_sessions.contains_key(&id),"late header cannot recreate the old running attempt");
+    assert!(!fixture.ui.inspect_inflight.contains_key(&id),"completed stale read does not prevent a later fresh read");
+    fixture.ui.sync(&ui);
+    assert!(!ui.get_session_busy());assert!(ui.get_recovery_note().contains("ошибкой"));
+    assert!(!ui.get_recovery_note().contains("жив") && !ui.get_recovery_can_continue());
+    drop(early);
 }
 
 /// Optional finite end-to-end check against an explicitly supplied compatible
@@ -1167,6 +1268,10 @@ fn design_connected_host_path() {
     assert!(home.to_string_lossy().contains("ui-design-20261114"));
     assert!(std::env::var_os("FRACTAL_HOST_EXE").is_some());
     assert!(std::env::var_os("FRACTAL_CODEX_EXE").is_some());
+    for key in ["FRACTAL_GROK_EXE","FRACTAL_DSH_CMD"] {
+        let omitted=PathBuf::from(std::env::var_os(key).expect("other prepare lanes must use an explicit absent owned path"));
+        assert!(omitted.starts_with(&home) && !omitted.is_file(),"this UI proof launches only its owned Codex peer");
+    }
     std::fs::create_dir_all(&home).unwrap();
     struct HostShutdown(PathBuf);
     impl Drop for HostShutdown {
@@ -1231,6 +1336,23 @@ fn design_connected_host_path() {
     ui.invoke_new_session();
     settle("new project conversation",&||ui.get_selected_session().as_str()!=unbound && ui.get_available_models().row_count()>0);
     let origin=ui.get_selected_session().to_string();
+    click(ui.get_provider_picker_x(),ui.get_picker_y());
+    assert_eq!(ui.get_menu().as_str(),"providers");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
+    let model=ui.get_available_models().row_data(0).unwrap().id;
+    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"models");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    settle("public model selection acknowledged",&||ui.get_selected_model()==model
+        && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight && face.revision.is_some()));
+    settle("offered efforts available",&||ui.get_effort_picker_enabled());
+    let effort=ui.get_available_efforts().row_data(0).unwrap().id;
+    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"efforts");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    settle("public effort selection acknowledged",&||ui.get_selected_effort()==effort
+        && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight));
     let attachment=project.join("qa-note.txt");std::fs::write(&attachment,"Owned QA attachment, no adjacent directory access.").unwrap();
     ui.invoke_attach_submit(attachment.to_string_lossy().into_owned().into());
     settle("attachment host reference prepared",&||state.borrow().desk.attachments.get(&origin).is_some_and(|chips|chips.iter().any(|chip|chip.state=="staged" && !chip.id.is_empty())));
@@ -1246,17 +1368,24 @@ fn design_connected_host_path() {
     ui.invoke_stop();settle("observed native stop",&||!ui.get_session_busy());
     send("QA_PERMISSION");settle("observed native permission",&||ui.get_permission_pending());
     assert!(!ui.get_permission_title().is_empty() && !ui.get_permission_body().is_empty(),"decision pane contains the actual native request before its choices");
-    click(878.0,76.0);assert_eq!(ui.get_right_panel().as_str(),"assistant");
+    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
     save("connected-permission");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     let offered=ui.get_permission_options().iter().next().expect("actual native choice").id;
     ui.invoke_permission_option(offered);settle("exact permission reply terminal",&||!ui.get_permission_pending() && !ui.get_session_busy());
     send("QA_ERROR");
     settle("visible native 401 terminal",&||ui.get_process_text().contains("401") && !ui.get_session_busy());
     assert!(!ui.get_session_busy());
+    assert!(ui.get_recovery_note().contains("ошибкой") && !ui.get_recovery_note().contains("жив"),"native failure must defeat the earlier running inspection immediately");
+    assert!(!ui.get_recovery_can_continue(),"terminal error alone does not invent a continuation");
+    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
     save("connected-error");
+    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
+    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     ui.invoke_session_picked(unbound.clone().into());settle("independent draft restored",&||ui.get_selected_session().as_str()==unbound);
     assert_eq!(ui.get_draft().as_str(),"independent draft");
-    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"busy_switch_return_stop":true,"native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
+    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"provider_model_effort_public_input":true,"current_cli_settings_home":"conversation-header-popup","native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
     std::fs::write(home.join("connected-proof.json"),serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
     ui.hide().unwrap();
 }

@@ -125,9 +125,12 @@ patch. Конечные command/manifest/native/GUI proofs — в текущей
 
 Navigation now has a dedicated left home: new session, search of the loaded
 catalogue, project groups with nested conversations, and history reading.
-The right rail opens assistant/CLI details or background observation. Future
+The right rail opens background observation. The conversation header opens
+the current CLI/permission inspector as “Параметры разговора”. Future
 media or modules are not presented as active controls. The accepted composer
 keeps attachment, input/send and CLI/model/effort selection only.
+All three native selectors stay visible; unavailable catalogues produce
+disabled labelled controls and reasons, without fabricated offered IDs.
 
 The responsive sidebar adapts the official Slint 1.18.1 SideBar recipe. Standard
 ListView and ScrollView own list/scroll behaviour; native PopupWindow owns

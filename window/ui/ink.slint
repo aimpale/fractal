@@ -65,6 +65,7 @@ export component QuietButton inherits Rectangle {
 // Text-sized controls keep the shared baseline and 16 px of horizontal air.
 export component TextButton inherits Rectangle {
     in property <string> label;
+    in property <string> description: "";
     in property <bool> selected: false;
     in property <bool> available: true;
     in property <bool> filled: false;
@@ -83,6 +84,8 @@ export component TextButton inherits Rectangle {
     opacity: root.available ? 1 : 0.45;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-description: root.description;
+    if root.description != "": Tooltip { text: root.description; }
     forward-focus: keyboard;
     keyboard := FocusScope {
         enabled: root.available;

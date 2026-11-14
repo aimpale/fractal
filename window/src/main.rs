@@ -2000,15 +2000,30 @@ impl Ui {
         let effort_model = if requested_model.is_empty() {
             selected.as_ref().and_then(|id| self.desk.config.get(id)).map(|face| face.effective_model.as_str()).unwrap_or("")
         } else { requested_model };
-        self.efforts = self.models.iter().find(|model| model.id == effort_model).map(|model| {
+        self.efforts = self.models.iter().find(|model| model.id == effort_model && !model.efforts.is_empty()).map(|model| {
             model.efforts.iter().map(|effort| ChoiceEntryModel { id:effort.id.clone(),label:effort.label.clone(),detail:effort.detail.clone() }).collect()
-        }).unwrap_or_default();
+        }).unwrap_or_else(|| selected.as_ref().and_then(|id|self.snapshot.catalogs.get(id))
+            .map(|catalog|catalog.efforts.iter().map(|effort|ChoiceEntryModel{id:effort.id.clone(),label:effort.label.clone(),detail:effort.detail.clone()}).collect()).unwrap_or_default());
         ui.set_available_models(ui_choices(ui.get_available_models(), self.models.iter().map(|m| ChoiceEntry {
             id: m.id.clone().into(), title: m.label.clone().into(), detail: m.detail.clone().into(),
         }).collect()));
         ui.set_available_efforts(ui_choices(ui.get_available_efforts(), self.efforts.iter().map(|e| ChoiceEntry {
             id: e.id.clone().into(), title: e.label.clone().into(), detail: e.detail.clone().into(),
         }).collect()));
+        let catalogue_known = selected.as_ref().is_some_and(|id|self.desk.model_catalogs.contains_key(id)
+            || self.snapshot.catalogs.contains_key(id) || self.desk.config.get(id).is_some_and(|face|face.known));
+        let catalogue_cause = selected.as_ref().and_then(|id|self.desk.runtime_face(id,self.client.host_epoch))
+            .and_then(|runtime|runtime.cause.as_ref()).map(|cause|cause.message.as_str()).filter(|message|!message.is_empty());
+        ui.set_model_choice_state(if !self.models.is_empty(){"ready"}else if catalogue_known || catalogue_cause.is_some(){"unavailable"}else{"loading"}.into());
+        ui.set_effort_choice_state(if !self.efforts.is_empty(){"ready"}else if catalogue_known || catalogue_cause.is_some(){"unavailable"}else{"loading"}.into());
+        ui.set_model_choice_reason(if !self.models.is_empty(){""}else if catalogue_known{"CLI не предложил варианты выбора модели"}else{catalogue_cause.unwrap_or("Каталог моделей ещё не получен от CLI")}.into());
+        ui.set_effort_choice_reason(if !self.efforts.is_empty(){""}else if !catalogue_known{"Каталог усилий ещё не получен от CLI"}
+            else if self.models.is_empty(){"CLI не предложил варианты выбора усилия"}
+            else if effort_model.is_empty(){"Выберите модель, чтобы получить доступные усилия"}
+            else{"Для этой модели CLI не предложил выбор усилия"}.into());
+        if self.efforts.is_empty() && !catalogue_known {
+            if let Some(reason)=catalogue_cause {ui.set_effort_choice_reason(reason.into());}
+        }
         let mode_face=selected.as_ref().and_then(|id|self.desk.config.get(id));
         ui.set_available_modes(ui_choices(ui.get_available_modes(),mode_face.map(|face|face.modes.iter().filter(|mode|mode.supported).map(|mode|ChoiceEntry {
             id:mode.id.clone().into(),title:mode.label.clone().into(),detail:format!("{} · {}",mode.enforcement,mode.reason).into()
@@ -2172,6 +2187,9 @@ impl Ui {
         }
         ui.set_selected_model("".into());
         ui.set_selected_effort("".into());
+        ui.set_model_choice_state("no-session".into()); ui.set_effort_choice_state("no-session".into());
+        ui.set_model_choice_reason("Откройте или создайте разговор для выбора модели".into());
+        ui.set_effort_choice_reason("Откройте или создайте разговор для выбора усилия".into());
         ui.set_native_note("Нет выбранной сессии".into());
         ui.set_recovery_note("".into());
         ui.set_recovery_can_continue(false);
@@ -2291,11 +2309,13 @@ impl Ui {
             detail: if chip.path.is_empty() { chip.state.clone().into() } else { format!("{} · {}", chip.state, chip.path).into() },
         }).collect()));
         let unknown_message = session.messages.iter().any(|message| message.status == "unknown");
-        let recovery = match self.desk.recovery_offer(&session.id, session.in_flight.is_some(), unknown_message) {
+        let recovery = match self.desk.recovery_offer(&session.id, session.in_flight.as_deref(), unknown_message) {
             desk::RecoveryOffer::Reattach => ("Ход этой сессии жив. Повторная отправка не выполняется.".into(), false),
             desk::RecoveryOffer::Continue => ("Работа прервана. Продолжение только явной кнопкой, без слепого повтора.".into(), true),
             desk::RecoveryOffer::Reconcile => ("Исход неизвестен. Автоматического повтора нет.".into(), false),
             desk::RecoveryOffer::Idle => (String::new(), false),
+            desk::RecoveryOffer::Failed => ("Ход завершился ошибкой. Автоматического повтора нет.".into(), false),
+            desk::RecoveryOffer::Stopped => ("Ход остановлен. Автоматического повтора нет.".into(), false),
         };
         ui.set_recovery_note(recovery.0.into());
         ui.set_recovery_can_continue(recovery.1);
