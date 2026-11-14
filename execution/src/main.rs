@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         "work" => command_work(&args[1..]),
         "command" => command_raw(&args[1..]),
         "shutdown" => command_shutdown(&args[1..]),
+        "doctor" => command_doctor(&args[1..]),
         other => Err(CliError::new(format!("unknown command {other}; run fractal --help"))),
     };
     match result {
@@ -87,6 +88,7 @@ fn usage() {
            command  --home DIR --op OP [--target-file FILE|--target-json JSON]\n\
                     [--payload-file FILE|--payload-json JSON] [--request-id ID]\n\
            shutdown --home DIR\n\
+           doctor   --home DIR                        safe facts only; does not start a host or model\n\
            version\n\
          \n\
          No command selects a fallback home. Future/corrupt authority bytes are refused, not migrated.\n\
@@ -248,8 +250,8 @@ fn command_status(args: &[String]) -> Result<(), CliError> {
         println!("HOST none");
         println!("HOME {}", home.display());
         println!("STATE_VERSION {version} read_only=true");
-        if version == 1 {
-            println!("LEGACY state version1: inspection only; no migration/native resume");
+        if version == 1 || version == 2 {
+            println!("LEGACY state version{version}: inspection only; no migration/native resume");
         }
         let projects = value.get("projects").and_then(Value::as_array).map(|v| v.len()).unwrap_or(0);
         let works = value.get("works").and_then(Value::as_array).map(|v| v.len()).unwrap_or(0);
@@ -295,6 +297,27 @@ fn print_snapshot_summary(snapshot: &Snapshot, json_out: bool) {
     }
 }
 
+fn command_doctor(args: &[String]) -> Result<(), CliError> {
+    let home = home_arg(args)?;
+    match store::classify(&home) {
+        store::StateClass::Fresh => println!("STATE absent"),
+        store::StateClass::Current => println!("STATE current version {}", fractal_execution::STATE_VERSION),
+        store::StateClass::Legacy(version) => println!("STATE legacy {version} inspect_only=true"),
+        store::StateClass::Future(version) => println!("STATE future {version} refused=true"),
+        store::StateClass::Corrupt(_) => println!("STATE corrupt refused=true"),
+    }
+    let path = home.join(fractal_execution::diagnostics::SNAPSHOT_DIR).join(fractal_execution::diagnostics::SNAPSHOT_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => println!("DIAG schema={} bytes={}", value.get("schema").and_then(Value::as_str).unwrap_or("unknown"), bytes.len()),
+            Err(_) => println!("DIAG unreadable bytes={}", bytes.len()),
+        },
+        Err(_) => println!("DIAG absent"),
+    }
+    println!("doctor reads safe facts only; it does not start a host, a model, or host.shutdown");
+    Ok(())
+}
+
 fn command_shutdown(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let client = Client::attach(&home, "cli-shutdown").map_err(|e| CliError::new(e.to_string()))?;
@@ -318,10 +341,9 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     let args = &args[1..];
     let home = home_arg(args)?;
     let client = attach(&home, "cli-chat")?;
-    let cwd = value(args, "--project").or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
     let mut project_id = None;
     let mut selected_id = value(args, "--session");
-    if let Some(cwd) = &cwd {
+    if let Some(cwd) = value(args, "--project") {
         let opened = request(
             &client,
             OP_PROJECT_ENSURE,
@@ -331,9 +353,6 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
             Duration::from_secs(20),
         )?;
         project_id = opened.receipt.result.get("project_id").and_then(Value::as_str).map(str::to_string);
-        if selected_id.is_none() {
-            selected_id = opened.receipt.result.get("session_id").and_then(Value::as_str).map(str::to_string);
-        }
     }
     let mut snapshot = get_snapshot(&client)?;
     if selected_id.is_none() { selected_id = snapshot.state.active_session.clone(); }
@@ -380,7 +399,14 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
         json!({
             "text": text,
             "model": value(args, "--model").unwrap_or_default(),
-            "effort": value(args, "--effort").unwrap_or_default()
+            "effort": value(args, "--effort").unwrap_or_default(),
+            "expected_draft_revision": session.draft_revision,
+            "expected_config_revision": session.config_revision,
+            "client_edit_id": new_id("edit"),
+            "attachment_refs": session.attachments.iter().map(|item| json!({
+                "id": item.id, "revision": item.revision, "sha256": item.sha256,
+                "name": item.name, "mime": item.mime, "size_bytes": item.size_bytes, "origin": item.origin
+            })).collect::<Vec<_>>()
         }),
         request_id.clone(),
         Duration::from_secs(30),

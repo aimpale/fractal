@@ -2087,12 +2087,8 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
     }
     if let Some(err) = error {
         let code = safe_rpc_code(err);
-        let fallback = matches!(pending, Pending::CodexThread)
-            && matches!(l, Live::Codex(c) if c.resume_attempted && !c.resume_fallback_done);
-        if !fallback {
-            let provider = l.provider().to_string();
-            emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt, false);
-        }
+        let provider = l.provider().to_string();
+        emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt, false);
         let safe_text = safe_rpc_error_text(&pending, code);
         match pending {
             Pending::CodexInit | Pending::AcpInit => {
@@ -2153,23 +2149,15 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                     if c.resume_attempted && !c.resume_fallback_done {
                         c.resume_fallback_done = true;
                         c.resume_attempted = false;
-                        c.thread_id = None;
+                        // A generic resume RPC error is not proof that the thread is
+                        // missing or that the previous effect did not happen.
                         let _ = tx.send(Event::Notice(
-                            "native Codex thread не найден; создаю новую сессию".into(),
+                            "native Codex resume failed; generic error is not NotFound; no fresh thread and no replay".into(),
                         ));
-                        let mut params = json!({
-                            "cwd": c.proc_cwd(),
-                            "sandbox": "workspace-write",
-                            "approvalPolicy": "on-request"
-                        });
-                        if !c.selected_model.is_empty() {
-                            params["model"] = json!(c.selected_model);
-                        }
-                        if let Err(e) =
-                            send_codex_request(c, "thread/start", params, Pending::CodexThread)
-                        {
-                            let _ = tx.send(Event::Error(format!("thread/start: {e}")));
-                        }
+                        let _ = tx.send(Event::Error("codex_resume_unconfirmed".into()));
+                        let _ = tx.send(Event::Disconnected(
+                            "resume outcome unknown; no silent fresh session".into(),
+                        ));
                         return;
                     }
                     let _ = tx.send(Event::Error(safe_text));

@@ -3,46 +3,13 @@
 //! cursor rather than splicing different revisions together.
 
 use crate::model::{AppState, CommandReceipt};
+pub use crate::presentation::{Cursor, HistoryFragment, HistoryHead, HistoryPage};
 use crate::protocol::{encoded_len, CommandEnvelope};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PAGE_BYTES: usize = 256 * 1024;
 const FRAGMENT_BYTES: usize = 16 * 1024;
 const MAX_FRAGMENTS: usize = 32;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Cursor {
-    pub index: usize,
-    pub offset: usize,
-    pub message_id: String,
-    pub body_sha256: String,
-}
-
-#[derive(Serialize)]
-struct Fragment {
-    index: usize,
-    message_id: String,
-    role: String,
-    author: String,
-    status: String,
-    meta: String,
-    updated_at: u64,
-    body_sha256: String,
-    body_offset: usize,
-    body_total_bytes: usize,
-    body: String,
-    message_complete: bool,
-}
-
-#[derive(Serialize)]
-struct Page {
-    session_id: String,
-    fragments: Vec<Fragment>,
-    next: Option<Cursor>,
-    complete: bool,
-}
 
 fn digest(body: &str) -> String { format!("{:x}", Sha256::digest(body.as_bytes())) }
 
@@ -54,7 +21,8 @@ pub fn handle(state: &AppState, command: &CommandEnvelope, seq: u64) -> CommandR
     let Some(session) = state.session(id) else { return reject("not_found", "session not found"); };
     if command.payload.get("head_only").and_then(|v| v.as_bool()) == Some(true) {
         let mut result = CommandReceipt::accepted(&command.request_id, &command.op, seq, "read-only history head");
-        result.result = serde_json::json!({"session_id":id,"message_count":session.messages.len()});
+        result.result = serde_json::to_value(HistoryHead { session_id: id.into(), message_count: session.messages.len() as u64 })
+            .unwrap_or(serde_json::Value::Null);
         return result;
     }
     let cursor_value = command.payload.get("cursor").filter(|v| !v.is_null());
@@ -77,7 +45,7 @@ pub fn handle(state: &AppState, command: &CommandEnvelope, seq: u64) -> CommandR
             return reject("stale_cursor", "message changed; restart this message with a fresh page");
         }
     }
-    let mut page = Page { session_id: id.into(), fragments: Vec::new(), next: None, complete: false };
+    let mut page = HistoryPage { session_id: id.into(), fragments: Vec::new(), next: None, complete: false };
     let mut used = 1024usize;
     while index < session.messages.len() && page.fragments.len() < MAX_FRAGMENTS {
         let message = &session.messages[index];
@@ -92,7 +60,7 @@ pub fn handle(state: &AppState, command: &CommandEnvelope, seq: u64) -> CommandR
         let mut end = offset.saturating_add(FRAGMENT_BYTES).min(message.body.len());
         while !message.body.is_char_boundary(end) { end -= 1; }
         let hash = digest(&message.body);
-        let fragment = Fragment { index, message_id: message.id.clone(), role: message.role.clone(),
+        let fragment = HistoryFragment { index, message_id: message.id.clone(), role: message.role.clone(),
             author: message.author.clone(), status: message.status.clone(), meta: message.meta.clone(),
             updated_at: message.updated_at, body_sha256: hash, body_offset: offset,
             body_total_bytes: message.body.len(), body: message.body[offset..end].into(),

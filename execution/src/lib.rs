@@ -4,6 +4,8 @@
 //! sessions, the demand-host IPC door, and the coordinated Codex(read-only) →
 //! official dsh(workspace-write) work path. Slint stays in the window crate.
 
+pub mod admission;
+pub mod attachments;
 pub mod backend;
 pub mod queue;
 pub mod journal;
@@ -14,12 +16,21 @@ pub mod handoff;
 pub mod host;
 pub mod history;
 mod health;
+pub mod instructions;
 pub mod ipc;
 pub mod memory;
 pub mod model;
+pub mod presentation;
 pub mod protocol;
 pub mod store;
 pub mod work;
+
+pub use presentation::{
+    ActivityView, AttachmentRef, CapabilityView, ChatSendResult, ConfigView, DraftAck,
+    HistoryFragment, HistoryHead, HistoryPage, InstructionDelivery, NativeCommand, Page,
+    PermissionView, ProjectSummary, RecoveryView, RuntimeView, SessionSummary, SessionView,
+    TimingView,
+};
 
 pub use model::{
     AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project, ReceiptRecord, Session,

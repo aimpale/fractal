@@ -1,11 +1,12 @@
 //! Demand-started single execution host.
 //!
-//! One serial reactor owns state.json (version2), the native session map, the
+//! One serial reactor owns state.json (version3), the native session map, the
 //! memory consumer, and command admission. Native adapters and the coordinated
 //! work coordinator run behind typed channels; no reader/writer thread mutates
 //! authority state or the store. The IPC door is bounded and never on the native
 //! pump path.
 
+use crate::admission::{self, WriteScope};
 use crate::backend::{Backend, Command as NativeCommand, Event as NativeEvent, PermissionRequest};
 use crate::diagnostics::DiagBatch;
 use crate::handoff::{MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome};
@@ -16,12 +17,15 @@ use crate::model::{
     ReceiptRecord, Session, WorkFactRecord, WorkRecord, MODE_CODEX_DSH_PRIVATE_V1,
     STATE_VERSION,
 };
+use crate::presentation::{self, AttachmentRef, ChatSendResult, ConfigView, DraftAck, NativeCommand as SlashCommand, RuntimeView, SafeCause, TimingView};
 use crate::protocol::{
     bounded_snapshot_state, CatalogView, CommandEnvelope, PermissionView, Snapshot,
-    WireReply, OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP,
-    OP_DRAFT_SET, OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT,
-    OP_SHUTDOWN, OP_SNAPSHOT, OP_WORK_INSPECT, OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS,
-    OP_WORK_STOP, OP_HISTORY, PROTOCOL,
+    WireReply, OP_ACTIVITY_PAGE, OP_ATTACHMENT_PREPARE, OP_ATTACHMENT_REMOVE, OP_CHAT_CONFIG,
+    OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
+    OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE, OP_SESSION_CONTINUE,
+    OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST, OP_SESSION_PREPARE, OP_SESSION_SELECT,
+    OP_SHUTDOWN, OP_SNAPSHOT, OP_VIEWER_SAVE, OP_WORK_INSPECT, OP_WORK_REVOKE, OP_WORK_START,
+    OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
 use crate::store;
 use crate::work::{self, Bridge, BridgeCommand, BridgeEvent, GeneralWorkRequest};
@@ -39,7 +43,10 @@ const WORK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const WORK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SAVE_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_GRACE: Duration = Duration::from_secs(20);
+const ACTOR_IDLE_TTL: Duration = Duration::from_secs(45);
+const MAX_ORDINARY_ACTORS: usize = 4;
 const MAX_RECEIPTS: usize = 500;
+const MAX_TIMINGS: usize = 16;
 
 #[derive(Clone)]
 struct QueuedPrompt {
@@ -47,7 +54,11 @@ struct QueuedPrompt {
     original: String,
     requested_model: String,
     requested_effort: String,
+    requested_mode: String,
+    config_revision: u64,
     ctx: TurnContext,
+    instructions: crate::instructions::InstructionSnapshot,
+    attachment_block: String,
 }
 
 struct TurnState {
@@ -98,6 +109,16 @@ struct LiveSession {
     last_attempt: Option<String>,
     diagnostics_lost: u64,
     memory: AutomaticMemory,
+    binding_cwd: String,
+    binding_policy: String,
+    binding_provider: String,
+    idle_since: Option<Instant>,
+    phase: String,
+    timings: Vec<TimingView>,
+    instructions: Vec<crate::presentation::InstructionDelivery>,
+    spawn_started: Option<Instant>,
+    commands: Vec<SlashCommand>,
+    commands_status: String,
 }
 
 impl LiveSession {
@@ -122,6 +143,16 @@ impl LiveSession {
             last_attempt: None,
             diagnostics_lost: 0,
             memory: AutomaticMemory::new(home),
+            binding_cwd: String::new(),
+            binding_policy: String::new(),
+            binding_provider: String::new(),
+            idle_since: None,
+            phase: "detached".into(),
+            timings: Vec::new(),
+            instructions: Vec::new(),
+            spawn_started: None,
+            commands: Vec::new(),
+            commands_status: "unknown".into(),
         }
     }
 
@@ -179,15 +210,14 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     let control = home.join("control.db");
     if matches!(class, store::StateClass::Fresh) && control.exists() {
         if std::fs::metadata(&control).map(|m| m.len() > 0).unwrap_or(true) {
-            return Err("control authority exists without state version2; no silent fallback or migration".into());
+            return Err("control authority exists without state version3; no silent fallback or migration".into());
         }
     }
     if matches!(class, store::StateClass::Fresh) && home.join("mem").join("store.db").exists() {
-        return Err("memory store without state version2 is inspect-only; no automatic import into a fresh host".into());
+        return Err("memory store without state version3 is inspect-only; no automatic import into a fresh host".into());
     }
     let _lease = store::claim_home(&home).map_err(|e| format!("cannot claim state writer lease: {e}"))?;
     let loaded = store::load_writer(&home, &default_cwd).map_err(|e| format!("state load refused: {e}"))?;
-    std::fs::create_dir_all(&default_cwd).map_err(|e| format!("default project unavailable: {e}"))?;
     let mut state = loaded.state;
     let journal = crate::journal::Journal::open(&home, authority_initialized(&state))
         .map_err(|e| format!("command journal refused: {e}"))?;
@@ -196,7 +226,6 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     let epoch = state.host_epoch_last;
     state.clean_shutdown = false;
     state.version = STATE_VERSION;
-    ensure_default_workspace(&mut state, &default_cwd);
     store::save(&home, &state).map_err(|e| format!("initial state save failed: {e}"))?;
 
     let bridge = work::start(&home).map_err(|e| format!("control bridge refused: {e}"))?;
@@ -232,48 +261,18 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         shutdown: false,
         no_clients_since: None,
     };
-    host.notice("Host epoch запущен; fresh state version2");
-    if let Some(session_id) = host.state.active_session.clone() {
-        if let Err(e) = host.ensure_backend(&session_id) {
-            host.log_error("startup native attach", &e);
-        }
-    }
+    host.notice("Host epoch запущен; fresh state version3; focus does not prepare a native actor");
     host.run_loop()
 }
 
 fn authority_initialized(state: &AppState) -> bool {
     state.host_epoch_last > 0 || !state.receipts.is_empty() || !state.works.is_empty()
-        || state.projects.iter().flat_map(|p| &p.sessions).any(|s| !s.messages.is_empty() || s.native_session_id.is_some() || s.in_flight.is_some())
+        || state.iter_sessions().any(|s| !s.messages.is_empty() || s.native_session_id.is_some() || s.in_flight.is_some())
 }
 
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
-
-fn ensure_default_workspace(state: &mut AppState, cwd: &Path) {
-    if state.projects.is_empty() || state.active_project().is_none() {
-        state.ensure_project(cwd);
-    }
-    let need_session = state
-        .active_project()
-        .map(|p| p.sessions.is_empty())
-        .unwrap_or(true);
-    if need_session {
-        let provider = if crate::model::PROVIDERS.contains(&state.last_provider.as_str()) {
-            state.last_provider.clone()
-        } else {
-            "codex".into()
-        };
-        state.new_session(&provider);
-    } else if state.active_session().is_none() {
-        if let Some(id) = state
-            .active_project()
-            .and_then(|p| p.sessions.iter().max_by_key(|s| s.updated_at).map(|s| s.id.clone()))
-        {
-            state.select_session(&id);
-        }
-    }
-}
 
 impl Host {
     fn run_loop(&mut self) -> Result<(), String> {
@@ -464,8 +463,37 @@ impl Host {
             process_text,
             notices: self.notices.iter().cloned().collect(),
             history_truncated: truncated,
+            runtime: self.runtime_map(),
+            runtime_truncated: self.live.len() > 8,
         }
         .redacted()
+    }
+
+    fn runtime_map(&self) -> BTreeMap<String, RuntimeView> {
+        let mut ids: Vec<String> = self.live.keys().cloned().collect();
+        if let Some(selected) = &self.state.active_session {
+            ids.sort_by_key(|id| id != selected);
+        }
+        ids.truncate(8);
+        ids.into_iter().filter_map(|id| self.runtime_view(&id).map(|view| (id, view))).collect()
+    }
+
+    fn runtime_view(&self, session_id: &str) -> Option<RuntimeView> {
+        let live = self.live.get(session_id)?;
+        let session = self.state.session(session_id);
+        Some(RuntimeView {
+            session_id: session_id.into(),
+            actor_id: session.and_then(|s| s.native_session_id.clone()).or_else(|| live.backend.as_ref().map(|_| format!("actor-{session_id}"))),
+            attempt_id: live.turn.attempt_id.clone().or(live.queued.as_ref().map(|q| q.attempt_id.clone())),
+            connection_epoch: live.backend.as_ref().map(|_| live.connection_epoch),
+            host_epoch: self.epoch,
+            phase: if live.phase.is_empty() { "detached".into() } else { live.phase.clone() },
+            busy: live.busy() || session.is_some_and(|s| s.in_flight.is_some()),
+            ready: live.connected && !live.catalog.models.is_empty(),
+            observed_at: now_ms(),
+            cause: safe_cause(live),
+            timings: live.timings.clone(),
+        })
     }
 
     fn active_surfaces(&self) -> (String, String, String) {
@@ -495,6 +523,7 @@ impl Host {
         if clients > 0 { self.no_clients_since = None; return; }
         let now = Instant::now();
         let since = *self.no_clients_since.get_or_insert(now);
+        self.expire_idle_actors(now);
         if detached_attempt_expired(clients, since, now) {
             let expired = self.live.iter().filter(|(_, live)| live.busy()).map(|(id, _)| id.clone()).collect::<Vec<_>>();
             for id in expired {
@@ -598,6 +627,10 @@ impl Host {
             let receipt = crate::history::handle(&self.state, &command, self.seq);
             return self.reply(receipt, None);
         }
+        if matches!(command.op.as_str(), OP_PROJECT_LIST | OP_SESSION_LIST | OP_SESSION_INSPECT | OP_ACTIVITY_PAGE) {
+            let receipt = self.query(&command);
+            return self.reply(receipt, None);
+        }
         let th = target_hash(&command);
         let ph = payload_hash(&command);
         if let Some(existing) = self.journal.lookup(&request_id).cloned()
@@ -660,16 +693,21 @@ impl Host {
         }
         let mut receipt = match op.as_str() {
             OP_PROJECT_ENSURE => self.command_project(&command),
+            OP_PROJECT_CREATE => self.command_project_create(&command),
             OP_SESSION_CREATE => self.command_new_session(&command),
             OP_SESSION_SELECT => self.command_select_session(&command),
-            OP_SESSION_CLOSE => {
-                CommandReceipt::accepted(&request_id, &op, self.seq, "viewer close only")
-            }
+            OP_SESSION_CLOSE => self.command_close_session(&command),
+            OP_SESSION_PREPARE => self.command_prepare(&command),
+            OP_SESSION_CONTINUE => self.command_continue(&command),
+            OP_VIEWER_SAVE => self.command_viewer_save(&command),
             OP_DRAFT_SET => self.command_draft(&command),
             OP_CHAT_SEND => self.command_chat_send(&command),
             OP_CHAT_STOP => self.command_chat_stop(&command),
             OP_CHAT_PERMISSION => self.command_permission(&command),
             OP_CHAT_CONFIG => self.command_config(&command),
+            OP_CHAT_NATIVE => self.command_native(&command),
+            OP_ATTACHMENT_PREPARE => self.command_attachment_prepare(&command),
+            OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
             OP_WORK_STATUS | OP_WORK_INSPECT => self.command_work_view(&command),
             OP_WORK_REVOKE => self.command_work_revoke(&command),
@@ -777,27 +815,55 @@ impl Host {
             Ok(path) if path.is_dir() => path,
             _ => return self.reject(command, "invalid_argument", "project directory unavailable; no fallback"),
         };
-        let provider = self
-            .state
-            .active_session()
-            .map(|s| s.provider.clone())
-            .unwrap_or_else(|| "codex".into());
-        self.state.ensure_project(&path);
-        if self.state.active_session().is_none() {
-            self.state.new_session(&provider);
+        if let Err(error) = fractal_control::scope::separate_home(&self.home, &path) {
+            return self.reject(command, "scope_rejected", format!("project overlaps authority home: {error}"));
         }
-        let session_id = self.state.active_session.clone().unwrap_or_default();
+        let project_id = self.state.ensure_project(&path);
         if let Err(e) = self.save_state() {
             return self.reject(command, "storage_failed", e);
         }
-        if let Err(e) = self.ensure_backend(&session_id) { self.status_line = e; }
         let mut receipt = CommandReceipt::accepted(
-            &command.request_id,
-            &command.op,
-            self.seq.saturating_add(1),
-            "project opened; active session preserved",
+            &command.request_id, &command.op, self.seq.saturating_add(1), "existing project opened; no session was created",
         );
-        receipt.result = serde_json::json!({"project_id": self.state.active_project, "session_id": session_id});
+        receipt.result = serde_json::json!({"project_id": project_id});
+        receipt
+    }
+
+    fn command_project_create(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(parent) = command.payload.get("parent_path").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "parent_path is required");
+        };
+        let Some(name) = command.payload.get("name").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "name is required");
+        };
+        if !valid_child_name(name) {
+            return self.reject(command, "invalid_argument", "project name must be one new path component");
+        }
+        let parent = match std::fs::canonicalize(parent) {
+            Ok(path) if path.is_dir() => path,
+            _ => return self.reject(command, "invalid_argument", "parent directory unavailable; no fallback"),
+        };
+        let target = parent.join(name);
+        if target.exists() {
+            return self.reject(command, "already_exists", "project directory already exists; it was not adopted");
+        }
+        if let Err(error) = std::fs::create_dir(&target) {
+            return self.reject(command, "storage_failed", format!("project directory was not created: {error}"));
+        }
+        let target = match std::fs::canonicalize(&target) {
+            Ok(path) => path,
+            Err(error) => return self.reject(command, "storage_failed", format!("created project could not be canonicalized: {error}")),
+        };
+        if let Err(error) = fractal_control::scope::separate_home(&self.home, &target) {
+            let _ = std::fs::remove_dir(&target);
+            return self.reject(command, "scope_rejected", format!("new project overlaps authority home: {error}"));
+        }
+        let project_id = self.state.ensure_project(&target);
+        if let Err(e) = self.save_state() {
+            return self.reject(command, "storage_failed", e);
+        }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "project directory created");
+        receipt.result = serde_json::json!({"project_id": project_id, "path": target});
         receipt
     }
 
@@ -811,20 +877,42 @@ impl Host {
         if !crate::model::PROVIDERS.contains(&provider.as_str()) {
             return self.reject(command, "unsupported_provider", "unknown provider");
         }
-        let Some(project_id) = command.payload.get("project_id").and_then(|v| v.as_str()).map(str::to_string) else {
-            return self.reject(command, "invalid_argument", "exact project_id missing for session creation");
+        let id = match command.payload.get("project_id") {
+            Some(serde_json::Value::Null) => {
+                let id = self.state.new_unbound_session(&provider);
+                match create_scratch(&self.home, &id) {
+                    Ok(path) => {
+                        if let Some(session) = self.state.session_mut(&id) {
+                            session.scratch_path = path.to_string_lossy().to_string();
+                        }
+                        id
+                    }
+                    Err(error) => {
+                        self.state.unbound_sessions.retain(|s| s.id != id);
+                        self.state.presentation.open_sessions.retain(|s| s != &id);
+                        if self.state.presentation.selected_session.as_deref() == Some(id.as_str()) { self.state.presentation.selected_session = None; }
+                        if self.state.active_session.as_deref() == Some(id.as_str()) { self.state.active_session = None; }
+                        return self.reject(command, "scope_rejected", error);
+                    }
+                }
+            }
+            Some(serde_json::Value::String(project_id)) => {
+                if !self.state.projects.iter().any(|p| p.id == *project_id) {
+                    return self.reject(command, "no_project", "exact project not found");
+                }
+                self.state.active_project = Some(project_id.clone());
+                match self.state.new_session(&provider) {
+                    Some(id) => id,
+                    None => return self.reject(command, "no_project", "no active project"),
+                }
+            }
+            _ => return self.reject(command, "invalid_argument", "project_id must be a string or null"),
         };
-        if !self.state.projects.iter().any(|p| p.id == project_id) { return self.reject(command, "no_project", "exact project not found"); }
-        self.state.active_project = Some(project_id);
-        let Some(id) = self.state.new_session(&provider) else {
-            return self.reject(command, "no_project", "no active project");
-        };
-        if let Err(e) = self.ensure_backend(&id) { self.status_line = e; }
         if let Err(e) = self.save_state() {
             return self.reject(command, "storage_failed", e);
         }
-        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "session created");
-        receipt.result = serde_json::json!({"session_id":id});
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "logical session created; native prepare was not started");
+        receipt.result = serde_json::json!({"session_id": id});
         receipt
     }
 
@@ -838,15 +926,132 @@ impl Host {
         if !self.state.select_session(&id) {
             return self.reject(command, "not_found", "session not found");
         }
-        if !session.is_work() {
-            if let Err(e) = self.ensure_backend(&id) {
-                self.status_line = e;
-            }
-        }
+        let _ = session;
         if let Err(e) = self.save_state() {
             return self.reject(command, "storage_failed", e);
         }
-        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "session selected")
+        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "session selected; no prepare, prompt, or stop")
+    }
+
+    fn command_close_session(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        if self.state.session(&id).is_none() { return self.reject(command, "not_found", "session not found"); }
+        self.state.presentation.open_sessions.retain(|s| s != &id);
+        if self.state.presentation.selected_session.as_deref() == Some(id.as_str()) {
+            self.state.presentation.selected_session = None;
+        }
+        self.state.presentation.revision = self.state.presentation.revision.saturating_add(1);
+        self.dirty = true;
+        if let Err(e) = self.save_state() { return self.reject(command, "storage_failed", e); }
+        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "tab closed; history and native attempt were kept")
+    }
+
+    fn command_prepare(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(session) = self.state.session(&id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.is_work() {
+            return CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "coordinated session keeps its owner; ordinary warm was not started");
+        }
+        if let Err(error) = self.ensure_backend(&id) {
+            return self.reject(command, "native_unavailable", error);
+        }
+        let mut prepared = vec![id.clone()];
+        let mut omitted = Vec::new();
+        if command.payload.get("prewarm_others").and_then(|v| v.as_bool()) == Some(true) {
+            let project_id = self.state.project_of_session(&id).map(|p| p.id.clone());
+            for provider in crate::model::PROVIDERS {
+                if provider == session.provider.as_str() { continue; }
+                let other = self.state.iter_sessions().find(|s| {
+                    if s.provider != provider || s.is_work() { return false; }
+                    match &project_id {
+                        Some(pid) => self.state.project_of_session(&s.id).is_some_and(|p| &p.id == pid),
+                        None => self.state.project_of_session(&s.id).is_none(),
+                    }
+                }).map(|s| s.id.clone());
+                let Some(other) = other else { omitted.push(format!("{provider}:no-session")); continue; };
+                if let Err(error) = self.ensure_backend(&other) { omitted.push(format!("{other}:{error}")); } else { prepared.push(other); }
+            }
+        }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "prepare started; no model turn");
+        receipt.result = serde_json::json!({"prepared": prepared, "omitted": omitted, "auth_ready": false});
+        receipt
+    }
+
+    fn command_continue(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(kind) = command.payload.get("kind").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "continuation kind is required");
+        };
+        let Some(basis) = command.payload.get("basis_revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "basis_revision is required");
+        };
+        let Some(session) = self.state.session(&id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.recovery_basis != basis {
+            return self.reject(command, "stale_revision", "continuation basis does not match the current recovery facts");
+        }
+        let live_busy = self.live.get(&id).is_some_and(|l| l.busy() || l.backend.is_some() && session.in_flight.is_some());
+        let observed = session.observed_recovery(live_busy);
+        if observed == "running" {
+            return self.reject(command, "reattach", "the live attempt is still owned; continue does not send a second prompt");
+        }
+        if observed == "unknown" && !matches!(kind, "inspect" | "new_linked") {
+            return self.reject(command, "replay_refused", "unknown possibly-sent work is not replayed");
+        }
+        if observed == "interrupted" && !matches!(kind, "continue" | "new_linked") {
+            return self.reject(command, "replay_refused", "interrupted work needs an explicit new send, not a blind resend");
+        }
+        if observed == "idle" {
+            return self.reject(command, "not_available", "there is no interrupted attempt to continue");
+        }
+        self.notice("Продолжение зафиксировано как новый выбор пользователя; прежний ход не отправлен повторно.");
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "continuation recorded; no prompt was sent");
+        receipt.result = serde_json::json!({"kind": kind, "sent": false, "basis_revision": basis});
+        receipt
+    }
+
+    fn command_viewer_save(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(expected) = command.payload.get("expected_revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "expected_revision is required");
+        };
+        if self.state.presentation.revision != expected {
+            return self.reject(command, "stale_revision", "viewer revision changed; the saved view was not overwritten");
+        }
+        let open = match command.payload.get("open_sessions").and_then(|v| v.as_array()) {
+            Some(items) => items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>(),
+            None => return self.reject(command, "invalid_argument", "open_sessions is required"),
+        };
+        if open.iter().any(|id| self.state.session(id).is_none()) {
+            return self.reject(command, "not_found", "viewer lists an unknown session; nothing was created");
+        }
+        let selected_session = match command.payload.get("selected_session") {
+            Some(serde_json::Value::Null) | None => None,
+            Some(serde_json::Value::String(id)) if self.state.session(id).is_some() => Some(id.clone()),
+            _ => return self.reject(command, "not_found", "selected session is unknown"),
+        };
+        let selected_project = match command.payload.get("selected_project") {
+            Some(serde_json::Value::Null) | None => None,
+            Some(serde_json::Value::String(id)) if self.state.projects.iter().any(|p| &p.id == id) => Some(id.clone()),
+            _ => return self.reject(command, "not_found", "selected project is unknown"),
+        };
+        self.state.presentation.open_sessions = open;
+        self.state.presentation.selected_session = selected_session;
+        self.state.presentation.selected_project = selected_project;
+        self.state.presentation.revision = self.state.presentation.revision.saturating_add(1);
+        self.dirty = true;
+        if let Err(e) = self.save_state() { return self.reject(command, "storage_failed", e); }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "default view saved");
+        receipt.result = serde_json::json!({"revision": self.state.presentation.revision});
+        receipt
     }
 
     fn command_draft(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -856,21 +1061,32 @@ impl Host {
         let Some(text) = command.payload.get("text").and_then(|v| v.as_str()) else {
             return self.reject(command, "invalid_argument", "draft text missing");
         };
+        let Some(expected) = command.payload.get("expected_draft_revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "expected_draft_revision is required");
+        };
         if text.chars().count() > PROMPT_LIMIT_CHARS {
             return self.reject(command, "too_large", "draft exceeds 120000 characters");
         }
+        let edit = command.payload.get("client_edit_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let Some(session) = self.state.session_mut(&id) else {
             return self.reject(command, "not_found", "session not found");
         };
+        if session.draft_revision != expected {
+            return self.reject(command, "stale_revision", "a newer draft is already stored");
+        }
         if session.draft != text {
             session.draft = text.to_string();
+            session.draft_revision = session.draft_revision.saturating_add(1);
             session.updated_at = now_ms();
             self.dirty = true;
             if let Err(e) = self.save_state() {
                 return self.reject(command, "storage_failed", e);
             }
         }
-        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "draft saved")
+        let revision = self.state.session(&id).map(|s| s.draft_revision).unwrap_or(expected);
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "draft saved");
+        receipt.result = serde_json::to_value(DraftAck { session_id: id, draft_revision: revision, client_edit_id: edit, cleared: false }).unwrap_or(serde_json::Value::Null);
+        receipt
     }
 
     fn command_config(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -880,52 +1096,133 @@ impl Host {
         if self.state.session(&id).map(Session::is_work).unwrap_or(false) {
             return self.reject(command, "unsupported", "coordinated work mode has frozen primary/worker config");
         }
-        let Some(model) = command.payload.get("model").and_then(|v| v.as_str()) else {
-            return self.reject(command, "invalid_argument", "model missing");
+        let Some(expected) = command.payload.get("expected_config_revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "expected_config_revision is required");
         };
-        let effort = command.payload.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+        let busy = self.state.session(&id).is_some_and(|s| s.in_flight.is_some()) || self.live.get(&id).is_some_and(|l| l.busy());
+        if busy {
+            return self.reject(command, "busy", "actor is busy; this attempt keeps its settings");
+        }
+        let Some(session) = self.state.session(&id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.config_revision != expected {
+            return self.reject(command, "stale_revision", "config revision changed before this request");
+        }
         let catalog = self.live.get(&id).map(|l| l.catalog.clone()).unwrap_or_default();
-        if !catalog.models.iter().any(|m| m.id == model) {
-            return self.reject(command, "unavailable", "model is not in the provider-reported catalog");
+        let mut model = session.model.clone();
+        let mut effort = session.effort.clone();
+        let mut mode = session.requested_mode.clone();
+        if let Some(value) = command.payload.get("model").and_then(|v| v.as_str()) {
+            if !catalog.models.iter().any(|m| m.id == value) {
+                return self.reject(command, "unsupported", "model is not in the provider-reported catalog");
+            }
+            model = value.to_string();
         }
-        let efforts = catalog
-            .models
-            .iter()
-            .find(|m| m.id == model)
-            .map(|m| if m.efforts.is_empty() { catalog.efforts.clone() } else { m.efforts.clone() })
-            .unwrap_or_default();
-        if !effort.is_empty() && !efforts.is_empty() && !efforts.iter().any(|e| e.id == effort) {
-            return self.reject(command, "unavailable", "effort is not offered for this model");
+        if command.payload.get("effort").is_some() {
+            let wanted = command.payload.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+            let efforts = catalog.models.iter().find(|m| m.id == model)
+                .map(|m| if m.efforts.is_empty() { catalog.efforts.clone() } else { m.efforts.clone() })
+                .unwrap_or_else(|| catalog.efforts.clone());
+            let default_effort = catalog.models.iter().find(|m| m.id == model).map(|m| m.default_effort.as_str()).unwrap_or("");
+            match presentation::confirmed_effort(&efforts, default_effort, wanted) {
+                Some(value) => effort = value,
+                None => return self.reject(command, "unsupported", "effort is not offered for this model"),
+            }
         }
+        if let Some(value) = command.payload.get("mode").and_then(|v| v.as_str()) {
+            if !mode_supported(&session.provider, value) {
+                return self.reject(command, "unsupported", "requested mode has no verified adapter effect");
+            }
+            mode = value.to_string();
+        }
+        let Some(target) = self.state.session_mut(&id) else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        target.model = model.clone();
+        target.effort = effort.clone();
+        target.requested_mode = mode;
+        target.config_revision = target.config_revision.saturating_add(1);
+        target.updated_at = now_ms();
+        let revision = target.config_revision;
+        if let Some(live) = self.live.get_mut(&id) {
+            if let Some(backend) = &live.backend {
+                backend.send(NativeCommand::SetConfig { model: model.clone(), effort: effort.clone() });
+                backend.send(NativeCommand::ModelSelected { model: model.clone() });
+            }
+            live.catalog.current_model = model;
+            live.catalog.current_effort = effort;
+        }
+        if let Err(e) = self.save_state() { return self.reject(command, "storage_failed", e); }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "next-turn config accepted");
+        receipt.result = serde_json::to_value(self.config_view(&id)).unwrap_or(serde_json::json!({"revision": revision}));
+        receipt
+    }
+
+    fn command_native(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        if self.state.session(&id).is_none() { return self.reject(command, "not_found", "session not found"); }
+        let status = self.live.get(&id).map(|l| l.commands_status.as_str()).unwrap_or("unknown");
+        self.reject(command, "unsupported", format!("native command dispatch is {status}; no command was invented or sent"))
+    }
+
+    fn command_attachment_prepare(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(path) = command.payload.get("path").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "attachment path is required");
+        };
+        let Some(session) = self.state.session(&id) else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.attachments.len() >= 8 {
+            return self.reject(command, "too_large", "attachment stage limit reached");
+        }
+        let revision = session.attachments.len() as u64 + 1;
+        let staged = match crate::attachments::stage(&self.home, &id, Path::new(path), revision) {
+            Ok(staged) => staged,
+            Err(error) => return self.reject(command, "unsupported", error),
+        };
+        let public = crate::attachments::to_ref(&staged);
         let Some(session) = self.state.session_mut(&id) else {
             return self.reject(command, "not_found", "session not found");
         };
-        if session.in_flight.is_some() {
-            return self.reject(command, "busy", "native turn is in flight; config not changed");
-        }
-        session.model = model.to_string();
-        session.effort = if effort.is_empty() {
-            choose_effort(&efforts, &session.effort)
-        } else {
-            effort.to_string()
-        };
+        session.attachments.push(staged);
         session.updated_at = now_ms();
-        let effort = session.effort.clone();
-        if let Some(live) = self.live.get_mut(&id) {
-            if let Some(backend) = &live.backend {
-                backend.send(NativeCommand::SetConfig {
-                    model: model.to_string(),
-                    effort: effort.clone(),
-                });
-                backend.send(NativeCommand::ModelSelected { model: model.to_string() });
-            }
-            live.catalog.current_model = model.to_string();
-            live.catalog.current_effort = effort;
+        self.dirty = true;
+        if let Err(e) = self.save_state() { return self.reject(command, "storage_failed", e); }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "attachment staged; no prompt was sent");
+        receipt.result = serde_json::to_value(public).unwrap_or(serde_json::Value::Null);
+        receipt
+    }
+
+    fn command_attachment_remove(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(attachment_id) = command.payload.get("id").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "attachment id is required");
+        };
+        let Some(revision) = command.payload.get("revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "attachment revision is required");
+        };
+        let Some(session) = self.state.session_mut(&id) else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        let Some(pos) = session.attachments.iter().position(|a| a.id == attachment_id && a.revision == revision) else {
+            return self.reject(command, "not_found", "attachment revision is not staged");
+        };
+        let removed = session.attachments.remove(pos);
+        session.updated_at = now_ms();
+        if let Err(error) = crate::attachments::delete_staged(&self.home, &removed) {
+            session.attachments.insert(pos, removed);
+            return self.reject(command, "storage_failed", error);
         }
-        if let Err(e) = self.save_state() {
-            return self.reject(command, "storage_failed", e);
-        }
-        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "next-turn config accepted")
+        self.dirty = true;
+        CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "staged attachment removed; source file was kept")
     }
 
     fn command_permission(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -983,28 +1280,41 @@ impl Host {
         if !self.live.contains_key(session_id) {
             self.live.insert(session_id.to_string(), LiveSession::new(&self.home));
         }
-        let already = self
-            .live
-            .get(session_id)
-            .map(|l| l.backend.is_some())
-            .unwrap_or(false);
-        if already {
-            return Ok(());
+        let cwd = self.session_cwd(session_id)?;
+        let policy = if session.requested_mode.is_empty() { "unspecified".to_string() } else { session.requested_mode.clone() };
+        if self.live.get(session_id).is_some_and(|live| live.backend.is_some()) {
+            let compatible = self.live.get(session_id).is_some_and(|live| {
+                live.binding_provider == session.provider && live.binding_cwd == cwd && live.binding_policy == policy
+            });
+            if compatible {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if !live.busy() { live.idle_since = Some(Instant::now()); }
+                }
+                return Ok(());
+            }
+            let pinned = self.live.get(session_id).is_some_and(|live| actor_pinned(session_id, self.work_session.as_deref(), session.is_work(), live));
+            if pinned {
+                return Err("pinned actor keeps its cwd/profile/policy binding".into());
+            }
+            self.drop_backend(session_id);
         }
-        if self.live.iter().any(|(id, live)| id != session_id && live.backend.is_some() && live.busy()) {
-            return Err("ordinary actor capacity busy; selected session remains viewable".into());
+        self.expire_idle_actors(Instant::now());
+        let used = self.live.values().filter(|live| live.backend.is_some()).count();
+        if used >= MAX_ORDINARY_ACTORS {
+            let victim = self.live.iter().find(|(id, live)| {
+                id.as_str() != session_id && live.backend.is_some()
+                    && !actor_pinned(id, self.work_session.as_deref(), self.state.session(id).is_some_and(|s| s.is_work()), live)
+            }).map(|(id, _)| id.clone());
+            match victim {
+                Some(id) => self.drop_backend(&id),
+                None => return Err("actor budget is full and every actor is pinned".into()),
+            }
         }
-        let idle_others = self.live.iter().filter(|(id, live)| id.as_str() != session_id && live.backend.is_some())
-            .map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        for id in idle_others { self.drop_backend(&id); }
-        let Some(project) = self.state.project_of_session(session_id).cloned() else {
-            return Err("project not found for session".into());
-        };
         let (tx, rx) = crate::backend::event_channel();
         let backend = Backend::spawn(self.home.clone(), tx);
         let connect = NativeCommand::Connect {
             provider: session.provider.clone(),
-            cwd: normalize_windows_path(Path::new(&project.path)).to_string_lossy().into_owned(),
+            cwd: normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),
             model: session.model.clone(),
             effort: session.effort.clone(),
             resume: session.native_session_id.clone(),
@@ -1021,6 +1331,13 @@ impl Host {
         live.backend_started = true;
         live.connected = false;
         live.connection_epoch = live.connection_epoch.saturating_add(1);
+        live.binding_provider = session.provider.clone();
+        live.binding_cwd = cwd;
+        live.binding_policy = policy;
+        live.phase = "preparing".into();
+        live.idle_since = None;
+        live.spawn_started = Some(Instant::now());
+        live.commands_status = "unknown".into();
         live.status = format!("Подключение {}…", session.provider);
         Ok(())
     }
@@ -1037,7 +1354,266 @@ impl Host {
             live.permission_replies.clear();
             live.catalog = CatalogView::default();
             live.memory = AutomaticMemory::new(&self.home);
+            live.phase = "detached".into();
+            live.binding_cwd.clear();
+            live.binding_policy.clear();
+            live.binding_provider.clear();
+            live.idle_since = None;
+            live.spawn_started = None;
+            live.commands.clear();
+            live.commands_status = "unknown".into();
         }
+    }
+
+    fn expire_idle_actors(&mut self, now: Instant) {
+        let work = self.work_session.clone();
+        let expired = self.live.iter().filter_map(|(id, live)| {
+            let pinned = actor_pinned(id, work.as_deref(), self.state.session(id).is_some_and(|s| s.is_work()), live);
+            let idle = live.backend.is_some() && live.idle_since.is_some_and(|since| now.saturating_duration_since(since) >= ACTOR_IDLE_TTL);
+            (idle && !pinned).then(|| id.clone())
+        }).collect::<Vec<_>>();
+        for id in expired {
+            self.drop_backend(&id);
+            self.notice(format!("idle actor {id} released after its bounded lifetime"));
+        }
+    }
+
+    fn session_cwd(&self, session_id: &str) -> Result<String, String> {
+        if let Some(project) = self.state.project_of_session(session_id) {
+            if project.path.is_empty() { return Err("project path is empty".into()); }
+            return Ok(project.path.clone());
+        }
+        let session = self.state.session(session_id).ok_or_else(|| "session not found".to_string())?;
+        if session.scratch_path.is_empty() { return Err("no-project session has no scratch directory".into()); }
+        Ok(session.scratch_path.clone())
+    }
+
+    fn admit_ordinary(&self, session_id: &str) -> Result<(), String> {
+        let root = self.session_cwd(session_id)?;
+        let candidate = WriteScope { session_id: session_id.into(), root: PathBuf::from(&root), read_only: false, confirmed: true };
+        let mut others = Vec::new();
+        for session in self.state.iter_sessions() {
+            if session.id == session_id { continue; }
+            let live = self.live.get(&session.id);
+            let active = session.in_flight.is_some() || live.is_some_and(|l| l.busy() || !l.permissions.is_empty());
+            if !active { continue; }
+            let other_root = self.session_cwd(&session.id).map_err(|error| format!("unknown writable scope for {}: {error}", session.id))?;
+            others.push(WriteScope { session_id: session.id.clone(), root: PathBuf::from(other_root), read_only: false, confirmed: true });
+        }
+        match admission::conflicts(&candidate, &others) {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(format!("{}; draft preserved", refusal.reason)),
+            Err(error) => Err(format!("{error}; draft preserved")),
+        }
+    }
+
+    fn attachment_block(&self, session: &crate::model::Session, payload: &serde_json::Value) -> Result<String, String> {
+        let raw = payload.get("attachment_refs").cloned().unwrap_or(serde_json::json!([]));
+        let refs: Vec<AttachmentRef> = serde_json::from_value(raw).map_err(|_| "attachment_refs are malformed".to_string())?;
+        let mut blocks = Vec::new();
+        for reference in refs {
+            let staged = session.attachments.iter().find(|item| item.id == reference.id && item.revision == reference.revision && item.sha256 == reference.sha256)
+                .ok_or_else(|| format!("attachment {} revision is not staged", reference.id))?;
+            crate::attachments::verify_source(staged)?;
+            let body = crate::attachments::read_staged(&self.home, staged)?;
+            blocks.push(crate::attachments::reference_block(&staged.name, &staged.sha256, &body));
+        }
+        Ok(blocks.join("\n\n"))
+    }
+
+    fn config_view(&self, session_id: &str) -> ConfigView {
+        let session = self.state.session(session_id);
+        let live = self.live.get(session_id);
+        let provider = session.map(|s| s.provider.as_str()).unwrap_or("");
+        let requested_mode = session.map(|s| s.requested_mode.clone()).unwrap_or_default();
+        let connected = live.is_some_and(|l| l.connected);
+        let effective_mode = (provider == "codex" && connected && (requested_mode.is_empty() || requested_mode == "workspace-write")).then(|| "workspace-write".to_string());
+        let modes = if provider == "codex" {
+            vec![presentation::CapabilityView { id: "workspace-write".into(), label: "Workspace write".into(), supported: true, enforcement: "cooperative".into(),
+                reason: Some("Codex thread start sends sandbox=workspace-write and approvalPolicy=on-request. This is not a Windows sandbox.".into()) }]
+        } else { Vec::new() };
+        ConfigView {
+            revision: session.map(|s| s.config_revision).unwrap_or(0),
+            requested_model: session.map(|s| s.model.clone()).unwrap_or_default(),
+            requested_effort: session.map(|s| s.effort.clone()).unwrap_or_default(),
+            requested_mode: (!requested_mode.is_empty()).then_some(requested_mode),
+            effective_model: live.filter(|l| connected && !l.catalog.current_model.is_empty()).map(|l| l.catalog.current_model.clone()),
+            effective_effort: live.filter(|l| connected && !l.catalog.current_effort.is_empty()).map(|l| l.catalog.current_effort.clone()),
+            effective_mode,
+            pending: false,
+            models: live.map(|l| l.catalog.models.clone()).unwrap_or_default(),
+            modes,
+        }
+    }
+
+    fn session_summary(&self, session_id: &str) -> Option<presentation::SessionSummary> {
+        let session = self.state.session(session_id)?;
+        let live_busy = self.live.get(session_id).is_some_and(|l| l.busy());
+        Some(presentation::SessionSummary {
+            id: session.id.clone(),
+            project_id: self.state.project_of_session(session_id).map(|p| p.id.clone()),
+            title: session.display_title(),
+            provider: session.provider.clone(),
+            updated_at: session.updated_at,
+            message_count: session.messages.len() as u64,
+            draft_revision: session.draft_revision,
+            config_revision: session.config_revision,
+            mode: session.mode.clone(),
+            work_id: session.work_id.clone(),
+            recovery_state: session.observed_recovery(live_busy).to_string(),
+        })
+    }
+
+    fn query(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        match command.op.as_str() {
+            OP_PROJECT_LIST => {
+                let items: Vec<presentation::ProjectSummary> = self.state.projects.iter().map(|project| presentation::ProjectSummary {
+                    id: project.id.clone(), name: project.name.clone(), path: project.path.clone(),
+                    session_count: project.sessions.len() as u64,
+                    updated_at: project.sessions.iter().map(|s| s.updated_at).max().unwrap_or(0),
+                }).collect();
+                self.page_receipt(command, &items, "projects")
+            }
+            OP_SESSION_LIST => self.session_list(command),
+            OP_SESSION_INSPECT => self.session_inspect(command),
+            OP_ACTIVITY_PAGE => {
+                let items = self.activity_items();
+                self.page_receipt(command, &items, "activity")
+            }
+            _ => self.reject(command, "unsupported_operation", "unknown query"),
+        }
+    }
+
+    fn page_receipt<T: serde::Serialize + Clone>(&self, command: &CommandEnvelope, items: &[T], filter: &str) -> CommandReceipt {
+        let cursor = command.payload.get("cursor").and_then(|v| v.as_str());
+        match presentation::page_items(items, self.state.index_revision, filter, cursor) {
+            Ok(page) => {
+                let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "read-only page");
+                receipt.result = serde_json::to_value(page).unwrap_or(serde_json::Value::Null);
+                receipt
+            }
+            Err(code) => self.reject(command, code, "page cursor or size was refused; no state was changed"),
+        }
+    }
+
+    fn session_list(&self, command: &CommandEnvelope) -> CommandReceipt {
+        let all = command.payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let project_filter = command.payload.get("project_id");
+        let (filter, rows): (String, Vec<presentation::SessionSummary>) = if all || project_filter.is_none() {
+            ("all".into(), self.state.iter_sessions().filter_map(|s| self.session_summary(&s.id)).collect())
+        } else if project_filter.is_some_and(|v| v.is_null()) {
+            ("unbound".into(), self.state.unbound_sessions.iter().filter_map(|s| self.session_summary(&s.id)).collect())
+        } else if let Some(project_id) = project_filter.and_then(|v| v.as_str()) {
+            if !self.state.projects.iter().any(|p| p.id == project_id) {
+                return self.reject(command, "not_found", "project not found");
+            }
+            (format!("project:{project_id}"), self.state.projects.iter().find(|p| p.id == project_id)
+                .into_iter().flat_map(|p| p.sessions.iter()).filter_map(|s| self.session_summary(&s.id)).collect())
+        } else {
+            return self.reject(command, "invalid_argument", "project_id must be a string, null, or omitted");
+        };
+        let cursor = command.payload.get("cursor").and_then(|v| v.as_str());
+        match presentation::page_items(&rows, self.state.index_revision, &filter, cursor) {
+            Ok(page) => {
+                let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "read-only session index");
+                receipt.result = serde_json::to_value(page).unwrap_or(serde_json::Value::Null);
+                receipt
+            }
+            Err(code) => self.reject(command, code, "session page was refused; no state was changed"),
+        }
+    }
+
+    fn session_inspect(&self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = command.target.get("session_id").and_then(|v| v.as_str()) else {
+            return self.reject(command, "invalid_argument", "session_id is required");
+        };
+        let Some(summary) = self.session_summary(id) else { return self.reject(command, "not_found", "session not found"); };
+        let Some(session) = self.state.session(id).cloned() else { return self.reject(command, "not_found", "session not found"); };
+        let live = self.live.get(id);
+        let permissions: Vec<PermissionView> = live.map(|l| l.permissions.iter().map(|request| PermissionView {
+            session_id: id.into(), connection_epoch: l.connection_epoch, request: request.clone(),
+        }).collect()).unwrap_or_default();
+        let commands_status = live.map(|l| l.commands_status.clone()).unwrap_or_else(|| "unknown".into());
+        let commands = live.map(|l| l.commands.clone()).unwrap_or_default();
+        let live_busy = live.is_some_and(|l| l.busy());
+        let observed = session.observed_recovery(live_busy).to_string();
+        let recovery = presentation::RecoveryView {
+            can_reattach: observed == "running" && live.is_some_and(|l| l.backend.is_some()),
+            can_continue: observed == "interrupted",
+            continuation_kind: match observed.as_str() {
+                "running" => Some("reattach".into()),
+                "unknown" => Some("inspect".into()),
+                "interrupted" => Some("new_linked".into()),
+                _ => None,
+            },
+            reason: (observed != "idle").then(|| format!("observed recovery is {observed}; possibly-sent work is not replayed")),
+            basis_revision: session.recovery_basis,
+            state: observed,
+        };
+        let instructions = if let Some(items) = live.filter(|l| !l.instructions.is_empty()) {
+            items.instructions.clone()
+        } else {
+            let path = self.state.project_of_session(id).map(|p| PathBuf::from(&p.path));
+            match crate::instructions::load(path.as_deref()) {
+                Ok(snapshot) => snapshot.deliveries.into_iter().map(|mut item| {
+                    if item.status == "staged" { item.status = "not_sent".into(); item.adapter_path = None; }
+                    item
+                }).collect(),
+                Err(error) => vec![presentation::InstructionDelivery {
+                    source_id: crate::instructions::PROJECT_SOURCE_ID.into(), origin: "project".into(), scope: "project".into(),
+                    revision: String::new(), sha256: String::new(), status: "required_unavailable".into(), adapter_path: None,
+                    omission: Some(error),
+                }],
+            }
+        };
+        let runtime = self.runtime_view(id).unwrap_or(RuntimeView {
+            session_id: id.into(), actor_id: None, attempt_id: session.in_flight.clone(), connection_epoch: None,
+            host_epoch: self.epoch, phase: "detached".into(), busy: session.in_flight.is_some(), ready: false,
+            observed_at: now_ms(), cause: None, timings: Vec::new(),
+        });
+        let view = presentation::SessionView {
+            summary, draft: session.draft.clone(), draft_revision: session.draft_revision,
+            attachment_refs: session.attachments.iter().map(crate::attachments::to_ref).collect(),
+            config: self.config_view(id), runtime, permissions: permissions.clone(), commands_status, commands,
+            attachment_capabilities: vec![presentation::text_attachment_capability(), presentation::binary_attachment_capability()],
+            recovery, instructions,
+        };
+        if presentation::encoded_len(&view, crate::protocol::MAX_FRAME_BYTES.saturating_sub(4096)).is_err() {
+            let mut receipt = self.reject(command, "too_large", "session inspect does not fit a frame; permissions are still returned");
+            receipt.result = serde_json::json!({"permissions": permissions});
+            return receipt;
+        }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "read-only session inspect");
+        receipt.result = serde_json::to_value(view).unwrap_or(serde_json::Value::Null);
+        receipt
+    }
+
+    fn activity_items(&self) -> Vec<presentation::ActivityView> {
+        let mut items = Vec::new();
+        for (id, live) in &self.live {
+            let session = self.state.session(id);
+            let wait = if !live.permissions.is_empty() { Some("permission".into()) }
+                else if live.queued.is_some() && !live.connected { Some("handshake".into()) }
+                else { None };
+            items.push(presentation::ActivityView {
+                id: format!("actor-{id}"), parent_id: None, session_id: Some(id.clone()),
+                work_id: session.and_then(|s| s.work_id.clone()),
+                attempt_id: live.turn.attempt_id.clone().or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone())),
+                actor_id: session.and_then(|s| s.native_session_id.clone()),
+                provider: session.map(|s| s.provider.clone()),
+                phase: live.phase.clone(), wait_reason: wait, outcome: None, observed_at: now_ms(),
+                source: "host_observed".into(), details_available: false,
+            });
+        }
+        if let Some(work) = self.state.live_work() {
+            items.push(presentation::ActivityView {
+                id: format!("work-{}", work.work_id), parent_id: None, session_id: Some(work.session_id.clone()),
+                work_id: Some(work.work_id.clone()), attempt_id: Some(work.attempt_id.clone()), actor_id: None,
+                provider: Some("codex+dsh".into()), phase: work.stage.clone(), wait_reason: None,
+                outcome: None, observed_at: now_ms(), source: "host_observed".into(), details_available: true,
+            });
+        }
+        items
     }
 
     fn command_chat_send(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -1062,6 +1638,30 @@ impl Host {
         }
         if session.in_flight.is_some() {
             return self.reject(command, "busy", "native turn is in flight; input/draft preserved");
+        }
+        let Some(expected_draft) = command.payload.get("expected_draft_revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "expected_draft_revision is required; draft preserved");
+        };
+        let Some(expected_config) = command.payload.get("expected_config_revision").and_then(|v| v.as_u64()) else {
+            return self.reject(command, "invalid_argument", "expected_config_revision is required; draft preserved");
+        };
+        if session.draft_revision != expected_draft || session.config_revision != expected_config {
+            return self.reject(command, "stale_revision", "draft or config revision changed; input preserved");
+        }
+        if !mode_supported(&session.provider, &session.requested_mode) {
+            return self.reject(command, "unsupported", "requested mode has no verified effect; draft preserved");
+        }
+        let attachment_block = match self.attachment_block(&session, &command.payload) {
+            Ok(block) => block,
+            Err(error) => return self.reject(command, "stale_attachment", format!("{error}; draft preserved")),
+        };
+        let project_for_instructions = self.state.project_of_session(&session_id).map(|p| p.path.clone());
+        let instructions = match crate::instructions::load(project_for_instructions.as_deref().map(Path::new)) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return self.reject(command, "instruction_unavailable", format!("{error}; draft preserved")),
+        };
+        if let Err(error) = self.admit_ordinary(&session_id) {
+            return self.reject(command, "busy", error);
         }
         let project_id = self.state.project_of_session(&session_id).map(|p| p.id.as_str());
         if self.state.live_work().is_some_and(|w| Some(w.project_id.as_str()) == project_id)
@@ -1096,8 +1696,12 @@ impl Host {
             }
         }
         let attempt_id = new_id("turn");
-        let Some(project) = self.state.project_of_session(&session_id).cloned() else {
-            return self.reject(command, "not_found", "project not found");
+        let (project_id_owned, project_path) = if let Some(project) = self.state.project_of_session(&session_id) {
+            (project.id.clone(), project.path.clone())
+        } else if !session.scratch_path.is_empty() {
+            (String::new(), session.scratch_path.clone())
+        } else {
+            return self.reject(command, "not_found", "session has no project and no scratch; draft preserved");
         };
         let requested_model = command
             .payload
@@ -1114,8 +1718,8 @@ impl Host {
         let ctx = TurnContext {
             schema: crate::handoff::SCHEMA,
             at_ms: now_ms(),
-            project_id: project.id.clone(),
-            project_path: project.path.clone(),
+            project_id: project_id_owned.clone(),
+            project_path: project_path.clone(),
             session_id: session_id.clone(),
             provider: session.provider.clone(),
             native_session_id: session.native_session_id.clone(),
@@ -1149,10 +1753,18 @@ impl Host {
             self.dirty = false;
             return self.reject(command, "storage_failed", format!("durable input intent not saved; send refused: {e}"));
         }
-        if let Some(session) = self.state.session_mut(&session_id) {
-            session.draft.clear();
-            session.updated_at = now_ms();
-        }
+        let edit_id = command.payload.get("client_edit_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (cleared, draft_revision) = if let Some(current) = self.state.session_mut(&session_id) {
+            let cleared = current.draft == text;
+            if cleared {
+                current.draft.clear();
+                current.draft_revision = current.draft_revision.saturating_add(1);
+            }
+            current.updated_at = now_ms();
+            (cleared, current.draft_revision)
+        } else {
+            (false, expected_draft)
+        };
         let Some(live) = self.live.get_mut(&session_id) else {
             return self.reject(command, "native_unavailable", "live session missing");
         };
@@ -1164,24 +1776,36 @@ impl Host {
         live.turn.assistant.clear();
         live.turn.tools.clear();
         live.turn.started_at = Some(Instant::now());
+        live.phase = "busy".into();
+        live.idle_since = None;
         live.queued = Some(QueuedPrompt {
-            attempt_id,
+            attempt_id: attempt_id.clone(),
             original: text,
             requested_model,
             requested_effort,
+            requested_mode: session.requested_mode.clone(),
+            config_revision: expected_config,
             ctx,
+            instructions,
+            attachment_block,
         });
         live.status = "Подготовка хода…".into();
         if let Err(e) = self.try_send_queued(&session_id) {
             self.status_line = e.clone();
             return self.reject(command, "native_unavailable", e);
         }
-        CommandReceipt::accepted(
+        let mut receipt = CommandReceipt::accepted(
             &command.request_id,
             &command.op,
             self.seq.saturating_add(1),
             "input accepted and durably recorded",
-        )
+        );
+        receipt.result = serde_json::to_value(ChatSendResult {
+            attempt_id,
+            config_revision: expected_config,
+            draft_ack: DraftAck { session_id, draft_revision, client_edit_id: edit_id, cleared },
+        }).unwrap_or(serde_json::Value::Null);
+        receipt
     }
 
     fn try_send_queued(&mut self, session_id: &str) -> Result<(), String> {
@@ -1227,10 +1851,12 @@ impl Host {
                 return Err(message);
             }
             queued.requested_model.clone()
-        } else if catalog.models.iter().any(|m| m.id == catalog.current_model) {
+        } else if !catalog.current_model.is_empty() && catalog.models.iter().any(|m| m.id == catalog.current_model) {
             catalog.current_model.clone()
         } else {
-            catalog.models.first().map(|m| m.id.clone()).unwrap_or_default()
+            let message = "model is unconfirmed; no silent default and no native send".to_string();
+            self.fail_queued_before_send(session_id, &queued, "failed", &message);
+            return Err(message);
         };
         let efforts = catalog
             .models
@@ -1249,8 +1875,32 @@ impl Host {
             }
             queued.requested_effort.clone()
         } else {
-            choose_effort(&efforts, &catalog.current_effort)
+            let default_effort = catalog.models.iter().find(|m| m.id == model).map(|m| m.default_effort.clone()).unwrap_or_default();
+            match presentation::confirmed_effort(&efforts, &default_effort, "") {
+                Some(value) => value,
+                None => {
+                    let message = "effort is unconfirmed; no silent default and no native send".to_string();
+                    self.fail_queued_before_send(session_id, &queued, "failed", &message);
+                    return Err(message);
+                }
+            }
         };
+        if self.state.session(session_id).is_some_and(|s| s.config_revision != queued.config_revision) {
+            let message = "config revision changed after admission; no native send".to_string();
+            self.fail_queued_before_send(session_id, &queued, "failed", &message);
+            return Err(message);
+        }
+        if !mode_supported(&queued.ctx.provider, &queued.requested_mode) {
+            let message = "admitted mode is not a verified adapter effect; no native send".to_string();
+            self.fail_queued_before_send(session_id, &queued, "failed", &message);
+            return Err(message);
+        }
+        let instruction_root = if queued.ctx.project_id.is_empty() { None } else { Some(PathBuf::from(&queued.ctx.project_path)) };
+        if let Err(error) = crate::instructions::recheck(&queued.instructions, instruction_root.as_deref()) {
+            let message = format!("instruction source is stale: {error}");
+            self.fail_queued_before_send(session_id, &queued, "failed", &message);
+            return Err(message);
+        }
         let mut ctx = queued.ctx.clone();
         let (sent_text, notices, send_ok) = {
             let Some(live) = self.live.get_mut(session_id) else {
@@ -1260,10 +1910,21 @@ impl Host {
             // Reference/delegated/system never reaches this method.
             let prefix = live.memory.before_send(&ctx);
             let notices = live.memory.take_notices();
-            let sent_text = match prefix {
-                Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n\n{}", queued.original),
-                _ => queued.original.clone(),
-            };
+            let mut sent_text = String::new();
+            if !queued.instructions.reference_block.is_empty() {
+                sent_text.push_str(&queued.instructions.reference_block);
+                sent_text.push_str("\n\n");
+            }
+            if !queued.attachment_block.is_empty() {
+                sent_text.push_str(&queued.attachment_block);
+                sent_text.push_str("\n\n");
+            }
+            if let Some(prefix) = prefix.filter(|p| !p.trim().is_empty()) {
+                sent_text.push_str(&prefix);
+                sent_text.push_str("\n\n");
+            }
+            sent_text.push_str(&queued.original);
+            live.instructions = crate::instructions::mark_delivered(&queued.instructions);
             ctx.model = model.clone();
             ctx.effort = effort.clone();
             ctx.sent_text = sent_text.clone();
@@ -1387,6 +2048,48 @@ fn provider_display(provider: &str) -> &'static str {
     }
 }
 
+fn actor_pinned(session_id: &str, work_session: Option<&str>, session_is_work: bool, live: &LiveSession) -> bool {
+    session_is_work || live.busy() || !live.permissions.is_empty() || work_session == Some(session_id)
+}
+
+fn mode_supported(provider: &str, mode: &str) -> bool {
+    mode.is_empty() || (provider == "codex" && mode == "workspace-write")
+}
+
+fn valid_child_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 80 && name != "." && name != ".."
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.ends_with(' ') && !name.ends_with('.')
+}
+
+fn create_scratch(home: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let parent = home.parent().ok_or_else(|| "authority home has no parent for a neutral scratch".to_string())?;
+    let path = parent.join("fractal-noproject-scratch").join(session_id);
+    if path.exists() { return Err("scratch path already exists and was not adopted".into()); }
+    std::fs::create_dir_all(&path).map_err(|e| format!("scratch create failed: {e}"))?;
+    if let Err(error) = fractal_control::scope::separate_home(home, &path) {
+        let _ = std::fs::remove_dir_all(&path);
+        return Err(format!("no-project scratch overlaps authority home: {error}"));
+    }
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+fn safe_cause(live: &LiveSession) -> Option<SafeCause> {
+    let diagnostic = live.diagnostic.as_ref()?;
+    if !diagnostic.kind.is_cause() || diagnostic.history_only { return None; }
+    let (code, message, next) = match diagnostic.kind {
+        crate::diagnostics::Kind::AuthError => ("auth_unconfirmed", "native authentication was not confirmed", "use a real negative auth stimulus; an empty profile is not this proof"),
+        crate::diagnostics::Kind::AccessDenied => ("access_denied", "native access was denied", "answer the exact offered permission or start a later attempt"),
+        crate::diagnostics::Kind::RpcError => ("native_rpc", "native call failed and the raw detail was excluded", "inspect this attempt before any new effect"),
+        crate::diagnostics::Kind::SpawnFailed => ("spawn_failed", "native process did not start", "prepare again after the spawn fact is reviewed"),
+        crate::diagnostics::Kind::WriteFailed | crate::diagnostics::Kind::ReadFailed | crate::diagnostics::Kind::ProtocolInvalid | crate::diagnostics::Kind::RecordLimit => {
+            ("native_io", "native IO or protocol limit ended the attempt", "keep the partial result and do not treat it as success")
+        }
+        _ => ("native_fault", "native actor reported a fault and the raw detail was excluded", "inspect the session before another effect"),
+    };
+    Some(SafeCause { code: code.into(), message: message.into(), next_action: Some(next.into()) })
+}
+
 impl Host {
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         if self.admitting_project.is_some() { return self.reject(command, "busy", "another work admission is in progress"); }
@@ -1424,6 +2127,10 @@ impl Host {
         if self.state.projects.iter().any(|other| other.sessions.iter().any(|s| !s.is_work() && s.in_flight.is_some())
             && fractal_control::scope::roots_overlap(Path::new(&project.path), Path::new(&other.path)).unwrap_or(true)) {
             return self.reject(command, "busy", "coordinated scope overlaps an ordinary turn already in flight");
+        }
+        if self.state.unbound_sessions.iter().any(|s| s.in_flight.is_some()
+            && fractal_control::scope::roots_overlap(Path::new(&project.path), Path::new(&s.scratch_path)).unwrap_or(true)) {
+            return self.reject(command, "busy", "coordinated scope overlaps an unbound ordinary turn");
         }
         if let Some(from) = command
             .payload
@@ -1857,6 +2564,10 @@ impl Host {
         for event in batch.events {
             if event.epoch != live.native_epoch { continue; }
             changed = true;
+            if let Some(millis) = event.duration_ms {
+                if live.timings.len() >= MAX_TIMINGS { live.timings.remove(0); }
+                live.timings.push(TimingView { stage: event.stage.label().into(), millis, source: "native_stage".into() });
+            }
             if event.kind == Kind::QueueLoss { lost = lost.saturating_add(event.lost.unwrap_or(0)); }
             self.diagnostics.record(event.clone());
             if event.kind.is_cause() && !event.history_only {
@@ -1971,6 +2682,12 @@ impl Host {
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.connected = true;
+                    live.phase = if live.busy() { "busy".into() } else { "ready".into() };
+                    if !live.busy() { live.idle_since = Some(Instant::now()); }
+                    if let Some(started) = live.spawn_started {
+                        if live.timings.len() >= MAX_TIMINGS { live.timings.remove(0); }
+                        live.timings.push(TimingView { stage: "session".into(), millis: started.elapsed().as_millis() as u64, source: "host".into() });
+                    }
                     if live.diagnostic.as_ref().is_none_or(|d| d.stage != crate::diagnostics::Stage::Turn) { live.diagnostic = None; }
                     live.status = "Соединение готово".into();
                 }

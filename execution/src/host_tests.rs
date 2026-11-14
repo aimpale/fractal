@@ -2,6 +2,7 @@
 //! No model, live profile or user database is opened by this fixture.
 
 use super::*;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 struct Fixture {
@@ -37,6 +38,9 @@ impl Fixture {
         live.backend_started = true;
         live.connected = true;
         live.connection_epoch = 11;
+        live.binding_provider = "codex".into();
+        live.binding_policy = "unspecified".into();
+        live.binding_cwd = state.project_of_session(&session).unwrap().path.clone();
         let mut lives = HashMap::new();
         lives.insert(session, live);
         Self {
@@ -147,7 +151,7 @@ fn stale_host_epoch_refuses_before_journal_or_effect() {
     let session = f.session();
     let before = std::fs::read(f.host.home.join("command-journal-v1.jsonl")).unwrap();
     let mut request = f.command("stale-epoch", OP_DRAFT_SET,
-        serde_json::json!({"session_id":session}), serde_json::json!({"text":"must not persist"}));
+        serde_json::json!({"session_id":session}), serde_json::json!({"text":"must not persist","expected_draft_revision":0,"client_edit_id":"stale"}));
     request.expected_epoch = Some(6);
     let reply = f.host.handle_command(request);
     assert_eq!(reply.receipt.code, "stale_epoch");
@@ -160,7 +164,7 @@ fn stale_host_epoch_refuses_before_journal_or_effect() {
 fn durable_presend_reopen_and_missing_viewer_cache_never_resends() {
     let mut f = Fixture::new();
     let request = f.command("possibly-sent", OP_CHAT_SEND,
-        serde_json::json!({"session_id":f.session()}), serde_json::json!({"text":"one intent"}));
+        serde_json::json!({"session_id":f.session()}), serde_json::json!({"text":"one intent","expected_draft_revision":0,"expected_config_revision":0,"client_edit_id":"e","attachment_refs":[]}));
     let mut presend = CommandReceipt::accepted(&request.request_id, &request.op, 0, "possibly sent");
     presend.outcome = "unknown".into();
     presend.code = "presend".into();
@@ -174,7 +178,7 @@ fn durable_presend_reopen_and_missing_viewer_cache_never_resends() {
     assert!(f.host.state.session(&f.session()).unwrap().in_flight.is_none());
     assert!(f.host.state.session(&f.session()).unwrap().messages.is_empty());
     let mut changed = request;
-    changed.payload = serde_json::json!({"text":"different intent"});
+    changed.payload = serde_json::json!({"text":"different intent","expected_draft_revision":0,"expected_config_revision":0,"client_edit_id":"e2","attachment_refs":[]});
     assert_eq!(f.host.handle_command(changed).receipt.code, "request_id_conflict");
     f.no_effect();
 }
@@ -183,9 +187,9 @@ fn durable_presend_reopen_and_missing_viewer_cache_never_resends() {
 fn final_receipt_replay_does_not_reapply_after_newer_draft_or_cache_loss() {
     let mut f = Fixture::new();
     let target = serde_json::json!({"session_id":f.session()});
-    let first = f.command("draft-first", OP_DRAFT_SET, target.clone(), serde_json::json!({"text":"first"}));
+    let first = f.command("draft-first", OP_DRAFT_SET, target.clone(), serde_json::json!({"text":"first","expected_draft_revision":0,"client_edit_id":"1"}));
     assert_eq!(f.host.handle_command(first.clone()).receipt.outcome, "accepted");
-    let second = f.command("draft-second", OP_DRAFT_SET, target, serde_json::json!({"text":"newer"}));
+    let second = f.command("draft-second", OP_DRAFT_SET, target, serde_json::json!({"text":"newer","expected_draft_revision":1,"client_edit_id":"2"}));
     assert_eq!(f.host.handle_command(second).receipt.outcome, "accepted");
     f.host.state.receipts.clear();
     f.host.journal = crate::journal::Journal::open(&f.host.home, false).unwrap();
@@ -421,7 +425,7 @@ fn stop_before_handshake_cancels_the_local_queue_and_cannot_later_send_prompt() 
     let session = f.session();
     f.host.live.get_mut(&session).unwrap().connected = false;
     let request = f.command("queued-before-handshake", OP_CHAT_SEND,
-        serde_json::json!({"session_id":session}), serde_json::json!({"text":"keep my queued draft"}));
+        serde_json::json!({"session_id":session}), serde_json::json!({"text":"keep my queued draft","expected_draft_revision":0,"expected_config_revision":0,"client_edit_id":"q","attachment_refs":[]}));
     assert_eq!(f.host.handle_command(request).receipt.outcome, "accepted");
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
     assert!(f.host.live.get(&session).unwrap().queued.is_some());
@@ -501,4 +505,144 @@ fn diagnostic_cause_survives_service_and_unknown_but_not_confirmed_recovery_or_s
     assert!(f.host.diagnostics.history.iter().any(|event| event.kind==Kind::AuthError));
     assert!(!f.host.diagnostics.history.iter().any(|event| event.epoch==0));
     f.no_effect();
+}
+
+fn send_payload(text: &str) -> serde_json::Value {
+    serde_json::json!({"text": text, "expected_draft_revision": 0, "expected_config_revision": 0, "client_edit_id": "case", "attachment_refs": []})
+}
+
+#[test]
+fn focus_does_not_send_or_retire_a_busy_actor() {
+    let mut f = Fixture::new();
+    let busy = f.session();
+    f.host.live.get_mut(&busy).unwrap().connected = false;
+    let queued = f.command("queue-a", OP_CHAT_SEND, serde_json::json!({"session_id": busy}), send_payload("keep A"));
+    assert_eq!(f.host.handle_command(queued).receipt.outcome, "accepted");
+    assert!(f.host.live.get(&busy).unwrap().queued.is_some());
+    let other = f.host.state.new_session("grok").unwrap();
+    let select = f.command("focus-b", OP_SESSION_SELECT, serde_json::json!({"session_id": other}), serde_json::Value::Null);
+    assert_eq!(f.host.handle_command(select).receipt.outcome, "accepted");
+    assert!(f.host.live.get(&busy).unwrap().queued.is_some());
+    assert!(f.host.live.get(&other).is_none());
+    assert_eq!(f.host.state.session(&busy).unwrap().in_flight.is_some(), true);
+    f.no_effect();
+}
+
+#[test]
+fn overlapping_canonical_scope_refuses_before_the_second_send_and_keeps_the_draft() {
+    let mut f = Fixture::new();
+    let first = f.session();
+    f.host.live.get_mut(&first).unwrap().connected = false;
+    let parent = PathBuf::from(&f.host.state.project_of_session(&first).unwrap().path);
+    let child = parent.join("nested-child");
+    std::fs::create_dir(&child).unwrap();
+    f.host.state.ensure_project(&std::fs::canonicalize(&child).unwrap());
+    let second = f.host.state.new_session("codex").unwrap();
+    f.host.state.session_mut(&second).unwrap().draft = "do not lose".into();
+    let start = f.command("first-send", OP_CHAT_SEND, serde_json::json!({"session_id": first}), send_payload("writer A"));
+    assert_eq!(f.host.handle_command(start).receipt.outcome, "accepted");
+    let mut payload = send_payload("writer B");
+    payload["expected_draft_revision"] = serde_json::json!(0);
+    let overlap = f.command("second-send", OP_CHAT_SEND, serde_json::json!({"session_id": second}), payload);
+    let reply = f.host.handle_command(overlap);
+    assert_eq!(reply.receipt.code, "busy", "{}", reply.receipt.message);
+    assert!(f.host.state.session(&second).unwrap().in_flight.is_none());
+    assert_eq!(f.host.state.session(&second).unwrap().draft, "do not lose");
+    assert!(f.host.live.get(&first).unwrap().queued.is_some());
+    f.no_effect();
+}
+
+#[test]
+fn distinct_projects_can_both_hold_a_queued_attempt() {
+    let mut f = Fixture::new();
+    let first = f.session();
+    f.host.live.get_mut(&first).unwrap().connected = false;
+    let other = f._dir.path().join("project-b");
+    std::fs::create_dir(&other).unwrap();
+    f.host.state.ensure_project(&std::fs::canonicalize(&other).unwrap());
+    let second = f.host.state.new_session("grok").unwrap();
+    let (backend, native_b) = Backend::test_channel();
+    let mut live = super::LiveSession::new(&f.host.home);
+    live.backend = Some(backend);
+    live.backend_started = true;
+    live.connected = false;
+    live.binding_provider = "grok".into();
+    live.binding_policy = "unspecified".into();
+    live.binding_cwd = f.host.state.project_of_session(&second).unwrap().path.clone();
+    f.host.live.insert(second.clone(), live);
+    assert_eq!(f.host.handle_command(f.command("a", OP_CHAT_SEND, serde_json::json!({"session_id": first}), send_payload("A"))).receipt.outcome, "accepted");
+    assert_eq!(f.host.handle_command(f.command("b", OP_CHAT_SEND, serde_json::json!({"session_id": second}), send_payload("B"))).receipt.outcome, "accepted");
+    assert!(f.host.live.get(&first).unwrap().queued.is_some());
+    assert!(f.host.live.get(&second).unwrap().queued.is_some());
+    assert!(matches!(native_b.try_recv(), Err(TryRecvError::Empty)));
+    f.no_effect();
+}
+
+#[test]
+fn stale_config_revision_refuses_before_admission() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    f.host.state.session_mut(&session).unwrap().config_revision = 4;
+    let reply = f.host.handle_command(f.command("stale-config", OP_CHAT_SEND, serde_json::json!({"session_id": session}), send_payload("later")));
+    assert_eq!(reply.receipt.code, "stale_revision");
+    assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
+    f.no_effect();
+}
+
+#[test]
+fn unknown_continue_does_not_send_the_old_prompt() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    let current = f.host.state.session_mut(&session).unwrap();
+    current.recovery_state = "unknown".into();
+    current.recovery_basis = 2;
+    current.draft = "possibly sent".into();
+    let reply = f.host.handle_command(f.command("continue-unknown", OP_SESSION_CONTINUE, serde_json::json!({"session_id": session}),
+        serde_json::json!({"basis_revision": 2, "kind": "new_linked"})));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    assert_eq!(reply.receipt.result["sent"], false);
+    assert_eq!(f.host.state.session(&session).unwrap().draft, "possibly sent");
+    assert!(f.host.state.session(&session).unwrap().messages.is_empty());
+    f.no_effect();
+}
+
+#[test]
+fn session_index_keeps_project_and_unbound_sessions() {
+    let mut f = Fixture::new();
+    let project_session = f.session();
+    let unbound = f.host.state.new_unbound_session("dsh");
+    let listed = f.host.handle_command(f.command("list-all", OP_SESSION_LIST, serde_json::Value::Null, serde_json::json!({"all": true})));
+    assert_eq!(listed.receipt.outcome, "accepted");
+    let ids: Vec<&str> = listed.receipt.result["items"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+    assert!(ids.contains(&project_session.as_str()));
+    assert!(ids.contains(&unbound.as_str()));
+    let only = f.host.handle_command(f.command("list-none", OP_SESSION_LIST, serde_json::Value::Null, serde_json::json!({"project_id": null})));
+    let ids: Vec<&str> = only.receipt.result["items"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+    assert_eq!(ids, vec![unbound.as_str()]);
+    f.no_effect();
+}
+
+#[test]
+fn reference_context_is_not_stored_as_the_user_origin() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    let project = PathBuf::from(&f.host.state.project_of_session(&session).unwrap().path);
+    std::fs::write(project.join("fractal.md"), "Use the blue marker.\n").unwrap();
+    let live = f.host.live.get_mut(&session).unwrap();
+    live.connected = true;
+    live.catalog.models.push(crate::model::ModelChoice { id: "fixture-model".into(), label: "Fixture".into(), detail: String::new(), efforts: vec![], default_effort: String::new() });
+    live.catalog.current_model = "fixture-model".into();
+    let reply = f.host.handle_command(f.command("send-rule", OP_CHAT_SEND, serde_json::json!({"session_id": session}), send_payload("do the task")));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    let prompt = match f.native.try_recv().unwrap() {
+        NativeCommand::Prompt { text, .. } => text,
+        other => panic!("expected prompt, got {other:?}"),
+    };
+    assert!(prompt.contains("[Fractal reference context]"));
+    assert!(prompt.contains("Use the blue marker."));
+    assert!(prompt.contains("do the task"));
+    let user = f.host.state.session(&session).unwrap().messages.iter().find(|m| m.role == "you").unwrap();
+    assert_eq!(user.body, "do the task");
+    assert_eq!(user.meta, "direct_user");
+    assert!(!user.body.contains("Fractal reference"));
 }

@@ -4,11 +4,11 @@
 //! same-account sandbox. Display strings never carry authority: commands name
 //! opaque IDs and the host resolves them against its own state.
 
-use crate::model::{AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project, Session};
+use crate::model::{AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const PAGE_BUDGET_BYTES: usize = 512 * 1024;
 pub const MAX_PENDING_COMMANDS: usize = 32;
@@ -21,8 +21,19 @@ pub const OP_PROJECT_ENSURE: &str = "project.ensure";
 pub const OP_SESSION_CREATE: &str = "session.create";
 pub const OP_SESSION_SELECT: &str = "session.select";
 pub const OP_SESSION_CLOSE: &str = "session.close";
+pub const OP_SESSION_PREPARE: &str = "session.prepare";
+pub const OP_SESSION_CONTINUE: &str = "session.continue";
+pub const OP_VIEWER_SAVE: &str = "viewer.save";
+pub const OP_PROJECT_LIST: &str = "project.list";
+pub const OP_PROJECT_CREATE: &str = "project.create";
+pub const OP_SESSION_LIST: &str = "session.list";
+pub const OP_SESSION_INSPECT: &str = "session.inspect";
+pub const OP_ACTIVITY_PAGE: &str = "activity.page";
 pub const OP_DRAFT_SET: &str = "draft.set";
 pub const OP_CHAT_SEND: &str = "chat.send";
+pub const OP_CHAT_NATIVE: &str = "chat.native_command";
+pub const OP_ATTACHMENT_PREPARE: &str = "attachment.prepare";
+pub const OP_ATTACHMENT_REMOVE: &str = "attachment.remove";
 pub const OP_CHAT_STOP: &str = "chat.stop";
 pub const OP_CHAT_PERMISSION: &str = "chat.permission";
 pub const OP_CHAT_CONFIG: &str = "chat.config";
@@ -115,13 +126,7 @@ pub struct ContextView {
     pub size: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PermissionView {
-    pub session_id: String,
-    #[serde(default)]
-    pub connection_epoch: u64,
-    pub request: crate::backend::PermissionRequest,
-}
+pub use crate::presentation::PermissionView;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -142,6 +147,11 @@ pub struct Snapshot {
     pub process_text: String,
     pub notices: Vec<String>,
     pub history_truncated: bool,
+    /// Bounded per-session runtime facts. Omitted entries stay available through session.inspect.
+    #[serde(default)]
+    pub runtime: std::collections::BTreeMap<String, crate::presentation::RuntimeView>,
+    #[serde(default)]
+    pub runtime_truncated: bool,
 }
 
 impl Snapshot {
@@ -152,24 +162,7 @@ impl Snapshot {
     }
 }
 
-/// Count encoded bytes without allocating an unbounded JSON buffer. The writer
-/// stops serialization at the budget, including escaped text and metadata.
-pub fn encoded_len(value: &impl Serialize, limit: usize) -> Result<usize, String> {
-    struct Budget { used: usize, limit: usize }
-    impl std::io::Write for Budget {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.used) {
-                return Err(std::io::Error::other("encoded JSON exceeds byte budget"));
-            }
-            self.used += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-    let mut writer = Budget { used: 0, limit };
-    serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
-    Ok(writer.used)
-}
+pub use crate::presentation::encoded_len;
 
 /// The entire projection, including native catalogues, permissions, work facts
 /// and diagnostics, must fit. Caller surfaces an explicit fault/reset on Err;
@@ -191,6 +184,8 @@ pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
         active_project: state.active_project.clone(),
         active_session: state.active_session.clone(),
         last_provider: state.last_provider.clone(),
+        presentation: state.presentation.clone(),
+        index_revision: state.index_revision,
         ..Default::default()
     };
     let mut truncated = false;
@@ -217,16 +212,11 @@ pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
             active_session: project.active_session.clone(), sessions: Vec::new() };
         for selected_session in [true, false] {
           for session in project.sessions.iter().filter(|s| (Some(s.id.as_str()) == state.active_session.as_deref()) == selected_session) {
-            let header = (&session.id, &session.title, &session.provider, &session.native_session_id,
-                &session.model, &session.effort, &session.draft, session.updated_at,
-                &session.in_flight, &session.mode, &session.work_id);
+            let header = session.without_messages();
             let limit = if selected_session { budget } else { budget.min(16 * 1024) };
             let Ok(size) = encoded_len(&header, limit) else { truncated = true; continue; };
             budget = budget.saturating_sub(size + 256);
-            let mut s = Session { id: session.id.clone(), title: session.title.clone(), provider: session.provider.clone(),
-                native_session_id: session.native_session_id.clone(), model: session.model.clone(), effort: session.effort.clone(),
-                draft: session.draft.clone(), updated_at: session.updated_at, in_flight: session.in_flight.clone(),
-                mode: session.mode.clone(), work_id: session.work_id.clone(), messages: Vec::new() };
+            let mut s = session.without_messages();
             if selected_session {
                 for message in session.messages.iter().rev().take(SNAPSHOT_MESSAGE_LIMIT) {
                     // Reserve room for other projects and work facts. A body too
@@ -274,6 +264,14 @@ pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
       }
     }
     view.works.reverse();
+    for session in &state.unbound_sessions {
+        let header = session.without_messages();
+        let Ok(size) = encoded_len(&header, budget.min(16 * 1024)) else { truncated = true; continue; };
+        if size + 2 > budget { truncated = true; continue; }
+        budget = budget.saturating_sub(size + 2);
+        view.unbound_sessions.push(header);
+    }
+    if view.unbound_sessions.len() != state.unbound_sessions.len() { truncated = true; }
     (view, truncated)
 }
 
@@ -286,7 +284,8 @@ mod bounds_tests {
         Snapshot { protocol: PROTOCOL, kind: "snapshot".into(), home: "fixture".into(),
             host_epoch: 1, seq: 1, state, catalogs: BTreeMap::new(), contexts: BTreeMap::new(),
             connected_sessions: Vec::new(), permissions: Vec::new(), status_line: String::new(),
-            process_label: String::new(), process_text: String::new(), notices: Vec::new(), history_truncated: false }
+            process_label: String::new(), process_text: String::new(), notices: Vec::new(), history_truncated: false,
+            runtime: BTreeMap::new(), runtime_truncated: false }
     }
 
     #[test]

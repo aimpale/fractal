@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROVIDERS: [&str; 3] = ["codex", "grok", "dsh"];
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
 pub const MODE_CHAT: &str = "chat";
 pub const MODE_CODEX_DSH_PRIVATE_V1: &str = "codex-dsh-private-v1";
 
@@ -30,11 +30,40 @@ pub struct AppState {
     /// False means the previous host did not complete a graceful shutdown.
     pub clean_shutdown: bool,
     pub projects: Vec<Project>,
+    /// Logical sessions with no project binding. Not a personal product area.
+    pub unbound_sessions: Vec<Session>,
     pub active_project: Option<String>,
     pub active_session: Option<String>,
     pub last_provider: String,
     pub works: Vec<WorkRecord>,
     pub receipts: Vec<ReceiptRecord>,
+    /// Durable default desktop view. A live viewer's focus is not this record.
+    pub presentation: PresentationState,
+    /// Changes when project/session membership or visible headers change, not per token.
+    pub index_revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PresentationState {
+    pub revision: u64,
+    pub open_sessions: Vec<String>,
+    pub selected_session: Option<String>,
+    pub selected_project: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StoredAttachment {
+    pub id: String,
+    pub revision: u64,
+    pub sha256: String,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub origin: String,
+    pub source_path: String,
+    pub staged_rel: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -58,10 +87,19 @@ pub struct Session {
     pub effort: String,
     pub messages: Vec<ChatMessage>,
     pub draft: String,
+    pub draft_revision: u64,
+    pub config_revision: u64,
+    pub requested_mode: String,
+    pub attachments: Vec<StoredAttachment>,
+    /// Observed crash/continue marker: idle, interrupted, or unknown.
+    /// A live turn reports running from in_flight, not from this field alone.
+    pub recovery_state: String,
+    pub recovery_basis: u64,
+    /// Neutral no-project scratch. Empty when the session has a project.
+    pub scratch_path: String,
     pub updated_at: u64,
     pub in_flight: Option<String>,
-    /// Explicit logical mode; version2 keeps coordinated work distinct from an
-    /// ordinary chat even if an older consumer ignores unknown fields.
+    /// Explicit logical mode. Coordinated work stays distinct from ordinary chat.
     pub mode: String,
     /// Authority work record linked to this logical session, if any.
     pub work_id: Option<String>,
@@ -105,9 +143,24 @@ impl AppState {
             active_project: Some(project.id.clone()),
             active_session: None,
             projects: vec![project],
+            unbound_sessions: Vec::new(),
             last_provider: "codex".into(),
             works: Vec::new(),
             receipts: Vec::new(),
+            presentation: PresentationState::default(),
+            index_revision: 0,
+        }
+    }
+
+    /// Fresh authority home: no invented project and no empty conversation.
+    pub fn fresh() -> Self {
+        Self {
+            version: STATE_VERSION,
+            host_epoch_last: 0,
+            clean_shutdown: true,
+            last_provider: "codex".into(),
+            presentation: PresentationState::default(),
+            ..Self::default()
         }
     }
 
@@ -131,10 +184,11 @@ impl AppState {
 
     pub fn active_session_mut(&mut self) -> Option<&mut Session> {
         let id = self.active_session.clone()?;
-        self.projects
-            .iter_mut()
-            .flat_map(|p| p.sessions.iter_mut())
-            .find(|s| s.id == id)
+        self.session_mut(&id)
+    }
+
+    pub fn iter_sessions(&self) -> impl Iterator<Item = &Session> {
+        self.projects.iter().flat_map(|p| p.sessions.iter()).chain(self.unbound_sessions.iter())
     }
 
     pub fn ensure_project(&mut self, path: &Path) -> String {
@@ -158,6 +212,7 @@ impl AppState {
         self.active_project = Some(id.clone());
         self.active_session = None;
         self.projects.push(p);
+        self.index_revision = self.index_revision.saturating_add(1);
         id
     }
 
@@ -169,7 +224,29 @@ impl AppState {
         project.active_session = Some(id.clone());
         self.active_session = Some(id.clone());
         self.last_provider = provider.to_string();
+        self.note_session_opened(&id);
         Some(id)
+    }
+
+    pub fn new_unbound_session(&mut self, provider: &str) -> String {
+        let session = Session::new(provider, "Новая сессия");
+        let id = session.id.clone();
+        self.unbound_sessions.insert(0, session);
+        self.active_project = None;
+        self.active_session = Some(id.clone());
+        self.last_provider = provider.to_string();
+        self.note_session_opened(&id);
+        id
+    }
+
+    fn note_session_opened(&mut self, id: &str) {
+        if !self.presentation.open_sessions.iter().any(|s| s == id) {
+            self.presentation.open_sessions.push(id.to_string());
+        }
+        self.presentation.selected_session = Some(id.to_string());
+        self.presentation.selected_project = self.active_project.clone();
+        self.presentation.revision = self.presentation.revision.saturating_add(1);
+        self.index_revision = self.index_revision.saturating_add(1);
     }
 
     pub fn select_session(&mut self, id: &str) -> bool {
@@ -184,21 +261,39 @@ impl AppState {
             if let Some(project) = self.projects.iter_mut().find(|p| p.id == project) {
                 project.active_session = Some(id.to_string());
             }
-            if let Some(session) = self.active_session_mut() {
-                session.updated_at = now_ms();
-            }
+            self.touch_selection(id);
+            true
+        } else if self.unbound_sessions.iter().any(|s| s.id == id) {
+            self.active_project = None;
+            self.active_session = Some(id.to_string());
+            self.touch_selection(id);
             true
         } else {
             false
         }
     }
 
+    fn touch_selection(&mut self, id: &str) {
+        if !self.presentation.open_sessions.iter().any(|s| s == id) {
+            self.presentation.open_sessions.push(id.to_string());
+        }
+        self.presentation.selected_session = Some(id.to_string());
+        self.presentation.selected_project = self.active_project.clone();
+        self.presentation.revision = self.presentation.revision.saturating_add(1);
+        if let Some(session) = self.session_mut(id) {
+            session.updated_at = now_ms();
+        }
+    }
+
     pub fn session(&self, id: &str) -> Option<&Session> {
-        self.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id)
+        self.iter_sessions().find(|s| s.id == id)
     }
 
     pub fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
-        self.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|s| s.id == id)
+        if let Some(session) = self.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|s| s.id == id) {
+            return Some(session);
+        }
+        self.unbound_sessions.iter_mut().find(|s| s.id == id)
     }
 
     pub fn project_of_session(&self, id: &str) -> Option<&Project> {
@@ -247,10 +342,31 @@ impl Session {
             effort,
             messages: Vec::new(),
             draft: String::new(),
+            draft_revision: 0,
+            config_revision: 0,
+            requested_mode: String::new(),
+            attachments: Vec::new(),
+            recovery_state: "idle".into(),
+            recovery_basis: 0,
+            scratch_path: String::new(),
             updated_at: now_ms(),
             in_flight: None,
             mode: MODE_CHAT.into(),
             work_id: None,
+        }
+    }
+
+    pub fn without_messages(&self) -> Self {
+        let mut copy = self.clone();
+        copy.messages.clear();
+        copy
+    }
+
+    pub fn observed_recovery(&self, live_busy: bool) -> &str {
+        if live_busy || self.in_flight.is_some() { return "running"; }
+        match self.recovery_state.as_str() {
+            "interrupted" | "unknown" => self.recovery_state.as_str(),
+            _ => "idle",
         }
     }
 

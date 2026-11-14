@@ -1,0 +1,169 @@
+//! Product instruction reader. Global text is the Root package shipped with
+//! the backend. A project passport is only `<project>/fractal.md`.
+//!
+//! Delivery is a tagged reference on the native prompt. It is not a user turn,
+//! not a memory-control command, and not evidence that the model applied it.
+
+use crate::presentation::InstructionDelivery;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::Path;
+
+pub const GLOBAL_SOURCE_ID: &str = "fractal.global-instructions.v1";
+pub const GLOBAL_SHA256: &str = "b6a77522f8e61ecbb1ae45b519de472a8481e824c8825e1b2153bb8d7bc80535";
+pub const PROJECT_SOURCE_ID: &str = "fractal.project-passport";
+pub const PROJECT_FILE: &str = "fractal.md";
+pub const PROJECT_LIMIT: usize = 32 * 1024;
+
+const GLOBAL_TEXT: &str = include_str!("../resources/GLOBAL-INSTRUCTIONS-v1.md");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstructionSnapshot {
+    pub deliveries: Vec<InstructionDelivery>,
+    pub reference_block: String,
+    /// Hash of the project passport that this snapshot bound, when one existed.
+    pub project_sha256: Option<String>,
+    pub project_required: bool,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn delivery(
+    source_id: &str,
+    origin: &str,
+    scope: &str,
+    revision: &str,
+    sha: &str,
+    status: &str,
+    omission: Option<&str>,
+) -> InstructionDelivery {
+    InstructionDelivery {
+        source_id: source_id.into(),
+        origin: origin.into(),
+        scope: scope.into(),
+        revision: revision.into(),
+        sha256: sha.into(),
+        status: status.into(),
+        adapter_path: Some("prompt.reference_context".into()),
+        omission: omission.map(str::to_string),
+    }
+}
+
+fn read_project(path: &Path) -> Result<Option<(String, String)>, String> {
+    let file = path.join(PROJECT_FILE);
+    if !file.exists() { return Ok(None); }
+    let meta = fs::symlink_metadata(&file).map_err(|e| format!("project passport metadata: {e}"))?;
+    if !meta.is_file() { return Err("project passport is not a regular file".into()); }
+    if meta.len() as usize > PROJECT_LIMIT { return Err("project passport exceeds 32KiB".into()); }
+    let bytes = fs::read(&file).map_err(|e| format!("project passport unreadable: {e}"))?;
+    if bytes.len() > PROJECT_LIMIT { return Err("project passport exceeds 32KiB".into()); }
+    let text = String::from_utf8(bytes).map_err(|_| "project passport is not UTF-8".to_string())?;
+    let sha = digest(text.as_bytes());
+    Ok(Some((text, sha)))
+}
+
+/// Read the current allowed sources. A missing passport is an omission.
+/// An existing passport that cannot be used is a hard error before send.
+pub fn load(project: Option<&Path>) -> Result<InstructionSnapshot, String> {
+    let global_bytes = GLOBAL_TEXT.as_bytes();
+    let global_sha = digest(global_bytes);
+    if global_sha != GLOBAL_SHA256 {
+        return Err("shipped global instructions do not match the frozen package hash".into());
+    }
+    let mut deliveries = vec![delivery(
+        GLOBAL_SOURCE_ID, "product", "global", "v1", &global_sha, "staged", None,
+    )];
+    let mut sections = vec![format!("[global {GLOBAL_SOURCE_ID} sha256={global_sha}]\n{GLOBAL_TEXT}")];
+    let mut project_sha256 = None;
+    let mut project_required = false;
+    match project {
+        None => {
+            deliveries.push(delivery(
+                PROJECT_SOURCE_ID, "project", "none", "", "", "omitted", Some("no_project"),
+            ));
+        }
+        Some(path) => match read_project(path)? {
+            None => deliveries.push(delivery(
+                PROJECT_SOURCE_ID, "project", "project", "", "", "omitted", Some("absent"),
+            )),
+            Some((text, sha)) => {
+                project_required = true;
+                project_sha256 = Some(sha.clone());
+                deliveries.push(delivery(
+                    PROJECT_SOURCE_ID, "project", "project", &sha, &sha, "staged", None,
+                ));
+                sections.push(format!("[project {PROJECT_FILE} sha256={sha}]\n{text}"));
+            }
+        },
+    }
+    let reference_block = format!(
+        "[Fractal reference context]\n{}\n[/Fractal reference context]",
+        sections.join("\n\n")
+    );
+    Ok(InstructionSnapshot { deliveries, reference_block, project_sha256, project_required })
+}
+
+/// Re-read immediately before the native prompt. A changed or lost required
+/// passport fails the attempt. Absence stays optional.
+pub fn recheck(snapshot: &InstructionSnapshot, project: Option<&Path>) -> Result<(), String> {
+    let current = load(project)?;
+    if snapshot.project_required {
+        match (&snapshot.project_sha256, &current.project_sha256) {
+            (Some(before), Some(after)) if before == after => Ok(()),
+            (Some(_), Some(_)) => Err("project passport changed; send the attempt again after review".into()),
+            _ => Err("project passport became unavailable; no dependent send".into()),
+        }
+    } else if current.project_required {
+        Err("project passport appeared after admission; review it before send".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn mark_delivered(snapshot: &InstructionSnapshot) -> Vec<InstructionDelivery> {
+    snapshot.deliveries.iter().map(|item| {
+        let mut item = item.clone();
+        if item.status == "staged" { item.status = "delivered".into(); }
+        item
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_global_package_matches_the_frozen_hash_and_no_project_skips_passport() {
+        let snap = load(None).unwrap();
+        assert_eq!(snap.deliveries[0].sha256, GLOBAL_SHA256);
+        assert!(snap.deliveries.iter().any(|d| d.omission.as_deref() == Some("no_project")));
+        assert!(!snap.reference_block.contains("fractal.md"));
+        assert!(snap.reference_block.contains("[Fractal reference context]"));
+    }
+
+    #[test]
+    fn absent_passport_is_optional_and_a_changed_passport_blocks_the_next_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = load(Some(tmp.path())).unwrap();
+        assert!(missing.deliveries.iter().any(|d| d.omission.as_deref() == Some("absent")));
+        assert!(recheck(&missing, Some(tmp.path())).is_ok());
+        std::fs::write(tmp.path().join("fractal.md"), "rule one\n").unwrap();
+        let bound = load(Some(tmp.path())).unwrap();
+        assert!(bound.project_required);
+        std::fs::write(tmp.path().join("fractal.md"), "rule two\n").unwrap();
+        assert!(recheck(&bound, Some(tmp.path())).is_err());
+        std::fs::remove_file(tmp.path().join("fractal.md")).unwrap();
+        assert!(recheck(&bound, Some(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn oversize_or_non_utf8_passport_is_required_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("fractal.md"), vec![0xff, 0xfe]).unwrap();
+        assert!(load(Some(tmp.path())).is_err());
+        std::fs::write(tmp.path().join("fractal.md"), "x".repeat(PROJECT_LIMIT + 1)).unwrap();
+        assert!(load(Some(tmp.path())).is_err());
+    }
+}
