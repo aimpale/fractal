@@ -1279,6 +1279,23 @@ fn design_connected_host_path() {
     impl Drop for HostShutdown {
         fn drop(&mut self) {
             if let Ok(client)=fractal_execution::ipc::Client::attach(&self.0,"window") {
+                // Only this fresh owned synthetic home exists here. On a test
+                // failure retire each exact observed own attempt, rather than
+                // leaving a held peer until its fixture lifetime expires.
+                if let Ok(reply)=client.snapshot() {
+                    if let Some(snapshot)=reply.snapshot {
+                        for (session,runtime) in snapshot.runtime {
+                            if let Some(attempt)=runtime.attempt_id.filter(|_|runtime.busy) {
+                                let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("qa-stop"),op:OP_CHAT_STOP.into(),target:serde_json::json!({"session_id":session}),payload:serde_json::json!({"attempt_id":attempt}),expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
+                            }
+                        }
+                    }
+                }
+                let deadline=Instant::now()+Duration::from_secs(3);
+                while Instant::now()<deadline {
+                    if client.snapshot().ok().and_then(|reply|reply.snapshot).is_some_and(|snapshot|snapshot.runtime.values().all(|runtime|!runtime.busy)) {break;}
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("qa-shutdown"),op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
             }
         }
@@ -1364,8 +1381,10 @@ fn design_connected_host_path() {
     assert_eq!(ui.get_selected_session().as_str(),origin,"same open AppWindow receives response");
     save("connected-answer");
     send("QA_HOLD");settle("actual held native turn started",&||ui.get_session_busy()
-        && ui.get_process_text().contains("Ход идёт") && ui.get_draft().is_empty()
-        && state.borrow().snapshot.runtime.get(&origin).is_some_and(|runtime|runtime.attempt_id.is_some()));
+        && ui.get_draft().is_empty()
+        && state.borrow().snapshot.runtime.get(&origin).and_then(|runtime|runtime.attempt_id.as_ref()).is_some_and(|attempt|
+            state.borrow().snapshot.state.session(&origin).is_some_and(|session|session.messages.iter().any(|message|
+                message.id==format!("user-{attempt}") && message.status=="done"))));
     let held_attempt=state.borrow().snapshot.runtime[&origin].attempt_id.clone().unwrap();
     ui.invoke_session_picked(unbound.clone().into());settle("switch away while busy",&||ui.get_selected_session().as_str()==unbound);
     ui.invoke_focus_composer();ui.window().dispatch_event(WindowEvent::KeyPressed{text:"independent draft".into()});

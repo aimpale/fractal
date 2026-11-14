@@ -647,9 +647,20 @@ fn connection_loop(
                 if shutdown_request && reply.receipt.outcome == "accepted" {
                     // DisconnectNamedPipe discards unread buffered data. Wait
                     // for the client to read the receipt before disconnecting.
-                    let _acknowledged = frames.next(&pipe, SHUTDOWN_ACK_GRACE).ok().flatten()
-                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                        .is_some_and(|ack| shutdown_ack_matches(&ack, host_epoch, &reply.receipt.request_id));
+                    let deadline = Instant::now() + SHUTDOWN_ACK_GRACE;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() { break; }
+                        match frames.next(&pipe, remaining) {
+                            Ok(Some(bytes)) => {
+                                if serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                                    .is_some_and(|ack| shutdown_ack_matches(&ack, host_epoch, &reply.receipt.request_id)) { break; }
+                                // Unrelated frames neither execute a second
+                                // command nor acknowledge this receipt.
+                            }
+                            _ => break,
+                        }
+                    }
                     break;
                 }
             }
@@ -1022,6 +1033,8 @@ mod tests {
         assert_eq!(received.receipt.request_id, "shutdown-one");
         assert!(!shutdown_ack_matches(&serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":40,"request_id":"shutdown-one"}),41,"shutdown-one"));
         assert!(!shutdown_ack_matches(&serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":41,"request_id":"another"}),41,"shutdown-one"));
+        write_json(pipe, &serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":41,"request_id":"another"})).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err(), "another request's ACK must not release this delivery barrier");
         write_json(pipe, &serde_json::json!({"protocol": PROTOCOL, "kind":"shutdown_receipt_ack", "host_epoch":41,"request_id":"shutdown-one"})).unwrap();
         assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
         owner.join().unwrap();
