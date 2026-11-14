@@ -1,6 +1,9 @@
 //! Host authority regressions. All native effects end at a held mock channel.
 //! No model, live profile or user database is opened by this fixture.
 
+#[path = "host_auth_cause_tests.rs"]
+mod auth_cause;
+
 use super::*;
 use crate::model::MODE_CHAT;
 use std::path::PathBuf;

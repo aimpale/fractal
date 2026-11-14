@@ -1555,6 +1555,7 @@ impl Host {
         live.backend_started = true;
         live.connected = false;
         live.connection_epoch = live.connection_epoch.saturating_add(1);
+        live.diagnostic = None;
         live.binding_provider = session.provider.clone();
         live.binding_cwd = cwd;
         live.binding_policy = policy;
@@ -2088,6 +2089,9 @@ impl Host {
         let Some(live) = self.live.get_mut(&session_id) else {
             return self.reject(command, "native_unavailable", "live session missing");
         };
+        // A durably admitted new intent starts a new diagnostic context, even
+        // while native acceptance is pending. Rejected requests do not clear it.
+        live.diagnostic = None;
         live.turn.pending_attempt = Some(attempt_id.clone());
         live.last_attempt = Some(attempt_id.clone());
         live.turn.attempt_id = Some(attempt_id.clone());
@@ -2498,7 +2502,7 @@ fn safe_cause(live: &LiveSession) -> Option<SafeCause> {
     let diagnostic = live.diagnostic.as_ref()?;
     if !diagnostic.kind.is_cause() || diagnostic.history_only { return None; }
     let (code, message, next) = match diagnostic.kind {
-        crate::diagnostics::Kind::AuthError => ("auth_unconfirmed", "native authentication was not confirmed", "use a real negative auth stimulus; an empty profile is not this proof"),
+        crate::diagnostics::Kind::AuthError => ("auth_unconfirmed", "native CLI reported an authentication error", "restore authentication using the selected native CLI's normal sign-in or credential settings, then explicitly send a new request"),
         crate::diagnostics::Kind::AccessDenied => ("access_denied", "native access was denied", "answer the exact offered permission or start a later attempt"),
         crate::diagnostics::Kind::RpcError => ("native_rpc", "native call failed and the raw detail was excluded", "inspect this attempt before any new effect"),
         crate::diagnostics::Kind::SpawnFailed => ("spawn_failed", "native process did not start", "prepare again after the spawn fact is reviewed"),
@@ -3293,11 +3297,12 @@ impl Host {
 
     fn apply_diagnostics(&mut self, session_id: &str, batch: DiagBatch) -> bool {
         use crate::diagnostics::{Kind, Stage, Severity};
+        let Some(provider) = self.state.session(session_id).map(|session| session.provider.clone()) else { return false };
         let Some(live) = self.live.get_mut(session_id) else { return false };
         let mut changed = batch.lost > 0;
         let mut lost = batch.lost;
         for event in batch.events {
-            if event.epoch != live.native_epoch { continue; }
+            if event.epoch != live.native_epoch || event.provider != provider { continue; }
             changed = true;
             if let Some(millis) = event.duration_ms {
                 if live.timings.len() >= MAX_TIMINGS { live.timings.remove(0); }
@@ -3316,7 +3321,40 @@ impl Host {
                 let preserve = live.diagnostic.as_ref().is_some_and(|old| old.severity == Severity::Error
                     && matches!(event.kind, Kind::Eof | Kind::Exit | Kind::Unknown | Kind::Retry)
                     && (event.attempt.is_none() || old.attempt.is_none() || event.attempt == old.attempt));
-                if current && !recovered && !preserve { live.diagnostic = Some(event); }
+                // Codex can end its internal 401 retries with a code-less
+                // native error for that exact turn. Keep the proven cause as
+                // primary; the generic event is still recorded in history.
+                // Concrete RPC codes and IO/protocol faults remain visible.
+                let auth_summary = live.diagnostic.as_ref().is_some_and(|old|
+                    old.kind == Kind::AuthError && old.code == Some(401)
+                    && old.stage == Stage::Turn && event.stage == Stage::Turn
+                    && old.epoch == event.epoch && old.provider == event.provider
+                    && old.attempt.is_some() && old.attempt == event.attempt
+                    && event.kind == Kind::RpcError && event.code.is_none()
+                    && event.source == crate::diagnostics::Source::NativeEvent);
+                if current && !recovered && !preserve && !auth_summary { live.diagnostic = Some(event); }
+            }
+        }
+        // Native terminal events and diagnostics have separate bounded lanes.
+        // If the terminal was consumed first, enrich only the exact failed
+        // native outcome; never infer a terminal state from a diagnostic.
+        if live.turn.attempt_id.is_none() && live.turn.pending_attempt.is_none() && live.queued.is_none() {
+            if let Some(diagnostic) = live.diagnostic.as_ref().filter(|d|
+                d.kind == Kind::AuthError && d.code == Some(401) && d.stage == Stage::Turn
+                && !d.history_only && d.attempt.is_some()) {
+                if let Some(session) = self.state.session_mut(session_id) {
+                    let native_session_id = session.native_session_id.as_deref();
+                    if let Some(outcome) = session.last_outcome.as_mut().filter(|outcome|
+                        outcome.state == "failed" && outcome.source == crate::model::OutcomeSource::NativeTerminal
+                        && Some(outcome.attempt_id.as_str()) == diagnostic.attempt.as_deref()
+                        && outcome.connection_epoch == Some(live.connection_epoch)
+                        && outcome.native_session_id.as_deref() == native_session_id
+                        && outcome.native_turn_id.as_ref().is_some_and(|id| !id.is_empty())
+                        && outcome.cause.as_ref().is_none_or(|cause| cause.code == "native_rpc")) {
+                        outcome.cause = safe_cause(live);
+                        self.dirty = true;
+                    }
+                }
             }
         }
         live.diagnostics_lost = live.diagnostics_lost.saturating_add(lost);
@@ -4328,6 +4366,7 @@ impl Host {
             return true;
         }
         if let Some(live) = self.live.get_mut(&session_id) {
+            live.diagnostic = None;
             live.turn.attempt_id = Some(attempt.clone());
             live.turn.pending_attempt = Some(attempt.clone());
             live.turn.native_command = true;
