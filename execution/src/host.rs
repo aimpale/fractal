@@ -3864,6 +3864,10 @@ impl Host {
                 record.needs_human = !known_terminal || phase != "completed";
                 record.can_stop = false;
                 record.can_revoke = false;
+                // The work is terminal, so periodic live-work inspection
+                // stops. Fetch the final authoritative receipt once rather
+                // than leaving continued_at/terminal facts permanently stale.
+                self.pending_inspect = Some(record.work_id.clone());
             }
             self.work_session = None;
         }

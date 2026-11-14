@@ -984,4 +984,32 @@ fn changed_primary_thread_blocks_return_without_opening_a_replacement() {
     f.no_effect();
 }
 
+#[test]
+fn native_return_terminal_requests_final_control_receipt_after_live_polling_ends() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let attempt = "return-ntf-1".to_string();
+    let record = f.host.state.work_mut(&work_id).unwrap();
+    record.return_attempt = attempt.clone(); record.delivery_state = "accepted".into();
+    let live = f.host.live.get_mut(&id).unwrap();
+    live.turn.attempt_id = Some(attempt.clone()); live.turn.confirmed = true;
+    live.turn.native_command = true; live.turn.assistant = "bounded final answer".into();
+    f.host.state.session_mut(&id).unwrap().in_flight = Some(attempt);
+    let commands = std::mem::replace(&mut f.bridge_commands, mpsc::channel().1);
+    let responder = std::thread::spawn(move || match commands.recv_timeout(Duration::from_secs(3)).unwrap() {
+        BridgeCommand::NoteReturn {phase,thread_id,turn_id,reply,..} => {
+            assert_eq!(phase,"completed"); assert_eq!(thread_id,"thread-a"); assert_eq!(turn_id,"actual-native-turn");
+            reply.send(Ok("continuation-1".into())).unwrap();
+        },
+        other => panic!("unexpected control command {other:?}"),
+    });
+    assert!(f.host.finish_direct_turn_observed(&id,"completed".into(),String::new(),crate::model::OutcomeSource::NativeTerminal,Some("actual-native-turn".into())));
+    responder.join().unwrap();
+    assert!(f.host.state.work(&work_id).unwrap().terminal_at_ms.is_some());
+    assert!(f.host.state.live_work().is_none());
+    assert_eq!(f.host.pending_inspect.as_deref(),Some(work_id.as_str()));
+    assert_eq!(f.host.state.work(&work_id).unwrap().continuation_state,"completed");
+    assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+}
+
 include!("host_direct_tests.rs");
