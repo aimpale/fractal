@@ -283,6 +283,62 @@ fn project_callbacks_open_nongit_create_and_keep_empty_focus_bound_to_the_projec
 }
 
 #[test]
+fn actual_mode_picker_uses_offered_id_and_waits_for_native_effective_fact() {
+    Headless::install();
+    let ui=AppWindow::new().unwrap();
+    let mut fixture=ViewerFixture::new();
+    let id=fixture.ui.active_id().unwrap();
+    let face=fixture.ui.desk.config.entry(id.clone()).or_default();
+    face.revision=Some(4);face.known=true;face.effective_mode="provider-mode-a".into();
+    face.modes=vec![
+        desk::FaceCap{id:"provider-mode-a".into(),label:"Native A".into(),supported:true,enforcement:"native".into(),reason:"dialogue mode".into()},
+        desk::FaceCap{id:"provider-mode-b".into(),label:"Native B".into(),supported:true,enforcement:"native".into(),reason:"dialogue mode".into()},
+        desk::FaceCap{id:"unsupported-mode".into(),label:"Unavailable".into(),supported:false,enforcement:"unsupported".into(),reason:"no verified route".into()},
+    ];
+    let server=fixture.server.take().unwrap();
+    let captured=std::sync::Arc::new(std::sync::Mutex::new(None::<CommandEnvelope>));
+    let captured_worker=captured.clone();
+    let mode_snapshot=fixture.ui.snapshot.clone();
+    let worker=std::thread::spawn(move||{
+        let server=FixtureServer(Some(server));
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while Instant::now()<deadline {
+            let Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply})=server.incoming.recv_timeout(Duration::from_millis(20))else{continue;};
+            let wanted=command.op==OP_CHAT_CONFIG;
+            let mut receipt=fractal_execution::CommandReceipt::accepted(&command.request_id,&command.op,2,"owned mode peer");
+            if wanted {
+                *captured_worker.lock().unwrap()=Some(command.clone());
+                receipt.result=serde_json::json!({"revision":5,"requested_model":"","requested_effort":"","requested_mode":"provider-mode-b",
+                    "effective_model":null,"effective_effort":null,"effective_mode":"provider-mode-a","pending":true,"models":[],"modes":[]});
+            }
+            let snapshot=if command.op=="snapshot"{Some(mode_snapshot.clone())}else{None};
+            let _=reply.send(fractal_execution::protocol::WireReply{protocol:PROTOCOL,kind:"reply".into(),receipt,snapshot_seq:2,snapshot});
+            if wanted{return;}
+        }
+        panic!("mandatory mode request did not arrive");
+    });
+    let state=Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui,state.clone());state.borrow_mut().sync(&ui);
+    assert_eq!(ui.get_available_modes().row_count(),2,"unsupported mode is not an enabled choice");
+    ui.invoke_mode_picked("provider-mode-b".into());
+    assert_eq!(state.borrow().desk.config[&id].effective_mode,"provider-mode-a");
+    let deadline=Instant::now()+Duration::from_secs(3);
+    while state.borrow().desk.config[&id].request_inflight {
+        state.borrow_mut().poll_host();state.borrow_mut().sync(&ui);
+        assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    let command=captured.lock().unwrap().clone().expect("actual chat.config mode on wire");
+    let request:fractal_execution::presentation::ChatConfigRequest=serde_json::from_value(command.payload.clone()).unwrap();
+    assert_eq!(command.target["session_id"].as_str(),Some(id.as_str()));
+    assert_eq!(request.mode.as_deref(),Some("provider-mode-b"));assert_eq!(request.expected_config_revision,4);
+    assert!(request.model.is_none() && request.effort.is_none(),"mode choice does not reset companion settings");
+    assert_eq!(state.borrow().desk.config[&id].effective_mode,"provider-mode-a","host admission is not a native mode update");
+    assert!(state.borrow().desk.config[&id].pending);
+    drop(ui);drop(state);
+}
+
+#[test]
 fn polling_cannot_overwrite_unsaved_draft_and_new_epoch_needs_reattach() {
     let mut f = ViewerFixture::new();
     let mut old = f.ui.snapshot.clone();

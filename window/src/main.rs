@@ -861,6 +861,7 @@ impl Ui {
         let selected = self.active_id();
         let mut wanted = self.desk.drafts_needing_reconcile();
         wanted.extend(self.prepared_contexts.keys().cloned());
+        wanted.extend(self.desk.side_session.iter().cloned());
         if let Some(id) = &selected { wanted.push(id.clone()); }
         wanted.sort(); wanted.dedup();
         for id in wanted {
@@ -1057,13 +1058,12 @@ impl Ui {
 
     fn send_captured(&mut self, capture: desk::SendCapture) {
         let session_id = capture.session_id.clone();
-        let payload = serde_json::json!({
-            "text": capture.text,
-            "expected_draft_revision": capture.draft_revision,
-            "expected_config_revision": capture.config_revision,
-            "client_edit_id": capture.edit_id.to_string(),
-            "attachment_refs": capture.attachment_refs,
-        });
+        let refs=match serde_json::from_value::<Vec<fractal_execution::presentation::AttachmentRef>>(Value::Array(capture.attachment_refs.clone())) {
+            Ok(refs)=>refs,Err(error)=>{self.status=format!("Ссылки вложений не приняты: {error}");return;}
+        };
+        let request=fractal_execution::presentation::ChatSendRequest{text:capture.text.clone(),expected_draft_revision:capture.draft_revision,
+            expected_config_revision:capture.config_revision,client_edit_id:capture.edit_id.to_string(),attachment_refs:refs};
+        let payload=match serde_json::to_value(request){Ok(value)=>value,Err(error)=>{self.status=error.to_string();return;}};
         match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id}), payload) {
             Ok(request_id) => {
                 self.desk.remember_send(request_id, capture);
@@ -1468,6 +1468,21 @@ impl Ui {
             }
         }
         self.set_config(model, effort);
+    }
+
+    fn set_mode_selected(&mut self,mode:String) {
+        let Some(id)=self.active_id() else{return;};
+        if self.session_is_busy(&id) || self.active().is_some_and(|session|session.is_work())
+            || self.queued_config_changes.contains_key(&id) {
+            self.status="Режим CLI меняется после завершения текущего хода и подтверждения параметров".into();return;
+        }
+        match self.desk.request_mode(&id,&mode) {
+            Err(error)=>self.status=error,
+            Ok(intent)=>match self.dispatch_intent(intent) {
+                Ok(request)=>{self.desk.note_config(request,&id);self.status="Режим запрошен; effective изменится после native подтверждения".into();}
+                Err(error)=>{self.desk.config_enqueue_failed(&id);self.status=error;}
+            }
+        }
     }
 
     fn flush_config_changes(&mut self) {
@@ -1879,6 +1894,13 @@ impl Ui {
         ui.set_available_efforts(ui_choices(ui.get_available_efforts(), self.efforts.iter().map(|e| ChoiceEntry {
             id: e.id.clone().into(), title: e.label.clone().into(), detail: e.detail.clone().into(),
         }).collect()));
+        let mode_face=selected.as_ref().and_then(|id|self.desk.config.get(id));
+        ui.set_available_modes(ui_choices(ui.get_available_modes(),mode_face.map(|face|face.modes.iter().filter(|mode|mode.supported).map(|mode|ChoiceEntry {
+            id:mode.id.clone().into(),title:mode.label.clone().into(),detail:format!("{} · {}",mode.enforcement,mode.reason).into()
+        }).collect()).unwrap_or_default()));
+        ui.set_selected_mode(mode_face.map(|face|if face.requested_mode.is_empty(){face.effective_mode.as_str()}else{face.requested_mode.as_str()}).unwrap_or("").into());
+        ui.set_config_request_pending(mode_face.is_some_and(|face|face.request_inflight
+            || (face.pending && face.requested_mode!=face.effective_mode)));
         let projects = if self.desk.project_catalogue_loaded() {
             self.desk.projects.iter().map(|project| ChoiceEntry {
                 id: project.path.clone().into(),
@@ -2092,6 +2114,7 @@ impl Ui {
         } else {
             format!("в сессии {} / {} · effective native ещё не получен", empty_dash(&session.model), empty_dash(&session.effort))
         };
+        let effective=if let Some(face)=config {format!("{effective} · режим CLI {} → {}",empty_dash(&face.requested_mode),empty_dash(&face.effective_mode))}else{effective};
         ui.set_effective_line(effective.into());
         let modes = self.desk.config.get(&session.id).map(|face| {
             if face.modes.is_empty() { "Режимы ещё не получены.".into() }
@@ -2148,6 +2171,9 @@ impl Ui {
         };
         ui.set_recovery_note(recovery.0.into());
         ui.set_recovery_can_continue(recovery.1);
+        ui.set_recovery_action(if self.desk.continuation_kind(&session.id)==Some("new_linked") {
+            "Подготовить контекст продолжения"
+        }else{"Продолжить"}.into());
         let (activity_rows, activity_note) = self.activity_rows();
         ui.set_activity(ui_choices(ui.get_activity(), activity_rows));
         ui.set_activity_note(activity_note.into());
@@ -2223,6 +2249,12 @@ fn parse_arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
+    {
+        let weak=ui.as_weak();let state=state.clone();
+        ui.on_mode_picked(move|mode|{if let Some(ui)=weak.upgrade(){
+            state.borrow_mut().set_mode_selected(mode.to_string());state.borrow_mut().sync(&ui);
+        }});
+    }
     {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_model_picked(move |id| { if let Some(ui) = weak.upgrade() {

@@ -8,6 +8,7 @@
 //! before rejecting it, so those operations are withheld until protocol >= 2.
 
 use serde_json::{json, Value};
+use fractal_execution::presentation::{AttachmentRef, DraftSetRequest, ChatConfigRequest, NativeCommandRequest, ContinueRequest};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const OP_PROJECT_LIST: &str = "project.list";
@@ -374,6 +375,7 @@ pub struct Desk {
     pub selected_project: Option<String>,
     pub side_session: Option<String>,
     pub side_body: String,
+    side_summary: String,
     pub side_reason: String,
     side_generation: u64,
     pub open_tabs: Vec<String>,
@@ -442,6 +444,7 @@ impl Desk {
             selected_project: None,
             side_session: None,
             side_body: String::new(),
+            side_summary: String::new(),
             side_reason: String::new(),
             side_generation: 0,
             open_tabs: Vec::new(),
@@ -572,10 +575,10 @@ impl Desk {
 
     pub fn capture_draft_intent(&self, capture: &SendCapture) -> Result<Intent, String> {
         let revision = self.draft_revision(&capture.session_id).ok_or("Ревизия черновика неизвестна")?;
-        Ok(Intent::new("draft.set", json!({"session_id":capture.session_id}), json!({
-            "text":capture.text,"expected_draft_revision":revision,
-            "client_edit_id":capture.edit_id.to_string(),"attachment_refs":capture.attachment_refs,
-        }), 2))
+        let refs:Vec<AttachmentRef>=serde_json::from_value(Value::Array(capture.attachment_refs.clone())).map_err(|error|error.to_string())?;
+        let request=DraftSetRequest{text:capture.text.clone(),expected_draft_revision:revision,
+            client_edit_id:capture.edit_id.to_string(),attachment_refs:Some(refs)};
+        Ok(Intent::new("draft.set",json!({"session_id":capture.session_id}),serde_json::to_value(request).map_err(|error|error.to_string())?,2))
     }
 
     pub fn draft_intent(&self, session: &str, text: &str) -> Result<Intent, String> {
@@ -583,14 +586,11 @@ impl Desk {
         let revision = self.draft_revision(session).ok_or(
             "Ревизия черновика неизвестна. Ноль не подставляется, текст сохранён.",
         )?;
-        let mut payload = json!({
-            "text": text,
-            "expected_draft_revision": revision,
-            "client_edit_id": edit_id.to_string(),
-        });
-        if self.attachments.get(session).is_none_or(|chips| chips.iter().all(|chip| chip.state == "staged")) {
-            payload["attachment_refs"] = Value::Array(self.staged_refs(session));
-        }
+        let refs=if self.attachments.get(session).is_none_or(|chips|chips.iter().all(|chip|chip.state=="staged")) {
+            Some(serde_json::from_value::<Vec<AttachmentRef>>(Value::Array(self.staged_refs(session))).map_err(|error|error.to_string())?)
+        }else{None};
+        let payload=serde_json::to_value(DraftSetRequest{text:text.to_string(),expected_draft_revision:revision,
+            client_edit_id:edit_id.to_string(),attachment_refs:refs}).map_err(|error|error.to_string())?;
         Ok(Intent::new(
             "draft.set",
             json!({"session_id": session}),
@@ -1155,7 +1155,8 @@ impl Desk {
         Ok(Intent::new(
             "chat.config",
             json!({"session_id": session}),
-            json!({"model": model, "effort": effort, "expected_config_revision": revision}),
+            serde_json::to_value(ChatConfigRequest{model:Some(model.to_string()),effort:Some(effort.to_string()),mode:None,
+                expected_config_revision:revision}).map_err(|error|error.to_string())?,
             1,
         ))
     }
@@ -1169,6 +1170,21 @@ impl Desk {
         face.requested_model = model.to_string(); face.requested_effort = effort.to_string();
         face.pending = true;
         Ok(())
+    }
+
+    pub fn request_mode(&mut self, session:&str, mode:&str)->Result<Intent,String> {
+        let face=self.config.get_mut(session).ok_or("Режимы CLI ещё не получены")?;
+        if face.request_inflight || (face.pending && face.requested_mode!=face.effective_mode) {
+            return Err("Дождитесь native подтверждения предыдущих параметров".into());
+        }
+        if !face.modes.iter().any(|choice|choice.id==mode && choice.supported) {
+            return Err("Этот режим не предлагается как поддержанный native binding".into());
+        }
+        let revision=face.revision.ok_or("Ревизия параметров неизвестна")?;
+        face.generation=face.generation.saturating_add(1);face.requested_mode=mode.to_string();
+        face.pending=true;face.request_inflight=true;
+        let request=ChatConfigRequest{model:None,effort:None,mode:Some(mode.to_string()),expected_config_revision:revision};
+        Ok(Intent::new("chat.config",json!({"session_id":session}),serde_json::to_value(request).map_err(|error|error.to_string())?,2))
     }
 
     pub fn config_enqueue_failed(&mut self, session: &str) {
@@ -1275,23 +1291,22 @@ impl Desk {
         if !explicit && fractal_command(command) { return Ok(None); }
         let status = face.map(|face| face.status.as_str()).unwrap_or("unknown");
         Err(if status != "available" {
-            format!("??????? native-??????: {status}. ??????? ?? ??????????; ???? ????????.")
-        } else { "??????? ??? ? native-????????. ??? ?????? ???? ??????????? /fractal ...".into() })
+            format!("Каталог native-команд: {status}. Команда не отправлена; ввод сохранён.")
+        } else { "Команды нет в native-каталоге. Для команд окна используйте /fractal ...".into() })
     }
 
     pub fn native_command_intent(&self, session: &str, command_id: &str, arguments: &str) -> Result<Intent, String> {
         let face = self.commands.get(session).filter(|face| face.status == "available")
-            .ok_or("??????? native-?????? ?? ???????????; ??????? ?? ??????????")?;
+            .ok_or("Каталог native-команд не подтверждён; команда не отправлена")?;
         let row = face.commands.iter().find(|row| row.id == command_id)
-            .ok_or("????????? native command ID ?????? ?? ????????????")?;
+            .ok_or("Выбранный native command ID больше не предлагается")?;
         if !row.supported {
-            return Err(format!("??????? ?? ??????????: {}", row.reason));
+            return Err(format!("Команда не поддержана: {}", row.reason));
         }
         let revision = self.known_config_revision(session)
-            .ok_or("??????? ?????????? ??????????. Native-??????? ?? ??????????? 0.")?;
-        Ok(Intent::new(OP_NATIVE_COMMAND, json!({"session_id":session}), json!({
-            "command_id":row.id,"arguments":arguments,"expected_config_revision":revision
-        }), 2))
+            .ok_or("Ревизия параметров неизвестна. Native-команда не подставляет 0.")?;
+        let request=NativeCommandRequest{command_id:row.id.clone(),arguments:arguments.to_string(),expected_config_revision:revision};
+        Ok(Intent::new(OP_NATIVE_COMMAND,json!({"session_id":session}),serde_json::to_value(request).map_err(|error|error.to_string())?,2))
     }
 
     pub fn next_history(&mut self, session: &str) -> Option<Intent> {
@@ -1554,9 +1569,13 @@ impl Desk {
         Ok(Intent::new(
             OP_SESSION_CONTINUE,
             json!({"session_id": session}),
-            json!({"basis_revision": face.basis_revision, "kind": face.continuation_kind}),
+            serde_json::to_value(ContinueRequest{basis_revision:face.basis_revision,kind:face.continuation_kind.clone()}).map_err(|error|error.to_string())?,
             2,
         ))
+    }
+
+    pub fn continuation_kind(&self,session:&str)->Option<&str> {
+        self.recovery.get(session).map(|face|face.continuation_kind.as_str())
     }
 
     pub fn observe_inspect(&mut self, session: &str, reply: &HostReply) -> Result<bool, String> {
@@ -1656,11 +1675,9 @@ impl Desk {
             self.permissions.insert(session.to_string(), rows.iter().filter_map(permission_face).collect());
         }
         self.restore_attachment_refs(session, reply.result.get("attachment_refs"));
-        if let Some(ticket) = ticket {
-            if ticket.kind == "side" && ticket.generation == self.side_generation {
-                self.side_body = self.side_detail_from_session(&ticket.session_id);
-                self.side_reason.clear();
-            }
+        if self.side_session.as_deref()==Some(session) {
+            self.side_body=format!("{}\n\n{}",self.side_summary,self.side_detail_from_session(session));
+            self.side_reason.clear();
         }
         Ok(true)
     }
@@ -1854,6 +1871,7 @@ impl Desk {
             empty_cell(&row.parent_id), row.observed_at,
             primary.unwrap_or_else(|| "—".into()),
         );
+        self.side_summary=self.side_body.clone();
         if row.session_id.is_empty() {
             self.side_reason = "У записи нет session id. Дополнительный текст не выдуман, основная вкладка не меняется.".into();
             return None;
@@ -2037,24 +2055,42 @@ fn parse_caps(rows: &[Value]) -> Vec<FaceCap> {
 }
 
 fn runtime_line(runtime: &Value) -> String {
-    let cause = runtime.get("cause");
-    let cause_text = cause.map(|cause| {
-        format!(
-            "{} · {} · {}",
-            cause.get("code").and_then(Value::as_str).unwrap_or("—"),
-            cause.get("message").and_then(Value::as_str).unwrap_or(""),
-            cause.get("next_action").and_then(Value::as_str).unwrap_or("нет next action")
-        )
-    }).unwrap_or_else(|| "cause не передан".into());
-    format!(
-        "phase {} · busy {} · ready {} · epoch {} · actor {} · attempt {} · {cause_text}",
-        runtime.get("phase").and_then(Value::as_str).unwrap_or("—"),
-        runtime.get("busy").and_then(Value::as_bool).unwrap_or(false),
-        runtime.get("ready").and_then(Value::as_bool).unwrap_or(false),
-        runtime.get("connection_epoch").and_then(Value::as_u64).map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-        runtime.get("actor_id").and_then(Value::as_str).unwrap_or("—"),
-        runtime.get("attempt_id").and_then(Value::as_str).unwrap_or("—"),
-    )
+    let outcome=runtime.get("outcome").filter(|value|!value.is_null()).map(|outcome|{
+        let source=match outcome.get("source").and_then(Value::as_str).unwrap_or("") {
+            "native_terminal"=>"native terminal",
+            "adapter_rejection"=>"отказ адаптера",
+            "transport_failure"=>"ошибка транспорта",
+            "host_pre_dispatch_stop"=>"отмена до native",
+            "recovery"=>"восстановление",
+            _=>"неизвестный источник",
+        };
+        let state=outcome.get("state").and_then(Value::as_str).unwrap_or("unknown");
+        format!("исход: {state} · {source}")
+    }).unwrap_or_else(||"исход пока не подтверждён".into());
+    let mut parts=vec![format!("CLI: {} · {outcome}",runtime.get("phase").and_then(Value::as_str).unwrap_or("unknown"))];
+    if runtime.get("native_background_pending").and_then(Value::as_bool)==Some(true) {
+        parts.push("Фоновая активность native ещё наблюдается".into());
+    }
+    if let Some(active)=runtime.get("owned_active_processes").and_then(Value::as_u64) {
+        let baseline=runtime.get("owned_baseline_processes").and_then(Value::as_u64)
+            .map(|count|format!(" · baseline {count}")).unwrap_or_default();
+        parts.push(format!("Наблюдаемых собственных процессов {active}{baseline}"));
+    }
+    if let Some(observed)=runtime.get("observed_at").and_then(Value::as_u64).filter(|value|*value>0) {
+        let age=fractal_execution::model::now_ms().saturating_sub(observed)/1000;
+        parts.push(format!("Наблюдение {age} с назад"));
+    }
+    if let Some(cause)=runtime.get("cause").filter(|value|!value.is_null()) {
+        let message=cause.get("message").and_then(Value::as_str).unwrap_or("причина не уточнена");
+        let next=cause.get("next_action").and_then(Value::as_str).map(|action|format!(" · {action}")).unwrap_or_default();
+        parts.push(format!("{message}{next}"));
+    }
+    if let Some(timings)=runtime.get("timings").and_then(Value::as_array).filter(|values|!values.is_empty()) {
+        parts.push(timings.iter().take(8).map(|timing|format!("{} {}мс",
+            timing.get("stage").and_then(Value::as_str).unwrap_or("этап"),
+            timing.get("millis").and_then(Value::as_u64).unwrap_or(0))).collect::<Vec<_>>().join(" · "));
+    }
+    parts.join("\n")
 }
 
 fn instruction_line(rows: &[Value]) -> String {
@@ -2415,6 +2451,24 @@ mod tests {
         assert_eq!(Desk::permission_choice(&options, "opt-always").unwrap(), "opt-always");
         assert!(Desk::permission_choice(&options, "allow-once").is_err());
         assert!(Desk::permission_choice(&options, "opt-once").is_ok());
+    }
+
+    #[test]
+    fn runtime_uses_explicit_outcome_and_keeps_native_background_distinct() {
+        let mut value=json!({"session_id":"A","actor_id":null,"attempt_id":null,"connection_epoch":1,
+            "host_epoch":1,"phase":"idle","busy":false,"ready":true,"observed_at":1,"cause":null,"timings":[],
+            "owned_active_processes":0,"owned_baseline_processes":0,"native_background_pending":false});
+        let typed:fractal_execution::presentation::RuntimeView=serde_json::from_value(value.clone()).unwrap();
+        let idle=runtime_line(&serde_json::to_value(typed).unwrap());
+        assert!(idle.contains("исход пока не подтверждён"),"idle and zero processes are not terminal evidence");
+        value["native_background_pending"]=json!(true);
+        value["outcome"]=json!({"attempt_id":"attempt-A","state":"complete","source":"native_terminal","observed_at":1,
+            "connection_epoch":1,"native_session_id":null,"native_turn_id":null,"cause":null});
+        let typed:fractal_execution::presentation::RuntimeView=serde_json::from_value(value).unwrap();
+        let observed=runtime_line(&serde_json::to_value(typed).unwrap());
+        assert!(observed.contains("исход: complete"));
+        assert!(observed.contains("Фоновая активность native ещё наблюдается"));
+        assert!(!observed.contains("результат принят"));
     }
 
     #[test]

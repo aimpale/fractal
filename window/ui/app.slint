@@ -173,6 +173,9 @@ export component AppWindow inherits Window {
     in-out property <bool> reader-can-previous-message: false;
     in-out property <bool> reader-can-next-message: false;
     in-out property <string> recovery-action: "Продолжить";
+    in property <[ChoiceEntry]> available-modes;
+    in-out property <string> selected-mode: "";
+    in-out property <bool> config-request-pending: false;
     in property <[ChoiceEntry]> native-commands;
     in property <[ChoiceEntry]> attachments;
     in property <[ChoiceEntry]> permission-options;
@@ -192,6 +195,7 @@ export component AppWindow inherits Window {
     callback history-later();
     callback open-existing(string);
     callback reader-open-message(string); callback reader-step(int); callback reader-close();
+    callback mode-picked(string);
     callback compact(); callback clear-chat(); callback window-action(int);
     public function focus-composer() { editor.focus(); }
     public function scroll-bottom() { event-preview.scroll-bottom(); }
@@ -401,6 +405,7 @@ export component AppWindow inherits Window {
                     TextButton { label: root.selected-model == "" ? "Модель" : root.selected-model; available: root.navigation-open && root.available-models.length > 0; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "models"; } }
                     if root.available-efforts.length > 0: Caption { text: "/"; width: 12px; horizontal-alignment: center; }
                     if root.available-efforts.length > 0: TextButton { label: root.selected-effort == "" ? "Усилие" : root.selected-effort; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "efforts"; } }
+                    if root.available-modes.length > 0: TextButton { label: "Режим CLI"; available: root.navigation-open && !root.session-busy && !root.config-request-pending; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "modes"; } }
                     TextButton { label: "Команды"; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "commands"; } }
                 }
             }
@@ -445,6 +450,12 @@ export component AppWindow inherits Window {
                 if root.menu == "projects" { root.project-open(id); }
                 root.menu = ""; editor.focus();
             }
+        }
+        if root.menu == "modes": ChoiceMenu {
+            x: root.center-x + 40px; y: max(60px, composer.y + 88px - self.height);
+            heading: "Режим CLI"; entries: root.available-modes; selected: root.selected-mode;
+            available: root.navigation-open && !root.session-busy && !root.config-request-pending;
+            picked(id) => { root.mode-picked(id); root.menu = ""; editor.focus(); }
         }
         if root.menu == "projects": Rectangle {
             x: root.center-x; y: max(56px, composer.y - self.height - 8px); width: min(440px, root.center-width); height: min(420px, min(composer.y - 72px, project-box.preferred-height));
