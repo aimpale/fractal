@@ -1181,3 +1181,231 @@ fn p3_rework_control_projection_reports_the_admitted_addressed_or_legacy_mode() 
 }
 
 include!("host_direct_tests.rs");
+
+// B03 exercises the production prepare/admission boundary. Native actors end at
+// distinct held command receivers, so replacement, reuse and retirement are
+// observable effects rather than an assertion of the host's actor count.
+fn b03_bound_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    let id = f.session();
+    let (executable, profile) = crate::backend::provider_identity("codex");
+    let live = f.host.live.get_mut(&id).unwrap();
+    live.binding_executable = executable;
+    live.binding_profile = profile;
+    direct_ready(&mut f, &id);
+    f
+}
+
+fn b03_prepare(f: &mut Fixture, request: &str, id: &str) -> CommandReceipt {
+    f.host.handle_command(f.command(request, OP_SESSION_PREPARE,
+        serde_json::json!({"session_id": id}), serde_json::Value::Null)).receipt
+}
+
+fn b03_start_actor(f: &mut Fixture, id: &str) -> Receiver<NativeCommand> {
+    assert_eq!(b03_prepare(f, &format!("prepare-{id}"), id).outcome, "accepted");
+    let receiver = f.spawned.lock().unwrap().remove(0);
+    assert!(matches!(receiver.try_recv().unwrap(), NativeCommand::Connect { provider, .. } if provider == "codex"));
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    direct_ready(f, id);
+    receiver
+}
+
+fn b03_four_actors(f: &mut Fixture) -> Vec<(String, Receiver<NativeCommand>)> {
+    let original = f.session();
+    f.host.drop_backend(&original);
+    while let Ok(command) = f.native.try_recv() {
+        assert!(matches!(command, NativeCommand::Disconnect));
+    }
+    (0..4).map(|_| {
+        let id = f.host.state.new_session("codex").unwrap();
+        let receiver = b03_start_actor(f, &id);
+        (id, receiver)
+    }).collect()
+}
+
+fn b03_permission(f: &mut Fixture, id: &str) {
+    f.host.apply_native(id, NativeEvent::Permission(PermissionRequest {
+        id: format!("permission-{id}"), title: "B03 held approval".into(), detail: "owned fixture".into(),
+        options: vec![crate::backend::PermissionOption { id: "reject".into(), label: "Reject".into(), kind: "reject_once".into() }],
+    }));
+}
+
+#[test]
+fn b03_same_binding_prepare_reuses_exact_actor_without_connect_bind_or_prompt() {
+    let mut f = b03_bound_fixture();
+    let id = f.session();
+    f.host.state.session_mut(&id).unwrap().draft = "unsent draft".into();
+    let before = f.host.runtime_view(&id).unwrap();
+    for request in ["warm-one", "warm-two"] {
+        let receipt = b03_prepare(&mut f, request, &id);
+        assert_eq!(receipt.outcome, "accepted");
+        assert_eq!(receipt.result["auth_ready"], false);
+        let after = f.host.runtime_view(&id).unwrap();
+        assert_eq!(after.actor_id, before.actor_id);
+        assert_eq!(after.connection_epoch, before.connection_epoch);
+        assert_eq!(after.host_epoch, before.host_epoch);
+        assert!(after.ready);
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert_eq!(f.host.state.session(&id).unwrap().draft, "unsent draft");
+        assert!(f.host.state.session(&id).unwrap().messages.is_empty());
+        assert!(f.host.state.session(&id).unwrap().in_flight.is_none());
+        f.no_effect();
+    }
+}
+
+#[test]
+fn b03_changed_binding_retires_old_receiver_and_connects_new_identity_without_prompt() {
+    // A stale opaque profile selector is installed in the held actor. No
+    // process environment, profile directory or auth material is accessed.
+    for changed in ["cwd", "profile", "policy", "executable", "native_id", "provider"] {
+        let mut f = b03_bound_fixture();
+        let id = f.session();
+        f.host.state.session_mut(&id).unwrap().draft = "keep changed-binding draft".into();
+        let before_epoch = f.host.live[&id].connection_epoch;
+        match changed {
+            "cwd" => {
+                let path = f._dir.path().join("new-cwd");
+                std::fs::create_dir(&path).unwrap();
+                let project = f.host.state.project_of_session(&id).unwrap().id.clone();
+                f.host.state.projects.iter_mut().find(|p| p.id == project).unwrap().path = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
+            }
+            "profile" => f.host.live.get_mut(&id).unwrap().binding_profile = "stale-opaque-fixture-selector".into(),
+            "policy" => f.host.state.session_mut(&id).unwrap().requested_mode = "workspace-write".into(),
+            "executable" => f.host.live.get_mut(&id).unwrap().binding_executable = "stale-fixture-entry".into(),
+            "native_id" => f.host.state.session_mut(&id).unwrap().native_session_id = Some("replacement-native-id".into()),
+            "provider" => f.host.state.session_mut(&id).unwrap().provider = "grok".into(),
+            _ => unreachable!(),
+        }
+        let expected = f.host.state.session(&id).unwrap().clone();
+        let expected_cwd = normalize_windows_path(Path::new(&f.host.session_cwd(&id).unwrap())).to_string_lossy().into_owned();
+        let receipt = b03_prepare(&mut f, &format!("changed-{changed}"), &id);
+        assert_eq!(receipt.outcome, "accepted", "{changed}: {}", receipt.message);
+        assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Disconnect), "old {changed} actor was reused");
+        while let Ok(command) = f.native.try_recv() { assert!(matches!(command, NativeCommand::Disconnect)); }
+        let receiver = f.spawned.lock().unwrap().remove(0);
+        match receiver.try_recv().unwrap() {
+            NativeCommand::Connect { provider, cwd, resume, .. } => {
+                assert_eq!(provider, expected.provider);
+                assert_eq!(cwd, expected_cwd);
+                assert_eq!(resume, expected.native_session_id);
+            }
+            command => panic!("{changed} produced {command:?}, expected a new Connect"),
+        }
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "prepare sent a model task");
+        let live = &f.host.live[&id];
+        assert_eq!(live.connection_epoch, before_epoch + 1);
+        assert!(!live.connected);
+        assert_eq!(live.binding_profile, crate::backend::provider_identity(&expected.provider).1);
+        assert_eq!(f.host.state.session(&id).unwrap().draft, "keep changed-binding draft");
+        assert!(f.host.state.session(&id).unwrap().in_flight.is_none());
+    }
+}
+
+#[test]
+fn b03_incompatible_busy_permission_and_coordinator_actors_refuse_without_retirement() {
+    for pin in ["busy", "permission", "coordinator"] {
+        let mut f = b03_bound_fixture();
+        let id = f.session();
+        match pin {
+            "busy" => {
+                let send = f.host.handle_command(f.command("busy-send", OP_CHAT_SEND, serde_json::json!({"session_id": id}), send_payload("held attempt")));
+                assert_eq!(send.receipt.outcome, "accepted");
+                assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+            }
+            "permission" => b03_permission(&mut f, &id),
+            "coordinator" => f.host.work_session = Some(id.clone()),
+            _ => unreachable!(),
+        }
+        f.host.state.session_mut(&id).unwrap().draft = "preserved pinned draft".into();
+        f.host.live.get_mut(&id).unwrap().binding_profile = "old-fixture-selector".into();
+        let before = f.host.runtime_view(&id).unwrap();
+        let receipt = b03_prepare(&mut f, &format!("incompatible-{pin}"), &id);
+        assert_eq!(receipt.code, "native_unavailable", "{pin}: {}", receipt.message);
+        assert!(receipt.message.contains("pinned actor"));
+        let after = f.host.runtime_view(&id).unwrap();
+        assert_eq!(after.actor_id, before.actor_id);
+        assert_eq!(after.connection_epoch, before.connection_epoch);
+        assert!(f.host.live[&id].backend.is_some());
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert_eq!(f.host.state.session(&id).unwrap().draft, "preserved pinned draft");
+        f.no_effect();
+    }
+}
+
+#[test]
+fn b03_four_pinned_actors_refuse_fifth_until_exact_stop_terminal_releases_a_slot() {
+    let mut f = Fixture::new();
+    let actors = b03_four_actors(&mut f);
+    let (busy, busy_commands) = &actors[0];
+    let send = f.host.handle_command(f.command("first-busy", OP_CHAT_SEND, serde_json::json!({"session_id": busy}), send_payload("actual held prompt")));
+    assert_eq!(send.receipt.outcome, "accepted");
+    let attempt = send.receipt.result["attempt_id"].as_str().unwrap().to_string();
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+    f.host.apply_native(busy, NativeEvent::TurnStarted { attempt_id: attempt.clone(), turn_id: "held-native-turn".into() });
+    b03_permission(&mut f, &actors[1].0);
+    f.host.work_session = Some(actors[2].0.clone());
+    f.host.apply_native(&actors[3].0, NativeEvent::ToolActivity { id: Some("owned-background-tool".into()), pending: true });
+    for (id, _) in &actors { f.host.state.session_mut(id).unwrap().draft = format!("retained-{id}"); }
+    let fifth = f.host.state.new_session("codex").unwrap();
+    f.host.state.session_mut(&fifth).unwrap().draft = "fifth must not send".into();
+    let before: Vec<_> = actors.iter().map(|(id,_)| (id.clone(), f.host.runtime_view(id).unwrap())).collect();
+    for request in ["full-budget", "full-budget-again"] {
+        let receipt = b03_prepare(&mut f, request, &fifth);
+        assert_eq!(receipt.code, "native_unavailable");
+        assert!(receipt.message.contains("every actor is pinned"));
+        assert!(f.spawned.lock().unwrap().is_empty());
+        assert!(f.host.state.session(&fifth).unwrap().in_flight.is_none());
+        assert_eq!(f.host.state.session(&fifth).unwrap().draft, "fifth must not send");
+        for (id, receiver) in &actors {
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "full-budget admission retired or prompted {id}");
+            assert_eq!(f.host.state.session(id).unwrap().draft, format!("retained-{id}"));
+        }
+    }
+    let stopped = f.host.handle_command(f.command("exact-stop", OP_CHAT_STOP, serde_json::json!({"session_id":busy}), serde_json::json!({"attempt_id":attempt})));
+    assert_eq!(stopped.receipt.outcome, "accepted");
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Cancel { attempt_id } if attempt_id == attempt));
+    assert_eq!(b03_prepare(&mut f, "stop-ack-is-not-retirement", &fifth).code, "native_unavailable");
+    f.host.apply_native(busy, NativeEvent::NativeTerminal { attempt_id: attempt, status: "cancelled".into(), native_turn_id: Some("held-native-turn".into()) });
+    assert_eq!(b03_prepare(&mut f, "after-native-terminal", &fifth).outcome, "accepted");
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Disconnect));
+    let replacement = f.spawned.lock().unwrap().remove(0);
+    assert!(matches!(replacement.try_recv().unwrap(), NativeCommand::Connect { .. }));
+    assert!(matches!(replacement.try_recv(), Err(TryRecvError::Empty)));
+    for ((id, receiver), (_, old)) in actors.iter().skip(1).zip(before.iter().skip(1)) {
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "another actor was retired");
+        let current = f.host.runtime_view(id).unwrap();
+        assert_eq!(current.actor_id, old.actor_id);
+        assert_eq!(current.connection_epoch, old.connection_epoch);
+    }
+}
+
+#[test]
+fn b03_capacity_and_ttl_retire_only_idle_actor_preserving_busy_permission_coordinator() {
+    for cause in ["capacity", "ttl"] {
+        let mut f = Fixture::new();
+        let actors = b03_four_actors(&mut f);
+        let (busy, commands) = &actors[0];
+        let send = f.host.handle_command(f.command("keep-busy", OP_CHAT_SEND, serde_json::json!({"session_id":busy}), send_payload("do not evict")));
+        assert_eq!(send.receipt.outcome, "accepted");
+        assert!(matches!(commands.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+        b03_permission(&mut f, &actors[1].0);
+        f.host.work_session = Some(actors[2].0.clone());
+        let expired = Instant::now() - ACTOR_IDLE_TTL - Duration::from_secs(1);
+        for (id,_) in &actors { f.host.live.get_mut(id).unwrap().idle_since = Some(expired); }
+        if cause == "capacity" { f.host.live.get_mut(&actors[3].0).unwrap().idle_since = Some(Instant::now()); }
+        let fresh = f.host.state.new_session("codex").unwrap();
+        assert_eq!(b03_prepare(&mut f, &format!("replace-idle-{cause}"), &fresh).outcome, "accepted");
+        assert!(matches!(actors[3].1.try_recv().unwrap(), NativeCommand::Disconnect), "{cause} did not release idle actor");
+        assert!(f.host.live[&actors[3].0].backend.is_none());
+        let replacement = f.spawned.lock().unwrap().remove(0);
+        assert!(matches!(replacement.try_recv().unwrap(), NativeCommand::Connect { .. }));
+        assert!(matches!(replacement.try_recv(), Err(TryRecvError::Empty)));
+        for (id, receiver) in actors.iter().take(3) {
+            assert!(f.host.live[id].backend.is_some(), "{cause} released pinned {id}");
+            assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)), "{cause} emitted a command to pinned {id}");
+        }
+        assert_eq!(f.host.live[&actors[1].0].permissions.len(), 1);
+        assert_eq!(f.host.work_session.as_deref(), Some(actors[2].0.as_str()));
+        assert!(f.host.state.session(busy).unwrap().in_flight.is_some());
+    }
+}
