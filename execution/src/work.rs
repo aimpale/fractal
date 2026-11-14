@@ -49,7 +49,32 @@ pub enum BridgeCommand {
     Issue(GeneralWorkRequest),
     Run { work_id: String, stop: Arc<AtomicBool> },
     Revoke { work_id: String, reason: String },
+    CommitReturn {
+        work_id: String,
+        logical_session_id: String,
+        native_thread_id: String,
+        primary_idle: bool,
+        pending_permission: bool,
+        binding_attached: bool,
+        reply: Sender<ReturnPermit>,
+    },
+    NoteReturn {
+        notification_id: String,
+        phase: String,
+        thread_id: String,
+        turn_id: String,
+        detail: String,
+        reply: Sender<Result<String, String>>,
+    },
     Shutdown,
+}
+
+#[derive(Debug)]
+pub enum ReturnPermit {
+    Deliver { notification_id: String, payload: String, thread_id: String },
+    Defer(String),
+    Block(String),
+    NoRetry(String),
 }
 
 #[derive(Debug)]
@@ -168,13 +193,41 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
     while let Ok(command) = rx.recv() {
         match command {
             BridgeCommand::Issue(req) => {
+                if req.addressed.is_some() {
+                    if let Err(error) = dsh_config(&req.project_root).validate() {
+                        let _ = tx.send(BridgeEvent::IssueFailed {
+                            request_id: req.request_id,
+                            code: "worker_unavailable".into(),
+                            message: format!("official dsh is not runnable; no grant issued: {error}"),
+                        });
+                        continue;
+                    }
+                }
+                if req.addressed.as_ref().is_some_and(|a| a.provider != "codex") {
+                    let _ = tx.send(BridgeEvent::IssueFailed {
+                        request_id: req.request_id,
+                        code: "unsupported_primary".into(),
+                        message: "addressed issue received a non-Codex primary; no grant".into(),
+                    });
+                    continue;
+                }
+                let zones = if req.zones.is_empty() { "whole".to_string() } else { req.zones.join(",") };
+                let scope = if let Some(addressed) = &req.addressed {
+                    format!(
+                        "addressed-return-v1: logical {} thread {} producer {}; one dsh assignment; no further delegation; zones={zones}",
+                        addressed.logical_session_id, addressed.native_thread_id, addressed.producer
+                    )
+                } else {
+                    "codex-dsh-private-v1: one exact whole task; no model-authored subtask authority".to_string()
+                };
+                let primary = req.addressed.as_ref().map(|a| a.provider.clone()).unwrap_or_else(|| "codex".into());
                 let start = StartRequest {
                     project: req.project_label.clone(),
                     cwd: req.project_root.clone(),
-                    scope: "codex-dsh-private-v1: one exact whole task; no model-authored subtask authority".into(),
+                    scope,
                     allowed_task: req.goal.clone(),
                     destination: "dsh".into(),
-                    primary: "codex".into(),
+                    primary,
                     max_assignments: 1,
                     continuation: true,
                     authority: "trusted-direct-user:work.start".into(),
@@ -264,10 +317,105 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                     }
                 }
             }
+            BridgeCommand::CommitReturn { work_id, logical_session_id, native_thread_id, primary_idle, pending_permission, binding_attached, reply } => {
+                let permit = commit_return(&mut owner, &work_id, &logical_session_id, &native_thread_id, primary_idle, pending_permission, binding_attached);
+                let _ = reply.send(permit);
+            }
+            BridgeCommand::NoteReturn { notification_id, phase, thread_id, turn_id, detail, reply } => {
+                let result = note_return(&mut owner, &notification_id, &phase, &thread_id, &turn_id, &detail);
+                let _ = reply.send(result);
+            }
             BridgeCommand::Shutdown => break,
         }
     }
     drop(owner);
+}
+
+fn commit_return(
+    owner: &mut Owner,
+    work_id: &str,
+    session: &str,
+    thread: &str,
+    idle: bool,
+    permission: bool,
+    attached: bool,
+) -> ReturnPermit {
+    use fractal_control::model::revision_state;
+    use fractal_control::route::{admit_return, ReturnAction, ReturnQuery};
+    let notes = match owner.store().notifications_for_work(work_id) {
+        Ok(notes) => notes,
+        Err(error) => return ReturnPermit::Block(error.to_string()),
+    };
+    let target_connection = format!("logical:{session}");
+    let Some(note) = notes.iter().rev().find(|n| n.target_connection == target_connection && n.target_thread == thread) else {
+        return ReturnPermit::Block("notification target does not match the frozen logical primary".into());
+    };
+    let work = owner.store().load_work(work_id).ok().flatten();
+    let revision = owner.store().load_current_revision(work_id).ok().flatten();
+    let grant = owner.store().load_assignment(&note.assignment_id).ok().flatten()
+        .and_then(|assignment| owner.store().load_grant(&assignment.grant_id).ok().flatten());
+    let query = ReturnQuery {
+        notification_state: note.state.clone(),
+        target_session: session.to_string(),
+        target_thread: thread.to_string(),
+        live_session: session.to_string(),
+        live_thread: thread.to_string(),
+        viewer_session: String::new(),
+        binding_attached: attached,
+        primary_idle: idle,
+        pending_permission: permission,
+        work_revoked: work.as_ref().map(|w| w.revoked_at_ms.is_some()).unwrap_or(true),
+        revision_open: revision.as_ref().map(|r| r.state == revision_state::OPEN && r.revision == note.revision).unwrap_or(false),
+        notification_revision: note.revision,
+        current_revision: revision.as_ref().map(|r| r.revision).unwrap_or(0),
+        continuation_right: grant.as_ref().map(|g| g.continuation && g.revoked_at_ms.is_none()).unwrap_or(false),
+        host_authority: true,
+    };
+    let note_id = note.id.clone();
+    let payload = note.payload_text.clone();
+    match admit_return(&query) {
+        (ReturnAction::Deliver, _) => match owner.store_mut().mark_notification_sending(&note_id, &payload) {
+            Ok(updated) => ReturnPermit::Deliver {
+                notification_id: updated.id,
+                payload: updated.payload_text,
+                thread_id: updated.target_thread,
+            },
+            Err(error) => ReturnPermit::NoRetry(error.to_string()),
+        },
+        (ReturnAction::Defer, message) => ReturnPermit::Defer(message),
+        (ReturnAction::Block, message) => ReturnPermit::Block(message),
+        (ReturnAction::NoRetry, message) => ReturnPermit::NoRetry(message),
+    }
+}
+
+fn note_return(owner: &mut Owner, id: &str, phase: &str, thread: &str, turn: &str, detail: &str) -> Result<String, String> {
+    match phase {
+        "accepted" => {
+            let changed = owner.store_mut().mark_notification_accepted(id).map_err(|e| e.to_string())?;
+            if !changed {
+                return Err("notification was not sending; late receipt is inspect-only".into());
+            }
+            let continuation = owner.store_mut().create_continuation(id, thread, turn, None, None).map_err(|e| e.to_string())?;
+            Ok(continuation.id)
+        }
+        "continued" => {
+            let _ = owner.store_mut().mark_notification_accepted(id);
+            let _ = owner.store_mut().mark_notification_observed(id);
+            let turn_id = if turn.is_empty() { "return-turn" } else { turn };
+            let continuation = owner.store_mut().create_continuation(id, thread, turn_id, None, None).map_err(|e| e.to_string())?;
+            let state = if detail == "cancelled" || detail == "interrupted" { detail } else { "completed" };
+            owner.store_mut().finish_continuation(&continuation.id, state, Some(detail)).map_err(|e| e.to_string())?;
+            Ok(continuation.id)
+        }
+        "unknown" => {
+            let changed = owner.store_mut().mark_notification_unknown(id, detail).map_err(|e| e.to_string())?;
+            if !changed {
+                return Err("notification was not sending; unknown was not rewritten".into());
+            }
+            Ok(String::new())
+        }
+        _ => Err("unknown return phase".into()),
+    }
 }
 
 /// Write a durable revoke intent through the existing marker door. The live

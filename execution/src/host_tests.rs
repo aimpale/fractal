@@ -235,6 +235,9 @@ fn delayed_issued_for_old_intent_cannot_bind_or_run_the_new_goal() {
     let mut f = Fixture::new();
     let source = f.session();
     let project = f.host.state.active_project.clone().unwrap();
+    f.host.state.session_mut(&source).unwrap().native_session_id = Some("thread-a".into());
+    f.host.state.session_mut(&source).unwrap().session_trust = true;
+    f.host.live.get_mut(&source).unwrap().binding_native = "thread-a".into();
     f._bridge_events.send(BridgeEvent::Issued {
         request_id: "old-timed-out-intent".into(), work_id:"old-work".into(),
         revision:1, grant_id:"old-grant".into(),
@@ -252,6 +255,11 @@ fn delayed_issued_for_old_intent_cannot_bind_or_run_the_new_goal() {
     let current = f.host.state.work("new-work").unwrap();
     assert_eq!(current.request_id, "new-intent");
     assert_eq!(current.goal, "only the new exact goal");
+    assert_eq!(current.mode, MODE_ADDRESSED_RETURN_V1);
+    assert_eq!(current.session_id, source);
+    assert_eq!(f.host.state.session(&source).unwrap().mode, MODE_CHAT);
+    assert!(f.host.state.session(&source).unwrap().work_id.is_none());
+    assert_eq!(f.host.state.iter_sessions().count(), 1);
     assert!(f.host.state.work("old-work").is_none());
     match f.bridge_commands.try_recv().unwrap() {
         BridgeCommand::Issue(issued) => {

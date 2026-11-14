@@ -12,10 +12,17 @@ integration must pass its own exact-candidate proof; this README is not that pro
 
 ## Supported scope
 
-Origin: new private Codex thread, one owner of all host inputs,
-`read-only` policy. Experimental dynamic-tool registration supplies
-`fractal_delegate`; the host-owned connection and native thread/turn/call
-envelope identify the caller. Arguments cannot issue permission.
+Origin for the legacy private route: new private Codex thread, one owner of
+all host inputs, `read-only` policy. Experimental dynamic-tool registration
+supplies `fractal_delegate`; the host-owned connection and native
+thread/turn/call envelope identify the caller. Arguments cannot issue
+permission.
+
+Addressed return does not open that private thread. The host records the
+selected ordinary Codex thread as the immutable return target, runs official
+dsh, and later sends one turn on that same thread. Grok and dsh are not
+return primaries. A missing or different thread is refused or blocked before
+a fresh thread is created.
 
 The original accepted native proof used Codex0.167.1; the new binding reports
 0.167.2. Critical public-source bodies were compared in

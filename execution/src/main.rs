@@ -531,18 +531,22 @@ fn work_start(args: &[String]) -> Result<(), CliError> {
     let project_id = opened.receipt.result.get("project_id").and_then(Value::as_str)
         .ok_or_else(|| CliError::new("project.ensure returned no exact project_id; work refused"))?;
     let from_session = value(args, "--from-session");
+    let mut payload = json!({
+        "project_id": project_id,
+        "goal": goal,
+        "criteria": value(args, "--criteria").unwrap_or_default(),
+        "model": value(args, "--model").unwrap_or_default(),
+        "effort": value(args, "--effort").unwrap_or_default(),
+        "from_session": from_session,
+    });
+    if let Some(executor) = value(args, "--executor") { payload["executor"] = json!(executor); }
+    if let Some(mode) = value(args, "--mode") { payload["mode"] = json!(mode); }
+    if has(args, "--authorize") { payload["authorize"] = json!(true); }
     let reply = request(
         &client,
         OP_WORK_START,
         Value::Null,
-        json!({
-            "project_id": project_id,
-            "goal": goal,
-            "criteria": value(args, "--criteria").unwrap_or_default(),
-            "model": value(args, "--model").unwrap_or_default(),
-            "effort": value(args, "--effort").unwrap_or_default(),
-            "from_session": from_session,
-        }),
+        payload,
         value(args, "--request-id"),
         Duration::from_secs(60),
     )?;
