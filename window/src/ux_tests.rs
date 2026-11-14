@@ -181,6 +181,17 @@ fn long_strings_are_unicode_safe() {
 }
 
 #[test]
+fn slint_reading_stays_available_while_a_session_is_busy() {
+    let src = include_str!("../ui/app.slint");
+    assert!(src.contains("enabled: root.navigation-open"));
+    assert!(src.contains("root.session-busy"));
+    assert!(src.contains("menu == \"attach\"") || src.contains("menu = root.menu == \"attach\""));
+    assert!(!src.contains("enabled: !root.busy"));
+    let feed = include_str!("../ui/event-feed.slint");
+    assert!(feed.contains("following"));
+}
+
+#[test]
 fn provider_mapping_is_opaque_and_stable() {
     assert_eq!(provider_index("codex"), 0);
     assert_eq!(provider_index("grok"), 1);

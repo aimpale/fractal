@@ -4,7 +4,8 @@ use crate::ChoiceEntry;
 pub enum CloseAction {
     Hide,
     Select(String),
-    New,
+    /// The last open tab stays. Closing it must not create an empty session.
+    Keep,
 }
 
 pub struct ClosePlan {
@@ -35,6 +36,9 @@ pub fn plan_close(
 ) -> Option<ClosePlan> {
     if !open.iter().any(|tab| tab.id.as_str() == id)
         || (id == active && (busy || permission_pending)) { return None; }
+    if id == active && !open.iter().any(|tab| tab.id.as_str() != id) {
+        return Some(ClosePlan { closed: closed.to_vec(), action: CloseAction::Keep });
+    }
     let mut closed = closed.to_vec();
     if !closed.iter().any(|tab| tab.id.as_str() == id && tab.title.as_str() == project) {
         closed.push(ChoiceEntry { id: id.into(), title: project.into(), detail: "".into() });
@@ -42,7 +46,7 @@ pub fn plan_close(
     let action = if id != active { CloseAction::Hide }
         else if let Some(next) = open.iter().find(|tab| tab.id.as_str() != id) {
             CloseAction::Select(next.id.to_string())
-        } else { CloseAction::New };
+        } else { CloseAction::Keep };
     Some(ClosePlan { closed, action })
 }
 
@@ -85,10 +89,12 @@ mod tests {
         assert!(matches!(plan.action, CloseAction::Hide));
     }
     #[test]
-    fn last_tab_uses_existing_new_session_action_and_rejects_unknown_ids() {
+    fn last_tab_stays_open_and_does_not_create_a_session() {
         let all = sessions();
         let plan = plan_close(&all[..1], &[], "p", "opaque/A:1", "opaque/A:1", false, false).unwrap();
-        assert!(matches!(plan.action, CloseAction::New));
+        assert!(matches!(plan.action, CloseAction::Keep));
+        assert!(plan.closed.is_empty());
+        assert_eq!(all.len(), 2);
         assert!(plan_close(&all, &[], "p", "opaque/A:1", "missing", false, false).is_none());
     }
 }

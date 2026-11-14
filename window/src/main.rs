@@ -2,6 +2,7 @@
 
 #[path = "../ui/session-tabs.rs"]
 mod session_tabs;
+mod desk;
 #[cfg(test)]
 mod ux_tests;
 
@@ -14,7 +15,7 @@ use fractal_execution::model::{
 use fractal_execution::protocol::{
     CommandEnvelope, PermissionView, Snapshot,
     OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_PROJECT_ENSURE,
-    OP_SESSION_CREATE, OP_SESSION_SELECT, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
+    OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -78,17 +79,17 @@ fn card(kind: &str, title: impl Into<String>, body: impl Into<String>, detail: i
 fn meta_card(title: impl Into<String>) -> EventExample {
     card("meta", title, "", "")
 }
-fn tool_card(tool: &fractal_execution::handoff::ToolRecord) -> EventExample {
+fn tool_card(session_id: &str, tool: &fractal_execution::handoff::ToolRecord) -> EventExample {
     let first_line = tool.detail.lines().next().unwrap_or("").trim();
     let path = short_chars(first_line, 96);
     let one = ToolExample {
-        call_id: short_id(&tool.call_id).into(),
+        call_id: desk::tool_key(session_id, &tool.call_id).into(),
         name: tool.name.clone().into(),
         path: path.into(),
         state: tool.status.clone().into(),
         state_label: tool_state_label(&tool.status).into(),
-        args: short_chars(&tool.detail, 900).into(),
-        result: short_chars(&tool.status, 160).into(),
+        args: desk::bounded_tool_text(&tool.detail).into(),
+        result: tool.status.clone().into(),
         changes: empty_changes(),
     };
     let mut out = card("tools", "", "", "");
@@ -161,6 +162,19 @@ fn pick_permission_option(p: &PermissionRequest, action: &str) -> Option<String>
         .or_else(|| p.options.iter().find(|o| o.kind.is_empty() && looks_like_allow(&o.id)))
         .map(|o| o.id.clone())
 }
+fn empty_dash(text: &str) -> &str { if text.is_empty() { "—" } else { text } }
+
+fn contract_reply(reply: &fractal_execution::protocol::WireReply) -> desk::HostReply {
+    desk::HostReply {
+        request_id: reply.receipt.request_id.clone(),
+        op: reply.receipt.op.clone(),
+        outcome: reply.receipt.outcome.clone(),
+        code: reply.receipt.code.clone(),
+        message: reply.receipt.message.clone(),
+        result: reply.receipt.result.clone(),
+    }
+}
+
 fn ui_choices(current: ModelRc<ChoiceEntry>, entries: Vec<ChoiceEntry>) -> ModelRc<ChoiceEntry> {
     if current.iter().eq(entries.iter().cloned()) { current } else { ModelRc::new(VecModel::from(entries)) }
 }
@@ -197,6 +211,10 @@ struct Ui {
     last_feed_sig: u64,
     suggested_page: Option<i32>,
     force_help: bool,
+    force_scroll: bool,
+    read_history: bool,
+    catalogue_asked: bool,
+    desk: desk::Desk,
     smoke: Option<Smoke>,
 }
 
@@ -263,6 +281,10 @@ impl Ui {
             last_feed_sig: 0,
             suggested_page: None,
             force_help: false,
+            force_scroll: false,
+            read_history: false,
+            catalogue_asked: false,
+            desk: desk::Desk::new(),
             smoke,
         }
     }
@@ -280,6 +302,14 @@ impl Ui {
         self.state.active_session.clone()
     }
 
+    fn session_is_busy(&self, id: &str) -> bool {
+        let in_flight = self.state.session(id).is_some_and(|session| session.in_flight.is_some());
+        let pending_send = self.pending.iter().any(|(request, source)| {
+            self.pending_inputs.contains(request) && source.as_ref().is_some_and(|(session_id, _)| session_id == id)
+        });
+        in_flight || pending_send
+    }
+
     fn apply_snapshot(&mut self, mut snapshot: Snapshot) -> bool {
         if snapshot.host_epoch != self.snapshot.host_epoch {
             self.status = "Host epoch сменился; viewer reattach без native replay".into();
@@ -293,6 +323,11 @@ impl Ui {
         for (id, draft) in &self.local_drafts {
             if let Some(session) = snapshot.state.session_mut(id) { session.draft = draft.clone(); }
         }
+        for project in &snapshot.state.projects {
+            for session in &project.sessions {
+                self.desk.bind_host_draft(&session.id, &session.draft, 0);
+            }
+        }
         self.snapshot = snapshot;
         self.state = self.snapshot.state.clone();
         let active = self.active_id();
@@ -301,18 +336,19 @@ impl Ui {
             .and_then(|id| self.snapshot.catalogs.get(id))
             .map(|c| c.models.clone())
             .unwrap_or_default();
-        self.efforts = active
-            .as_ref()
-            .and_then(|id| self.snapshot.catalogs.get(id))
-            .map(|c| c.efforts.iter().map(|e| ChoiceEntryModel {
-                id: e.id.clone(), label: e.label.clone(), detail: e.detail.clone(),
-            }).collect())
-            .unwrap_or_default();
+        self.efforts = active.as_ref().and_then(|id| self.snapshot.catalogs.get(id)).map(|catalog| {
+            let model = self.state.session(id).map(|session| session.model.as_str()).unwrap_or("");
+            let specific = self.models.iter().find(|choice| choice.id == model).filter(|choice| !choice.efforts.is_empty());
+            let efforts = specific.map(|choice| choice.efforts.as_slice()).unwrap_or(catalog.efforts.as_slice());
+            efforts.iter().map(|effort| ChoiceEntryModel {
+                id: effort.id.clone(), label: effort.label.clone(), detail: effort.detail.clone(),
+            }).collect()
+        }).unwrap_or_default();
         let ctx = active.as_ref().and_then(|id| self.snapshot.contexts.get(id)).cloned().unwrap_or_default();
         self.context_used = ctx.used;
         self.context_size = ctx.size;
         self.connected = active.as_ref().map(|id| self.snapshot.connected_sessions.contains(id)).unwrap_or(false);
-        self.busy = self.active().map(|s| s.in_flight.is_some()).unwrap_or(false) || !self.pending_inputs.is_empty();
+        self.busy = active.as_deref().is_some_and(|id| self.session_is_busy(id));
         self.permissions = self
             .snapshot
             .permissions
@@ -330,7 +366,7 @@ impl Ui {
         true
     }
 
-    fn command(&mut self, op: &str, target: Value, mut payload: Value) -> Result<(), String> {
+    fn command(&mut self, op: &str, target: Value, mut payload: Value) -> Result<String, String> {
         let source = target.get("session_id").and_then(Value::as_str)
             .or_else(|| payload.get("from_session").and_then(Value::as_str))
             .or(self.state.active_session.as_deref())
@@ -354,9 +390,15 @@ impl Ui {
         };
         let id = req.request_id.clone();
         self.client.send(req)?;
-        if matches!(op, OP_CHAT_SEND | OP_WORK_START) { self.pending_inputs.insert(id.clone()); self.busy = true; }
-        self.pending.insert(id, source);
-        Ok(())
+        if matches!(op, OP_CHAT_SEND | OP_WORK_START) {
+            self.pending_inputs.insert(id.clone());
+            let target_session = source.as_ref().map(|(session_id, _)| session_id.as_str());
+            if target_session.is_some_and(|session_id| Some(session_id) == self.state.active_session.as_deref()) {
+                self.busy = true;
+            }
+        }
+        self.pending.insert(id.clone(), source);
+        Ok(id)
     }
 
     fn poll_host(&mut self) -> bool {
@@ -366,7 +408,16 @@ impl Ui {
             let source = self.pending.remove(&event.command.request_id).flatten();
             match event.result {
                 Ok(reply) => {
+                    if event.command.op == fractal_execution::protocol::OP_HISTORY {
+                        let _ = self.desk.observe_history(&contract_reply(&reply));
+                        self.last_feed_sig = 0;
+                    } else {
+                        self.route_contract(&event.command, &reply);
+                    }
                     let accepted = reply.receipt.outcome == "accepted";
+                    if reply.receipt.outcome == "unknown" {
+                        self.status = format!("Исход неизвестен ({}); повтора нет", reply.receipt.code);
+                    }
                     if accepted {
                         if let Some((id, original)) = source {
                             if matches!(event.command.op.as_str(), OP_CHAT_SEND | OP_WORK_START) || original.starts_with('/') {
@@ -391,23 +442,22 @@ impl Ui {
         if let Some(snapshot) = self.client.snapshot() {
             changed |= self.apply_snapshot(snapshot);
         }
-        if self.snapshot.history_truncated {
-            self.status = "Показана часть истории; длинные сообщения отмечены как фрагменты.".into();
-        }
         if self.draft_dirty && self.draft_save_at.elapsed() >= Duration::from_millis(450) {
             self.draft_save_at = Instant::now();
             if let Some(id) = self.active_id() {
                 let text = self.active().map(|s| s.draft.clone()).unwrap_or_default();
+                let intent = self.desk.draft_intent(&id, &text);
                 let req = CommandEnvelope {
                     protocol: PROTOCOL,
                     kind: "command".into(),
                     request_id: new_id("draft"),
-                    op: fractal_execution::protocol::OP_DRAFT_SET.into(),
-                    target: serde_json::json!({"session_id": id}),
-                    payload: serde_json::json!({"text": text}),
+                    op: intent.op,
+                    target: intent.target,
+                    payload: intent.payload,
                     expected_seq: None,
                     expected_epoch: Some(self.client.host_epoch),
                 };
+                self.desk.note_draft_send(req.request_id.clone(), &id, &text);
                 if self.client.send(req.clone()).is_ok() {
                     self.pending.insert(req.request_id, Some((id, text)));
                     self.draft_dirty = false;
@@ -419,7 +469,90 @@ impl Ui {
             self.status = "Host endpoint закрыт; viewer больше не attached. Перезапустите окно для reattach.".into();
             changed = true;
         }
+        if self.read_history && !self.stopping {
+            self.pump_history();
+            if !self.catalogue_asked {
+                self.catalogue_asked = true;
+                self.refresh_catalogue();
+            }
+        }
         changed
+    }
+
+    fn pump_history(&mut self) {
+        let Some(session_id) = self.active_id() else { return; };
+        let Some(intent) = self.desk.next_history(&session_id) else { return; };
+        let request_id = new_id("hist");
+        let req = CommandEnvelope {
+            protocol: PROTOCOL,
+            kind: "command".into(),
+            request_id: request_id.clone(),
+            op: intent.op,
+            target: intent.target,
+            payload: intent.payload,
+            expected_seq: None,
+            expected_epoch: Some(self.client.host_epoch),
+        };
+        match self.client.send(req) {
+            Ok(()) => self.desk.arm_history(&request_id, &session_id),
+            Err(error) => {
+                self.desk.clear_history_inflight(&session_id);
+                self.status = format!("Чтение истории не поставлено в очередь: {}", short_chars(&error, 180));
+            }
+        }
+    }
+
+    fn refresh_catalogue(&mut self) {
+        let session_list = self.desk.list_sessions_intent(None, None);
+        match desk::admit(&session_list, PROTOCOL) {
+            Ok(intent) => { let _ = self.command(&intent.op, intent.target.clone(), intent.payload.clone()); }
+            Err(reason) => {
+                self.desk.fail_session_page("withheld", &reason);
+                self.status = reason;
+            }
+        }
+        let project_list = self.desk.list_projects_intent(None);
+        match desk::admit(&project_list, PROTOCOL) {
+            Ok(intent) => { let _ = self.command(&intent.op, intent.target.clone(), intent.payload.clone()); }
+            Err(reason) => self.desk.fail_project_page("withheld", &reason),
+        }
+    }
+
+    fn route_contract(&mut self, command: &CommandEnvelope, reply: &fractal_execution::protocol::WireReply) {
+        let host = contract_reply(reply);
+        let session = command.target.get("session_id").and_then(Value::as_str)
+            .or_else(|| command.payload.get("session_id").and_then(Value::as_str))
+            .unwrap_or("");
+        match command.op.as_str() {
+            desk::OP_SESSION_LIST => {
+                if host.outcome == "accepted" { let _ = self.desk.accept_session_page(&host.result, false); }
+                else { self.desk.fail_session_page(&host.code, &host.message); }
+            }
+            desk::OP_PROJECT_LIST => {
+                if host.outcome == "accepted" { let _ = self.desk.accept_project_page(&host.result, false); }
+                else { self.desk.fail_project_page(&host.code, &host.message); }
+            }
+            desk::OP_ACTIVITY_PAGE => {
+                if host.outcome == "accepted" { let _ = self.desk.accept_activity_page(&host.result, false); }
+                else { self.desk.fail_activity(&host.code, &host.message); }
+            }
+            desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(session, &host),
+            desk::OP_SESSION_INSPECT => { let _ = self.desk.observe_inspect(session, &host); }
+            "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
+            OP_CHAT_SEND => { let _ = self.desk.observe_send(&host); }
+            _ => {}
+        }
+        self.last_feed_sig = 0;
+    }
+
+    fn dispatch_intent(&mut self, intent: desk::Intent) -> Result<(), String> {
+        match desk::admit(&intent, PROTOCOL) {
+            Ok(intent) => self.command(&intent.op, intent.target.clone(), intent.payload.clone()).map(|_| ()),
+            Err(reason) => {
+                self.status = reason.clone();
+                Err(reason)
+            }
+        }
     }
 
     fn draft_changed(&mut self, text: String) {
@@ -429,6 +562,7 @@ impl Ui {
                 session.updated_at = now_ms();
                 let id = session.id.clone();
                 let text = session.draft.clone();
+                self.desk.set_composer(&id, text.clone());
                 self.local_drafts.insert(id, text);
                 self.draft_dirty = true;
                 self.draft_save_at = Instant::now();
@@ -463,6 +597,20 @@ impl Ui {
             return;
         }
         if text.starts_with('/') {
+            if let Some(session_id) = self.active_id() {
+                match self.desk.native_submit(&session_id, &text) {
+                    Ok(None) => { self.slash(&text); return; }
+                    Ok(Some(intent)) => {
+                        if let Err(error) = self.dispatch_intent(intent) {
+                            self.status = error;
+                        } else {
+                            self.status = "Native-команда отправлена выбранной сессии. Подстановка сама команду не исполняет.".into();
+                        }
+                        return;
+                    }
+                    Err(error) => { self.status = error; return; }
+                }
+            }
             self.slash(&text);
             return;
         }
@@ -470,26 +618,38 @@ impl Ui {
             self.status = "Слишком длинный ввод; текст сохранён".into();
             return;
         }
-        if self.busy {
-            self.status = "Ход/work уже идёт; ввод сохранён".into();
-            return;
-        }
         let Some(session) = self.active().cloned() else {
             self.status = "Нет активной сессии".into();
             return;
         };
+        if self.session_is_busy(&session.id) {
+            self.status = "Эта сессия занята; ввод сохранён. Другие вкладки можно читать.".into();
+            return;
+        }
         if session.is_work() {
             self.status = "Coordinated session не принимает обычный второй input".into();
             return;
         }
-        match self.command(
-            OP_CHAT_SEND,
-            serde_json::json!({"session_id": session.id}),
-            serde_json::json!({"text": text, "model": session.model, "effort": session.effort}),
-        ) {
-            Ok(_) => {
+        let capture = match self.desk.capture_send(&session.id, &text, 0) {
+            Ok(capture) => capture,
+            Err(error) => { self.status = error; return; }
+        };
+        let session_id = capture.session_id.clone();
+        let payload = serde_json::json!({
+            "text": capture.text,
+            "model": session.model,
+            "effort": session.effort,
+            "expected_draft_revision": capture.draft_revision,
+            "expected_config_revision": capture.config_revision,
+            "client_edit_id": capture.edit_id,
+            "attachment_refs": capture.attachment_refs,
+        });
+        match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id}), payload) {
+            Ok(request_id) => {
+                self.desk.remember_send(request_id, capture);
                 self.status = "Ожидаю подтверждение host; ввод сохранён".into();
                 self.suggested_page = Some(1);
+                self.force_scroll = true;
             }
             Err(e) => {
                 eprintln!("fractal-window submit: {e}");
@@ -608,15 +768,105 @@ impl Ui {
             }
             "/stop" => self.stop(),
             "/compact" => self.status = "Ручное сжатие не подключено; контекст не изменён".into(),
-            _ => self.status = format!("Неизвестная команда {command}; ввод сохранён"),
+            _ => self.status = format!("Команда {command} не из списка Fractal и не подтверждена native-каталогом; ввод сохранён"),
         }
     }
 
-    fn new_session(&mut self) {
-        if self.busy {
-            self.status = "Сначала завершите/остановите ход; ввод сохранён".into();
+    fn start_unbound(&mut self) {
+        let intent = desk::Desk::unbound_session_intent(&self.provider());
+        if let Err(error) = self.dispatch_intent(intent) {
+            self.status = error;
+        }
+    }
+
+    fn create_project(&mut self, parent: String, name: String) {
+        match desk::Desk::create_project_intent(&parent, &name) {
+            Err(error) => self.status = error,
+            Ok(intent) => {
+                if let Err(error) = self.dispatch_intent(intent) {
+                    self.status = error;
+                } else {
+                    self.status = "Создание каталога отправлено host. Имя сохранено до ответа.".into();
+                }
+            }
+        }
+    }
+
+    fn attach_file(&mut self, path: String) {
+        let Some(session_id) = self.active_id() else {
+            self.status = "Нет сессии для вложения".into();
+            return;
+        };
+        match self.desk.stage_attachment(&session_id, &path) {
+            Err(error) => self.status = error,
+            Ok(intent) => {
+                if let Err(error) = self.dispatch_intent(intent) {
+                    self.status = error;
+                }
+            }
+        }
+    }
+
+    fn insert_native(&mut self, command_id: String) {
+        let Some(session_id) = self.active_id() else { return; };
+        let Some(text) = self.desk.completion_insert(&session_id, &command_id) else {
+            self.status = "Команда не подставляется: её нет в доступном native-каталоге.".into();
+            return;
+        };
+        self.draft_changed(text);
+        self.status = "Команда подставлена в черновик и не отправлена.".into();
+    }
+
+    fn continue_selected(&mut self) {
+        let Some(session_id) = self.active_id() else { return; };
+        match self.desk.confirm_continue(&session_id) {
+            Err(error) => self.status = error,
+            Ok(intent) => {
+                if let Err(error) = self.dispatch_intent(intent) {
+                    self.status = error;
+                }
+            }
+        }
+    }
+
+    fn answer_permission_id(&mut self, option_id: String) {
+        let Some(permission) = self.current_permission().cloned() else {
+            self.status = "Нет активного запроса разрешения".into();
+            return;
+        };
+        if desk::Desk::permission_choice(
+            &permission.options.iter().map(|option| (option.id.clone(), option.kind.clone())).collect::<Vec<_>>(),
+            &option_id,
+        ).is_err() {
+            self.status = "Вариант не предлагался этим запросом. Подпись и порядок не выбирают ответ.".into();
             return;
         }
+        let session = self.active_id().unwrap_or_default();
+        let epoch = self.permissions.iter().find(|view| view.session_id == session).map(|view| view.connection_epoch)
+            .or_else(|| self.permissions.first().map(|view| view.connection_epoch)).unwrap_or(0);
+        let payload = serde_json::json!({"session_id": session, "connection_epoch": epoch, "permission_id": permission.id, "option": option_id});
+        match self.command(OP_CHAT_PERMISSION, Value::Null, payload) {
+            Ok(_) => self.status = "Ответ на exact native permission отправлен".into(),
+            Err(error) => self.status = short_chars(&error, 300),
+        }
+    }
+
+    fn open_activity(&mut self, row_id: String) {
+        let session_id = self.desk.activity.iter().find(|row| row.id == row_id).map(|row| row.session_id.clone())
+            .or_else(|| self.state.works.iter().find(|work| work.work_id == row_id).map(|work| work.session_id.clone()));
+        let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
+            self.status = "У этой записи нет session id. Основная вкладка не меняется.".into();
+            return;
+        };
+        let primary = self.active_id();
+        self.desk.open_side(&session_id);
+        self.status = format!(
+            "Фоновая сессия открыта справа. Основная вкладка {} не сменена и новых прав нет.",
+            primary.unwrap_or_else(|| "—".into())
+        );
+    }
+
+    fn new_session(&mut self) {
         match self.command(OP_SESSION_CREATE, Value::Null, serde_json::json!({"provider": self.provider(), "project_id": self.state.active_project})) {
             Ok(_) => self.status = "Новая logical session создана".into(),
             Err(e) => { eprintln!("fractal-window new session: {e}"); self.status = short_chars(&e, 300); }
@@ -624,6 +874,7 @@ impl Ui {
     }
 
     fn select_session(&mut self, id: &str) {
+        self.desk.select_local(id);
         match self.command(OP_SESSION_SELECT, serde_json::json!({"session_id": id}), Value::Null) {
             Ok(_) => self.status = "Сессия выбрана; native owner не перезапускается".into(),
             Err(e) => { eprintln!("fractal-window select session: {e}"); self.status = short_chars(&e, 300); }
@@ -783,32 +1034,46 @@ impl Ui {
         h.finish()
     }
 
-    fn message_card(&self, m: &ChatMessage) -> EventExample {
+    fn shown_body(&self, session_id: &str, message: &ChatMessage) -> String {
+        if let Some(full) = self.desk.history_complete_body(session_id, &message.id) {
+            return full.to_string();
+        }
+        if let Some(partial) = self.desk.history_body(session_id, &message.id) {
+            if partial.len() > message.body.len() {
+                return format!("{partial}\n… фрагмент, чтение history продолжается");
+            }
+        }
+        message.body.clone()
+    }
+
+    fn message_card(&self, session_id: &str, m: &ChatMessage) -> EventExample {
+        let body = self.shown_body(session_id, m);
         match m.role.as_str() {
-            "you" => card("user", format!("ВЫ · {}", provider_display(&self.provider())), m.body.clone(), self.provider()),
+            "you" => card("user", if m.author.is_empty() { format!("ВЫ · {}", provider_display(&self.provider())) } else { m.author.clone() }, body, self.provider()),
             "assistant" => {
-                let body = if m.status == "streaming" { format!("{}▌", m.body) } else { m.body.clone() };
-                card("text", provider_display(&self.provider()), body, "")
+                let body = if m.status == "streaming" { format!("{body}▌") } else { body };
+                let title = if m.author.is_empty() { provider_display(&self.provider()).to_string() } else { m.author.clone() };
+                card("text", title, body, "")
             }
             "tool" => {
                 if m.author.eq_ignore_ascii_case("thought") || m.author.eq_ignore_ascii_case("reasoning") {
-                    reasoning_card(format!("Мысли · {}", tool_state_label(&m.status)), short_chars(&m.body, 2400))
+                    reasoning_card(format!("Мысли · {}", tool_state_label(&m.status)), desk::bounded_tool_text(&body))
                 } else {
-                    tool_card(&fractal_execution::handoff::ToolRecord {
+                    tool_card(session_id, &fractal_execution::handoff::ToolRecord {
                         call_id: m.id.clone(), name: m.author.clone(), status: m.status.clone(),
-                        detail: m.body.clone(), evidence: None,
+                        detail: body, evidence: None,
                     })
                 }
             }
-            "notice" => card("notice", m.body.clone(), "", ""),
+            "notice" => card("notice", body, "", ""),
             "error" => {
-                let lower = m.body.to_ascii_lowercase();
-                let kind = if lower.contains("quota") || m.body.contains("квот") { "quota" }
-                    else if lower.contains("auth") || m.body.contains("авторизац") { "auth" }
+                let lower = body.to_ascii_lowercase();
+                let kind = if lower.contains("quota") || body.contains("квот") { "quota" }
+                    else if lower.contains("auth") || body.contains("авторизац") { "auth" }
                     else { "interrupted" };
-                card(kind, m.body.clone(), "", "")
+                card(kind, body, "", "")
             }
-            _ => card("text", m.author.clone(), m.body.clone(), ""),
+            _ => card("text", m.author.clone(), body, ""),
         }
     }
 
@@ -902,14 +1167,29 @@ impl Ui {
         let mut page1 = Vec::new();
         let mut page2 = Vec::new();
         let mut page3 = Vec::new();
-        if session.messages.is_empty() {
+        if session.messages.is_empty() && self.desk.history_entries(&session.id).is_empty() {
             page1.push(meta_card(format!("{} · новая сессия. Введите задачу или /help.", provider_display(&self.provider()))));
         }
+        let known: HashSet<&str> = session.messages.iter().map(|message| message.id.as_str()).collect();
+        for entry in self.desk.history_entries(&session.id) {
+            if known.contains(entry.message_id.as_str()) { continue; }
+            let message = ChatMessage {
+                id: entry.message_id, role: entry.role, author: entry.author, body: entry.body,
+                status: if entry.complete { entry.status } else { format!("{} · фрагмент", entry.status) },
+                meta: String::new(), updated_at: 0,
+            };
+            page1.push(self.message_card(&session.id, &message));
+        }
+        let history_note = self.desk.history_note(&session.id);
+        if !history_note.is_empty() { page1.push(meta_card(history_note)); }
+        if self.snapshot.history_truncated {
+            page1.push(meta_card("Снимок истории неполный. Недостающие сообщения дочитываются через history.page."));
+        }
         for m in &session.messages {
-            let entry = self.message_card(m);
+            let entry = self.message_card(&session.id, m);
             if m.role == "tool" { page2.push(entry.clone()); }
             page1.push(entry);
-            if m.role == "error" || m.role == "notice" { page3.push(self.message_card(m)); }
+            if m.role == "error" || m.role == "notice" { page3.push(self.message_card(&session.id, m)); }
         }
         for work in self.state.works.iter().filter(|w| w.session_id == session.id) {
             page1.push(self.work_card(work));
@@ -958,9 +1238,17 @@ impl Ui {
         ui.set_available_projects(ui_choices(ui.get_available_projects(), self.state.projects.iter().map(|p| ChoiceEntry {
             id: p.path.clone().into(), title: p.name.clone().into(), detail: p.path.clone().into(),
         }).collect()));
-        let sessions = self.state.active_project().map(|p| p.sessions.iter().map(|s| ChoiceEntry {
-            id: s.id.clone().into(), title: s.display_title().into(), detail: s.provider.clone().into(),
-        }).collect::<Vec<_>>()).unwrap_or_default();
+        let sessions = if self.desk.session_catalogue_loaded() {
+            self.desk.sessions.iter().map(|row| ChoiceEntry {
+                id: row.id.clone().into(),
+                title: if row.title.is_empty() { row.id.clone().into() } else { row.title.clone().into() },
+                detail: row.provider.clone().into(),
+            }).collect()
+        } else {
+            self.state.active_project().map(|p| p.sessions.iter().map(|s| ChoiceEntry {
+                id: s.id.clone().into(), title: s.display_title().into(), detail: s.provider.clone().into(),
+            }).collect::<Vec<_>>()).unwrap_or_default()
+        };
         let project_key = self.state.active_project().map(|p| p.path.as_str()).unwrap_or("");
         let (open, closed) = session_tabs::visible_tabs(&sessions, &ui.get_closed_tabs().iter().collect::<Vec<_>>(), project_key, self.state.active_session.as_deref().unwrap_or(""));
         ui.set_closed_tabs(ui_choices(ui.get_closed_tabs(), closed));
@@ -973,6 +1261,8 @@ impl Ui {
         ui.set_active_tab(provider_index(&provider));
         ui.set_connected(self.connected);
         ui.set_busy(self.busy);
+        ui.set_session_busy(self.busy);
+        ui.set_navigation_open(true);
         ui.set_stopping(self.stopping);
         ui.set_status(self.status.clone().into());
         ui.set_note(self.status.clone().into());
@@ -981,6 +1271,15 @@ impl Ui {
         ui.set_permission_pending(self.current_permission().is_some());
         ui.set_can_allow_once(self.current_permission().is_some_and(|p| pick_permission_option(p, "allow-once").is_some()));
         ui.set_can_deny(self.current_permission().is_some_and(|p| pick_permission_option(p, "deny").is_some()));
+        if let Some(permission) = self.current_permission() {
+            ui.set_permission_options(ui_choices(ui.get_permission_options(), permission.options.iter().map(|option| ChoiceEntry {
+                id: option.id.clone().into(),
+                title: if option.label.is_empty() { option.id.clone().into() } else { option.label.clone().into() },
+                detail: option.kind.clone().into(),
+            }).collect()));
+        } else {
+            ui.set_permission_options(ui_choices(ui.get_permission_options(), Vec::new()));
+        }
         ui.set_session_title(session.display_title().into());
         ui.set_session_title_short(short_chars(&session.display_title(), 26).into());
         ui.set_status_short(short_chars(&self.status, 28).into());
@@ -1001,9 +1300,11 @@ impl Ui {
         if self.force_help { ui.set_help_open(true); self.force_help = false; }
         ui.set_event_demo(true);
         ui.set_live(true);
-        if !self.draft_dirty && ui.get_draft().as_str() != session.draft {
-            ui.set_draft(session.draft.clone().into());
+        let composer = desk::Desk::composer_text(&self.local_drafts, &session.id, &session.draft);
+        if ui.get_draft().as_str() != composer {
+            ui.set_draft(composer.into());
         }
+        self.paint_contract(ui, &session);
         let sig = self.feed_signature(&session);
         if sig != self.last_feed_sig {
             let (p1, p2, p3) = self.build_feed(&session);
@@ -1011,11 +1312,116 @@ impl Ui {
             ui.set_live_page2(ModelRc::from(Rc::new(VecModel::from(p2))));
             ui.set_live_page3(ModelRc::from(Rc::new(VecModel::from(p3))));
             self.last_feed_sig = sig;
-            let weak = ui.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(60), move || {
-                if let Some(ui) = weak.upgrade() { ui.invoke_scroll_bottom(); }
-            });
+            if ui.invoke_tail_following() || self.force_scroll {
+                self.force_scroll = false;
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(60), move || {
+                    if let Some(ui) = weak.upgrade() { ui.invoke_scroll_bottom(); }
+                });
+            }
         }
+    }
+
+    fn paint_contract(&mut self, ui: &AppWindow, session: &fractal_execution::Session) {
+        let catalogue = if !self.desk.session_error.is_empty() {
+            self.desk.session_error.clone()
+        } else if self.desk.session_display_count().is_some() {
+            format!("Каталог сессий полный: {}.", self.desk.sessions.len())
+        } else if self.desk.session_catalogue_loaded() {
+            format!("Каталог сессий неполон: показано {}. Это не ноль и не весь журнал.", self.desk.sessions.len())
+        } else if self.snapshot.history_truncated {
+            "Снимок усечён и не является списком всех сессий.".into()
+        } else {
+            "Заголовки снимка не заменяют полный session.list.".into()
+        };
+        ui.set_catalogue_note(catalogue.into());
+        let config = self.desk.config.get(&session.id);
+        let effective = if let Some(config) = config {
+            if config.known {
+                format!(
+                    "запрошено {} / {} · действует {} / {}{}",
+                    empty_dash(&config.requested_model), empty_dash(&config.requested_effort),
+                    empty_dash(&config.effective_model), empty_dash(&config.effective_effort),
+                    if config.pending { " · ждёт следующий ход" } else { "" }
+                )
+            } else {
+                format!("в сессии {} / {} · effective native ещё не получен", empty_dash(&session.model), empty_dash(&session.effort))
+            }
+        } else {
+            format!("в сессии {} / {} · effective native ещё не получен", empty_dash(&session.model), empty_dash(&session.effort))
+        };
+        ui.set_effective_line(effective.into());
+        let commands = self.desk.commands.get(&session.id);
+        let (command_note, command_rows) = if let Some(face) = commands {
+            let note = match face.status.as_str() {
+                "available" => "Native-команды этой сессии. Выбор только подставляет текст.".to_string(),
+                "unsupported" => "Native-команды не поддержаны этим binding.".to_string(),
+                other => format!("Каталог команд: {other}. Пустой список не значит, что команд нет."),
+            };
+            let rows = face.commands.iter().map(|command| ChoiceEntry {
+                id: command.id.clone().into(),
+                title: format!("/{} {}", command.name, if command.supported { "" } else { "· не поддержано" }).into(),
+                detail: command.description.clone().into(),
+            }).collect();
+            (note, rows)
+        } else {
+            ("Каталог native-команд ещё не получен.".into(), Vec::new())
+        };
+        ui.set_commands_note(command_note.into());
+        ui.set_native_commands(ui_choices(ui.get_native_commands(), command_rows));
+        let chips = self.desk.attachments.get(&session.id).cloned().unwrap_or_default();
+        ui.set_attachments(ui_choices(ui.get_attachments(), chips.iter().map(|chip| ChoiceEntry {
+            id: if chip.id.is_empty() { chip.name.clone().into() } else { chip.id.clone().into() },
+            title: format!("{} · {}", chip.name, chip.note).into(),
+            detail: chip.state.clone().into(),
+        }).collect()));
+        let unknown_message = session.messages.iter().any(|message| message.status == "unknown");
+        let recovery = match self.desk.recovery_offer(&session.id, session.in_flight.is_some(), unknown_message) {
+            desk::RecoveryOffer::Reattach => ("Ход этой сессии жив. Повторная отправка не выполняется.".into(), false),
+            desk::RecoveryOffer::Continue => ("Работа прервана. Продолжение только явной кнопкой, без слепого повтора.".into(), true),
+            desk::RecoveryOffer::Reconcile => ("Исход неизвестен. Автоматического повтора нет.".into(), false),
+            desk::RecoveryOffer::Idle => (String::new(), false),
+        };
+        ui.set_recovery_note(recovery.0.into());
+        ui.set_recovery_can_continue(recovery.1);
+        let (activity_rows, activity_note) = self.activity_rows();
+        ui.set_activity(ui_choices(ui.get_activity(), activity_rows));
+        ui.set_activity_note(activity_note.into());
+        if let Some(side) = &self.desk.side_session {
+            ui.set_side_title(format!("Просмотр {side}. Основная вкладка не меняется, новых прав нет.").into());
+        }
+    }
+
+    fn activity_rows(&self) -> (Vec<ChoiceEntry>, String) {
+        if self.desk.activity_was_loaded() || !self.desk.activity_error.is_empty() {
+            let note = if let Some(count) = self.desk.activity_display_count() {
+                format!("Наблюдений {count}. Фаза, итог и источник показаны раздельно.")
+            } else if !self.desk.activity_error.is_empty() {
+                format!("{}. Неполный список не показан как ноль.", self.desk.activity_error)
+            } else {
+                format!("Показано {} записей activity.page, список неполон.", self.desk.activity.len())
+            };
+            let rows = self.desk.activity.iter().map(|row| ChoiceEntry {
+                id: row.id.clone().into(),
+                title: format!("{} · attempt {}", empty_dash(&row.phase), empty_dash(&row.attempt_id)).into(),
+                detail: format!(
+                    "id {} · session {} · work {} · actor {} · parent {} · source {} · outcome {} · observed {}",
+                    row.id, empty_dash(&row.session_id), empty_dash(&row.work_id), empty_dash(&row.actor_id),
+                    empty_dash(&row.parent_id), empty_dash(&row.source), empty_dash(&row.outcome), row.observed_at
+                ).into(),
+            }).collect();
+            return (rows, note);
+        }
+        let rows = self.state.works.iter().map(|work| ChoiceEntry {
+            id: work.work_id.clone().into(),
+            title: format!("{} · attempt {}", Self::display_stage(&work.stage), short_chars(&work.attempt_id, 18)).into(),
+            detail: format!(
+                "work {} · session {} · stage {} · result {} · delivery {}",
+                work.work_id, work.session_id, work.stage, empty_dash(&work.result_status), empty_dash(&work.delivery_state)
+            ).into(),
+        }).collect::<Vec<_>>();
+        let note = format!("В снимке {} work. Это не полный activity.page и не общий счётчик.", rows.len());
+        (rows, note)
     }
 
     fn smoke_tick(&mut self, ui: &AppWindow) {
@@ -1057,18 +1463,38 @@ fn main() -> Result<(), slint::PlatformError> {
             .unwrap_or_else(|| PathBuf::from("state"))
     });
     let cwd = parse_arg(&args, "--cwd");
-    let smoke = args.iter().any(|a| a == "--ui-self-test").then(|| Smoke {
+    let smoke_requested = args.iter().any(|a| a == "--ui-self-test");
+    let smoke = smoke_requested.then(|| Smoke {
         stage: 0,
         deadline: Instant::now() + Duration::from_secs(30),
     });
-    let mut bridge = match Ui::attach(home, cwd, smoke) {
-        Ok(ui) => ui,
-        Err(e) => {
-            eprintln!("fractal-window: cannot attach to authority host: {e}");
-            std::process::exit(2);
+    let boot = Ui::attach(home.clone(), cwd, smoke);
+    let ui = AppWindow::new()?;
+    let mut bridge = match boot {
+        Ok(mut ready) => { ready.read_history = true; ready }
+        Err(error) => {
+            eprintln!("fractal-window: cannot attach to authority host: {error}");
+            ui.set_live(false);
+            ui.set_bootstrap_note(format!(
+                "Окно не подключилось к host. Причина: {error}. Каталог state: {}. Новый host из этого окна не запускается. Закройте окно и повторите запуск.",
+                home.display()
+            ).into());
+            ui.set_status(format!("Нет соединения с host: {}", short_chars(&error, 240)).into());
+            if !args.iter().any(|a| a == "--no-maximize") { ui.window().set_maximized(true); }
+            EXIT_CODE.store(2, Ordering::SeqCst);
+            if smoke_requested {
+                slint::Timer::single_shot(Duration::from_millis(400), move || { let _ = slint::quit_event_loop(); });
+            }
+            let ui_handle = ui.as_weak();
+            ui.on_window_action(move |action| match action {
+                0 => { if let Some(ui) = ui_handle.upgrade() { ui.window().set_minimized(true); } }
+                1 => { if let Some(ui) = ui_handle.upgrade() { ui.window().set_maximized(!ui.window().is_maximized()); } }
+                _ => { if let Some(ui) = ui_handle.upgrade() { let _ = ui.hide(); } let _ = slint::quit_event_loop(); }
+            });
+            ui.run()?;
+            std::process::exit(EXIT_CODE.load(Ordering::SeqCst));
         }
     };
-    let ui = AppWindow::new()?;
     if !args.iter().any(|a| a == "--no-maximize") { ui.window().set_maximized(true); }
     ui.set_motion(!args.iter().any(|a| a == "--still"));
     if args.iter().any(|a| a == "--dark") {
@@ -1122,9 +1548,24 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(plan) = plan else { return; };
             ui.set_closed_tabs(ModelRc::new(VecModel::from(plan.closed)));
             match plan.action {
-                session_tabs::CloseAction::Select(next) => ui.invoke_session_picked(next.into()),
-                session_tabs::CloseAction::New => ui.invoke_new_session(),
-                session_tabs::CloseAction::Hide => state.borrow_mut().sync(&ui),
+                session_tabs::CloseAction::Select(next) => {
+                    let mut st = state.borrow_mut();
+                    let _ = st.command(OP_SESSION_CLOSE, serde_json::json!({"session_id": id.as_str()}), Value::Null);
+                    st.desk.close_local(id.as_str());
+                    drop(st);
+                    ui.invoke_session_picked(next.into());
+                }
+                session_tabs::CloseAction::Keep => {
+                    let mut st = state.borrow_mut();
+                    st.status = "Последняя вкладка остаётся. История не удаляется и новая сессия не создаётся.".into();
+                    st.sync(&ui);
+                }
+                session_tabs::CloseAction::Hide => {
+                    let mut st = state.borrow_mut();
+                    let _ = st.command(OP_SESSION_CLOSE, serde_json::json!({"session_id": id.as_str()}), Value::Null);
+                    st.desk.close_local(id.as_str());
+                    st.sync(&ui);
+                }
             }
         }});
     }
@@ -1151,6 +1592,70 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_new_session(move || { if let Some(ui) = weak.upgrade() { state.borrow_mut().new_session(); state.borrow_mut().sync(&ui); }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_attach_submit(move |path| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().attach_file(path.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_attach_remove(move |id| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            if let Some(session_id) = st.active_id() {
+                match st.desk.detach_attachment(&session_id, id.as_str()) {
+                    Ok(intent) => { let _ = st.dispatch_intent(intent); }
+                    Err(error) => {
+                        st.desk.attachments.entry(session_id).or_default().retain(|chip| chip.name != id.as_str() && chip.id != id.as_str());
+                        st.status = error;
+                    }
+                }
+            }
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_project_create(move |parent, name| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().create_project(parent.to_string(), name.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_no_project(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().start_unbound(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_native_insert(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().insert_native(id.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_continue_session(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().continue_selected(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_activity_picked(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_activity(id.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_permission_option(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().answer_permission_id(id.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_refresh_catalogue(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().refresh_catalogue(); state.borrow_mut().sync(&ui);
+        }});
     }
     {
         let weak = ui.as_weak(); let state = state.clone();

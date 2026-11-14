@@ -499,7 +499,11 @@ export component EventFeed inherits Rectangle {
     callback action(string);
     callback work-disclosure-changed(string, bool);
     out property <length> content-height: event-list.preferred-height;
-    public function scroll-bottom() { scrolling.content-y = min(0px, scrolling.height - scrolling.content-height); }
+    out property <bool> following: true;
+    public function scroll-bottom() {
+        scrolling.content-y = min(0px, scrolling.height - scrolling.content-height);
+        root.following = true;
+    }
     feed-keys := FocusScope {
         width: parent.width; height: parent.height;
         key-pressed(e) => {
@@ -514,6 +518,9 @@ export component EventFeed inherits Rectangle {
         scrolling := Flickable {
             x: 0px; y: 0px; width: root.width; height: root.height;
             content-width: self.width; content-height: event-list.preferred-height;
+            changed content-y => {
+                root.following = self.content-y <= min(0px, self.height - self.content-height) + 8px;
+            }
             event-list := VerticalLayout {
                 width: scrolling.width; height: self.preferred-height; spacing: 0px; padding-bottom: 20px;
                 for card in (root.page == 1 ? root.live-page1 : root.page == 2 ? root.live-page2 : root.live-page3): EventEntry {
