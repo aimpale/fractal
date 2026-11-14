@@ -109,6 +109,7 @@ export component AppWindow inherits Window {
     in-out property <bool> session-busy: false;
     in-out property <bool> connected: false;
     in-out property <bool> stopping: false;
+    in-out property <bool> pinned-stop-available: false;
     in-out property <bool> live: true;
     in-out property <string> provider: "codex";
     in-out property <string> selected-model: "";
@@ -203,7 +204,7 @@ export component AppWindow inherits Window {
     private property <length> dock: root.activity-open ? min(300px, max(200px, root.width * 0.30)) : 0px;
     private property <length> center-x: max(16px, (root.width - dock - 1056px) / 2);
     private property <length> center-width: min(1056px, root.width - dock - 32px);
-    private property <bool> notice-visible: root.bootstrap-note != "" || root.recovery-note != "" || root.catalogue-note != "" || root.effective-line != "" || root.permission-options.length > 0 || root.history-note != "" || root.modes-line != "" || root.capability-line != "" || root.runtime-line != "" || root.instruction-line != "" || root.reading-body != "";
+    private property <bool> notice-visible: root.pinned-stop-available || root.bootstrap-note != "" || root.recovery-note != "" || root.catalogue-note != "" || root.effective-line != "" || root.permission-options.length > 0 || root.history-note != "" || root.modes-line != "" || root.capability-line != "" || root.runtime-line != "" || root.instruction-line != "" || root.reading-body != "";
     private property <length> notice-height: min(168px, max(76px, root.height - 275px));
     private property <length> project-scroll-y: 0px;
     private property <length> project-page-height: 0px;
@@ -574,6 +575,7 @@ export component AppWindow inherits Window {
                     notice-copy := VerticalLayout {
                         x: 0px; y: 0px; width: parent.width; height: self.preferred-height;
                         padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px; spacing: 4px;
+                        if root.pinned-stop-available: TextButton { label: "Остановить CLI"; focus-entered => { notice-scroll.content-y = min(0px, max(notice-scroll.height - notice-scroll.content-height, -self.y)); } activated => { root.stop(); } }
                         if root.recovery-can-continue: TextButton { label: root.recovery-action; focus-entered => { notice-scroll.content-y = min(0px, max(notice-scroll.height - notice-scroll.content-height, -self.y)); } activated => { root.continue-session(); } }
                         if root.permission-options.length > 0: permission-box := VerticalLayout {
                             spacing: 4px;

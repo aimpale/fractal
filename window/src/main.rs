@@ -359,7 +359,18 @@ impl Ui {
         let pending_send = self.pending.iter().any(|(request, source)| {
             self.pending_inputs.contains(request) && source.as_ref().is_some_and(|(session_id, _)| session_id == id)
         });
-        in_flight || pending_send || self.queued_submits.contains_key(id) || self.desk.sends.values().any(|capture| capture.session_id == id)
+        let runtime_busy = self.desk.runtime_face(id, self.client.host_epoch).is_some_and(|runtime| runtime.busy);
+        in_flight || runtime_busy || pending_send || self.queued_submits.contains_key(id) || self.desk.sends.values().any(|capture| capture.session_id == id)
+    }
+
+    fn held_stop_attempt(&self, id: &str) -> Option<&str> {
+        let runtime = self.desk.runtime_face(id, self.client.host_epoch)?;
+        if runtime.actor_pinned != Some(true)
+            || runtime.actor_id.as_deref().is_none_or(str::is_empty) { return None; }
+        let connection = runtime.connection_epoch?;
+        let outcome = runtime.outcome.as_ref()?;
+        if outcome.connection_epoch != Some(connection) || outcome.attempt_id.is_empty() { return None; }
+        Some(&outcome.attempt_id)
     }
 
     fn apply_snapshot(&mut self, mut snapshot: Snapshot) -> bool {
@@ -393,6 +404,11 @@ impl Ui {
             }
         }
         self.snapshot = snapshot;
+        for (session, runtime) in &self.snapshot.runtime {
+            if runtime.host_epoch == self.client.host_epoch {
+                self.desk.observe_runtime(session, runtime.clone());
+            }
+        }
         self.state = self.snapshot.state.clone();
         if self.view_commands.is_empty() && self.snapshot.seq >= self.view_barrier_seq { self.view_wait_snapshot = false; }
         if self.desk.view_is_ready() { self.state.active_session = self.desk.selected.clone(); }
@@ -1541,8 +1557,12 @@ impl Ui {
             }
             return;
         }
-        let attempt = session.in_flight.clone();
-        if attempt.is_none() && !self.desk.sends.values().any(|capture| capture.session_id == session.id) {
+        let pending_send = self.desk.sends.values().any(|capture| capture.session_id == session.id);
+        let attempt = session.in_flight.clone().or_else(|| {
+            self.desk.runtime_face(&session.id, self.client.host_epoch)
+                .filter(|runtime| runtime.busy).and_then(|runtime| runtime.attempt_id.clone())
+        }).or_else(|| if pending_send { None } else { self.held_stop_attempt(&session.id).map(str::to_string) });
+        if attempt.is_none() && !pending_send {
             self.status = "Нет активного хода".into();
             return;
         }
@@ -2030,6 +2050,7 @@ impl Ui {
         ui.set_busy(false);
         ui.set_session_busy(false);
         ui.set_stopping(false);
+        ui.set_pinned_stop_available(false);
         ui.set_connected(false);
         ui.set_permission_pending(false);
         ui.set_can_allow_once(false);
@@ -2097,6 +2118,8 @@ impl Ui {
     }
 
     fn paint_contract(&mut self, ui: &AppWindow, session: &fractal_execution::Session) {
+        ui.set_pinned_stop_available(!self.session_is_busy(&session.id)
+            && !self.desk.stop_pending(&session.id) && self.held_stop_attempt(&session.id).is_some());
         ui.set_catalogue_note(self.catalogue_note().into());
         ui.set_catalogue_can_more(self.desk.sessions_can_continue() || self.desk.projects_can_continue() || self.desk.activity_can_continue());
         let config = self.desk.config.get(&session.id);

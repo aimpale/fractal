@@ -166,6 +166,146 @@ fn inspect_wire(id: &str, request: &str, value: Value) -> (CommandEnvelope, frac
     (command,fractal_execution::protocol::WireReply{protocol:PROTOCOL,kind:"reply".into(),receipt,snapshot_seq:2,snapshot:None})
 }
 
+fn held_runtime(id: &str) -> fractal_execution::presentation::RuntimeView {
+    let mut runtime=inspect_value(id,None)["runtime"].clone();
+    runtime["actor_id"]=serde_json::json!("owned-actor");
+    runtime["actor_pinned"]=serde_json::json!(true);
+    runtime["scope_hold_reason"]=serde_json::json!("owned_processes_unresolved");
+    runtime["phase"]=serde_json::json!("scope_held");
+    runtime["owned_active_processes"]=serde_json::json!(4);
+    runtime["owned_baseline_processes"]=serde_json::json!(2);
+    runtime["outcome"]=serde_json::json!({"attempt_id":"completed-attempt","state":"complete",
+        "source":"native_terminal","observed_at":1,"connection_epoch":1,
+        "native_session_id":null,"native_turn_id":null,"cause":null});
+    serde_json::from_value(runtime).unwrap()
+}
+
+#[test]
+fn appwindow_scope_held_preserves_send_and_addresses_stop_before_switching_tabs() {
+    use std::sync::mpsc;
+    Headless::install();
+    let ui=AppWindow::new().unwrap();
+    let mut fixture=ViewerFixture::new();
+    let origin=fixture.ui.active_id().unwrap();
+    let destination=fixture.ui.state.new_session("grok").unwrap();
+    fixture.ui.state.active_session=Some(origin.clone());
+    fixture.ui.state.presentation.selected_session=Some(origin.clone());
+    fixture.ui.state.presentation.open_sessions=vec![origin.clone(),destination.clone()];
+    let mut shot=fixture.ui.snapshot.clone(); shot.state=fixture.ui.state.clone(); shot.seq+=1;
+    shot.runtime.insert(origin.clone(),held_runtime(&origin));
+    assert!(fixture.ui.apply_snapshot(shot.clone()));
+    let server=fixture.server.take().unwrap();
+    let (stop_seen,stop_received)=mpsc::channel();
+    let (release_stop,stop_gate)=mpsc::channel();
+    let worker=std::thread::spawn(move || {
+        let server=FixtureServer(Some(server));
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let mut saw_stop=false; let mut saw_select=false;
+        while !(saw_stop && saw_select) && Instant::now()<deadline {
+            let Ok(event)=server.incoming.recv_timeout(Duration::from_millis(20)) else {continue;};
+            let fractal_execution::ipc::ServerIncoming::Command{command,reply}=event else {continue;};
+            assert_ne!(command.op,OP_CHAT_SEND,"Stop and a tab switch must not send a prompt");
+            if command.op==OP_CHAT_STOP {
+                saw_stop=true; stop_seen.send(command.clone()).unwrap();
+                stop_gate.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            if command.op==OP_SESSION_SELECT {
+                saw_select=true;
+                assert!(shot.state.select_session(command.target["session_id"].as_str().unwrap()));
+            }
+            shot.seq+=1;
+            let receipt=fractal_execution::CommandReceipt::accepted(&command.request_id,&command.op,shot.seq,"owned scope fixture");
+            let snapshot=if command.op=="snapshot" {Some(shot.clone())} else {None};
+            let _=reply.send(fractal_execution::protocol::WireReply{protocol:PROTOCOL,kind:"reply".into(),receipt,
+                snapshot_seq:shot.seq,snapshot});
+        }
+        assert!(saw_stop && saw_select,"both actual production callbacks must reach the peer");
+    });
+    let state=Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui);
+    assert!(!ui.get_session_busy(),"a held process count is not a running turn");
+    assert!(ui.get_pinned_stop_available());
+    assert!(ui.get_runtime_line().contains("исход: complete"));
+    assert!(ui.get_runtime_line().contains("это не признак работы модели"));
+    assert!(!ui.get_runtime_line().contains("Фоновая активность native ещё наблюдается"));
+    ui.invoke_stop();
+    let stop=stop_received.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(stop.target["session_id"].as_str(),Some(origin.as_str()));
+    assert_eq!(stop.payload,serde_json::json!({"attempt_id":"completed-attempt"}));
+    assert_eq!(stop.expected_epoch,Some(1));
+    ui.invoke_session_picked(destination.clone().into());
+    assert_eq!(ui.get_selected_session().as_str(),destination);
+    assert!(!ui.get_pinned_stop_available(),"the held actor control belongs to its source tab");
+    release_stop.send(()).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(3);
+    while state.borrow().desk.stop_pending(&origin) || !state.borrow().pending.is_empty() {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        assert!(Instant::now()<deadline,"both correlated receipts must arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    assert_eq!(ui.get_selected_session().as_str(),destination);
+    assert_eq!(state.borrow().desk.runtime_face(&origin,1).unwrap().actor_pinned,Some(true),
+        "a Stop request ACK does not confirm owned-process retirement");
+    drop(ui); drop(state);
+
+    // A separate explicit Send traverses draft save and chat.send on the same
+    // completed, held session. No unobserved pin may disable that gesture.
+    let ui=AppWindow::new().unwrap();
+    let mut fixture=ViewerFixture::new();
+    let origin=fixture.ui.active_id().unwrap();
+    let mut shot=fixture.ui.snapshot.clone(); shot.seq+=1;
+    shot.runtime.insert(origin.clone(),held_runtime(&origin));
+    fixture.ui.apply_snapshot(shot.clone());
+    let commands=fixture.commands.clone();
+    let worker=fixture.respond_sequence(vec![fractal_execution::protocol::OP_DRAFT_SET,OP_CHAT_SEND],shot);
+    let state=Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui);
+    assert!(!ui.get_session_busy());
+    ui.set_draft("next explicit request".into()); ui.invoke_draft_changed(ui.get_draft());
+    ui.invoke_submit(ui.get_draft());
+    let deadline=Instant::now()+Duration::from_secs(3);
+    while !commands.lock().unwrap().iter().any(|command|command.op==OP_CHAT_SEND)
+        || state.borrow().queued_submits.contains_key(&origin) || !state.borrow().desk.sends.is_empty() {
+        state.borrow_mut().poll_host(); state.borrow_mut().sync(&ui);
+        assert!(Instant::now()<deadline,"a count-only pin must permit the actual next explicit send");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    let commands=commands.lock().unwrap();
+    let send=commands.iter().find(|command|command.op==OP_CHAT_SEND).unwrap();
+    assert_eq!(send.target["session_id"].as_str(),Some(origin.as_str()));
+    assert!(!commands.iter().any(|command|command.op==OP_CHAT_STOP));
+}
+
+#[test]
+fn scope_held_stop_requires_observed_pin_and_the_current_source_connection() {
+    let mut fixture=ViewerFixture::new();
+    let id=fixture.ui.active_id().unwrap();
+    let valid=held_runtime(&id);
+    for pin in [None,Some(false)] {
+        let mut runtime=valid.clone(); runtime.actor_pinned=pin;
+        fixture.ui.desk.observe_runtime(&id,runtime);
+        assert!(fixture.ui.held_stop_attempt(&id).is_none(),"counts alone are not a confirmed pin");
+    }
+    let mut runtime=valid.clone(); runtime.outcome.as_mut().unwrap().connection_epoch=Some(0);
+    fixture.ui.desk.observe_runtime(&id,runtime);
+    assert!(fixture.ui.held_stop_attempt(&id).is_none(),"a previous connection outcome cannot retire the actor");
+    let mut runtime=valid.clone(); runtime.host_epoch=2;
+    fixture.ui.desk.observe_runtime(&id,runtime);
+    assert!(fixture.ui.held_stop_attempt(&id).is_none(),"a previous host identity is not reused");
+    fixture.ui.desk.observe_runtime(&id,valid.clone());
+    assert_eq!(fixture.ui.held_stop_attempt(&id),Some("completed-attempt"));
+    assert!(!fixture.ui.session_is_busy(&id));
+    let mut cleanup=valid.clone(); cleanup.observed_at+=1; cleanup.busy=true;
+    cleanup.scope_hold_reason=Some("cleanup_pending".into()); cleanup.attempt_id=Some("completed-attempt".into());
+    fixture.ui.desk.observe_runtime(&id,cleanup);
+    assert!(fixture.ui.session_is_busy(&id),"confirmed cleanup is distinct from count-only scope holding");
+    assert_eq!(fixture.ui.held_stop_attempt(&id),Some("completed-attempt"));
+    fixture.ui.desk.observe_runtime(&id,valid);
+    assert!(fixture.ui.session_is_busy(&id),"a late older inspect cannot undo confirmed cleanup");
+}
+
 #[test]
 fn stale_inspect_cannot_bypass_desk_and_replace_the_second_session_consumer() {
     let mut fixture=ViewerFixture::new();

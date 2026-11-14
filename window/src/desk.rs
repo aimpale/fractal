@@ -8,7 +8,7 @@
 //! before rejecting it, so those operations are withheld until protocol >= 2.
 
 use serde_json::{json, Value};
-use fractal_execution::presentation::{AttachmentRef, DraftSetRequest, ChatConfigRequest, NativeCommandRequest, ContinueRequest};
+use fractal_execution::presentation::{AttachmentRef, DraftSetRequest, ChatConfigRequest, NativeCommandRequest, ContinueRequest, RuntimeView};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const OP_PROJECT_LIST: &str = "project.list";
@@ -400,6 +400,7 @@ pub struct Desk {
     pub permissions: HashMap<String, Vec<PermissionFace>>,
     pub capabilities: HashMap<String, Vec<FaceCap>>,
     pub runtime_lines: HashMap<String, String>,
+    runtime_faces: HashMap<String, RuntimeView>,
     pub instruction_lines: HashMap<String, String>,
     inspect_generation: HashMap<String, u64>,
     pub activity: Vec<ActivityRow>,
@@ -469,6 +470,7 @@ impl Desk {
             permissions: HashMap::new(),
             capabilities: HashMap::new(),
             runtime_lines: HashMap::new(),
+            runtime_faces: HashMap::new(),
             instruction_lines: HashMap::new(),
             inspect_generation: HashMap::new(),
             activity: Vec::new(),
@@ -681,7 +683,7 @@ impl Desk {
         if self.side_session.as_deref() != Some(session) {
             self.model_catalogs.remove(session); self.commands.remove(session);
             self.capabilities.remove(session); self.permissions.remove(session);
-            self.runtime_lines.remove(session); self.instruction_lines.remove(session);
+            self.runtime_lines.remove(session); self.runtime_faces.remove(session); self.instruction_lines.remove(session);
         }
         self.prune_saved_composer(session);
     }
@@ -1666,7 +1668,11 @@ impl Desk {
             self.capabilities.insert(session.to_string(), parse_caps(caps));
         }
         if let Some(runtime) = reply.result.get("runtime") {
-            self.runtime_lines.insert(session.to_string(), runtime_line(runtime));
+            if let Ok(face) = serde_json::from_value::<RuntimeView>(runtime.clone()) {
+                self.observe_runtime(session, face);
+            } else {
+                self.runtime_lines.insert(session.to_string(), runtime_line(runtime));
+            }
         }
         if let Some(rows) = reply.result.get("instructions").and_then(Value::as_array) {
             self.instruction_lines.insert(session.to_string(), instruction_line(rows));
@@ -1888,6 +1894,21 @@ impl Desk {
         self.stops.insert(request_id, StopTicket { session_id: session.to_string(), attempt_id: attempt.to_string() });
     }
 
+    /// A runtime observation is scoped to its session and host incarnation.
+    /// A late inspect must not replace a more recent broadcast observation.
+    pub fn observe_runtime(&mut self, session: &str, runtime: RuntimeView) {
+        if runtime.session_id != session { return; }
+        if self.runtime_faces.get(session).is_some_and(|known| {
+            known.host_epoch == runtime.host_epoch && known.observed_at > runtime.observed_at
+        }) { return; }
+        self.runtime_lines.insert(session.to_string(), runtime_line(&serde_json::to_value(&runtime).unwrap_or(Value::Null)));
+        self.runtime_faces.insert(session.to_string(), runtime);
+    }
+
+    pub fn runtime_face(&self, session: &str, host_epoch: u64) -> Option<&RuntimeView> {
+        self.runtime_faces.get(session).filter(|runtime| runtime.host_epoch == host_epoch)
+    }
+
     pub fn stop_pending(&self, session: &str) -> bool {
         self.stops.values().any(|stop| stop.session_id == session)
     }
@@ -2070,6 +2091,17 @@ fn runtime_line(runtime: &Value) -> String {
     let mut parts=vec![format!("CLI: {} · {outcome}",runtime.get("phase").and_then(Value::as_str).unwrap_or("unknown"))];
     if runtime.get("native_background_pending").and_then(Value::as_bool)==Some(true) {
         parts.push("Фоновая активность native ещё наблюдается".into());
+    }
+    if runtime.get("actor_pinned").and_then(Value::as_bool)==Some(true) {
+        let reason=match runtime.get("scope_hold_reason").and_then(Value::as_str).unwrap_or("") {
+            "active_attempt"=>"активный ход",
+            "known_native_tasks"=>"подтверждённые фоновые задачи native",
+            "pending_permission"=>"ожидание разрешения",
+            "cleanup_pending"=>"очистка ещё не подтверждена",
+            "owned_processes_unresolved"=>"состав собственных процессов ещё не подтверждён; это не признак работы модели",
+            _=>"причина пока не уточнена",
+        };
+        parts.push(format!("CLI удерживается: {reason}."));
     }
     if let Some(active)=runtime.get("owned_active_processes").and_then(Value::as_u64) {
         let baseline=runtime.get("owned_baseline_processes").and_then(Value::as_u64)
