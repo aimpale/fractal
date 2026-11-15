@@ -250,6 +250,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-15:proof-no-bypass-semantic-escalation-existing-fractal-controls",
       "scope": "User will launch recon. Requests proof of actual instruction enforcement/no bypass within defined scope, semantic conflicts as forks/recommendations, verification of already supplied Fractal controls including effort, and final adoption decision accounting for changing functions/dependencies. Scope of technical constraints on Root versus delegates remains a question."
+    },
+    {
+      "id": "SRC-USER-UNIFORM-CONDITIONS-FULL-REVIEW-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:uniform-conditions-and-full-history-current-folder-review",
+      "scope": "Same mandatory conditions apply to every executor including Root, whose broader capabilities do not exempt compliance. User explicitly assigns full available project history/current-folder investigation and unification/removal of legacy conflict/noise as the stage after external recon acceptance and methodology approval; requests a separate discussion-source document now."
     }
   ],
   "definitions": [
@@ -339,7 +345,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: текущий этап — согласование методики\n\nПользователь продолжил обсуждение и предварительно принял направления методики. Сейчас подготовлен компактный кандидат для окончательного совместного согласования; затем согласуем архитектурные требования, критерии приёмки, гипотезы и развилки. После согласованного состава — внедрение в проект и отдельный архив исторических/конфликтующих материалов.\n\nМатериалы на Desktop: Fractal-Методика-к-согласованию-20261115.txt — текущий компактный кандидат; Fractal-Обновление-методики-рабочие-договорённости.txt — итерации и source pins; Grok-Brief-Fractal-Dev-Tools-Recon-20261115.txt — подготовленный внешний бриф. Версии и пределы — в dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R3.json. Бриф не отправлялся, Grok и новые модельные прогоны не запускались.\n\nРабочая методика ещё не заменена. Прежние инварианты должны уйти из чтения всех исполнителей при согласованном переходе; архивирование и перестройка входов пока не выполнены. Генерация/формальные проверки действуют, но общий автоматический отзыв брифов, подтверждение применения и проверка свежести перед эффектом ещё не внедрены.\n\nПолного входа для автономного общего GUI-каркаса пока нет. Сайд-работа запускается после согласования относящихся сценариев, смысла действий, состояний и пользовательской приёмки; необходимая разведка входит в её задание. Всего backend для этого ждать не требуется.\n\nАрхитектурная работа запрошена только на Ultra; ответственность Codex-зон — max; Grok/DSH — максимальный режим по умолчанию. Запрос и подтверждённое применение различаются, неподтверждённое переключение не объявляется состоявшимся. Постоянные роли моделей и новая полная harness не назначены.\n\nПеред реализацией пункта — результат, существенные развилки, рекомендация и последствия в основной чат; после сдачи — сделанное, несделанное, проверка, остаток и нужный вопрос. Рутинные действия в выданных границах не требуют постоянных подтверждений.\n\nСуществующие source-bound результаты и отдельный проверенный native readonly-путь сохранены. Кандидат907 имеет реальный провал ReadOnly и не принят для пользовательской пробы. P1/P2 и финальная пользовательская проба открыты. Main/GitHub, native/global configs и пользовательские данные не менялись. Новая крупная реализация не начинается из самого обсуждения.\n\nУточнение обсуждения: предложено до окончательного вердикта получить внешнюю разведку механизмов ведения разработки и оценку EGM/Goldfish. Бриф редакции2 подготовлен, но не выдан; польза установленного EGM0.1.1 на наших задачах не измерена, удаление не выполнено.\n\nПользователь запускает разведку сам. Её потенциально выданный брифR2 сохранён; отдельно подготовлено дополнение об имеющихся функциях Fractal, его передача не подтверждена. Проверка нашла уже использованную смену requested effort следующего хода одной native-зоны; фактический high/medium echo и управление Root текущей беседы не доказаны. Итоговый вердикт должен оценить применение существующих функций, реальную границу исключения обхода и последствия изменения зависимостей; эта граница ещё обсуждается.\n"
+      "text": "# Fractal: приёмка разведки и согласование методики\n\nСейчас подготовлены кандидат методики и отдельный документ-источник следующей полной ревизии. Их содержание не означает окончательного вердикта или внедрения. На Desktop: Fractal-Методика-к-согласованию-20261115.txt; Fractal-Единый-смысл-и-ревизия-системы-20261115.txt. Журнал обсуждения — Fractal-Обновление-методики-рабочие-договорённости.txt. Точные текущие версии и пределы — dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R4.json.\n\nВнешнюю разведку запускает пользователь. Ведущий подготовил бриф редакции2 и отдельное дополнение об имеющихся функциях Fractal; они не переписаны. Фактический запуск, получение/применение дополнения и результат внешнего исполнителя не наблюдались. Отчёт нужно принять, затем доработать и утвердить методику.\n\nОбязательные условия одинаковы для всех исполнителей, включая ведущего. У ведущего шире явно задаваемые возможности, но нет освобождения от условий. Техническое исключение обхода всеми инструментами ещё не обеспечено: existing issuer/consumer защищает свой маршрут, не произвольный shell/native-вызов. Смысловой конфликт выводится в основной чат вариантами, последствиями и рекомендацией до зависимого эффекта.\n\nСледующий этап запускается только после приёмки разведки и утверждения методики: полное исследование доступной проектной истории и нынешнего состава папки, совместное сведение смысла, требований, решений, критериев и судьбы гипотез/развилок. Затем согласованная замена рабочих входов и зависимых механизмов, отдельный архив истории/ошибочного слоя и приёмка перехода. Прежние инварианты должны уйти из чтения всех исполнителей. Полное исследование, новые архитектурные решения и архивация пока не начаты.\n\nАрхитектура запрошена только на Ultra; ответственность Codex-зон — max; Grok/DSH — максимальный поддерживаемый режим по запросу. Requested/effective различаются. Fractal уже управлял запросом effort следующего хода одной native-зоны, но это не доказательство перенастройки текущей Root-беседы; effective high/medium неизвестен. Существующие функции сначала оценить на полезное применение, а не создавать заново.\n\nПеред реализацией пункта — результат, существенные развилки, рекомендация и последствия в основной чат; после сдачи — сделанное, несделанное, проверка, остаток и нужный вопрос. Рутинные действия в выданных границах не требуют постоянных подтверждений. Полный автономный GUI-бриф ещё не готов; сайд-работа ждёт достаточного согласованного входа, не всего backend.\n\nРеализованы генерация/формальные проверки, но общий автоматический отзыв брифов и подтверждение свежести/применения перед эффектом не внедрены. Runtime b71 — scoped база; кандидат907 сохраняет реальный readonly-провал и не принят. P1/P2 и пользовательская проба открыты. Собственный тестовый host закрыт; новое постоянное подключение/конфиг-расширение не установлено. Main/GitHub, защищённые profiles/auth/history и пользовательские данные не изменялись.\n"
     }
   ],
   "requirements": [
@@ -5472,6 +5478,18 @@
       "verdict": "existing_scoped_controls_identified; benefit_and_full_enforcement_adoption_pending",
       "limits": "No Root-conversation effort control, high/medium effective echo or universal shell/callback confinement proven. No new model turn/service attachment or assumed delivery of addendum. Failed907 remains failed.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115",
+      "kind": "prepared_unified_meaning_and_full_review_discussion_source",
+      "source_commit": null,
+      "scope": "Separate Desktop source for full next-stage corpus review, semantic/architectural agreement, preserving useful functions and replacing active legacy input; common mandatory conditions resolved. Independently read-only reviewed.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R4.json"
+      ],
+      "verdict": "document_prepared_and_reviewed; next_stage_not_started",
+      "limits": "No full audit, architecture choice, invariant removal, archive/migration or technical enforcement rollout performed. Recon report acceptance and final methodology approval remain prerequisites.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -6983,7 +7001,7 @@
     {
       "id": "WS-METHOD-DISCUSSION",
       "title": "Совместное согласование методики и следующего архитектурного входа",
-      "status": "existing_controls_rechecked; proof_scope_and_adoption_discussed",
+      "status": "uniform_conditions_resolved; full_review_source_prepared; stage_prerequisites_pending",
       "owner": "Root with user",
       "branch": "dev",
       "base": "5b2a4ac6993b70fc873c489adbb8ed1c7fe0b9a7",
@@ -6993,7 +7011,8 @@
       "evidence_ids": [
         "E-METHOD-DISCUSSION-CANDIDATE-20261115",
         "E-METHOD-RECON-ADDENDUM-20261115",
-        "E-EXISTING-CONTROLS-REVIEW-20261115"
+        "E-EXISTING-CONTROLS-REVIEW-20261115",
+        "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115"
       ],
       "debt_ids": []
     }
@@ -7119,15 +7138,15 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Идёт согласование методики и границы доказательств исполнения. Уже существующие средства Fractal перепроверены: одна native-зона принимала max/high/medium для следующих ходов; effective high/medium неизвестен. Свежий doctor прошёл без host/model. Пользователь запускает разведку; брифR2 сохранён, отдельное дополнение подготовлено. Общая защита от обхода, применение обновлений и внедрение методики не приняты; P1/P2 открыты.",
+    "summary": "Подготовлен отдельный источник полного исследования истории и текущей папки. Обязательные условия одинаковы для всех, включая ведущего с более широкими возможностями. Старт полного этапа — после приёмки внешней разведки и утверждения методики; пока ни исследование, ни архивация, ни внедрение не начаты. Кандидат методики и текущие указатели обновлены; P1/P2 остаются открытыми.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-METHOD-DISCUSSION"
     ],
     "next_steps": [
-      "Получить внешнюю разведку пользователя с учётом отдельного дополнения, обсудить границу контроля ведущего/делегатов и критерии доказательства; затем вынести вердикт по методике и пригодности уже поставленных функций Fractal.",
-      "Совместно разобрать гипотезы/развилки, определить архитектурные требования, сценарии и критерии приёмки; существенные варианты предъявлять с рекомендацией и последствиями.",
-      "По достаточности входа выделить GUI-прототип в сайд-работу; затем выполнить согласованный переход проектных входов/архив и зависимую реализацию."
+      "Принять внешнюю разведку пользователя, сопоставить выводы с текущим кандидатом и существующими функциями, окончательно согласовать методику.",
+      "После обоих условий выполнить полное исследование доступной проектной истории и нынешней папки по отдельному документу-источнику; совместно свести смысл, требования, решения, критерии и судьбу гипотез/развилок.",
+      "Согласованно заменить рабочие входы и зависимые механизмы, сохранить историю отдельно и принять переход; GUI-сайд-работу запускать по достаточности её входа. Не объявлять whole P1/P2 закрытыми по подготовке документов."
     ],
     "parallel": [
       "Подготовленный внешний бриф инструментов можно выдать отдельно; он ещё не запущен. GUI-каркас ждёт достаточного согласованного входа. Общие mutable records остаются у Root."
@@ -7160,7 +7179,7 @@
     "current_preparation_status": "accepted_current_entry_scope",
     "current_preparation_acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
     "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
-    "method_candidate_evidence_id": "E-EXISTING-CONTROLS-REVIEW-20261115"
+    "method_candidate_evidence_id": "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115"
   },
   "plan_sections": [
     {
@@ -8547,22 +8566,84 @@
         "source_ref": "SRC-USER-EXISTING-CONTROLS-PROOF-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "b54afba273cce5308b9e13ee7f9e0b26bf7e184b37fea047a9aa32e58a75ad51",
+      "after_sha256": "f024db62430d48d6481f3c41b367cac9f00a3c40779f66ce23980351399ad21a",
+      "reason": "Latest user resolved uniform obligations and explicitly defined full next-stage research.",
+      "change": "Record resolved scope and gated full-review source without declaring investigation or rollout performed.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01",
+        "C14"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Next agent does not treat Root as exempt or mistake previous bounded reviews for the newly assigned full investigation.",
+      "verification": "Independent read-only document review, artifact hashes and current generated checks.",
+      "evidence_ids": [
+        "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-UNIFORM-CONDITIONS-FULL-REVIEW-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "User explicit uniform-conditions/full-review decision",
+        "source_ref": "SRC-USER-UNIFORM-CONDITIONS-FULL-REVIEW-20261115"
+      },
+      "impact": "goal"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "f024db62430d48d6481f3c41b367cac9f00a3c40779f66ce23980351399ad21a",
+      "after_sha256": "e764b6af81ee32d96457696d7fcc8f817acd7a03ba715739e377106eff2eba55",
+      "reason": "Remove accumulated obsolete current-stage prose and distinguish user-owned external launch from Root actions.",
+      "change": "Rewrite only factual current assignment coherently; retain historical versions in Git and iteration journal.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Current entry contains one consistent status instead of append-only conflicting snapshots.",
+      "verification": "Direct latest-user comparison, artifact pins and generated/current checks.",
+      "evidence_ids": [
+        "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-UNIFORM-CONDITIONS-FULL-REVIEW-20261115"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root current-pointer reconciliation",
+        "source_ref": "SRC-USER-UNIFORM-CONDITIONS-FULL-REVIEW-20261115"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "METHOD_PROOF_SCOPE_AND_EXISTING_CONTROL_REVIEW",
+    "status": "FULL_REVIEW_SOURCE_PREPARED_METHOD_RECON_PENDING",
     "conditions": [
-      "Разведку запускает пользователь; отдельное дополнение подготовлено, его получение/применение не наблюдалось. Техническая граница контроля ведущего и делегатов ещё не выбрана.",
-      "Бриф внешней разведки редакции2 подготовлен, но Grok не запускался; решение о Goldfish ждёт доказательств пользы.",
-      "Методические направления предварительно приняты; окончательный вердикт и внедрение ещё не состоялись.",
-      "Пользователь запросил архитектуру толькоUltra, владельцев Codex-зонmax и Grok/DSHmaximum; effective не выводится из записи запроса.",
-      "Архив/исключение прежних инвариантов и общий автоматический контроль устаревших брифов ещё не внедрены.",
-      "Кандидат907 не принят, P1/P2 и финальная пользовательская проба открыты."
+      "Обязательные условия одинаковы для всех исполнителей, включая ведущего с более широкими явно задаваемыми возможностями; техническая реализация ещё проверяется.",
+      "Внешнюю разведку запускает пользователь; её результат/приёмка и получение дополнения ведущим не наблюдались.",
+      "Полное исследование доступной проектной истории и текущей папки начинается после приёмки разведки и утверждения методики; сейчас подготовлен только документ-источник.",
+      "Вывод прежних инвариантов, архивирование и общий автоматический контроль устаревших заданий ещё не внедрены.",
+      "Кандидат907 не принят, P1/P2 и пользовательская проба открыты; собственный тестовый host закрыт, постоянное конфиг-расширение не установлено."
     ],
     "instructions": [
-      "Начать с текущего поручения и NEXT. Первичные источники/исторические receipts открывать адресно, старые prompts не выполнять.",
-      "Root один обновляет canonical. Новая сдача/контрпример применяется к затронутым текущим records до следующего зависимого задания.",
-      "Сначала действительный native-путь и сквозное поведение, затем минимальный контракт/изменение. Нет автоматического перехода к собственной harness или миграции всего стека."
+      "Начать с текущего поручения и NEXT; Desktop-документы обсуждения указаны в текущем receipt. Историю и старые prompts не выполнять как задания.",
+      "Root один обновляет текущие records; выдачу внешней разведки ведёт пользователь. Получение/применение поправок внешним исполнителем не предполагается.",
+      "Подготовка следующего полного исследования не является его запуском; сначала приёмка разведки и утверждение методики."
     ],
     "read_refs": [
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
