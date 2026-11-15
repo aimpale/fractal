@@ -4,9 +4,9 @@
 
 [Каноническая запись](project.json) · `dev/DEBTS.md` · `dev/sol/PLAN-architecture-20261114.md` · `dev/sol/architecture-plan-20261114/COVERAGE.md`
 
-Актуально: 2026-11-15.
+Актуально: 2026-11-16.
 
-Полезное ядро ревизии завершено и сведено: итог16.11 и компактная методикаред4 готовы к проверке пользователя. Весь архив не объявлен содержательно прочитанным; остатокявный. Новых глубоких циклов не запускаем. Продукт/архив/методика/архитектура/P1P2 не приняты этим отчётом.
+Шесть решений методики приняты с поправками: явные режимы независимой проверки и штатная работа с одним исполнителем; внешняя разведка рабочих механизмов до завершения обсуждения. Редакция5 и пакет Grok готовы. Запуск Grok не подтверждён; архитектура и техническое внедрение остаются на обсуждении.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **USEFUL_REVIEW_AND_METHOD4_READY_FOR_USER_REVIEW**. Useful core concluded under user cost feedback; exhaustive archive body coverage explicitly false.; All three owner reports read by Root; next user review, not another broad audit.; No method/architecture adoption, product change, archive/deletion or P1P2 closure inferred.
+Передача: **METHOD_SIX_DECISIONS_ACCEPTED_MECHANISM_RECON_PREPARED**. Six methodology decisions accepted with single-executor/review-mode and mechanism-recon amendments.; Grok brief and packet prepared; sending, execution and result not confirmed.; Product/configuration/archive rollout and full architecture remain unapproved by this discussion.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,13 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Пользователь проверяет итог ревизии16.11 и компактную редакцию4 методики; новые широкие архивные исследования не нужны по умолчанию.
-- Совместно оформить текущую карту цели/сценариев/обязанностей/границ/решений/приёмки, открывая только влияющие развилки.
-- По достаточности UX-входа выделить GUI-прототип; согласованный переход consumers/документов и отдельный архив — после review.
+- Передать Grok подготовленный пакет адресной разведки; не повторять общий каталог или весь архив.
+- Оценить рабочие механизмы, пользу архитектурной идеи, адаптацию и её последствия; уточнить способ исполнения методики.
+- Продолжить совместное обсуждение пользовательских сценариев, полноты native-возможностей и архитектурных развилок.
 
 ### Параллельно
 
-- Исследователи завершены. Root доставляет итог; новых model/runtime/build/qualityloops нет.
+- Новый параллельный агент не запущен. Grok получает цельный разбор; DSH возможен только для конкретного оставшегося вопроса.
 
 ### Права и сохранность
 

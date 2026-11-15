@@ -1,6 +1,6 @@
 {
   "schema": "fractal.project.truth.v1",
-  "updated": "2026-11-15",
+  "updated": "2026-11-16",
   "project": {
     "name": "Fractal",
     "purpose": "Fractal помогает человеку сохранять и продолжать осмысленную работу, пользоваться знаниями и опытом и получать полезный результат при смене проекта, сессии, модели и исполнителя. Собственное окно и общий вход для пользовательских и машинных обращений дают доступ к одной логической работе; память Fractal/mem сохраняет пригодное для дальнейшего применения. Устройство не привязано к конкретному исполнителю, модели, среде или технологии. Работа определяется функциями и критериями результата."
@@ -298,6 +298,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-16:historical-noise-cost-feedback-and-save-before-autocompact",
       "scope": "User questions value/cost of deep analysis of layered historical noise, then explicitly asks to persist context/state before autocompact. Root narrows further digging to necessary core, finalizes useful slice and labels unread residue honestly; user did not approve product rollout/archive or literal-full-coverage claim."
+    },
+    {
+      "id": "SRC-USER-METHOD-SIX-DECISIONS-20261116",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-16:user-accepts-six-method-forks-with-review-modes-and-mechanism-recon",
+      "scope": "User accepts six methodology recommendations; adds explicit no-independent-review or fresh-context same-executor mode so one executor is supported, and requests external Grok reconnaissance of actual mechanisms including architectural value and code/module adaptation. Discussion and own documents/current records only; no product/configuration/archive rollout."
     }
   ],
   "definitions": [
@@ -387,7 +393,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: полезный ревизионный итог готов к пользовательской проверке\n\nПо последнему уточнению пользователя о цене/шуме завершено полезное ядро ревизии без новых глубоких периферийных семейств. Все три владельца сдали bounded отчёты; Root прочитал их целиком и свёл результат. Исчерпывающее body-чтение всего архива не выполнено и не заявлено. Непрочитанное имеет FATE/пределы, не названо ни доказанным мусором, ни понятым.\n\nНа Desktop готовы Fractal-Итог-ревизии-20261116.txt и компактная рабочая редакция4 Fractal-Методика-к-согласованию-20261115.txt. Pins/scope — dev/sol/full-review-20261115/ROOT-CONSOLIDATION.json. Состояние перед компактом — CONTEXT-FOR-RESUME.md/AUTOCOMPACT-STATE.json; ROOT-REPORT-READS фиксирует уже прочитанные целиком финальные отчёты. Не читать их/первичку повторно и не спавнить владельцев заново. Следующий шаг — доставка/пользовательский review, не новый общий аудит.\n\nСвод сохраняет текущий пользовательский смысл, готовые функции и различает currentкод, retainedpackages, launchroutes и версииproofs.78ownerнаблюдений+4Root не82runtimebugs. Существенные нынешние предметы: выбранная пользовательская поставка, конкретные native/authorization controls, полный GUI-путь, полезная память/разгрузка и реально обеспечиваемая общая обязательность. Архитектурные варианты не утверждены по одному старому source.\n\nМетодика и архитектура ещё не утверждены/не внедрены. После пользовательской проверки — короткая текущая карта цели/сценариев/обязанностей/границ/решений/приёмки; только влияющие развилки и адресные источники. GUI-сайд-работа по достаточности входа. Перенос старого слоя в отдельный архив и изменение consumers отдельно после согласования. Main/GitHub, продукт/nativeconfigs/livehomes/архив не изменены; failed907 не принят, P1/P2 открыты.\n\nОбщие условия одинаковы для всех, Root шире возможности без исключений. АрхитектураUltra/ответственностьmax; requested/effective различаются. Byte-duplicates читаются1раз; duplicate-unreadcanonical неsemanticread, structuredparse неwholebody, диапазон не весь файл. Protectedauth/nativepersonalhistory/private не читать, deletedmedia не восстанавливать.3неоднозначныхDesktopфайла ждутответа, тела неоткрыты.0.169прошёл толькоdirectkernel0model; model/Fractal/MCP неаттестованы. Новые runtime/model/build/qualityloops этой сдачей не разрешены.\n"
+      "text": "# Fractal: принятые решения методики и адресная разведка механизмов\n\nПользователь обсуждает методику и архитектуру с Astra; после согласованного результата планирует вернуться к прежней модели для исполнения. Приняты шесть решений: ограниченный технический контроль определённых действий, общая карта функций с подробным текущим сценарием, адресное обновление заданий, граница самостоятельности/эскалации, проверка по последствиям ошибки и обоснованная автоматизация.\n\nПоправки пользователя: явный режим без независимой проверки либо чистый контекст того же средства; один доступный исполнитель является штатным случаем. Требуется адресная внешняя разведка Grok по рабочим механизмам. Пригодны архитектурная идея и адаптация части кода; кандидаты разбираются по исполняемым телам. DSH может помочь адресно при конкретной нехватке, но обязательная цепь исполнителей не назначена.\n\nНа Desktop: Fractal-Методика-к-согласованию-20261115.txt, редакция5; Grok-Brief-Fractal-Mechanisms-Recon-20261116.txt; пакет Grok-Fractal-Mechanisms-Recon-20261116.zip с брифом и прежней внешней разведкой. Pins/происхождение — dev/sol/full-review-20261115/DISCUSSION-UPDATE-20261116.json. Журнал обсуждения получил итерацию17. Пакет подготовлен; запуск, получение задания или результат Grok не подтверждены.\n\nСледующее: пользователь передаёт пакет Grok; ведущий оценивает источники, механику, применимость и цену адаптации, затем обсуждение продолжается к пользовательским сценариям и архитектурным развилкам. Принятие шести принципов не является техническим внедрением или окончательным утверждением всей архитектуры.\n\nПредыдущая ревизия завершена в полезной ограниченной области; все три финальных отчёта уже прочитаны. Весь архив прочитанным не объявлен. Не перезапускать исследователей и не перечитывать отчёты/первичку без адресного неизвестного. Исторические receipts и планы не текущие команды. Свежий вход — CONTEXT-FOR-RESUME.md и NEXT.\n\nПродукт, native/global-конфигурации, живые данные, перенос/удаление и main/GitHub не входят в нынешнее обсуждение. P1/P2 открыты. Защищённые источники/старые удалённые media сохраняют свои ограничения. Внешний бриф готовится для передачи пользователем, без самостоятельного запуска платных моделей или сторонних служб.\n"
     }
   ],
   "requirements": [
@@ -5648,6 +5654,18 @@
       "verdict": "delivered_useful_core_for_user_review; no_exhaustive_or_product_acceptance",
       "limits": "Archive body completeness not achieved; unread references and protected/unavailable scope explicit. No adopted method, runtime/P1P2 closure, implementation or archive actions.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-METHOD-SIX-DECISIONS-AND-RECON-BRIEF-20261116",
+      "kind": "accepted_method_decisions_and_prepared_external_brief",
+      "scope": "Six decisions and two user amendments recorded; candidate method5, addressed Grok brief and portable packet prepared. Previous method4 and review context preserved; no claim of Grok delivery or run.",
+      "paths": [
+        "dev/sol/full-review-20261115/DISCUSSION-UPDATE-20261116.json"
+      ],
+      "verdict": "six_principles_accepted; recon_prepared; architecture_and_implementation_pending",
+      "limits": "Candidate wording is a working synthesis; technical guarantees, integration, clean-context implementation, native capability parity and P1/P2 are not accepted by this record.",
+      "whole_phase_closed": false,
+      "source_commit": "8af1a9bf50ad9a218d65b394686855f6812b73ff"
     }
   ],
   "dependencies": [
@@ -7388,7 +7406,7 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Полезное ядро ревизии завершено и сведено: итог16.11 и компактная методикаред4 готовы к проверке пользователя. Весь архив не объявлен содержательно прочитанным; остатокявный. Новых глубоких циклов не запускаем. Продукт/архив/методика/архитектура/P1P2 не приняты этим отчётом.",
+    "summary": "Шесть решений методики приняты с поправками: явные режимы независимой проверки и штатная работа с одним исполнителем; внешняя разведка рабочих механизмов до завершения обсуждения. Редакция5 и пакет Grok готовы. Запуск Grok не подтверждён; архитектура и техническое внедрение остаются на обсуждении.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-FULL-LEGACY-MEANING",
@@ -7396,12 +7414,12 @@
       "WS-FULL-CURRENT-SYSTEM"
     ],
     "next_steps": [
-      "Пользователь проверяет итог ревизии16.11 и компактную редакцию4 методики; новые широкие архивные исследования не нужны по умолчанию.",
-      "Совместно оформить текущую карту цели/сценариев/обязанностей/границ/решений/приёмки, открывая только влияющие развилки.",
-      "По достаточности UX-входа выделить GUI-прототип; согласованный переход consumers/документов и отдельный архив — после review."
+      "Передать Grok подготовленный пакет адресной разведки; не повторять общий каталог или весь архив.",
+      "Оценить рабочие механизмы, пользу архитектурной идеи, адаптацию и её последствия; уточнить способ исполнения методики.",
+      "Продолжить совместное обсуждение пользовательских сценариев, полноты native-возможностей и архитектурных развилок."
     ],
     "parallel": [
-      "Исследователи завершены. Root доставляет итог; новых model/runtime/build/qualityloops нет."
+      "Новый параллельный агент не запущен. Grok получает цельный разбор; DSH возможен только для конкретного оставшегося вопроса."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7416,11 +7434,11 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Full factual project-history and current-folder research now, before user final acceptance; no product rollout.",
+    "stage_scope": "Joint methodology and architecture discussion; six principles accepted with amendments; external mechanism reconnaissance prepared; no product rollout.",
     "allowed_next": [
-      "read-only full source/meaning investigation",
-      "own research artifacts and accurate current-record updates",
-      "finite zero-model owned-fixture compatibility probes; no model/host replay"
+      "addressed read-only investigation supporting agreed discussion",
+      "own discussion/brief artifacts and accurate current-record updates",
+      "assessment of external source evidence and concrete architectural alternatives"
     ],
     "blocked_next": [
       "new dependent/full-phase evolution without its admission",
@@ -7431,7 +7449,7 @@
     "current_preparation_status": "accepted_current_entry_scope",
     "current_preparation_acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
     "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
-    "method_candidate_evidence_id": "E-FULL-REVIEW-START-20261115"
+    "method_candidate_evidence_id": "E-METHOD-SIX-DECISIONS-AND-RECON-BRIEF-20261116"
   },
   "plan_sections": [
     {
@@ -9102,30 +9120,56 @@
         "source_ref": "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "9affbb135633a51630469edb5019e5589c5f27bf99d0f5459aed815dddcdc634",
+      "after_sha256": "1d8d5f9b9d6bdc42034f0953d2733185462cfe4a6656d764e641fe8333100fcf",
+      "reason": "Latest user accepts six methodology decisions with two material amendments and requests concrete mechanism reconnaissance.",
+      "change": "Advance current discussion; explicitly support one executor and optional/fresh-context review; prepare source-based external brief.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Current entry recovers accepted principles, pending reconnaissance, explicit limits and next discussion without replaying completed audit.",
+      "verification": "Document/packet consistency, previous-version preservation, current projections and scoped repository checks.",
+      "evidence_ids": [
+        "E-METHOD-SIX-DECISIONS-AND-RECON-BRIEF-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-METHOD-SIX-DECISIONS-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "User accepts method decisions; Root records discussion and prepares requested research",
+        "source_ref": "SRC-USER-METHOD-SIX-DECISIONS-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "USEFUL_REVIEW_AND_METHOD4_READY_FOR_USER_REVIEW",
+    "status": "METHOD_SIX_DECISIONS_ACCEPTED_MECHANISM_RECON_PREPARED",
     "conditions": [
-      "Useful core concluded under user cost feedback; exhaustive archive body coverage explicitly false.",
-      "All three owner reports read by Root; next user review, not another broad audit.",
-      "No method/architecture adoption, product change, archive/deletion or P1P2 closure inferred."
+      "Six methodology decisions accepted with single-executor/review-mode and mechanism-recon amendments.",
+      "Grok brief and packet prepared; sending, execution and result not confirmed.",
+      "Product/configuration/archive rollout and full architecture remain unapproved by this discussion."
     ],
     "instructions": [
-      "Начать с текущего поручения и NEXT; Desktop-документы обсуждения указаны в текущем receipt. Историю и старые prompts не выполнять как задания.",
-      "Root один обновляет текущие records; выдачу внешней разведки ведёт пользователь. Получение/применение поправок внешним исполнителем не предполагается.",
-      "Подготовка следующего полного исследования не является его запуском; сначала приёмка разведки и утверждение методики."
+      "Начать с текущего поручения/NEXT и редакции5 методики. Последние прямые решения пользователя выше прежних сводок.",
+      "Ведущий актуализирует текущие records. Подготовленный внешний бриф передаёт пользователь; запуск/получение не предполагаются.",
+      "Полезная ревизия уже завершена и прочитана. Исторические задания, инварианты и receipts не создают нового обязательного исследования."
     ],
     "read_refs": [
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "repo/NEXT.md",
-      "repo/PRODUCT.md",
-      "dev/sol/p1p2-completion-20261115/resume-current.json",
-      "dev/sol/full-review-20261115/TASK.txt",
-      "dev/sol/full-review-20261115/CURRENT.json",
-      "dev/sol/full-review-20261115/RESUME-AUTHORIZATION.json",
       "dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md",
-      "dev/sol/full-review-20261115/AUTOCOMPACT-STATE.json"
+      "dev/sol/full-review-20261115/DISCUSSION-UPDATE-20261116.json"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -9139,7 +9183,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Consolidated bounded factual research and candidate method4 delivered for user review only.",
+    "ready_scope": "Six accepted methodological decisions and a prepared external mechanism reconnaissance packet; discussion only.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
