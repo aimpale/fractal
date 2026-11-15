@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-16.
 
-По сообщению пользователя Grok начал GUI/native-разведку. После сдачи — Sol6.1 high для сравнения и приёмка ведущим. Обсуждается Astra как ведущая сессия и Sol как ответственный за исполнение; новое внедрение не назначено.
+Архитектурная работа идёт через Astra в одном окне. Astra max исследует историю/Python-память, её Sol max — нынешний код; отдельный Sol6.1 max сравнивает полученную сдачу Grok Bot по GUI/native. Grok CLI и внешний Grok Bot различены. Продуктовые изменения и переход старой бумаги ещё не выполнены.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **GROK_GUI_NATIVE_RECON_STARTED_REPORTED_BY_USER**. Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.; User reports Grok started; independent process telemetry not checked. Sol6.1 high review remains pending actual delivery.; Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input.
+Передача: **PARALLEL_MEMORY_AND_GUI_RESEARCH_RUNNING**. One primary Astra communication window; current execution/review subagents use requested Sol6.1 max.; Memory origin/Python history and current code have separate owners; GUI/native delivered pool has another Sol max owner.; Grok CLI may be used within assignments; Grok Bot is external via user.; Research results, architecture and document-consumer cutover are not yet accepted; context settings unchanged.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,14 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Получить фактическую сдачу начатой Grok GUI/native-разведки; состояние запуска известно из сообщения пользователя.
-- После сдачи актуализировать REVIEW-BRIEF и запустить запрошенный Sol6.1 high для адресного сравнения.
-- Принять решающие выводы, обсудить пользовательские/архитектурные развилки и подготовить согласованный переход документов и машинных потребителей.
+- Принять адресные результаты истории/кода памяти и сравнения GUI/native; существенные выводы сверить с основаниями.
+- Совместно подготовить чистые архитектурные требования/сценарии/развилки/критерии и достаточный контракт для параллельного GUI-каркаса.
+- По согласованному результату выполнить переход документов/машинных потребителей, затем уточнять методику разработки по архитектуре.
 
 ### Параллельно
 
-- Grok ведёт разведку по сообщению пользователя; Sol high ещё не запущен и ждёт результата.
+- Astra max: Python/origin/history memory; её Sol max: current memory code/proofs.
+- Отдельный Sol6.1 max: GUI/native candidates; не дублирует память.
 
 ### Права и сохранность
 
@@ -49,3 +50,5 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 | Фронт | Статус / владелец | Source / кандидат | Объём и запрос | Evidence / долги |
 |---|---|---|---|---|
+| WS-MEMORY-ARCHITECTURE-20261116: История и преемственность памяти | running_read_only_research; /root/memory_history_architecture_20261116 | read-only; separate own report territories; base `e285b89ee6280e2bb5c559a006e9778ba71ed318`; candidate `—` | Astra max old Python/origin/history plus its Sol max current-code helper<br>Complete assigned scoped research, preserve evidence limits, submit to Root; no product edits. | E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116; — |
+| WS-GUI-NATIVE-COMPARISON-20261116: Сравнение GUI/native-кандидатов | running_read_only_research; /root/gui_native_candidates_review_20261116 | read-only; separate own report territories; base `e285b89ee6280e2bb5c559a006e9778ba71ed318`; candidate `—` | Sol6.1 max addressed comparison of delivered candidate pool<br>Complete assigned scoped research, preserve evidence limits, submit to Root; no product edits. | E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116; — |

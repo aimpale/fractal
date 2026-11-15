@@ -322,6 +322,12 @@
       "kind": "direct_user_statement_and_discussion",
       "ref": "conversation:2026-11-16:grok-started-discuss-astra-lead-sol-execution-context-sufficiency",
       "scope": "User reports Grok started the prepared reconnaissance and discusses keeping Astra for judgement/architecture/development direction, with Sol responsible for execution and optional Grok/DSH delegation. Role arrangement is under discussion; no new implementation or agent launch instructed."
+    },
+    {
+      "id": "SRC-USER-ASTRA-LEAD-SOL-MAX-MEMORY-AND-GUI-20261116",
+      "kind": "direct_user_decision_and_delivery",
+      "ref": "conversation:2026-11-16:one-window-sol-max-memory-python-history-grok-cli-bot-gui-delivery",
+      "scope": "User chooses one Astra communication window, Sol6.1 max subagents and safe parallelism; explicitly assigns deep memory history/code from Python and neural-origin source to Astra max; distinguishes autonomous Grok CLI from external Grok Bot; delivers GUI candidate pool for another Sol max; closes context-setting discussion without changes. Parallel GUI design is a proposed next line after sufficient business logic."
     }
   ],
   "definitions": [
@@ -411,7 +417,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: пул GUI/native-кандидатов для совместного выбора\n\nТекущий этап — обсуждение методики и архитектуры с Astra. Пользователь предложил: Grok собирает кандидатов с минимальным суждением и фактами о рабочих механизмах; Sol6.1 high сравнивает; ведущий принимает выводы и выносит существенные развилки пользователю. Этот состав относится к текущей разведке, не постоянная обязательная цепь каждой работы.\n\nУточнено: только локальная работа; текущая машина Windows. Подхват native-сессий желателен, включая ранее начатые; обнаружение/просмотр/живое подключение/ввод/остановка различаются по реальным возможностям native. Пользователь указал DSH subagent_fork: дочерняя работа в фоне, по запросу боковая панель с композером и управлением. Root адресно прочитал установленный UI-код0.2.2-rc.1: reuse общего Conversation, parent/child/mode адрес и отдельная проверка read-only. Серверный fork/default hidden, actual input/stop и универсальный attach не переаттестованы.\n\nНа Desktop готов Grok-Brief-Fractal-GUI-Native-Candidates-20261116.txt и пакет Grok-Fractal-GUI-Native-Candidates-20261116.zip; внутри BRIEF.txt и ограниченные сведения прошлой разведки/Timon/DSH. Состояние и pins — dev/sol/gui-native-candidates-20261116/PREPARATION.json. Будущее поручение Sol high — REVIEW-BRIEF.md в той же зоне; не запускать до новой сдачи и актуализации входа. Пользователь сообщил, что Grok начал разведку; отдельная телеметрия процесса ведущим не проверялась. Sol high ожидает фактическую сдачу.\n\nОжидаемая сдача: fractal-gui-native-candidates-recon-20261116.zip. Затем адресная оценка Sol6.1 high по принятым требованиям, проверка решающих выводов ведущим и совместный выбор. Отдельный прокси/служба и другой вспомогательный стек допустимы при полезности; прежняя собственная реализация не имеет автоматического преимущества.\n\nЗавершение планирования означает согласованный текущий вход и план проверяемого перехода. Внедрение должно заменить старые действующие документы и реальные машинные потребители — шаблоны, схемы, загрузчики/автоподачу, проверки, память/индексы — и обеспечить обычную работу без прежних инвариантов/истории. Накопление редакций этого не доказывает. Существенное изменение цели/прав/обязательного свойства эскалируется; нулевой риск смысловой ошибки не обещается.\n\nШесть решений методики и режимы проверки сохраняются; актуален кандидат редакции6. Прежняя разведка механизмов оценена с поправками, источники.docx разобраны Sol6.1 medium; эти работы завершены, не перезапускать их и не начинать полный архивный аудит.\n\nПродукт, native/global-конфигурации, живые данные, перенос/удаление и main/GitHub этим обсуждением не изменяются. P1/P2 открыты. Защищённые источники и удалённые media сохраняют ограничения. Допустимы адресное чтение, собственные материалы обсуждения и точные текущие записи.\n\nОбсуждается сохранение Astra ведущей сессией для смысла, развилок, архитектуры и приёмки; Sol — ответственным за исполнение с делегацией в выданных границах. Это текущая рабочая схема для согласования, не постоянная монополия ролей. Для планирования использовать уже полученный контекст; полный архив повторно не читать.\n"
+      "text": "# Fractal: параллельная архитектурная разведка памяти и GUI/native\n\nВедущая сессия и основное общение — Astra в этом окне. Пользователь разрешил Sol6.1 max как субагентов и параллелизм по независимым зонам. Grok — native CLI, Root/Sol могут запускать его в границах выданной задачи; Grok Bot — внешний исполнитель, которым управляет пользователь и передаёт сдачу. Эти названия не смешивать.\n\nОсновная уникальная инженерная область — память. По прямому поручению запущен /root/memory_history_architecture_20261116, Astra max: вся релевантная история памяти до рефакторинга, исходная Python-реализация, нейросетевой источник, переписывания и поздние полезные идеи. Исполняемые тела, consumers, тесты и старые scoped proofs обязательны для относящихся выводов; одних документов недостаточно. Его Sol6.1 max /current_memory_continuity отдельно исследует нынешний ноябрьский код/consumers/proofs без дублирования раннего Python. Старые удачные функции сохраняются по смыслу и улучшаются, не восстанавливается слепо каждая прежняя реализация.\n\nGrok Bot сдал dev/sol/fractal-gui-native-candidates-recon-20261116.zip, SHA256 b4b79e2b031f01394348379e8698b74cec003b843e7aa4fb9c6f9c91999190f7. Три файла распакованы в dev/sol/gui-native-candidates-20261116/grok, pins — DELIVERY-PINS.json. Отдельный /root/gui_native_candidates_review_20261116 запущен на Sol6.1 max для сравнительного разбора по актуальному REVIEW-BRIEF. Прежний high повышен прямым решением пользователя; Grok Bot входной пакет не переписывался. Отчёт ожидается в review/REVIEW.md; памяти эта зона не переаудирует.\n\nТекущая карта владельцев/прав: dev/sol/ARCHITECTURE-WORKSTATE-20261116.json. Исследования идут; предварительные сообщения не являются приёмкой. Ведущий принимает решающие выводы и обсуждает существенные развилки с пользователем. Новые агенты сверх назначенных не нужны по умолчанию.\n\nПоследовательность: чистые архитектурные требования и документы, согласование существенного смысла, затем переход в проект с адаптацией реальных машинных потребителей старых правил; развитие методики разработки уточняется по архитектуре. Минимальные действующие права/актуальность/эскалация применяются уже сейчас. Старые инварианты и история после перехода исключаются из обязательного входа; редакция документа сама не доказывает выполнения перехода.\n\nДизайн: пользователь предлагает параллельный статичный интерактивный каркас на Grok Bot по бизнес-логике, достаточность которой обеспечивает ведущий внутри пользовательских требований. Пока отдельный дизайн-бриф не выдан. Устойчивая часть GUI может идти независимо; нерешённые свойства памяти не выдаются за утверждённую логику.\n\nУсловия продукта: локальная работа Windows; чистый чат без проекта; сохранение native-возможностей; желательный подхват ранее начатых сессий; дочерний боковой чат по образцу DSH. Отдельные прокси/службы и вспомогательный стек допустимы при полезности. Одинаковые обязательства для всех, явные режимы проверки и штатная работа одного исполнителя сохраняются.\n\nПродукт, native/global-конфигурации, live data, перенос/удаление, установки и main/GitHub этими исследованиями не изменяются. Не читать auth/native personal history/archive private; удалённые media не восстанавливать. Пользователь попросил оставить окно контекста как было: конфиги не менялись, диагностику этого вопроса не продолжать без нового поручения. P1/P2 открыты.\n"
     }
   ],
   "requirements": [
@@ -5720,6 +5726,20 @@
       "verdict": "user_report_recorded; no_independent_process_or_role_acceptance_claim",
       "limits": "No external process telemetry or delivered result yet; no new implementation or Sol high launch.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116",
+      "kind": "explicit_delegation_and_delivery_state",
+      "source_commit": "e285b89ee6280e2bb5c559a006e9778ba71ed318",
+      "scope": "Three read-only research zones active: Astra max memory history, its Sol max current-memory helper, and separate Sol max GUI/native comparison. New Grok Bot archive verified and extracted; no outputs accepted yet.",
+      "paths": [
+        "dev/sol/ARCHITECTURE-WORKSTATE-20261116.json",
+        "dev/sol/memory-architecture-research-20261116/ROOT-ASSIGNMENT.json",
+        "dev/sol/gui-native-candidates-20261116/DELIVERY-PINS.json"
+      ],
+      "verdict": "research_assigned_running; root_acceptance_pending",
+      "limits": "Requested model/effort and assignments are recorded; no billing saving, completed findings, accepted architecture or implementation claimed. Context config unchanged.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -7337,6 +7357,38 @@
       ],
       "debt_ids": [],
       "requested_effort": "max"
+    },
+    {
+      "id": "WS-MEMORY-ARCHITECTURE-20261116",
+      "title": "История и преемственность памяти",
+      "status": "running_read_only_research",
+      "owner": "/root/memory_history_architecture_20261116",
+      "branch": "read-only; separate own report territories",
+      "base": "e285b89ee6280e2bb5c559a006e9778ba71ed318",
+      "candidate": null,
+      "scope": "Astra max old Python/origin/history plus its Sol max current-code helper",
+      "request": "Complete assigned scoped research, preserve evidence limits, submit to Root; no product edits.",
+      "evidence_ids": [
+        "E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116"
+      ],
+      "debt_ids": [],
+      "requested_effort": "max"
+    },
+    {
+      "id": "WS-GUI-NATIVE-COMPARISON-20261116",
+      "title": "Сравнение GUI/native-кандидатов",
+      "status": "running_read_only_research",
+      "owner": "/root/gui_native_candidates_review_20261116",
+      "branch": "read-only; separate own report territories",
+      "base": "e285b89ee6280e2bb5c559a006e9778ba71ed318",
+      "candidate": null,
+      "scope": "Sol6.1 max addressed comparison of delivered candidate pool",
+      "request": "Complete assigned scoped research, preserve evidence limits, submit to Root; no product edits.",
+      "evidence_ids": [
+        "E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116"
+      ],
+      "debt_ids": [],
+      "requested_effort": "max"
     }
   ],
   "deliveries": [
@@ -7460,16 +7512,20 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "По сообщению пользователя Grok начал GUI/native-разведку. После сдачи — Sol6.1 high для сравнения и приёмка ведущим. Обсуждается Astra как ведущая сессия и Sol как ответственный за исполнение; новое внедрение не назначено.",
+    "summary": "Архитектурная работа идёт через Astra в одном окне. Astra max исследует историю/Python-память, её Sol max — нынешний код; отдельный Sol6.1 max сравнивает полученную сдачу Grok Bot по GUI/native. Grok CLI и внешний Grok Bot различены. Продуктовые изменения и переход старой бумаги ещё не выполнены.",
     "delivery_id": "DEL-CLI-CORRECTION",
-    "workstream_ids": [],
+    "workstream_ids": [
+      "WS-MEMORY-ARCHITECTURE-20261116",
+      "WS-GUI-NATIVE-COMPARISON-20261116"
+    ],
     "next_steps": [
-      "Получить фактическую сдачу начатой Grok GUI/native-разведки; состояние запуска известно из сообщения пользователя.",
-      "После сдачи актуализировать REVIEW-BRIEF и запустить запрошенный Sol6.1 high для адресного сравнения.",
-      "Принять решающие выводы, обсудить пользовательские/архитектурные развилки и подготовить согласованный переход документов и машинных потребителей."
+      "Принять адресные результаты истории/кода памяти и сравнения GUI/native; существенные выводы сверить с основаниями.",
+      "Совместно подготовить чистые архитектурные требования/сценарии/развилки/критерии и достаточный контракт для параллельного GUI-каркаса.",
+      "По согласованному результату выполнить переход документов/машинных потребителей, затем уточнять методику разработки по архитектуре."
     ],
     "parallel": [
-      "Grok ведёт разведку по сообщению пользователя; Sol high ещё не запущен и ждёт результата."
+      "Astra max: Python/origin/history memory; её Sol max: current memory code/proofs.",
+      "Отдельный Sol6.1 max: GUI/native candidates; не дублирует память."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7484,7 +7540,7 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Joint local GUI/native architecture discussion; candidate reconnaissance and review pipeline prepared; no product or documentation-consumer cutover implemented.",
+    "stage_scope": "Parallel read-only memory continuity and local GUI/native architecture comparison; fresh architecture documents next, no product rollout.",
     "allowed_next": [
       "addressed read-only investigation supporting agreed discussion",
       "own discussion/brief artifacts and accurate current-record updates",
@@ -9294,26 +9350,58 @@
         "source_ref": "SRC-USER-GROK-STARTED-AND-LEAD-ROLE-DISCUSSION-20261116"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "a9a748423837c76032eab011f50591df1bcd39da396c1cbba509de12a77b91f5",
+      "after_sha256": "a96400f523a1324dcd53db726d839d11a0f7876f1083f1412daff9876b93cef4",
+      "reason": "User chooses one-window leadership, upgrades Sol to max, assigns detailed memory-code research and submits GUI pool for another reviewer.",
+      "change": "Record actual separate active owners, newest scope/order, delivered inputs and explicit Grok CLI/Bot distinction.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Continuation preserves ongoing work without duplicate agents, stale effort, or treating research as implemented architecture.",
+      "verification": "Actual spawn/list results, delivery identities and current projection checks.",
+      "evidence_ids": [
+        "E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-ASTRA-LEAD-SOL-MAX-MEMORY-AND-GUI-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "User explicitly assigns scoped parallel research; Root delegates and records",
+        "source_ref": "SRC-USER-ASTRA-LEAD-SOL-MAX-MEMORY-AND-GUI-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "GROK_GUI_NATIVE_RECON_STARTED_REPORTED_BY_USER",
+    "status": "PARALLEL_MEMORY_AND_GUI_RESEARCH_RUNNING",
     "conditions": [
-      "Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.",
-      "User reports Grok started; independent process telemetry not checked. Sol6.1 high review remains pending actual delivery.",
-      "Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input."
+      "One primary Astra communication window; current execution/review subagents use requested Sol6.1 max.",
+      "Memory origin/Python history and current code have separate owners; GUI/native delivered pool has another Sol max owner.",
+      "Grok CLI may be used within assignments; Grok Bot is external via user.",
+      "Research results, architecture and document-consumer cutover are not yet accepted; context settings unchanged."
     ],
     "instructions": [
-      "Начать с NEXT/текущего поручения и PREPARATION.json нового GUI/native-фронта.",
-      "Ожидается новая сдача fractal-gui-native-candidates-recon-20261116.zip; прежние механизмы и пользовательские источники уже разобраны.",
-      "Существенные архитектурные решения обсуждаются с пользователем; исторические поручения и старые инварианты не текущие команды."
+      "Начать с текущего поручения/NEXT и ARCHITECTURE-WORKSTATE. Не запускать дубликаты трёх активных исследовательских зон.",
+      "Сдача Grok Bot уже получена; Sol max её разбирает. История памяти — новый прямо разрешённый предметный срез, не повторный полный аудит всего архива.",
+      "Принимать выводы по фактам и относить их к версии/области; существенные смысловые развилки обсуждать с пользователем."
     ],
     "read_refs": [
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "repo/NEXT.md",
+      "dev/sol/ARCHITECTURE-WORKSTATE-20261116.json",
       "dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md",
-      "dev/sol/gui-native-candidates-20261116/PREPARATION.json",
-      "dev/sol/gui-native-candidates-20261116/DSH-SIDEBAR-NOTES.md"
+      "dev/sol/gui-native-candidates-20261116/DELIVERY-PINS.json"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -9327,7 +9415,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Ongoing joint discussion with user-reported external reconnaissance in progress; no implementation or new executor launch.",
+    "ready_scope": "Authorised parallel research in progress; no final architecture or implementation acceptance.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
