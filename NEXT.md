@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-15.
 
-Внешняя разведка принята ведущим как внешний обзор с поправками. Итоговая редакция2 методики и вердикт готовы к утверждению пользователем; полный этап истории/папки и архивация ещё не начаты. Goldfish оставлен опциональным, новые платформы не установлены. Обнаружен Codex0.169.0: старые0.167.2 native proofs не аттестуют новую версию. P1/P2 открыты.
+Полная ревизия не завершена: три исследователя прерваны общим лимитом. Сохранены coverage/findings,35наблюдений и промежуточное досье; новые платные сессии/fallback не запускались. Остаток и точка продолжения записаны. Нужен явный бюджет перед дальнейшими платными запусками; внедрение/архив/P1P2 не приняты.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **RECON_ACCEPTED_METHOD_FINAL_AWAITS_USER_APPROVAL**. Внешняя разведка принята ведущим только в её внешнем объёме с поправками; runtime/applicability не предполагаются.; Итоговая методика ждёт утверждения пользователем; полный history/current-folder этап и архивация не запускались.; Обязательные условия одинаковы для всех, у ведущего шире возможности; глобальная техническая защита от обхода ещё не доказана.; Новый установленный Codex0.169.0 требует проверки затронутой границы перед зависимым native-эффектом; старые0.167.2 proofs исторические.; Кандидат907 не принят, P1/P2 и пользовательская проба открыты; Goldfish не удалён, новые продукты не установлены.
+Передача: **FULL_REVIEW_INCOMPLETE_PARTIAL_RECOVERED_BUDGET_PENDING**. Full research was authorized now before method acceptance, but remains incomplete.; Three workers errored on shared usage limit; their saved partials recovered.; No paid restart/provider switch/lower effort/additional quality round without explicit agreed budget.; Current phase does not authorize product rollout/archive/deletion or claim35runtimebugs.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,13 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Утвердить пользователем итоговую редакцию2 методики с учётом отдельного вердикта по принятой разведке.
-- После утверждения запустить полный доступный history/current-folder этап по отдельному документу-источнику; независимые предметные зоны вести параллельно, существенные смыслы/развилки согласовывать.
-- Перед зависимым native-запуском адресно проверить влияние изменения Codex0.167.2→0.169.0; затем по готовности UX-входа выделить GUI-прототип и выполнить согласованный переход рабочих источников/архива.
+- Рассмотреть промежуточное досье и его подтверждённый/непроверенный остаток; не принимать его за full результат.
+- Согласовать явный бюджет/исполнителя дальнейшей модельной части; не перезапускать отказавшие агенты и не менять провайдер автоматически.
+- Продолжить с сохранённых coverage/дельт, завершить семантический охват, затем передать полный результат/кандидат методики пользователю.
 
 ### Параллельно
 
-- До утверждения методики — обсуждение и read-only подготовка. После утверждения — независимые зоны полного исследования; не новые установки или непроверенные model/host запуски.
+- Новых платных запусков нет; предыдущие три worker-сессии завершились ошибкой лимита. Локальная структурная сверка и сохранение результатов не подменяют отсутствующую семантическую приёмку.
 
 ### Права и сохранность
 
@@ -49,4 +49,6 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 | Фронт | Статус / владелец | Source / кандидат | Объём и запрос | Evidence / долги |
 |---|---|---|---|---|
-| WS-METHOD-DISCUSSION: Совместное согласование методики и следующего архитектурного входа | external_recon_accepted_scoped; method_revision2_awaits_user_approval; Root with user | dev; base `5b2a4ac6993b70fc873c489adbb8ed1c7fe0b9a7`; candidate `—` | Discussion documents and accurate current-state pointers only; no proposed-method implementation<br>Reconcile compact candidate, then jointly define architecture requirements/criteria/forks before agreed project transition. | E-METHOD-DISCUSSION-CANDIDATE-20261115; E-METHOD-RECON-ADDENDUM-20261115; E-EXISTING-CONTROLS-REVIEW-20261115; E-FULL-REVIEW-DISCUSSION-SOURCE-20261115; E-DEV-TOOLS-RECON-ACCEPTED-20261115; E-CODEX-INSTALLED-VERSION-CHANGE-20261115; — |
+| WS-FULL-LEGACY-MEANING: Полный смысловой исторический срез | interrupted_shared_usage_limit; saved_partial; not_complete; /root/legacy_meaning_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; — |
+| WS-FULL-HISTORY-METHOD: Полная история методики и причин drift | interrupted_shared_usage_limit; saved_partial; not_complete; /root/history_method_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; — |
+| WS-FULL-CURRENT-SYSTEM: Фактическая нынешняя система/версии/папки | interrupted_shared_usage_limit; saved_partial; not_complete; /root/current_system_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; — |

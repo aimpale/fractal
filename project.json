@@ -274,6 +274,18 @@
       "kind": "observed_public_executable",
       "ref": "dev/sol/p1p2-completion-20261115/recon-dev-tools-20261115/DELIVERY-PINS.json",
       "scope": "Public --version/exec --help observed0.169.0 and changed binarySHA. No profile/auth read, installation or model call."
+    },
+    {
+      "id": "SRC-USER-FULL-REVIEW-NOW-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:cli-contract-compatibility-and-full-review-now",
+      "scope": "User asks whether permanent CLI version pinning is needed and explicitly proposes full history/current-folder research now to improve candidate methodology, with his review/acceptance afterwards. Root starts factual research without product rollout/archive."
+    },
+    {
+      "id": "SRC-USER-CONTINUE-AFTER-QUOTA-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:continue-after-worker-usage-limit",
+      "scope": "User asked continue after shared quota errors. Root recovered saved work and produced honest partial dossier/remaining; no new paid worker or alternative provider launched without explicit budget."
     }
   ],
   "definitions": [
@@ -363,7 +375,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: утвердить методику и подготовить полный следующий этап\n\nВнешняя разведка сдана в fractal-dev-tools-recon-20261115.zip и принята ведущим как внешнее исследование с поправками. REPORT.md и SOURCES.md прочитаны полностью; решающие claims сверены адресно. Это не аттестация реализации Fractal, изоляции или стоимости. Для внешнего обзора доступ Grok к нашему репозиторию не требовался; для локальной применимости нужны текущие относящиеся исходники/proofs.\n\nНа Desktop готовы: Fractal-Вердикт-по-разведке-и-методике-20261115.txt; Fractal-Методика-к-согласованию-20261115.txt — итоговая редакция2 на утверждение пользователем; Fractal-Единый-смысл-и-ревизия-системы-20261115.txt — предмет полного следующего этапа. Точные текущие артефакты/пределы — dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R5.json. Исходные внешние брифы и отчёт не переписаны.\n\nПриёмка разведки выполнена в её внешнем объёме. Методика ещё не утверждена пользователем и не внедрена. После её утверждения — полное исследование доступной проектной истории и нынешней папки, совместное сведение смысла/требований/решений/приёмки; затем согласованный переход входов и отдельный архив. Полный этап и перенос не запускались.\n\nУсловия одинаковы для всех исполнителей, включая ведущего с более широкими явно заданными возможностями. Смысловой конфликт выносится пользователю с вариантами, последствиями и рекомендацией до зависимого эффекта. Рутинное в выданном охвате выполняется самостоятельно. Техническое исключение обхода всеми инструментами ещё не обеспечено; cooperating issuer/consumer не является глобальным sandbox.\n\nСуществующие Fractal controls сначала оцениваются на применение. Stop, освобождение actor и устаревание брифа различаются. Нельзя считать полный цикл актуальности закрытым по config revision. Свежий контекст, исключение instruction-файлов и OSrights проверяются отдельно. Goldfish оставлен опциональным, полный workflow по умолчанию не назначен. Новые внешние продукты не установлены.\n\nОбнаружен внешний version delta: установленный Codex0.169.0/SHAce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0. Прежние actual-effect proofs относятся к0.167.2; до зависимого native-применения нужна адресная проверка затронутой границы. Выполнялись только --version/exec --help; обновление ведущий не выполнял, новых native-модельных ходов нет. Методическое обсуждение/read-only подготовка продолжаются.\n\nАрхитектура запрошена толькоUltra, ответственность Codex-зонmax, Grok/DSHmaximum по поддержанному запросу; requested/effective различаются. Полный GUI-бриф ещё не готов; сайд-работа запускается по достаточности сценариев/приёмки. Сохранённые полезные scoped результаты не закрывают whole P1/P2; кандидат907 с readonly-провалом не принят. Собственный тестовый host закрыт, постоянное расширение native-конфига не установлено. Main/GitHub и защищённые данные не изменялись.\n"
+      "text": "# Fractal: восстановить и продолжить незавершённую полную ревизию\n\nПоследний порядок пользователя: полное исследование доступной проектной истории и нынешней папки выполняется до его окончательной проверки/приёмки, чтобы дополнить кандидат методики. Исследование начато, но не завершено. Три назначенные сессии завершились ошибкой общего usage limit. Пользователь попросил продолжить; Root восстановил сохранённый срез без новых платных запусков/провайдерного fallback/снижения усилия.\n\nТекущая передача: dev/sol/full-review-20261115/RECOVERY-HANDOFF.json и PARTIAL-CONSOLIDATION.json. Исходные COVERAGE/FINDINGS по зонам сохранены без переименования в final. CONTINUATION-*.json и recovered legacyremaining описывают остаток и границы его идентификации. Desktop: Fractal-Полная-ревизия-промежуточный-результат-20261115.txt. Current-system REPORT остался заглушкой; дополнительные сообщения агента сохранены отдельно как observations, не runtime-proof.\n\nНельзя объявлять full по inventory41689,35findings или количеству ledger rows. Не повторять уже покрытое; следующий семантический проход по remaining/дельтам с точными источниками. Перед новыми платными агентами, другим провайдером или дополнительным quality-loop требуется явное согласование исполнителя/бюджета; оно запрошено и пока не получено.\n\nОбщие условия для всех; у Root шире возможности без освобождения от них. Смысловой конфликт — варианты/последствия/рекомендация до зависимого эффекта. Архитектура толькоUltra, responsibilitymax, Grok/DSHmaximum по поддержанному запросу; requested/effective не подменяются. Исторические инструкции — данные. Protectedauth/nativepersonalhistory/livehomes и архивprivate не сканируются; удалённые медиа не восстанавливаются. Продуктовые изменения/перенос/удаления не назначены самой ревизией.\n\nВерсия CLI — атрибут evidence, не вечная фиксация.0.169.0 уже прошёл прежний directkernelконтракт3cases,parent/child,0моделей. Это не аттестует model/Fractal/MCP/network пути. Функции текущего кода, принятого b71runtime и failed907candidate различаются; P1/P2 и пользовательская проба открыты. Внешняя разведка принята в своём объёме; методика и архитектура окончательно не приняты.\n"
     }
   ],
   "requirements": [
@@ -5535,6 +5547,45 @@
       "verdict": "version_delta_observed; runtime_revalidation_pending",
       "limits": "Only --version and exec --help executed. Old proofs retained as historical, no new model/OS enforcement validation.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-FULL-REVIEW-START-20261115",
+      "kind": "user_authorized_full_factual_review_started",
+      "source_commit": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "scope": "Global inventory and three semantic/current-system zones started now before final method approval, by latest user direction.",
+      "paths": [
+        "dev/sol/full-review-20261115/START.json",
+        "dev/sol/full-review-20261115/TASK.txt"
+      ],
+      "verdict": "in_progress; no_full_coverage_claim",
+      "limits": "No product implementation, archive/deletion or user acceptance. Inventory is structural only.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-CODEX-KERNEL-COMPAT-0169-20261115",
+      "kind": "actual_zero_model_current_native_kernel_compatibility",
+      "source_commit": null,
+      "scope": "Same directkernel contract on0.169.0: allowed reads, read-only denied controlled inside/outside writes, workspace inside permitted/outside denied, actual parent+child and independent markers.",
+      "paths": [
+        "dev/sol/full-review-20261115/compat-codex-0.169.0/RESULT.json",
+        "dev/sol/full-review-20261115/compat-codex-0.169.0/DERIVATION.json"
+      ],
+      "verdict": "passed_direct_kernel_contract_only",
+      "limits": "0model; no Fractal/model/MCP/network route acceptance, no new grant/globalconfig installation. Old proofs unchanged.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
+      "kind": "saved_partial_research_recovery",
+      "source_commit": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "scope": "Three interrupted-domain artifacts recovered,35persisted findings consolidated with explicit levels/remaining; interim Desktop dossier and continuation lists prepared.",
+      "paths": [
+        "dev/sol/full-review-20261115/RECOVERY-HANDOFF.json",
+        "dev/sol/full-review-20261115/PARTIAL-CONSOLIDATION.json"
+      ],
+      "verdict": "partial_saved_not_complete",
+      "limits": "Workers errored by shared usage limit; source completeness not achieved. No runtime defect certification from static observations, no new paid fallback or product/archive changes.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -6672,9 +6723,10 @@
       "evidence_ids": [
         "E-READONLY-NATIVE-VIOLATION",
         "E-CODEX-NATIVE-EXEC-VERIFIED-20261115",
-        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115"
+        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115",
+        "E-CODEX-KERNEL-COMPAT-0169-20261115"
       ],
-      "reason": "Original907 integration failed actual readonly writes. Separate0.167.2 kernel/exec proof passed in its version. Installed binary now0.169.0 with a differentSHA; safe integration and addressed current-version revalidation remain open. Original failure cause not uniquely established.",
+      "reason": "Original907 model/integration readonly failed.0.167.2 kernel+exec historical proof retained;0.169.0 now passed the same directkernel positive/negative parent+child contract. Model/Fractalroute current-version proof and safe integration remain separate open scope.",
       "closure": "Repair supported native task-filesystem enforcement and verify independently denied fresh-regression writes plus actual permission/full supported paths. Preserve baseline native behavior. Never replay the original effect or claim universal connected-tool confinement.",
       "owner": "Retained native rights session; Root independent actual-effect acceptance"
     },
@@ -7070,7 +7122,7 @@
     {
       "id": "WS-METHOD-DISCUSSION",
       "title": "Совместное согласование методики и следующего архитектурного входа",
-      "status": "external_recon_accepted_scoped; method_revision2_awaits_user_approval",
+      "status": "candidate_under_full_factual_review; final_user_acceptance_after_results",
       "owner": "Root with user",
       "branch": "dev",
       "base": "5b2a4ac6993b70fc873c489adbb8ed1c7fe0b9a7",
@@ -7083,9 +7135,62 @@
         "E-EXISTING-CONTROLS-REVIEW-20261115",
         "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115",
         "E-DEV-TOOLS-RECON-ACCEPTED-20261115",
-        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115"
+        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115",
+        "E-FULL-REVIEW-START-20261115",
+        "E-CODEX-KERNEL-COMPAT-0169-20261115"
       ],
       "debt_ids": []
+    },
+    {
+      "id": "WS-FULL-LEGACY-MEANING",
+      "title": "Полный смысловой исторический срез",
+      "status": "interrupted_shared_usage_limit; saved_partial; not_complete",
+      "owner": "/root/legacy_meaning_full",
+      "branch": "read-only source research",
+      "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "candidate": null,
+      "scope": "Assigned domain under full-review/TASK; outputs only in own report/coverage files",
+      "request": "Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive",
+      "evidence_ids": [
+        "E-FULL-REVIEW-START-20261115",
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+      ],
+      "debt_ids": [],
+      "requested_effort": "ultra"
+    },
+    {
+      "id": "WS-FULL-HISTORY-METHOD",
+      "title": "Полная история методики и причин drift",
+      "status": "interrupted_shared_usage_limit; saved_partial; not_complete",
+      "owner": "/root/history_method_full",
+      "branch": "read-only source research",
+      "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "candidate": null,
+      "scope": "Assigned domain under full-review/TASK; outputs only in own report/coverage files",
+      "request": "Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive",
+      "evidence_ids": [
+        "E-FULL-REVIEW-START-20261115",
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+      ],
+      "debt_ids": [],
+      "requested_effort": "max"
+    },
+    {
+      "id": "WS-FULL-CURRENT-SYSTEM",
+      "title": "Фактическая нынешняя система/версии/папки",
+      "status": "interrupted_shared_usage_limit; saved_partial; not_complete",
+      "owner": "/root/current_system_full",
+      "branch": "read-only source research",
+      "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "candidate": null,
+      "scope": "Assigned domain under full-review/TASK; outputs only in own report/coverage files",
+      "request": "Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive",
+      "evidence_ids": [
+        "E-FULL-REVIEW-START-20261115",
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+      ],
+      "debt_ids": [],
+      "requested_effort": "max"
     }
   ],
   "deliveries": [
@@ -7209,18 +7314,20 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Внешняя разведка принята ведущим как внешний обзор с поправками. Итоговая редакция2 методики и вердикт готовы к утверждению пользователем; полный этап истории/папки и архивация ещё не начаты. Goldfish оставлен опциональным, новые платформы не установлены. Обнаружен Codex0.169.0: старые0.167.2 native proofs не аттестуют новую версию. P1/P2 открыты.",
+    "summary": "Полная ревизия не завершена: три исследователя прерваны общим лимитом. Сохранены coverage/findings,35наблюдений и промежуточное досье; новые платные сессии/fallback не запускались. Остаток и точка продолжения записаны. Нужен явный бюджет перед дальнейшими платными запусками; внедрение/архив/P1P2 не приняты.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
-      "WS-METHOD-DISCUSSION"
+      "WS-FULL-LEGACY-MEANING",
+      "WS-FULL-HISTORY-METHOD",
+      "WS-FULL-CURRENT-SYSTEM"
     ],
     "next_steps": [
-      "Утвердить пользователем итоговую редакцию2 методики с учётом отдельного вердикта по принятой разведке.",
-      "После утверждения запустить полный доступный history/current-folder этап по отдельному документу-источнику; независимые предметные зоны вести параллельно, существенные смыслы/развилки согласовывать.",
-      "Перед зависимым native-запуском адресно проверить влияние изменения Codex0.167.2→0.169.0; затем по готовности UX-входа выделить GUI-прототип и выполнить согласованный переход рабочих источников/архива."
+      "Рассмотреть промежуточное досье и его подтверждённый/непроверенный остаток; не принимать его за full результат.",
+      "Согласовать явный бюджет/исполнителя дальнейшей модельной части; не перезапускать отказавшие агенты и не менять провайдер автоматически.",
+      "Продолжить с сохранённых coverage/дельт, завершить семантический охват, затем передать полный результат/кандидат методики пользователю."
     ],
     "parallel": [
-      "До утверждения методики — обсуждение и read-only подготовка. После утверждения — независимые зоны полного исследования; не новые установки или непроверенные model/host запуски."
+      "Новых платных запусков нет; предыдущие три worker-сессии завершились ошибкой лимита. Локальная структурная сверка и сохранение результатов не подменяют отсутствующую семантическую приёмку."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7235,11 +7342,11 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Обсуждение и окончательное согласование методики перед совместными архитектурными требованиями; не внедрение и не whole P1/P2 closure.",
+    "stage_scope": "Full factual project-history and current-folder research now, before user final acceptance; no product rollout.",
     "allowed_next": [
-      "discussion and source reconciliation",
-      "read-only verification",
-      "candidate-document and factual-current corrections"
+      "read-only full source/meaning investigation",
+      "own research artifacts and accurate current-record updates",
+      "finite zero-model owned-fixture compatibility probes; no model/host replay"
     ],
     "blocked_next": [
       "new dependent/full-phase evolution without its admission",
@@ -7250,7 +7357,7 @@
     "current_preparation_status": "accepted_current_entry_scope",
     "current_preparation_acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
     "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
-    "method_candidate_evidence_id": "E-DEV-TOOLS-RECON-ACCEPTED-20261115"
+    "method_candidate_evidence_id": "E-FULL-REVIEW-START-20261115"
   },
   "plan_sections": [
     {
@@ -8733,16 +8840,79 @@
         "source_ref": "SRC-USER-DEV-TOOLS-RECON-DELIVERY-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "56248abcf289678ea42a499fe64a17b6977f9d80d20ab5e11037920e6288c978",
+      "after_sha256": "0ebeccc4bf629b4a222faa5a2d97cca199561dc087001d7bc0104b9a2e647405",
+      "reason": "Latest user explicitly starts full research before final method acceptance.",
+      "change": "Replace old start gate and record active read-only zones, keeping rollout/archive unassigned.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01",
+        "C14"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Researchers do not wait on revoked earlier sequencing or treat research as implementation.",
+      "verification": "Latest user statement, TASK/start inventory, explicit agent launches, direct native compatibility proof and publication checks.",
+      "evidence_ids": [
+        "E-FULL-REVIEW-START-20261115",
+        "E-CODEX-KERNEL-COMPAT-0169-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-FULL-REVIEW-NOW-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "User full-review-now direction",
+        "source_ref": "SRC-USER-FULL-REVIEW-NOW-20261115"
+      },
+      "impact": "goal"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "0ebeccc4bf629b4a222faa5a2d97cca199561dc087001d7bc0104b9a2e647405",
+      "after_sha256": "218d9943f4c2e3403a6abd67bc1cbef06776511d77dbf8d4c7a336fd92021767",
+      "reason": "Recover interrupted research honestly after shared usage limit and user continue.",
+      "change": "Replace stale active-worker status with retained partial dossier and explicit incomplete continuation/budget gate.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Next agent does not assume failed workers are running or the full study is complete, and does not spend via an unapproved fallback.",
+      "verification": "Saved files parsed, agent status errors observed, partial finding counts and artifact identities checked.",
+      "evidence_ids": [
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-CONTINUE-AFTER-QUOTA-20261115"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root recovery and current-state reconciliation",
+        "source_ref": "SRC-USER-CONTINUE-AFTER-QUOTA-20261115"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "RECON_ACCEPTED_METHOD_FINAL_AWAITS_USER_APPROVAL",
+    "status": "FULL_REVIEW_INCOMPLETE_PARTIAL_RECOVERED_BUDGET_PENDING",
     "conditions": [
-      "Внешняя разведка принята ведущим только в её внешнем объёме с поправками; runtime/applicability не предполагаются.",
-      "Итоговая методика ждёт утверждения пользователем; полный history/current-folder этап и архивация не запускались.",
-      "Обязательные условия одинаковы для всех, у ведущего шире возможности; глобальная техническая защита от обхода ещё не доказана.",
-      "Новый установленный Codex0.169.0 требует проверки затронутой границы перед зависимым native-эффектом; старые0.167.2 proofs исторические.",
-      "Кандидат907 не принят, P1/P2 и пользовательская проба открыты; Goldfish не удалён, новые продукты не установлены."
+      "Full research was authorized now before method acceptance, but remains incomplete.",
+      "Three workers errored on shared usage limit; their saved partials recovered.",
+      "No paid restart/provider switch/lower effort/additional quality round without explicit agreed budget.",
+      "Current phase does not authorize product rollout/archive/deletion or claim35runtimebugs."
     ],
     "instructions": [
       "Начать с текущего поручения и NEXT; Desktop-документы обсуждения указаны в текущем receipt. Историю и старые prompts не выполнять как задания.",
@@ -8753,7 +8923,9 @@
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "repo/NEXT.md",
       "repo/PRODUCT.md",
-      "dev/sol/p1p2-completion-20261115/resume-current.json"
+      "dev/sol/p1p2-completion-20261115/resume-current.json",
+      "dev/sol/full-review-20261115/TASK.txt",
+      "dev/sol/full-review-20261115/RECOVERY-HANDOFF.json"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -8767,7 +8939,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Accepted external research with corrections; final method ready for user approval, not adopted or implemented.",
+    "ready_scope": "Saved interim dossier/continuation only; full research and final acceptance not achieved.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
