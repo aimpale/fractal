@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-16.
 
-Шесть решений методики приняты с поправками: явные режимы независимой проверки и штатная работа с одним исполнителем; внешняя разведка рабочих механизмов до завершения обсуждения. Редакция5 и пакет Grok готовы. Запуск Grok не подтверждён; архитектура и техническое внедрение остаются на обсуждении.
+Новая разведка механизмов принята с поправками; пользователь разрешил отдельный прокси при пользе. Источники.docx разобраны Sol6.1 medium: Timon и инфографика, адресная карта готова. Актуальна методика6. Дальше — совместные пользовательские сценарии и архитектурные развилки; внедрения нет.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **METHOD_SIX_DECISIONS_ACCEPTED_MECHANISM_RECON_PREPARED**. Six methodology decisions accepted with single-executor/review-mode and mechanism-recon amendments.; Grok brief and packet prepared; sending, execution and result not confirmed.; Product/configuration/archive rollout and full architecture remain unapproved by this discussion.
+Передача: **MECHANISM_RECON_ASSESSED_USER_SOURCES_MAPPED**. Six methodology decisions accepted; separate proxy allowed if useful; architecture choices remain open.; New Grok delivery assessed with corrections; user DOCX source map complete and Root-reviewed.; No product/native configuration/archive rollout; no blanket reliability or integration claims.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,13 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Передать Grok подготовленный пакет адресной разведки; не повторять общий каталог или весь архив.
-- Оценить рабочие механизмы, пользу архитектурной идеи, адаптацию и её последствия; уточнить способ исполнения методики.
-- Продолжить совместное обсуждение пользовательских сценариев, полноты native-возможностей и архитектурных развилок.
+- Согласовать пользовательские сценарии и границы native-сессии, общего GUI и Fractal.
+- По влияющей развилке сравнить текущую реализацию, готовые механизмы и адаптацию; Timon учитывать адресно.
+- Уточнить способы исполнения методики и критерии, затем подготовить согласованный план внедрения.
 
 ### Параллельно
 
-- Новый параллельный агент не запущен. Grok получает цельный разбор; DSH возможен только для конкретного оставшегося вопроса.
+- Sol6.1 medium завершил карту источников; Root завершил оценку Grok. Новых активных исследовательских зон нет.
 
 ### Права и сохранность
 
@@ -49,6 +49,3 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 | Фронт | Статус / владелец | Source / кандидат | Объём и запрос | Evidence / долги |
 |---|---|---|---|---|
-| WS-FULL-LEGACY-MEANING: Полный смысловой исторический срез | bounded_useful_slice_consolidated; user_review_pending; /root/legacy_meaning_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; E-USEFUL-REVIEW-CONSOLIDATED-20261116; — |
-| WS-FULL-HISTORY-METHOD: Полная история методики и причин drift | bounded_useful_slice_consolidated; user_review_pending; /root/history_method_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; E-USEFUL-REVIEW-CONSOLIDATED-20261116; — |
-| WS-FULL-CURRENT-SYSTEM: Фактическая нынешняя система/версии/папки | bounded_useful_slice_consolidated; user_review_pending; /root/current_system_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; E-USEFUL-REVIEW-CONSOLIDATED-20261116; — |
