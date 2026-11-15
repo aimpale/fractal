@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-15.
 
-Все три владельца сдали полезные bounded срезы:78наблюдений и явные coverage/остатки; полного чтения архива не заявлено. Root сохраняет контекст перед компактом и переходит к итоговому сведению/минимальным правкам методики. Новые исследовательские циклы/продукт/архив не запускаются.
+Полезное ядро ревизии завершено и сведено: итог16.11 и компактная методикаред4 готовы к проверке пользователя. Весь архив не объявлен содержательно прочитанным; остатокявный. Новых глубоких циклов не запускаем. Продукт/архив/методика/архитектура/P1P2 не приняты этим отчётом.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **DOMAIN_CORE_REPORTS_DELIVERED_ROOT_CONSOLIDATION_NEXT**. All three domain core reports delivered; Root/user review next. No literal exhaustive archive reading claimed.; User authorized resumed large-budget work but then questioned deep historical-noise cost; no new peripheral digging now.; Literal full-body corpus coverage not achieved; residual types/limits must stay explicit.; No product changes, archive/deletion or new model/runtime quality loop assigned by this closing step.
+Передача: **USEFUL_REVIEW_AND_METHOD4_READY_FOR_USER_REVIEW**. Useful core concluded under user cost feedback; exhaustive archive body coverage explicitly false.; All three owner reports read by Root; next user review, not another broad audit.; No method/architecture adoption, product change, archive/deletion or P1P2 closure inferred.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,13 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Прочитать три финальных REPORT/REMAINING и DOMAIN-DELIVERIES, не ждать и не перезапускать завершённых владельцев.
-- Свести полезный итог/развилки/минимальные изменения кандидата и явный неуглублённый остаток; передать пользователю на review.
-- Внедрение и архивирование только отдельно после согласования; P1/P2 не закрывать этим исследованием.
+- Пользователь проверяет итог ревизии16.11 и компактную редакцию4 методики; новые широкие архивные исследования не нужны по умолчанию.
+- Совместно оформить текущую карту цели/сценариев/обязанностей/границ/решений/приёмки, открывая только влияющие развилки.
+- По достаточности UX-входа выделить GUI-прототип; согласованный переход consumers/документов и отдельный архив — после review.
 
 ### Параллельно
 
-- Три владельца завершены; Root сводит готовые результаты. Новых глубоких research/quality loops нет.
+- Исследователи завершены. Root доставляет итог; новых model/runtime/build/qualityloops нет.
 
 ### Права и сохранность
 
@@ -49,6 +49,6 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 | Фронт | Статус / владелец | Source / кандидат | Объём и запрос | Evidence / долги |
 |---|---|---|---|---|
-| WS-FULL-LEGACY-MEANING: Полный смысловой исторический срез | delivered_bounded_useful_slice; Root_user_review_pending; /root/legacy_meaning_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; — |
-| WS-FULL-HISTORY-METHOD: Полная история методики и причин drift | delivered_bounded_useful_slice; Root_user_review_pending; /root/history_method_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; — |
-| WS-FULL-CURRENT-SYSTEM: Фактическая нынешняя система/версии/папки | delivered_bounded_useful_slice; Root_user_review_pending; /root/current_system_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; — |
+| WS-FULL-LEGACY-MEANING: Полный смысловой исторический срез | bounded_useful_slice_consolidated; user_review_pending; /root/legacy_meaning_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; E-USEFUL-REVIEW-CONSOLIDATED-20261116; — |
+| WS-FULL-HISTORY-METHOD: Полная история методики и причин drift | bounded_useful_slice_consolidated; user_review_pending; /root/history_method_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; E-USEFUL-REVIEW-CONSOLIDATED-20261116; — |
+| WS-FULL-CURRENT-SYSTEM: Фактическая нынешняя система/версии/папки | bounded_useful_slice_consolidated; user_review_pending; /root/current_system_full | read-only source research; base `896dd70e1a20bf1ebd46d338bbdf1579b074566e`; candidate `—` | Assigned domain under full-review/TASK; outputs only in own report/coverage files<br>Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive | E-FULL-REVIEW-START-20261115; E-FULL-REVIEW-PARTIAL-RECOVERY-20261115; E-FULL-REVIEW-RESUMED-20261115; E-REVIEW-AUTOCOMPACT-STATE-20261116; E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116; E-USEFUL-REVIEW-CONSOLIDATED-20261116; — |

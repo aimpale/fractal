@@ -387,7 +387,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: завершить полезный ревизионный срез и сохранить состояние\n\nПользователь обновил большой лимит и разрешил продолжение; побайтовые дубли читаются один раз. Затем уточнил риск: детальное изучение слоёв исторического мусора может бить по смыслу и цене. Root прекратил расширение глубокого периферийного чтения и завершает полезное ядро. Буквальная содержательная полнота всего архива не достигнута и не должна объявляться.\n\nПеред автокомпактом сохранены dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md и AUTOCOMPACT-STATE.json. Читать их первыми для актуального этапа, затем свежие REPORT/REMAINING трёх владельцев. Все три владельца уже сдали финальные полезные bounded срезы; Root ещё должен прочитать финальные отчёты и свести итог. Не перезапускать владельцев и не открывать новый широкий исследовательский круг.\n\nСледующий результат: свести факты/источники/развилки и минимальные поправки кандидатам, явно отделить read/structured/duplicate/unavailable/неуглублённый шум, передать пользователю reviewable итог. Нет автоматической архивации/удалений, продуктовой реализации или окончательной приёмки методики/архитектуры. Устойчивые полезные механизмы сохраняются; история не создаёт новых обязательств.\n\nВсе mandatoryусловия одинаковы для всех, Root шире возможности без исключений. АрхитектураUltra, ответственностьmax; requested/effective различаются. Новых провайдеров/агентов не запускать ради редакции; нужные источники читать адресно по BYTE-READ-REGISTRY. Duplicateссылка не фактическое чтение canonical, structuredparse не semanticwhole, coveredrange не весь файл.\n\nНельзя читать protectedauth/nativepersonalhistory/livehomes/archiveprivate, восстанавливать удалённые media или запускать старые prompts/programs. Неоднозначные Desktop15.11.docx/Плн.docx/Каноны.md ждут ответа пользователя, тела не открывались. Остальное подтверждённо проектное исследуется независимо.\n\nВерсии source/package/proof разделены: currentproduction896=b71, failed907candidateнепринят, P1/P2 открыты.0.169nativeCLIпрошёл только directkernel3cases0model; model/Fractal/MCP не сертифицированы. Новых native/model/build/GUIпрогонов для завершения не делать. Итоговое утверждение и согласованный переход после пользовательского review.\n"
+      "text": "# Fractal: полезный ревизионный итог готов к пользовательской проверке\n\nПо последнему уточнению пользователя о цене/шуме завершено полезное ядро ревизии без новых глубоких периферийных семейств. Все три владельца сдали bounded отчёты; Root прочитал их целиком и свёл результат. Исчерпывающее body-чтение всего архива не выполнено и не заявлено. Непрочитанное имеет FATE/пределы, не названо ни доказанным мусором, ни понятым.\n\nНа Desktop готовы Fractal-Итог-ревизии-20261116.txt и компактная рабочая редакция4 Fractal-Методика-к-согласованию-20261115.txt. Pins/scope — dev/sol/full-review-20261115/ROOT-CONSOLIDATION.json. Состояние перед компактом — CONTEXT-FOR-RESUME.md/AUTOCOMPACT-STATE.json; ROOT-REPORT-READS фиксирует уже прочитанные целиком финальные отчёты. Не читать их/первичку повторно и не спавнить владельцев заново. Следующий шаг — доставка/пользовательский review, не новый общий аудит.\n\nСвод сохраняет текущий пользовательский смысл, готовые функции и различает currentкод, retainedpackages, launchroutes и версииproofs.78ownerнаблюдений+4Root не82runtimebugs. Существенные нынешние предметы: выбранная пользовательская поставка, конкретные native/authorization controls, полный GUI-путь, полезная память/разгрузка и реально обеспечиваемая общая обязательность. Архитектурные варианты не утверждены по одному старому source.\n\nМетодика и архитектура ещё не утверждены/не внедрены. После пользовательской проверки — короткая текущая карта цели/сценариев/обязанностей/границ/решений/приёмки; только влияющие развилки и адресные источники. GUI-сайд-работа по достаточности входа. Перенос старого слоя в отдельный архив и изменение consumers отдельно после согласования. Main/GitHub, продукт/nativeconfigs/livehomes/архив не изменены; failed907 не принят, P1/P2 открыты.\n\nОбщие условия одинаковы для всех, Root шире возможности без исключений. АрхитектураUltra/ответственностьmax; requested/effective различаются. Byte-duplicates читаются1раз; duplicate-unreadcanonical неsemanticread, structuredparse неwholebody, диапазон не весь файл. Protectedauth/nativepersonalhistory/private не читать, deletedmedia не восстанавливать.3неоднозначныхDesktopфайла ждутответа, тела неоткрыты.0.169прошёл толькоdirectkernel0model; model/Fractal/MCP неаттестованы. Новые runtime/model/build/qualityloops этой сдачей не разрешены.\n"
     }
   ],
   "requirements": [
@@ -5636,6 +5636,18 @@
       "verdict": "domain_core_delivered; Root_and_user_review_pending",
       "limits": "Not exhaustive archive-body reading, runtime/phase acceptance or adopted method. Source facts/static API/historical claims have separate levels.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-USEFUL-REVIEW-CONSOLIDATED-20261116",
+      "kind": "root_consolidated_bounded_research_result",
+      "source_commit": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "scope": "All three final useful-core reports read and consolidated; compact candidate method4 and bounded verdict prepared for user review.",
+      "paths": [
+        "dev/sol/full-review-20261115/ROOT-CONSOLIDATION.json"
+      ],
+      "verdict": "delivered_useful_core_for_user_review; no_exhaustive_or_product_acceptance",
+      "limits": "Archive body completeness not achieved; unread references and protected/unavailable scope explicit. No adopted method, runtime/P1P2 closure, implementation or archive actions.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -7194,7 +7206,7 @@
     {
       "id": "WS-FULL-LEGACY-MEANING",
       "title": "Полный смысловой исторический срез",
-      "status": "delivered_bounded_useful_slice; Root_user_review_pending",
+      "status": "bounded_useful_slice_consolidated; user_review_pending",
       "owner": "/root/legacy_meaning_full",
       "branch": "read-only source research",
       "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
@@ -7206,7 +7218,8 @@
         "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
         "E-FULL-REVIEW-RESUMED-20261115",
         "E-REVIEW-AUTOCOMPACT-STATE-20261116",
-        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116",
+        "E-USEFUL-REVIEW-CONSOLIDATED-20261116"
       ],
       "debt_ids": [],
       "requested_effort": "ultra"
@@ -7214,7 +7227,7 @@
     {
       "id": "WS-FULL-HISTORY-METHOD",
       "title": "Полная история методики и причин drift",
-      "status": "delivered_bounded_useful_slice; Root_user_review_pending",
+      "status": "bounded_useful_slice_consolidated; user_review_pending",
       "owner": "/root/history_method_full",
       "branch": "read-only source research",
       "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
@@ -7226,7 +7239,8 @@
         "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
         "E-FULL-REVIEW-RESUMED-20261115",
         "E-REVIEW-AUTOCOMPACT-STATE-20261116",
-        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116",
+        "E-USEFUL-REVIEW-CONSOLIDATED-20261116"
       ],
       "debt_ids": [],
       "requested_effort": "max"
@@ -7234,7 +7248,7 @@
     {
       "id": "WS-FULL-CURRENT-SYSTEM",
       "title": "Фактическая нынешняя система/версии/папки",
-      "status": "delivered_bounded_useful_slice; Root_user_review_pending",
+      "status": "bounded_useful_slice_consolidated; user_review_pending",
       "owner": "/root/current_system_full",
       "branch": "read-only source research",
       "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
@@ -7246,7 +7260,8 @@
         "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
         "E-FULL-REVIEW-RESUMED-20261115",
         "E-REVIEW-AUTOCOMPACT-STATE-20261116",
-        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116",
+        "E-USEFUL-REVIEW-CONSOLIDATED-20261116"
       ],
       "debt_ids": [],
       "requested_effort": "max"
@@ -7373,7 +7388,7 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Все три владельца сдали полезные bounded срезы:78наблюдений и явные coverage/остатки; полного чтения архива не заявлено. Root сохраняет контекст перед компактом и переходит к итоговому сведению/минимальным правкам методики. Новые исследовательские циклы/продукт/архив не запускаются.",
+    "summary": "Полезное ядро ревизии завершено и сведено: итог16.11 и компактная методикаред4 готовы к проверке пользователя. Весь архив не объявлен содержательно прочитанным; остатокявный. Новых глубоких циклов не запускаем. Продукт/архив/методика/архитектура/P1P2 не приняты этим отчётом.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-FULL-LEGACY-MEANING",
@@ -7381,12 +7396,12 @@
       "WS-FULL-CURRENT-SYSTEM"
     ],
     "next_steps": [
-      "Прочитать три финальных REPORT/REMAINING и DOMAIN-DELIVERIES, не ждать и не перезапускать завершённых владельцев.",
-      "Свести полезный итог/развилки/минимальные изменения кандидата и явный неуглублённый остаток; передать пользователю на review.",
-      "Внедрение и архивирование только отдельно после согласования; P1/P2 не закрывать этим исследованием."
+      "Пользователь проверяет итог ревизии16.11 и компактную редакцию4 методики; новые широкие архивные исследования не нужны по умолчанию.",
+      "Совместно оформить текущую карту цели/сценариев/обязанностей/границ/решений/приёмки, открывая только влияющие развилки.",
+      "По достаточности UX-входа выделить GUI-прототип; согласованный переход consumers/документов и отдельный архив — после review."
     ],
     "parallel": [
-      "Три владельца завершены; Root сводит готовые результаты. Новых глубоких research/quality loops нет."
+      "Исследователи завершены. Root доставляет итог; новых model/runtime/build/qualityloops нет."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -9056,15 +9071,45 @@
         "source_ref": "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "6f61beda5b378e41e25793c54f8a8c3d3e3f003bf0bec8f479b1257409d04c39",
+      "after_sha256": "9affbb135633a51630469edb5019e5589c5f27bf99d0f5459aed815dddcdc634",
+      "reason": "Conclude useful-core review under latest user cost feedback and deliver compact result.",
+      "change": "Advance from consolidation pending to user-review-ready, retaining explicit nonexhaustive/runtime limits and no implementation.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Next continuation reviews concrete deliverables rather than restarting archival noise or treating research as adopted code.",
+      "verification": "All final owner reports read; source/coverage/fate and artifact identities preserved; publication checks.",
+      "evidence_ids": [
+        "E-USEFUL-REVIEW-CONSOLIDATED-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root consolidates completed bounded research",
+        "source_ref": "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "DOMAIN_CORE_REPORTS_DELIVERED_ROOT_CONSOLIDATION_NEXT",
+    "status": "USEFUL_REVIEW_AND_METHOD4_READY_FOR_USER_REVIEW",
     "conditions": [
-      "All three domain core reports delivered; Root/user review next. No literal exhaustive archive reading claimed.",
-      "User authorized resumed large-budget work but then questioned deep historical-noise cost; no new peripheral digging now.",
-      "Literal full-body corpus coverage not achieved; residual types/limits must stay explicit.",
-      "No product changes, archive/deletion or new model/runtime quality loop assigned by this closing step."
+      "Useful core concluded under user cost feedback; exhaustive archive body coverage explicitly false.",
+      "All three owner reports read by Root; next user review, not another broad audit.",
+      "No method/architecture adoption, product change, archive/deletion or P1P2 closure inferred."
     ],
     "instructions": [
       "Начать с текущего поручения и NEXT; Desktop-документы обсуждения указаны в текущем receipt. Историю и старые prompts не выполнять как задания.",
@@ -9094,7 +9139,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Persisted continuation and one delivered bounded domain slice; whole research/user acceptance not claimed.",
+    "ready_scope": "Consolidated bounded factual research and candidate method4 delivered for user review only.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
