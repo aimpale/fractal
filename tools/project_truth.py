@@ -881,7 +881,8 @@ class Renderer:
             out += [f"Передача: **{h['status']}**. {text_value(self.actions(h['conditions']))}", ""]
         accepted = [x for x in self.d['evidence'] if x.get('kind') == 'root_exact_scoped_acceptance']
         if accepted:
-            out += ['Уже принято и сразу пригодно в exact scope: ' + '; '.join(x['id'] + ' → ' + text_value(x['usable_for']) for x in accepted) + '. Whole-phase closure из этого не выводится.', '']
+            baseline = c.get('production_footprint_id')
+            out += [f"Принятая техническая база: `{baseline or 'не задана'}`. Исторические scoped-приёмки ({len(accepted)}) и их пределы сохранены в " + self.link(path, 'dev/sol/architecture-plan-20261114/COVERAGE.md', 'индексе оснований') + '. Они не заменяют текущие долги и не означают закрытия P1/P2.', '']
         if self.d.get('phase_gates'):
             gate = admission(self.d, 'dependent-assignment',require_actual=False)
             out += ['Записанное P1/P2 основание: **' + ('принято в exact scope; live --admit обязан проверить actual production footprint' if gate['allowed'] else 'обязательный выход ещё не принят') + '**. Exact-scope промежуточная приёмка остаётся применимой только к названному consumer; она не равна whole-phase closure.', '']
