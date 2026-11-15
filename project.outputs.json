@@ -1,7 +1,7 @@
 {
   "schema": "fractal.project.outputs.v1",
   "canonical_source": "repo/project.json",
-  "source_sha256": "190553455c56284d00c7cb3a2c21bfe99f3fc454aebec00cf13ef04d7d2c3dcf",
+  "source_sha256": "5a9adaed59815263cd604583e5f8bd64d753fd447c672bd6db0ced441aa60600",
   "semantic_hashes": {
     "PROJECT.production_footprint_required": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b",
     "C01.kind": "b140b5471558f75042af64877517cfb1f565a4cd0c68e726534822e9033bd277",
@@ -283,7 +283,7 @@
     "DEF-TOOLS.text": "76dccdb41a91940c49fdd73467f3dd2b0b6b42dd152c791292b2547e8c42f627",
     "DEF-TOOLS.invariant_ids": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
     "DEF-ACTIVE-TASK.scope": "207d54a14059749fc149ab737acf167e7f0a2df14759ff25bfcf4e42b4475cc6",
-    "DEF-ACTIVE-TASK.text": "e764b6af81ee32d96457696d7fcc8f817acd7a03ba715739e377106eff2eba55",
+    "DEF-ACTIVE-TASK.text": "56248abcf289678ea42a499fe64a17b6977f9d80d20ab5e11037920e6288c978",
     "DEF-ACTIVE-TASK.invariant_ids": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
     "I-LEFTNAV.text": "96ef9d3b0e34a439390af13b3b1c14b9dbd7e14932e721ef56e33d78f4cd0f28",
     "I-LEFTNAV.requirement_ids": "f22f00136f68fcc65e8df7e962854f55524439c08b42c9bdfb56ca5a194ae968",
@@ -407,7 +407,7 @@
     "GATE-P2.consumer_paths": "5aff1cd16b1666aea7b7b725fda9689d67a67346faddd13432a0f0d3984f8a54"
   },
   "outputs": {
-    "repo/PROJECT.md": "9c3ec953e8c8b56545f245f37e27a57e1f9471959544857a7d1c0dd90021420e",
+    "repo/PROJECT.md": "2ec11304c26dfca50459ba186c32cade1927fbe9e130984c200f54ccce7f55d9",
     "repo/PRODUCT.md": "c1578d3c436d15e4d4b5405aa40cabdacc9362883188faf744e6bac526b0f597",
     "repo/MEMORY.md": "56b784e8a05f6f3aef8085751b667e4821df77e6652d3b7d96365bd34d311e11",
     "repo/method/README.md": "d22b2a3680fc58baba6066063c937f3dbed35cf6d0d3863653abdf2c4205fdd7",
@@ -416,22 +416,22 @@
     "repo/method/session-policy.md": "bb9aae7a4d0c0831fc63fe62739204b262fad3ea1518b9bb900717880c00b343",
     "repo/AGENTS.md": "bf0e49c2cb0df7055b13d8daac51dbf4bb2012d3755cb31190ea09552ac2c763",
     "repo/PARTICIPANTS.md": "3c5551d8d74806be26f4919cb8df2b4f0e5e17ddbe4f664ff5eb59c20d64cea8",
-    "repo/NEXT.md": "ffd82665cc00d50a8551e5b97f6fdef59719294c6ba88cd468efde5ca5fc4ba4",
-    "repo/OBLIGATIONS.md": "b487c59a46bccaa64e88f7117ea35f7c9862e4f0f12917145018352e0610ca60",
-    "repo/DEPENDENCIES.md": "be0857cdec52c499195e2efb0446940514f1284eb5d4bd835e68e4cd4daae6e6",
-    "dev/DEBTS.md": "095c59cf275fd7fbbb8d2803331c2e6e4f54e780cdc2e333dd7d5794d00e13ae",
-    "dev/sol/STATE.md": "670dd635577254d3723a669ca5dfbf44785ec5b3e1585671a72dc92b23a6f498",
-    "dev/sol/RESUME.md": "dfae8c5ccd53415958eae107fec811630179e8e90a142a8d69fa4580c2f3506d",
-    "dev/sol/START-HERE.txt": "e4217e41635a3443165019d716327c673b8cb62c78a8fc3e4033addf37a114b0",
-    "dev/sol/PLAN-architecture-20261114.md": "0932caeff5995c832489a2f1682592b252cf7c4d528f8693be49d8fbf3008fdf",
-    "dev/sol/architecture-plan-20261114/COVERAGE.md": "2b84edde3fb5ef468801d67e58caaf9e47202c2a84ed206b595a82d2c0d70e6d",
-    "dev/sol/PLAN-architecture-coverage-20261114.json": "f01ca228659ceebbaafd6e471dbbdbb2e61378345f0c7c62c5de8ea65ea03fc3",
-    "dev/sol/recovery-20261115/RESUME.md": "8e28ff583c033ee46ca02e55ed58a3f6edbb52158dad8992e781c412c82a1149",
-    "dev/sol/recovery-20261115/PROMPT.txt": "f2258e4d857e33b214ab914208dda7ca21125534f42240f3c084f977a4c297b1",
+    "repo/NEXT.md": "4fc97cc314d2acb63c0a598db52cbe91660a322f9046c7258049e541136753b6",
+    "repo/OBLIGATIONS.md": "f5c77486f2c6d11a09ce5f11bf4bf1caf53db7209e95d603b4db17070e9dd4f2",
+    "repo/DEPENDENCIES.md": "aa466a67e8b63ca16226e15a1d3606820fe1464d7fcd3c86fa91e54f9bf77863",
+    "dev/DEBTS.md": "df9ffe62c171fbaa94810c3a23dc1ef5a2d73c41b8a27d804ab6dfd10a852f52",
+    "dev/sol/STATE.md": "8696aec65f3338be784608fe1a6ca711756d7b6237e026d98cef39235fb0f8dc",
+    "dev/sol/RESUME.md": "9341cbac2e539835d38fdb9be75152845fac40cf7ea65bef84cfa50acfe5f372",
+    "dev/sol/START-HERE.txt": "3664cc482b41269f07feacab66a59ea0ac562f5bdd98d53c2043acc8fc9e4d03",
+    "dev/sol/PLAN-architecture-20261114.md": "dc5262c32bff95f1bba19a8f4afcafc42961abae07aae63fdb177975dad082cb",
+    "dev/sol/architecture-plan-20261114/COVERAGE.md": "caa2108cc70035c4eb47bb20251eb2c79cabbdce34c4700e05548be2affdc047",
+    "dev/sol/PLAN-architecture-coverage-20261114.json": "acef772b4aa78db9fdf578c4c250963138afe186f9e14485ff258f09a1b11229",
+    "dev/sol/recovery-20261115/RESUME.md": "c2d232453a4593bd36710990d7e57ae4491ebbd6fc7a4ef1e096f470fbacb3b5",
+    "dev/sol/recovery-20261115/PROMPT.txt": "a725238db435eea2c4e25e385badcd2822671bcdbcd9bfd5c3cf3c7697d43bd4",
     "repo/README.md": "722e6585e1b410846596f431f32cdfe816952ccbadc5373bd22b827860930336",
     "repo/SOURCES.md": "3191a869425d7199bec84914300c441d041ba2d4d63837e1a4c8470dfb146a2f",
     "repo/tools/README.md": "d0c8d6e7d577ea1b7f994cc8be884df0deaa215d125a729366c284f93bd924f8",
-    "dev/sol/RESUME-CHECK.md": "dfae8c5ccd53415958eae107fec811630179e8e90a142a8d69fa4580c2f3506d",
-    "repo/tasks/SOL-PROJECT-TRUTH-20261114.md": "586a512e5d57b738e43ab4fb18cef50be4c63603b22cf31b92ba7a45fccbd970"
+    "dev/sol/RESUME-CHECK.md": "9341cbac2e539835d38fdb9be75152845fac40cf7ea65bef84cfa50acfe5f372",
+    "repo/tasks/SOL-PROJECT-TRUTH-20261114.md": "1d21d3f7ba4e4e019fe13a62e71c8d51ae533ae7ffdf2e1230ce611a1eeac067"
   }
 }

@@ -465,3 +465,17 @@
 Требования: C01; C06; C14; C16
 
 Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-BOUNDED-MXC; E-COMBINED-R6; E-COMPOSER-RESTORED; E-CURRENT-RECONCILIATION-20261115; E-DELEGATION; E-FINAL-COLD-CONTINUATION; E-LATEST-USER-OBSERVATIONS; E-PLAN; E-READONLY-NATIVE-VIOLATION; E-TRUTH; E-TRUTH-INDEPENDENT; ROOT-ACCEPT-COLD-TRUTH-20261115
+
+## D34-CODEX-NATIVE-BINARY
+
+Источник: SRC-CODEX-PUBLIC-BINARY-20261115
+
+Потребители: repo/execution/src/backend.rs; native readonly/kernel/model proof consumers; fresh reviewer launch route; current native-capability claims
+
+Условие: Installed native binary/version or relevant applied profile/route changes before dependent effects
+
+Проверка: Check actual public version/SHA, identify affected contracts, revalidate needed positive/negative paths before use; reuse unaffected proof. Current process is Root-owned/manual, not global automated enforcement.
+
+Требования: C06; C14; C16
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-COMBINED-R6; E-COMPOSER-RESTORED; E-CURRENT-RECONCILIATION-20261115; E-LATEST-USER-OBSERVATIONS; E-PLAN; E-READONLY-NATIVE-VIOLATION

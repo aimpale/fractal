@@ -256,6 +256,24 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-15:uniform-conditions-and-full-history-current-folder-review",
       "scope": "Same mandatory conditions apply to every executor including Root, whose broader capabilities do not exempt compliance. User explicitly assigns full available project history/current-folder investigation and unification/removal of legacy conflict/noise as the stage after external recon acceptance and methodology approval; requests a separate discussion-source document now."
+    },
+    {
+      "id": "SRC-USER-DEV-TOOLS-RECON-DELIVERY-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:dev-tools-recon-delivered-final-verdict-request",
+      "scope": "User delivered fractal-dev-tools-recon-20261115.zip and requested source-access clarification, final verdict and next planned steps. Root accepts external research with corrections, prepares final method for user approval; no implicit full-review start."
+    },
+    {
+      "id": "SRC-DEV-TOOLS-RECON-20261115",
+      "kind": "external_research",
+      "ref": "dev/sol/fractal-dev-tools-recon-20261115.zip",
+      "scope": "ArchiveSHA6c236f60b9be01558c800e5ad1b054e5840a40b392cbc6492b2c8d82df6c5c27; REPORT/SOURCES read, no source access to Fractal or reported runtime tests."
+    },
+    {
+      "id": "SRC-CODEX-PUBLIC-BINARY-20261115",
+      "kind": "observed_public_executable",
+      "ref": "dev/sol/p1p2-completion-20261115/recon-dev-tools-20261115/DELIVERY-PINS.json",
+      "scope": "Public --version/exec --help observed0.169.0 and changed binarySHA. No profile/auth read, installation or model call."
     }
   ],
   "definitions": [
@@ -345,7 +363,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: приёмка разведки и согласование методики\n\nСейчас подготовлены кандидат методики и отдельный документ-источник следующей полной ревизии. Их содержание не означает окончательного вердикта или внедрения. На Desktop: Fractal-Методика-к-согласованию-20261115.txt; Fractal-Единый-смысл-и-ревизия-системы-20261115.txt. Журнал обсуждения — Fractal-Обновление-методики-рабочие-договорённости.txt. Точные текущие версии и пределы — dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R4.json.\n\nВнешнюю разведку запускает пользователь. Ведущий подготовил бриф редакции2 и отдельное дополнение об имеющихся функциях Fractal; они не переписаны. Фактический запуск, получение/применение дополнения и результат внешнего исполнителя не наблюдались. Отчёт нужно принять, затем доработать и утвердить методику.\n\nОбязательные условия одинаковы для всех исполнителей, включая ведущего. У ведущего шире явно задаваемые возможности, но нет освобождения от условий. Техническое исключение обхода всеми инструментами ещё не обеспечено: existing issuer/consumer защищает свой маршрут, не произвольный shell/native-вызов. Смысловой конфликт выводится в основной чат вариантами, последствиями и рекомендацией до зависимого эффекта.\n\nСледующий этап запускается только после приёмки разведки и утверждения методики: полное исследование доступной проектной истории и нынешнего состава папки, совместное сведение смысла, требований, решений, критериев и судьбы гипотез/развилок. Затем согласованная замена рабочих входов и зависимых механизмов, отдельный архив истории/ошибочного слоя и приёмка перехода. Прежние инварианты должны уйти из чтения всех исполнителей. Полное исследование, новые архитектурные решения и архивация пока не начаты.\n\nАрхитектура запрошена только на Ultra; ответственность Codex-зон — max; Grok/DSH — максимальный поддерживаемый режим по запросу. Requested/effective различаются. Fractal уже управлял запросом effort следующего хода одной native-зоны, но это не доказательство перенастройки текущей Root-беседы; effective high/medium неизвестен. Существующие функции сначала оценить на полезное применение, а не создавать заново.\n\nПеред реализацией пункта — результат, существенные развилки, рекомендация и последствия в основной чат; после сдачи — сделанное, несделанное, проверка, остаток и нужный вопрос. Рутинные действия в выданных границах не требуют постоянных подтверждений. Полный автономный GUI-бриф ещё не готов; сайд-работа ждёт достаточного согласованного входа, не всего backend.\n\nРеализованы генерация/формальные проверки, но общий автоматический отзыв брифов и подтверждение свежести/применения перед эффектом не внедрены. Runtime b71 — scoped база; кандидат907 сохраняет реальный readonly-провал и не принят. P1/P2 и пользовательская проба открыты. Собственный тестовый host закрыт; новое постоянное подключение/конфиг-расширение не установлено. Main/GitHub, защищённые profiles/auth/history и пользовательские данные не изменялись.\n"
+      "text": "# Fractal: утвердить методику и подготовить полный следующий этап\n\nВнешняя разведка сдана в fractal-dev-tools-recon-20261115.zip и принята ведущим как внешнее исследование с поправками. REPORT.md и SOURCES.md прочитаны полностью; решающие claims сверены адресно. Это не аттестация реализации Fractal, изоляции или стоимости. Для внешнего обзора доступ Grok к нашему репозиторию не требовался; для локальной применимости нужны текущие относящиеся исходники/proofs.\n\nНа Desktop готовы: Fractal-Вердикт-по-разведке-и-методике-20261115.txt; Fractal-Методика-к-согласованию-20261115.txt — итоговая редакция2 на утверждение пользователем; Fractal-Единый-смысл-и-ревизия-системы-20261115.txt — предмет полного следующего этапа. Точные текущие артефакты/пределы — dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R5.json. Исходные внешние брифы и отчёт не переписаны.\n\nПриёмка разведки выполнена в её внешнем объёме. Методика ещё не утверждена пользователем и не внедрена. После её утверждения — полное исследование доступной проектной истории и нынешней папки, совместное сведение смысла/требований/решений/приёмки; затем согласованный переход входов и отдельный архив. Полный этап и перенос не запускались.\n\nУсловия одинаковы для всех исполнителей, включая ведущего с более широкими явно заданными возможностями. Смысловой конфликт выносится пользователю с вариантами, последствиями и рекомендацией до зависимого эффекта. Рутинное в выданном охвате выполняется самостоятельно. Техническое исключение обхода всеми инструментами ещё не обеспечено; cooperating issuer/consumer не является глобальным sandbox.\n\nСуществующие Fractal controls сначала оцениваются на применение. Stop, освобождение actor и устаревание брифа различаются. Нельзя считать полный цикл актуальности закрытым по config revision. Свежий контекст, исключение instruction-файлов и OSrights проверяются отдельно. Goldfish оставлен опциональным, полный workflow по умолчанию не назначен. Новые внешние продукты не установлены.\n\nОбнаружен внешний version delta: установленный Codex0.169.0/SHAce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0. Прежние actual-effect proofs относятся к0.167.2; до зависимого native-применения нужна адресная проверка затронутой границы. Выполнялись только --version/exec --help; обновление ведущий не выполнял, новых native-модельных ходов нет. Методическое обсуждение/read-only подготовка продолжаются.\n\nАрхитектура запрошена толькоUltra, ответственность Codex-зонmax, Grok/DSHmaximum по поддержанному запросу; requested/effective различаются. Полный GUI-бриф ещё не готов; сайд-работа запускается по достаточности сценариев/приёмки. Сохранённые полезные scoped результаты не закрывают whole P1/P2; кандидат907 с readonly-провалом не принят. Собственный тестовый host закрыт, постоянное расширение native-конфига не установлено. Main/GitHub и защищённые данные не изменялись.\n"
     }
   ],
   "requirements": [
@@ -5382,7 +5400,8 @@
         "negative"
       ],
       "consumer_observed": true,
-      "whole_phase_closed": false
+      "whole_phase_closed": false,
+      "current_applicability": "Historical verified0.167.2 route; observed current0.169.0 not certified by this receipt."
     },
     {
       "id": "E-CODEX-NATIVE-EXEC-VERIFIED-20261115",
@@ -5400,7 +5419,8 @@
         "negative"
       ],
       "consumer_observed": true,
-      "whole_phase_closed": false
+      "whole_phase_closed": false,
+      "current_applicability": "Historical verified0.167.2 route; observed current0.169.0 not certified by this receipt."
     },
     {
       "id": "E-SESSION-DELIVERY-20261115",
@@ -5489,6 +5509,31 @@
       ],
       "verdict": "document_prepared_and_reviewed; next_stage_not_started",
       "limits": "No full audit, architecture choice, invariant removal, archive/migration or technical enforcement rollout performed. Recon report acceptance and final methodology approval remain prerequisites.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-DEV-TOOLS-RECON-ACCEPTED-20261115",
+      "kind": "root_scoped_external_research_acceptance",
+      "source_commit": null,
+      "scope": "External method/tool reconnaissance accepted with explicit corrections and addressed source verification; final method prepared for user approval.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/recon-dev-tools-20261115/RECON-ACCEPTANCE.json",
+        "dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R5.json"
+      ],
+      "verdict": "accepted_external_scope_only; method_user_approval_pending",
+      "limits": "Not runtime efficacy, blanket instruction isolation, stale-brief enforcement, whole architecture or P1/P2 acceptance.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-CODEX-INSTALLED-VERSION-CHANGE-20261115",
+      "kind": "observed_native_executable_version_delta",
+      "source_commit": null,
+      "scope": "Installed public Codex executable changed from previously verified0.167.2 to observed0.169.0; help flags available, actual effect coverage requires addressed revalidation.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/recon-dev-tools-20261115/DELIVERY-PINS.json"
+      ],
+      "verdict": "version_delta_observed; runtime_revalidation_pending",
+      "limits": "Only --version and exec --help executed. Old proofs retained as historical, no new model/OS enforcement validation.",
       "whole_phase_closed": false
     }
   ],
@@ -5959,6 +6004,29 @@
       ],
       "evidence_ids": [
         "E-SESSION-DELIVERY-20261115"
+      ]
+    },
+    {
+      "id": "D34-CODEX-NATIVE-BINARY",
+      "source": "SRC-CODEX-PUBLIC-BINARY-20261115",
+      "consumers": [
+        "repo/execution/src/backend.rs",
+        "native readonly/kernel/model proof consumers",
+        "fresh reviewer launch route",
+        "current native-capability claims"
+      ],
+      "condition": "Installed native binary/version or relevant applied profile/route changes before dependent effects",
+      "verification": "Check actual public version/SHA, identify affected contracts, revalidate needed positive/negative paths before use; reuse unaffected proof. Current process is Root-owned/manual, not global automated enforcement.",
+      "requirement_ids": [
+        "C06",
+        "C14",
+        "C16"
+      ],
+      "source_refs": [
+        "SRC-CODEX-PUBLIC-BINARY-20261115"
+      ],
+      "evidence_ids": [
+        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115"
       ]
     }
   ],
@@ -6603,9 +6671,10 @@
       "depends_on": [],
       "evidence_ids": [
         "E-READONLY-NATIVE-VIOLATION",
-        "E-CODEX-NATIVE-EXEC-VERIFIED-20261115"
+        "E-CODEX-NATIVE-EXEC-VERIFIED-20261115",
+        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115"
       ],
-      "reason": "Original907 integration failed actual readonly writes. Existing Codex kernel and one native exec --ignore-rules route now denied writes independently; safe product integration remains open, original cause not uniquely established.",
+      "reason": "Original907 integration failed actual readonly writes. Separate0.167.2 kernel/exec proof passed in its version. Installed binary now0.169.0 with a differentSHA; safe integration and addressed current-version revalidation remain open. Original failure cause not uniquely established.",
       "closure": "Repair supported native task-filesystem enforcement and verify independently denied fresh-regression writes plus actual permission/full supported paths. Preserve baseline native behavior. Never replay the original effect or claim universal connected-tool confinement.",
       "owner": "Retained native rights session; Root independent actual-effect acceptance"
     },
@@ -7001,7 +7070,7 @@
     {
       "id": "WS-METHOD-DISCUSSION",
       "title": "Совместное согласование методики и следующего архитектурного входа",
-      "status": "uniform_conditions_resolved; full_review_source_prepared; stage_prerequisites_pending",
+      "status": "external_recon_accepted_scoped; method_revision2_awaits_user_approval",
       "owner": "Root with user",
       "branch": "dev",
       "base": "5b2a4ac6993b70fc873c489adbb8ed1c7fe0b9a7",
@@ -7012,7 +7081,9 @@
         "E-METHOD-DISCUSSION-CANDIDATE-20261115",
         "E-METHOD-RECON-ADDENDUM-20261115",
         "E-EXISTING-CONTROLS-REVIEW-20261115",
-        "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115"
+        "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115",
+        "E-DEV-TOOLS-RECON-ACCEPTED-20261115",
+        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115"
       ],
       "debt_ids": []
     }
@@ -7138,18 +7209,18 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Подготовлен отдельный источник полного исследования истории и текущей папки. Обязательные условия одинаковы для всех, включая ведущего с более широкими возможностями. Старт полного этапа — после приёмки внешней разведки и утверждения методики; пока ни исследование, ни архивация, ни внедрение не начаты. Кандидат методики и текущие указатели обновлены; P1/P2 остаются открытыми.",
+    "summary": "Внешняя разведка принята ведущим как внешний обзор с поправками. Итоговая редакция2 методики и вердикт готовы к утверждению пользователем; полный этап истории/папки и архивация ещё не начаты. Goldfish оставлен опциональным, новые платформы не установлены. Обнаружен Codex0.169.0: старые0.167.2 native proofs не аттестуют новую версию. P1/P2 открыты.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-METHOD-DISCUSSION"
     ],
     "next_steps": [
-      "Принять внешнюю разведку пользователя, сопоставить выводы с текущим кандидатом и существующими функциями, окончательно согласовать методику.",
-      "После обоих условий выполнить полное исследование доступной проектной истории и нынешней папки по отдельному документу-источнику; совместно свести смысл, требования, решения, критерии и судьбу гипотез/развилок.",
-      "Согласованно заменить рабочие входы и зависимые механизмы, сохранить историю отдельно и принять переход; GUI-сайд-работу запускать по достаточности её входа. Не объявлять whole P1/P2 закрытыми по подготовке документов."
+      "Утвердить пользователем итоговую редакцию2 методики с учётом отдельного вердикта по принятой разведке.",
+      "После утверждения запустить полный доступный history/current-folder этап по отдельному документу-источнику; независимые предметные зоны вести параллельно, существенные смыслы/развилки согласовывать.",
+      "Перед зависимым native-запуском адресно проверить влияние изменения Codex0.167.2→0.169.0; затем по готовности UX-входа выделить GUI-прототип и выполнить согласованный переход рабочих источников/архива."
     ],
     "parallel": [
-      "Подготовленный внешний бриф инструментов можно выдать отдельно; он ещё не запущен. GUI-каркас ждёт достаточного согласованного входа. Общие mutable records остаются у Root."
+      "До утверждения методики — обсуждение и read-only подготовка. После утверждения — независимые зоны полного исследования; не новые установки или непроверенные model/host запуски."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7179,7 +7250,7 @@
     "current_preparation_status": "accepted_current_entry_scope",
     "current_preparation_acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
     "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
-    "method_candidate_evidence_id": "E-FULL-REVIEW-DISCUSSION-SOURCE-20261115"
+    "method_candidate_evidence_id": "E-DEV-TOOLS-RECON-ACCEPTED-20261115"
   },
   "plan_sections": [
     {
@@ -8629,16 +8700,49 @@
         "source_ref": "SRC-USER-UNIFORM-CONDITIONS-FULL-REVIEW-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "e764b6af81ee32d96457696d7fcc8f817acd7a03ba715739e377106eff2eba55",
+      "after_sha256": "56248abcf289678ea42a499fe64a17b6977f9d80d20ab5e11037920e6288c978",
+      "reason": "Reconcile delivered external report, scoped acceptance, final-method candidate and observed native version delta.",
+      "change": "Advance only current discussion state; preserve pending user method approval and gate full next stage.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01",
+        "C14"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Research is not mistaken for runtime certification or user approval; changed binary does not inherit old proof.",
+      "verification": "Full report read, independent targeted reviews, current public help/version, artifact pins and generated checks.",
+      "evidence_ids": [
+        "E-DEV-TOOLS-RECON-ACCEPTED-20261115",
+        "E-CODEX-INSTALLED-VERSION-CHANGE-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-DEV-TOOLS-RECON-DELIVERY-20261115"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root accepts external research within current assignment",
+        "source_ref": "SRC-USER-DEV-TOOLS-RECON-DELIVERY-20261115"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "FULL_REVIEW_SOURCE_PREPARED_METHOD_RECON_PENDING",
+    "status": "RECON_ACCEPTED_METHOD_FINAL_AWAITS_USER_APPROVAL",
     "conditions": [
-      "Обязательные условия одинаковы для всех исполнителей, включая ведущего с более широкими явно задаваемыми возможностями; техническая реализация ещё проверяется.",
-      "Внешнюю разведку запускает пользователь; её результат/приёмка и получение дополнения ведущим не наблюдались.",
-      "Полное исследование доступной проектной истории и текущей папки начинается после приёмки разведки и утверждения методики; сейчас подготовлен только документ-источник.",
-      "Вывод прежних инвариантов, архивирование и общий автоматический контроль устаревших заданий ещё не внедрены.",
-      "Кандидат907 не принят, P1/P2 и пользовательская проба открыты; собственный тестовый host закрыт, постоянное конфиг-расширение не установлено."
+      "Внешняя разведка принята ведущим только в её внешнем объёме с поправками; runtime/applicability не предполагаются.",
+      "Итоговая методика ждёт утверждения пользователем; полный history/current-folder этап и архивация не запускались.",
+      "Обязательные условия одинаковы для всех, у ведущего шире возможности; глобальная техническая защита от обхода ещё не доказана.",
+      "Новый установленный Codex0.169.0 требует проверки затронутой границы перед зависимым native-эффектом; старые0.167.2 proofs исторические.",
+      "Кандидат907 не принят, P1/P2 и пользовательская проба открыты; Goldfish не удалён, новые продукты не установлены."
     ],
     "instructions": [
       "Начать с текущего поручения и NEXT; Desktop-документы обсуждения указаны в текущем receipt. Историю и старые prompts не выполнять как задания.",
@@ -8663,7 +8767,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Prepared reviewed methodology candidate and external recon brief only; no final user acceptance or implementation.",
+    "ready_scope": "Accepted external research with corrections; final method ready for user approval, not adopted or implemented.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
