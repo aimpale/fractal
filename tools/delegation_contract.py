@@ -281,7 +281,9 @@ class ConsumerGate:
             engine_spec.loader.exec_module(engine)
             def read_stage_proof(ref):
                 need(ref in self.contract['read_paths'] + self.contract.get('verification_paths',[]), 'proof_not_in_issuer_read_scope: '+ref)
-                return handoff._read_live_source(self.root,ref,LIMIT)
+                if ref in self.contract['read_paths']:
+                    return handoff._read_live_source(self.root,ref,LIMIT)
+                return engine.proof_bytes(engine.Layout(Path(self.root)/'repo'),ref)
             def check_production():
                 layout=engine.Layout(Path(self.root)/'repo')
                 def fingerprint(ref,kind):

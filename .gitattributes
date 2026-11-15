@@ -27,3 +27,7 @@ execution/resources/GLOBAL-INSTRUCTIONS-v1.md text eol=lf
 /SOURCES.md text eol=lf
 /tools/README.md text eol=lf
 /tasks/SOL-PROJECT-TRUTH-20261114.md text eol=lf
+/tools/delegation_contract.py text eol=lf
+/tools/project_truth.py text eol=lf
+/tools/test_delegation_contract.py text eol=lf
+/tools/test_project_truth.py text eol=lf

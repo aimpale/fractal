@@ -92,6 +92,43 @@ def stage_fixture(data):
 
 
 class TruthTests(unittest.TestCase):
+    def test_readonly_named_package_proof_accepts_then_tamper_and_outside_refuse_without_writes(self):
+        self.run_truth(write=True)
+        rel='dev/window-prototype/Fractal-ready-20261115/manifest.json'
+        package=self.workspace/rel;package.parent.mkdir(parents=True);raw=b'{"reviewed":"two owned executables"}\n';package.write_bytes(raw)
+        receipt=dict(schema='fractal.root.scoped-acceptance.v1',id='ROOT-owned-package',reviewer='Root fixture',decision='accepted',subject_ids=['E-checked'],
+            scope='Reviewed named package metadata',usable_for=['owned package proof'],proof_pins=[dict(path=rel,sha256=truth.digest(raw))],whole_phase_closed=False,
+            closes=[],leaves_open=[],limits=['No extra write namespace or executable payload'],next_action='Apply scoped result')
+        file=self.workspace/'dev/sol/package-accept.json';file.parent.mkdir(parents=True,exist_ok=True);file.write_text(json.dumps(receipt),encoding='utf-8')
+        sha=truth.digest(file.read_bytes());before={p:p.read_bytes() for p in self.workspace.rglob('*') if p.is_file() and p!=package}
+        package.write_bytes(b'{"unreviewed":"different"}\n')
+        with self.assertRaisesRegex(truth.TruthError,'stale acceptance proof'):
+            truth.accept_receipt(self.repo,'project.json','dev/sol/package-accept.json',sha)
+        self.assertEqual(before,{p:p.read_bytes() for p in before})
+        package.write_bytes(raw)
+        self.assertTrue(truth.accept_receipt(self.repo,'project.json','dev/sol/package-accept.json',sha)['ok'])
+        layout=truth.Layout(self.repo)
+        self.assertEqual(truth.proof_bytes(layout,rel),raw)
+        for unsafe in ['../outside.json','dev/window-prototype/Fractal-ready-20261115/profiles/manifest.json',
+                       'dev/window-prototype/Fractal-p1p2-data-20261114/manifest.json','dev/window-prototype/Fractal-ready-20261115/fractal.exe']:
+            with self.subTest(unsafe=unsafe),self.assertRaises(truth.TruthError):truth.proof_bytes(layout,unsafe)
+
+    def test_actual_named_runtime_asset_drift_is_guarded_with_same_source_pin(self):
+        source,exe,manifest=self.production_fixture()
+        asset=self.repo/'window/ui/assets/symbol.svg';asset.parent.mkdir(parents=True)
+        asset.write_bytes(b'<svg><path fill="#fff"/></svg>\n')
+        font=self.repo/'window/ui/assets/font.ttf';font.write_bytes(b'owned-font-binary\x00')
+        for file,kind in [(asset,'text-lf'),(font,'binary')]:
+            manifest['files'].append(dict(path='repo/'+file.relative_to(self.repo).as_posix(),kind=kind,sha256=truth.digest(file.read_bytes())))
+        file=self.workspace/'dev/sol/production.json';file.write_text(json.dumps(manifest),encoding='utf-8')
+        next(x for x in self.data['evidence'] if x['id']=='ROOT-production-fixture')['production_footprint']['sha256']=truth.digest(file.read_bytes())
+        self.save();self.run_truth(write=True)
+        self.assertTrue(self.production_check()['ok'])
+        paper=(self.repo/'project.json').read_bytes()
+        asset.write_bytes(asset.read_bytes().replace(b'#fff',b'#000'))
+        self.assertFalse(truth.admission(self.data,'dependent-assignment',production_check=self.production_check)['allowed'])
+        self.assertEqual(paper,(self.repo/'project.json').read_bytes())
+
     def preview_fixture(self):
         source,exe,manifest=self.production_fixture()
         for gate in self.data['phase_gates']:gate['acceptance_id']=None

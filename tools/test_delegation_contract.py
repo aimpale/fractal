@@ -26,22 +26,22 @@ class GateTests(unittest.TestCase):
         style='repo/window/ui/composer.slint';accepted=b'export component Composer { background: #fff; }\n'
         self.write(style,accepted)
         manifest=dict(schema='fractal.production-footprint.v1',source_pin='a'*40,files=[dict(path=style,kind='text-lf',sha256=dc.sha(accepted))])
-        manifest_sha=self.write('production.json',manifest)
+        manifest_sha=self.write('dev/sol/production.json',manifest)
         self.source.update(scope_references=True,current=dict(runtime_source='a'*40,production_footprint_required=True,production_footprint_id='ROOT-production'),phases=[],decisions=[],
             phase_outputs=[dict(id='W',consumer_paths=['repo/window'],acceptance_id='ROOT-stage')],
             phase_gates=[dict(phase_id=phase,output_ids=['W'],decision_ids=[],consumer_paths=['repo/window'],acceptance_id='ROOT-stage') for phase in ['P1','P2']],
             evidence=[dict(id='observed',consumer_observed=True),dict(id='ROOT-stage',proof_pins=[dict(path='input.txt',sha256=dc.sha((self.root/'input.txt').read_bytes()))],
                 acceptance=dict(verdict='accepted',subject_ids=['W','P1','P2'],mandatory_remaining=[],consumer_paths=['repo/window'],source_pin='a'*40,outcome_evidence_ids=['observed'])),
-                dict(id='ROOT-production',kind='root_exact_scoped_acceptance',production_footprint=dict(path='production.json',sha256=manifest_sha))])
+                dict(id='ROOT-production',kind='root_exact_scoped_acceptance',production_footprint=dict(path='dev/sol/production.json',sha256=manifest_sha))])
         self.authority['purpose']='dependent-assignment';self.contract['purpose']='dependent-assignment'
-        self.authority['verification_paths']=['production.json',style];self.contract['verification_paths']=['production.json',style]
+        self.authority['verification_paths']=['dev/sol/production.json',style];self.contract['verification_paths']=['dev/sol/production.json',style]
         self.authority['canonical']['sha256']=self.write('project.json',self.source);self.contract['canonical']=copy.deepcopy(self.authority['canonical'])
         self.rewrite_authority()
         paper=(self.root/'project.json').read_bytes();self.write(style,accepted.replace(b'#fff',b'#000'))
         self.assert_blocked('actual production consumer differs')
         self.assertEqual(paper,(self.root/'project.json').read_bytes())
         manifest['files'][0]['sha256']=dc.sha((self.root/style).read_bytes())
-        self.source['evidence'][-1]['production_footprint']['sha256']=self.write('production.json',manifest)
+        self.source['evidence'][-1]['production_footprint']['sha256']=self.write('dev/sol/production.json',manifest)
         self.authority['canonical']['sha256']=self.write('project.json',self.source);self.contract['canonical']=copy.deepcopy(self.authority['canonical'])
         self.authority['revision']+=1;self.rewrite_authority()
         result=self.gate().run('owned-development',self.effect)
@@ -49,17 +49,18 @@ class GateTests(unittest.TestCase):
 
     def test_verification_only_proof_is_not_shipped_as_model_snapshot(self):
         proof=b'owned machine hash evidence\n' * 15000
-        proof_sha=self.write('large-proof.txt',proof)
+        (self.root/'repo').mkdir(exist_ok=True)
+        proof_sha=self.write('dev/sol/large-proof.txt',proof)
         self.source.update(scope_references=True,current={'runtime_source':'a'*40},phases=[],decisions=[],
             phase_outputs=[dict(id='W',consumer_paths=['repo/execution'],acceptance_id='ROOT-ready')],
             phase_gates=[dict(phase_id=phase,output_ids=['W'],decision_ids=[],consumer_paths=['repo/execution'],acceptance_id='ROOT-ready') for phase in ['P1','P2']],
-            evidence=[dict(id='observed',consumer_observed=True),dict(id='ROOT-ready',proof_pins=[dict(path='large-proof.txt',sha256=proof_sha)],
+            evidence=[dict(id='observed',consumer_observed=True),dict(id='ROOT-ready',proof_pins=[dict(path='dev/sol/large-proof.txt',sha256=proof_sha)],
                 acceptance=dict(verdict='accepted',subject_ids=['W','P1','P2'],mandatory_remaining=[],consumer_paths=['repo/execution'],source_pin='a'*40,outcome_evidence_ids=['observed']))])
         self.authority['canonical']['sha256']=self.write('project.json',self.source)
         self.contract['canonical']=copy.deepcopy(self.authority['canonical'])
         self.authority['purpose']='dependent-assignment';self.contract['purpose']='dependent-assignment'
-        self.authority['verification_paths']=['large-proof.txt']
-        self.contract['verification_paths']=['large-proof.txt']
+        self.authority['verification_paths']=['dev/sol/large-proof.txt']
+        self.contract['verification_paths']=['dev/sol/large-proof.txt']
         self.rewrite_authority()
         gate=self.gate()
         self.assertNotIn('owned machine hash evidence',gate.verified['snapshot_text'])

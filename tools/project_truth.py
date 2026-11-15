@@ -54,6 +54,11 @@ def footprint_path(layout, relative, data=None):
         forbidden={'repo/project.json',MANIFEST}|{v['path'] for v in (data or {}).get('views',[])}
         need(relative not in forbidden,'current paper cannot self-hash as production footprint')
         suffix=target.suffix.casefold()
+        if suffix in {'.svg','.png','.jpg','.jpeg','.ico','.ttf','.otf'}:
+            modules={'window','execution','control','mem','graph'}
+            owned=len(parts)>3 and parts[1] in modules and any(x in {'assets','resources'} or parts[1]=='window' and x=='ui' for x in parts[2:-1])
+            need(owned,'runtime asset outside named owned module assets/resources')
+            return target
         need(suffix in {'.rs','.slint','.toml','.lock','.py','.json','.md','.txt'},'unsupported production consumer type')
         if suffix in {'.md','.txt'}:
             need('resources' in parts,'ordinary docs are not runtime production consumers')
@@ -71,7 +76,7 @@ def footprint_digest(layout, relative, kind, data=None):
     before=path.lstat()
     need(stat.S_ISREG(before.st_mode) and before.st_size<=64*1024*1024,'production footprint file invalid/over64MiB')
     if kind=='text-lf':
-        need(path.suffix.casefold() in {'.rs','.slint','.toml','.lock','.py','.json','.md','.txt'},'LF normalization only for known text')
+        need(path.suffix.casefold() in {'.rs','.slint','.toml','.lock','.py','.json','.md','.txt','.svg'},'LF normalization only for known text')
     flags=os.O_RDONLY|getattr(os,'O_BINARY',0)|getattr(os,'O_NOFOLLOW',0)
     checksum=hashlib.sha256();count=0;carry=b''
     with os.fdopen(os.open(path,flags),'rb') as handle:
@@ -137,7 +142,7 @@ def guarded(path):
     return path
 
 
-def read_bytes(path):
+def read_bytes(path, limit=None):
     """Read a checked regular handle, in the cooperating-file boundary.
 
     Like repo_check, this is not an OS sandbox against hostile concurrent parent
@@ -146,9 +151,11 @@ def read_bytes(path):
     path = guarded(path)
     before = path.lstat()
     need(stat.S_ISREG(before.st_mode), f"not a regular input: {path}")
+    need(limit is None or before.st_size<=limit,f'proof input exceeds bound: {path}')
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
         opened = os.fstat(handle.fileno())
+        need(limit is None or opened.st_size<=limit,f'proof input exceeds bound: {path}')
         guarded(path)
         need(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1 and
              (opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino),
@@ -161,6 +168,21 @@ def read_bytes(path):
          (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns),
          f"input changed during read: {path}")
     return content
+
+
+def proof_bytes(layout, relative):
+    """Shared readonly proof resolver; never extends document write paths.
+
+    Owned package manifest/BUILD are ordinary approval inputs. Executable bytes
+    belong exclusively to the bounded streaming production fingerprinter.
+    """
+    need(isinstance(relative,str) and Path(relative).suffix.casefold()!='.exe','executable proof bytes require streaming production footprint')
+    try:
+        path=layout.path(relative)
+    except TruthError:
+        need(relative.startswith('dev/window-prototype/') and relative.split('/')[-1] in {'manifest.json','BUILD.json'},'proof outside readonly named package manifest boundary')
+        path=footprint_path(layout,relative)
+    return read_bytes(path,limit=2*1024*1024)
 
 
 def write_bytes(path, content):
@@ -665,7 +687,7 @@ def validate(data, layout, data_path, live_proofs=True):
         refs(item['evidence_ids'], tables['evidence'], 'output evidence')
         if item['acceptance_id']:
             refs([item['acceptance_id']], tables['evidence'], 'output acceptance')
-            reader=(lambda ref: read_bytes(layout.path(ref))) if data.get('scope_references') and live_proofs else None
+            reader=(lambda ref: proof_bytes(layout,ref)) if data.get('scope_references') and live_proofs else None
             ok, why = scoped_acceptance(data,item['acceptance_id'],item['id'],item['consumer_paths'],proof_reader=reader)
             need(ok, 'output acceptance refused: '+item['id']+': '+why)
         need(nonempty(item['criterion']) and nonempty(item['consumer_paths']), 'missing mandatory output/consumer')
@@ -684,7 +706,7 @@ def validate(data, layout, data_path, live_proofs=True):
             need(item['choice'] != 'open' and item['verification_ids'] and nonempty(item['conclusion']) and nonempty(item['reason']), 'accepted decision lacks verification/conclusion/reason')
             need(item['choice'] not in {'adopt', 'retain'} or item['effect_ids'], 'accepted decision lacks effect or reasoned retain')
             need(item['choice'] not in {'adopt','retain'} or any(tables['evidence'][eid].get('consumer_observed') is True for eid in item['effect_ids']), 'decision acceptance refused: no observed effect or retained baseline consumer')
-            reader=(lambda ref: read_bytes(layout.path(ref))) if data.get('scope_references') and live_proofs else None
+            reader=(lambda ref: proof_bytes(layout,ref)) if data.get('scope_references') and live_proofs else None
             ok, why = scoped_acceptance(data,item['acceptance_id'],item['id'],item['consumer_paths'],proof_reader=reader)
             need(ok, 'decision acceptance refused: '+item['id']+': '+why)
     for gate in tables['phase_gates'].values():
@@ -694,7 +716,7 @@ def validate(data, layout, data_path, live_proofs=True):
         need(gate['output_ids'] and nonempty(gate['consumer_paths']), 'empty mandatory phase gate')
         if gate['acceptance_id']:
             refs([gate['acceptance_id']], tables['evidence'], 'phase acceptance')
-            verdict = admission(data, 'dependent-assignment', [gate['phase_id']], proof_reader=(lambda ref: read_bytes(layout.path(ref))) if data.get('scope_references') and live_proofs else None,require_actual=False)
+            verdict = admission(data, 'dependent-assignment', [gate['phase_id']], proof_reader=(lambda ref: proof_bytes(layout,ref)) if data.get('scope_references') and live_proofs else None,require_actual=False)
             need(verdict['allowed'], 'phase completion refused: ' + '; '.join(verdict.get('reasons', [])))
     for debt in tables['debts'].values():
         if debt.get('gate_ids') and debt['status']=='closed':
@@ -991,7 +1013,7 @@ def accept_receipt(repo, data, receipt_path, receipt_sha):
     existing = read_json(source_path)
     existing_check=run(repo,data)
     need(existing_check.get('views_ok',existing_check['ok']), 'cannot apply acceptance to drifted publication')
-    raw = read_bytes(layout.path(receipt_path))
+    raw = proof_bytes(layout,receipt_path)
     need(isinstance(receipt_sha, str) and digest(raw) == receipt_sha.lower(), 'scoped acceptance receipt hash mismatch')
     receipt = json.loads(raw.decode('utf-8-sig'))
     fields(receipt, 'schema id reviewer decision subject_ids scope usable_for proof_pins whole_phase_closed closes leaves_open limits next_action', 'scoped receipt')
@@ -1002,7 +1024,7 @@ def accept_receipt(repo, data, receipt_path, receipt_sha):
     if prior is not None:
         need(prior.get('receipt_sha256')==receipt_sha.lower(),'conflicting existing acceptance id')
         for pin in receipt['proof_pins']:
-            need(digest(read_bytes(layout.path(pin['path'])))==pin['sha256'],'stale acceptance proof: '+pin['path'])
+            need(digest(proof_bytes(layout,pin['path']))==pin['sha256'],'stale acceptance proof: '+pin['path'])
         return {'ok':True,'already_applied':True,'receipt_id':receipt['id'],'changed':[]}
     candidate = copy.deepcopy(existing)
     existing_ids={x['id'] for x in candidate['evidence']}
@@ -1020,7 +1042,7 @@ def accept_receipt(repo, data, receipt_path, receipt_sha):
     need(receipt['proof_pins'], 'scoped receipt needs independently reviewed proof pins')
     for pin in receipt['proof_pins']:
         fields(pin, 'path sha256', 'receipt proof pin')
-        need(digest(read_bytes(layout.path(pin['path']))) == pin['sha256'], 'stale acceptance proof: ' + pin['path'])
+        need(digest(proof_bytes(layout,pin['path'])) == pin['sha256'], 'stale acceptance proof: ' + pin['path'])
     rid = receipt['id']
     if rid in tables['evidence']:
         need(tables['evidence'][rid].get('receipt_sha256') == receipt_sha.lower(), 'conflicting existing acceptance id')
@@ -1075,7 +1097,7 @@ def accept_receipt(repo, data, receipt_path, receipt_sha):
         ref=receipt['production_footprint'];fields(ref,'path sha256','accepted production footprint ref')
         event['production_footprint']=ref
         candidate['current']['production_footprint_id']=rid
-        checked=production_status(candidate,lambda r:read_bytes(layout.path(r)),lambda r,k:footprint_digest(layout,r,k,candidate))
+        checked=production_status(candidate,lambda r:proof_bytes(layout,r),lambda r,k:footprint_digest(layout,r,k,candidate))
         need(checked['ok'],'accepted production footprint does not match actual managed consumer: '+'; '.join(checked['reasons']))
     for item in candidate['evidence']:
         if item['id'] in receipt['subject_ids']:
@@ -1093,7 +1115,7 @@ def accept_receipt(repo, data, receipt_path, receipt_sha):
     # first write. A failed publication remains resumable by the normal writer.
     validate(candidate, layout, source_path)
     if receipt.get('handoff_ready'):
-        ready=admission(candidate,'dependent-assignment',proof_reader=lambda ref:read_bytes(layout.path(ref)),production_check=lambda:production_status(candidate,lambda ref:read_bytes(layout.path(ref)),lambda ref,kind:footprint_digest(layout,ref,kind,candidate)))
+        ready=admission(candidate,'dependent-assignment',proof_reader=lambda ref:proof_bytes(layout,ref),production_check=lambda:production_status(candidate,lambda ref:proof_bytes(layout,ref),lambda ref,kind:footprint_digest(layout,ref,kind,candidate)))
         need(ready['allowed'],'clean continuation cannot be ready before actual foundation/production admission')
         need(all(next(x for x in candidate['debts'] if x['id']==key)['status']=='closed' for key in candidate['current'].get('required_debt_ids',[])),'clean continuation still has mandatory current-scope debt')
         candidate['handoff']['status']='READY — EXACT SCOPED CLEAN CONTINUATION; NOT WHOLE PRODUCT/PHASE'
@@ -1116,7 +1138,7 @@ def run(repo, data="project.json", write=False, adopt=False):
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise TruthError(f"cannot read project JSON: {exc}") from exc
     tables = validate(record, layout, data_path)
-    production=production_status(record,lambda ref:read_bytes(layout.path(ref)),lambda ref,kind:footprint_digest(layout,ref,kind,record)) if record['current'].get('production_footprint_id') else {'ok':True,'checked':0,'baseline_unissued':record['current'].get('production_footprint_required',False)}
+    production=production_status(record,lambda ref:proof_bytes(layout,ref),lambda ref,kind:footprint_digest(layout,ref,kind,record)) if record['current'].get('production_footprint_id') else {'ok':True,'checked':0,'baseline_unissued':record['current'].get('production_footprint_required',False)}
     source = "repo/" + data_path.relative_to(layout.repo).as_posix() if data_path.is_relative_to(layout.repo) else data_path.relative_to(layout.workspace).as_posix()
     renderer = Renderer(record, tables, layout, source)
     generated = {view["path"]: renderer.render(view).replace("\r\n", "\n").replace("\r", "\n").encode("utf-8") for view in record["views"]}
@@ -1205,8 +1227,8 @@ def main(argv=None):
             path = layout.data_path(args.data)
             data = read_json(path)
             validate(data, layout, path,live_proofs=args.admit not in {'repair','review','verify'})
-            live=lambda:production_status(data,lambda ref:read_bytes(layout.path(ref)),lambda ref,kind:footprint_digest(layout,ref,kind,data))
-            result = admission(data, args.admit, args.phase, lambda ref: read_bytes(layout.path(ref)),production_check=live,delivery_id=args.delivery_id)
+            live=lambda:production_status(data,lambda ref:proof_bytes(layout,ref),lambda ref,kind:footprint_digest(layout,ref,kind,data))
+            result = admission(data, args.admit, args.phase, lambda ref: proof_bytes(layout,ref),production_check=live,delivery_id=args.delivery_id)
             publication = run(args.repo, args.data)
             if not publication['ok'] and args.admit in {'dependent-assignment', 'delivery'}:
                 result['allowed'] = False
