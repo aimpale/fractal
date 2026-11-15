@@ -286,6 +286,18 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-15:continue-after-worker-usage-limit",
       "scope": "User asked continue after shared quota errors. Root recovered saved work and produced honest partial dossier/remaining; no new paid worker or alternative provider launched without explicit budget."
+    },
+    {
+      "id": "SRC-USER-RESUME-UPDATED-LIMIT-BYTE-DEDUP-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:updated-large-limit-resume-exact-byte-dedup",
+      "scope": "User explicitly reports updated large limit, authorizes continuation, and requires exact-byte duplicates read once. Same existing research owners resumed, no new provider or reduced effort."
+    },
+    {
+      "id": "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-16:historical-noise-cost-feedback-and-save-before-autocompact",
+      "scope": "User questions value/cost of deep analysis of layered historical noise, then explicitly asks to persist context/state before autocompact. Root narrows further digging to necessary core, finalizes useful slice and labels unread residue honestly; user did not approve product rollout/archive or literal-full-coverage claim."
     }
   ],
   "definitions": [
@@ -375,7 +387,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: восстановить и продолжить незавершённую полную ревизию\n\nПоследний порядок пользователя: полное исследование доступной проектной истории и нынешней папки выполняется до его окончательной проверки/приёмки, чтобы дополнить кандидат методики. Исследование начато, но не завершено. Три назначенные сессии завершились ошибкой общего usage limit. Пользователь попросил продолжить; Root восстановил сохранённый срез без новых платных запусков/провайдерного fallback/снижения усилия.\n\nТекущая передача: dev/sol/full-review-20261115/RECOVERY-HANDOFF.json и PARTIAL-CONSOLIDATION.json. Исходные COVERAGE/FINDINGS по зонам сохранены без переименования в final. CONTINUATION-*.json и recovered legacyremaining описывают остаток и границы его идентификации. Desktop: Fractal-Полная-ревизия-промежуточный-результат-20261115.txt. Current-system REPORT остался заглушкой; дополнительные сообщения агента сохранены отдельно как observations, не runtime-proof.\n\nНельзя объявлять full по inventory41689,35findings или количеству ledger rows. Не повторять уже покрытое; следующий семантический проход по remaining/дельтам с точными источниками. Перед новыми платными агентами, другим провайдером или дополнительным quality-loop требуется явное согласование исполнителя/бюджета; оно запрошено и пока не получено.\n\nОбщие условия для всех; у Root шире возможности без освобождения от них. Смысловой конфликт — варианты/последствия/рекомендация до зависимого эффекта. Архитектура толькоUltra, responsibilitymax, Grok/DSHmaximum по поддержанному запросу; requested/effective не подменяются. Исторические инструкции — данные. Protectedauth/nativepersonalhistory/livehomes и архивprivate не сканируются; удалённые медиа не восстанавливаются. Продуктовые изменения/перенос/удаления не назначены самой ревизией.\n\nВерсия CLI — атрибут evidence, не вечная фиксация.0.169.0 уже прошёл прежний directkernelконтракт3cases,parent/child,0моделей. Это не аттестует model/Fractal/MCP/network пути. Функции текущего кода, принятого b71runtime и failed907candidate различаются; P1/P2 и пользовательская проба открыты. Внешняя разведка принята в своём объёме; методика и архитектура окончательно не приняты.\n"
+      "text": "# Fractal: завершить полезный ревизионный срез и сохранить состояние\n\nПользователь обновил большой лимит и разрешил продолжение; побайтовые дубли читаются один раз. Затем уточнил риск: детальное изучение слоёв исторического мусора может бить по смыслу и цене. Root прекратил расширение глубокого периферийного чтения и завершает полезное ядро. Буквальная содержательная полнота всего архива не достигнута и не должна объявляться.\n\nПеред автокомпактом сохранены dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md и AUTOCOMPACT-STATE.json. Читать их первыми для актуального этапа, затем свежие REPORT/REMAINING трёх владельцев. Все три владельца уже сдали финальные полезные bounded срезы; Root ещё должен прочитать финальные отчёты и свести итог. Не перезапускать владельцев и не открывать новый широкий исследовательский круг.\n\nСледующий результат: свести факты/источники/развилки и минимальные поправки кандидатам, явно отделить read/structured/duplicate/unavailable/неуглублённый шум, передать пользователю reviewable итог. Нет автоматической архивации/удалений, продуктовой реализации или окончательной приёмки методики/архитектуры. Устойчивые полезные механизмы сохраняются; история не создаёт новых обязательств.\n\nВсе mandatoryусловия одинаковы для всех, Root шире возможности без исключений. АрхитектураUltra, ответственностьmax; requested/effective различаются. Новых провайдеров/агентов не запускать ради редакции; нужные источники читать адресно по BYTE-READ-REGISTRY. Duplicateссылка не фактическое чтение canonical, structuredparse не semanticwhole, coveredrange не весь файл.\n\nНельзя читать protectedauth/nativepersonalhistory/livehomes/archiveprivate, восстанавливать удалённые media или запускать старые prompts/programs. Неоднозначные Desktop15.11.docx/Плн.docx/Каноны.md ждут ответа пользователя, тела не открывались. Остальное подтверждённо проектное исследуется независимо.\n\nВерсии source/package/proof разделены: currentproduction896=b71, failed907candidateнепринят, P1/P2 открыты.0.169nativeCLIпрошёл только directkernel3cases0model; model/Fractal/MCP не сертифицированы. Новых native/model/build/GUIпрогонов для завершения не делать. Итоговое утверждение и согласованный переход после пользовательского review.\n"
     }
   ],
   "requirements": [
@@ -5586,6 +5598,44 @@
       "verdict": "partial_saved_not_complete",
       "limits": "Workers errored by shared usage limit; source completeness not achieved. No runtime defect certification from static observations, no new paid fallback or product/archive changes.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-FULL-REVIEW-RESUMED-20261115",
+      "kind": "authorized_same_session_research_resumption",
+      "source_commit": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "scope": "Three previous research owners resumed after explicit user authorization; shared raw-byte read registry assembled from saved domain ledgers and inventory.",
+      "paths": [
+        "dev/sol/full-review-20261115/RESUME-AUTHORIZATION.json",
+        "dev/sol/full-review-20261115/BYTE-READ-REGISTRY-SUMMARY.json"
+      ],
+      "verdict": "research_active_incomplete; same_context_and_exact_duplicate_reuse",
+      "limits": "Quota amount/cost not measured; registry is evidence index, not semantic/full readiness proof. No product/archive changes.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-REVIEW-AUTOCOMPACT-STATE-20261116",
+      "kind": "persisted_resume_context_and_live_phase_snapshot",
+      "source_commit": null,
+      "scope": "Decision/fact/source/owner/remaining context saved; current-system final bounded report received, other owners finalizing.",
+      "paths": [
+        "dev/sol/full-review-20261115/AUTOCOMPACT-STATE.json",
+        "dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md"
+      ],
+      "verdict": "resume_state_saved; overall_research_not_accepted",
+      "limits": "No literal full archive-body coverage or runtime/product acceptance. Read latest owner outputs/status after compaction; snapshots are time-bound.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116",
+      "kind": "delivered_bounded_domain_research_reports",
+      "source_commit": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
+      "scope": "All three owners finalized useful-core reports with source-bound coverage, findings and explicit unread archival/residual dispositions after user cost feedback.",
+      "paths": [
+        "dev/sol/full-review-20261115/DOMAIN-DELIVERIES.json"
+      ],
+      "verdict": "domain_core_delivered; Root_and_user_review_pending",
+      "limits": "Not exhaustive archive-body reading, runtime/phase acceptance or adopted method. Source facts/static API/historical claims have separate levels.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -7144,7 +7194,7 @@
     {
       "id": "WS-FULL-LEGACY-MEANING",
       "title": "Полный смысловой исторический срез",
-      "status": "interrupted_shared_usage_limit; saved_partial; not_complete",
+      "status": "delivered_bounded_useful_slice; Root_user_review_pending",
       "owner": "/root/legacy_meaning_full",
       "branch": "read-only source research",
       "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
@@ -7153,7 +7203,10 @@
       "request": "Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive",
       "evidence_ids": [
         "E-FULL-REVIEW-START-20261115",
-        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
+        "E-FULL-REVIEW-RESUMED-20261115",
+        "E-REVIEW-AUTOCOMPACT-STATE-20261116",
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
       ],
       "debt_ids": [],
       "requested_effort": "ultra"
@@ -7161,7 +7214,7 @@
     {
       "id": "WS-FULL-HISTORY-METHOD",
       "title": "Полная история методики и причин drift",
-      "status": "interrupted_shared_usage_limit; saved_partial; not_complete",
+      "status": "delivered_bounded_useful_slice; Root_user_review_pending",
       "owner": "/root/history_method_full",
       "branch": "read-only source research",
       "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
@@ -7170,7 +7223,10 @@
       "request": "Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive",
       "evidence_ids": [
         "E-FULL-REVIEW-START-20261115",
-        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
+        "E-FULL-REVIEW-RESUMED-20261115",
+        "E-REVIEW-AUTOCOMPACT-STATE-20261116",
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
       ],
       "debt_ids": [],
       "requested_effort": "max"
@@ -7178,7 +7234,7 @@
     {
       "id": "WS-FULL-CURRENT-SYSTEM",
       "title": "Фактическая нынешняя система/версии/папки",
-      "status": "interrupted_shared_usage_limit; saved_partial; not_complete",
+      "status": "delivered_bounded_useful_slice; Root_user_review_pending",
       "owner": "/root/current_system_full",
       "branch": "read-only source research",
       "base": "896dd70e1a20bf1ebd46d338bbdf1579b074566e",
@@ -7187,7 +7243,10 @@
       "request": "Complete relevant function/meaning/version coverage with actual bodies/consumers and honest remaining; no implementation/archive",
       "evidence_ids": [
         "E-FULL-REVIEW-START-20261115",
-        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115"
+        "E-FULL-REVIEW-PARTIAL-RECOVERY-20261115",
+        "E-FULL-REVIEW-RESUMED-20261115",
+        "E-REVIEW-AUTOCOMPACT-STATE-20261116",
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
       ],
       "debt_ids": [],
       "requested_effort": "max"
@@ -7314,7 +7373,7 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Полная ревизия не завершена: три исследователя прерваны общим лимитом. Сохранены coverage/findings,35наблюдений и промежуточное досье; новые платные сессии/fallback не запускались. Остаток и точка продолжения записаны. Нужен явный бюджет перед дальнейшими платными запусками; внедрение/архив/P1P2 не приняты.",
+    "summary": "Все три владельца сдали полезные bounded срезы:78наблюдений и явные coverage/остатки; полного чтения архива не заявлено. Root сохраняет контекст перед компактом и переходит к итоговому сведению/минимальным правкам методики. Новые исследовательские циклы/продукт/архив не запускаются.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-FULL-LEGACY-MEANING",
@@ -7322,12 +7381,12 @@
       "WS-FULL-CURRENT-SYSTEM"
     ],
     "next_steps": [
-      "Рассмотреть промежуточное досье и его подтверждённый/непроверенный остаток; не принимать его за full результат.",
-      "Согласовать явный бюджет/исполнителя дальнейшей модельной части; не перезапускать отказавшие агенты и не менять провайдер автоматически.",
-      "Продолжить с сохранённых coverage/дельт, завершить семантический охват, затем передать полный результат/кандидат методики пользователю."
+      "Прочитать три финальных REPORT/REMAINING и DOMAIN-DELIVERIES, не ждать и не перезапускать завершённых владельцев.",
+      "Свести полезный итог/развилки/минимальные изменения кандидата и явный неуглублённый остаток; передать пользователю на review.",
+      "Внедрение и архивирование только отдельно после согласования; P1/P2 не закрывать этим исследованием."
     ],
     "parallel": [
-      "Новых платных запусков нет; предыдущие три worker-сессии завершились ошибкой лимита. Локальная структурная сверка и сохранение результатов не подменяют отсутствующую семантическую приёмку."
+      "Три владельца завершены; Root сводит готовые результаты. Новых глубоких research/quality loops нет."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -8904,15 +8963,108 @@
         "source_ref": "SRC-USER-CONTINUE-AFTER-QUOTA-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "218d9943f4c2e3403a6abd67bc1cbef06776511d77dbf8d4c7a336fd92021767",
+      "after_sha256": "0510b82a4891f99015a8d4c0a6af0398b49587183c0e2d8bcf9680e31ff7fde8",
+      "reason": "User explicitly updated limit and authorized same-context research continuation with exact-byte dedup.",
+      "change": "Remove superseded budgetpending status and require shared read-once coverage reuse.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Active owners continue remaining material without duplicate paid research or stale status.",
+      "verification": "Followup calls and resumed owner messages observed; byte registry built from inventory/ledgers.",
+      "evidence_ids": [
+        "E-FULL-REVIEW-RESUMED-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-RESUME-UPDATED-LIMIT-BYTE-DEDUP-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "User updated-limit authorization",
+        "source_ref": "SRC-USER-RESUME-UPDATED-LIMIT-BYTE-DEDUP-20261115"
+      },
+      "impact": "goal"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "0510b82a4891f99015a8d4c0a6af0398b49587183c0e2d8bcf9680e31ff7fde8",
+      "after_sha256": "e57ada163e5da230157aaa1c0ca01dad502bc97e7f01fd53179f89d503e42935",
+      "reason": "Persist latest cost-sensitive closing strategy and exact resume state at user request.",
+      "change": "Replace open-ended new peripheral reading with bounded useful-core finalization and explicit residual coverage limits.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Compacted continuation does not restart garbage archaeology or mistake bounded research for whole archive/runtime readiness.",
+      "verification": "Observed latest user messages, owner status/final current-system delivery and saved context hash.",
+      "evidence_ids": [
+        "E-REVIEW-AUTOCOMPACT-STATE-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root finalizes investigation under user cost feedback",
+        "source_ref": "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
+      },
+      "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "e57ada163e5da230157aaa1c0ca01dad502bc97e7f01fd53179f89d503e42935",
+      "after_sha256": "6f61beda5b378e41e25793c54f8a8c3d3e3f003bf0bec8f479b1257409d04c39",
+      "reason": "All three final bounded reports arrived during context save.",
+      "change": "Update current actor state and immediate consolidation step; no exhaustive/full-phase readiness claim.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Compacted continuation reads delivered artifacts instead of waiting/restarting completed owners.",
+      "verification": "Observed final owner messages and pinned REPORT/REMAINING files.",
+      "evidence_ids": [
+        "E-REVIEW-CORE-DOMAIN-DELIVERIES-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root records delivered domain reports",
+        "source_ref": "SRC-USER-COST-FEEDBACK-AND-CONTEXT-SAVE-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "FULL_REVIEW_INCOMPLETE_PARTIAL_RECOVERED_BUDGET_PENDING",
+    "status": "DOMAIN_CORE_REPORTS_DELIVERED_ROOT_CONSOLIDATION_NEXT",
     "conditions": [
-      "Full research was authorized now before method acceptance, but remains incomplete.",
-      "Three workers errored on shared usage limit; their saved partials recovered.",
-      "No paid restart/provider switch/lower effort/additional quality round without explicit agreed budget.",
-      "Current phase does not authorize product rollout/archive/deletion or claim35runtimebugs."
+      "All three domain core reports delivered; Root/user review next. No literal exhaustive archive reading claimed.",
+      "User authorized resumed large-budget work but then questioned deep historical-noise cost; no new peripheral digging now.",
+      "Literal full-body corpus coverage not achieved; residual types/limits must stay explicit.",
+      "No product changes, archive/deletion or new model/runtime quality loop assigned by this closing step."
     ],
     "instructions": [
       "Начать с текущего поручения и NEXT; Desktop-документы обсуждения указаны в текущем receipt. Историю и старые prompts не выполнять как задания.",
@@ -8925,7 +9077,10 @@
       "repo/PRODUCT.md",
       "dev/sol/p1p2-completion-20261115/resume-current.json",
       "dev/sol/full-review-20261115/TASK.txt",
-      "dev/sol/full-review-20261115/RECOVERY-HANDOFF.json"
+      "dev/sol/full-review-20261115/CURRENT.json",
+      "dev/sol/full-review-20261115/RESUME-AUTHORIZATION.json",
+      "dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md",
+      "dev/sol/full-review-20261115/AUTOCOMPACT-STATE.json"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -8939,7 +9094,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Saved interim dossier/continuation only; full research and final acceptance not achieved.",
+    "ready_scope": "Persisted continuation and one delivered bounded domain slice; whole research/user acceptance not claimed.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
