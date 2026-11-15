@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-16.
 
-Для локального GUI и native-сессий подготовлен адресный пул кандидатов: Grok собирает факты, Sol6.1 high сравнивает, ведущий принимает. Подхват сессий желателен; пример DSH sidebar исследован в UI-коде. Пакет на Desktop готов, внешняя работа не запущена Root. Переход от старых документов/машинных зависимостей остаётся целью внедрения.
+По сообщению пользователя Grok начал GUI/native-разведку. После сдачи — Sol6.1 high для сравнения и приёмка ведущим. Обсуждается Astra как ведущая сессия и Sol как ответственный за исполнение; новое внедрение не назначено.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **GUI_NATIVE_CANDIDATE_RECON_PREPARED**. Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.; Grok brief/packet and future Sol6.1 high review task prepared; sending/execution not claimed.; Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input.
+Передача: **GROK_GUI_NATIVE_RECON_STARTED_REPORTED_BY_USER**. Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.; User reports Grok started; independent process telemetry not checked. Sol6.1 high review remains pending actual delivery.; Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,13 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Пользователь передаёт Grok пакет GUI/native-кандидатов; основной файл BRIEF.txt.
+- Получить фактическую сдачу начатой Grok GUI/native-разведки; состояние запуска известно из сообщения пользователя.
 - После сдачи актуализировать REVIEW-BRIEF и запустить запрошенный Sol6.1 high для адресного сравнения.
 - Принять решающие выводы, обсудить пользовательские/архитектурные развилки и подготовить согласованный переход документов и машинных потребителей.
 
 ### Параллельно
 
-- Grok и Sol high пока не запущены Root; прежние исследователи завершены.
+- Grok ведёт разведку по сообщению пользователя; Sol high ещё не запущен и ждёт результата.
 
 ### Права и сохранность
 

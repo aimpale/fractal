@@ -316,6 +316,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-16:candidate-pool-grok-sol-high-root-local-session-pickup-dsh-sidebar",
       "scope": "User proposes Grok factual candidate pool, Sol6.1 high comparison and Root acceptance; reiterates planning cutover must remove old paper and adapt machine consumers. Answers: local only; native session pickup desired, DSH subagent_fork side-panel chat as UI reference. Explicitly asks for Grok brief. Architecture choices remain discussion."
+    },
+    {
+      "id": "SRC-USER-GROK-STARTED-AND-LEAD-ROLE-DISCUSSION-20261116",
+      "kind": "direct_user_statement_and_discussion",
+      "ref": "conversation:2026-11-16:grok-started-discuss-astra-lead-sol-execution-context-sufficiency",
+      "scope": "User reports Grok started the prepared reconnaissance and discusses keeping Astra for judgement/architecture/development direction, with Sol responsible for execution and optional Grok/DSH delegation. Role arrangement is under discussion; no new implementation or agent launch instructed."
     }
   ],
   "definitions": [
@@ -405,7 +411,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: пул GUI/native-кандидатов для совместного выбора\n\nТекущий этап — обсуждение методики и архитектуры с Astra. Пользователь предложил: Grok собирает кандидатов с минимальным суждением и фактами о рабочих механизмах; Sol6.1 high сравнивает; ведущий принимает выводы и выносит существенные развилки пользователю. Этот состав относится к текущей разведке, не постоянная обязательная цепь каждой работы.\n\nУточнено: только локальная работа; текущая машина Windows. Подхват native-сессий желателен, включая ранее начатые; обнаружение/просмотр/живое подключение/ввод/остановка различаются по реальным возможностям native. Пользователь указал DSH subagent_fork: дочерняя работа в фоне, по запросу боковая панель с композером и управлением. Root адресно прочитал установленный UI-код0.2.2-rc.1: reuse общего Conversation, parent/child/mode адрес и отдельная проверка read-only. Серверный fork/default hidden, actual input/stop и универсальный attach не переаттестованы.\n\nНа Desktop готов Grok-Brief-Fractal-GUI-Native-Candidates-20261116.txt и пакет Grok-Fractal-GUI-Native-Candidates-20261116.zip; внутри BRIEF.txt и ограниченные сведения прошлой разведки/Timon/DSH. Состояние и pins — dev/sol/gui-native-candidates-20261116/PREPARATION.json. Будущее поручение Sol high — REVIEW-BRIEF.md в той же зоне; не запускать до новой сдачи и актуализации входа. Grok ещё не отправлен/не запущен Root.\n\nОжидаемая сдача: fractal-gui-native-candidates-recon-20261116.zip. Затем адресная оценка Sol6.1 high по принятым требованиям, проверка решающих выводов ведущим и совместный выбор. Отдельный прокси/служба и другой вспомогательный стек допустимы при полезности; прежняя собственная реализация не имеет автоматического преимущества.\n\nЗавершение планирования означает согласованный текущий вход и план проверяемого перехода. Внедрение должно заменить старые действующие документы и реальные машинные потребители — шаблоны, схемы, загрузчики/автоподачу, проверки, память/индексы — и обеспечить обычную работу без прежних инвариантов/истории. Накопление редакций этого не доказывает. Существенное изменение цели/прав/обязательного свойства эскалируется; нулевой риск смысловой ошибки не обещается.\n\nШесть решений методики и режимы проверки сохраняются; актуален кандидат редакции6. Прежняя разведка механизмов оценена с поправками, источники.docx разобраны Sol6.1 medium; эти работы завершены, не перезапускать их и не начинать полный архивный аудит.\n\nПродукт, native/global-конфигурации, живые данные, перенос/удаление и main/GitHub этим обсуждением не изменяются. P1/P2 открыты. Защищённые источники и удалённые media сохраняют ограничения. Допустимы адресное чтение, собственные материалы обсуждения и точные текущие записи.\n"
+      "text": "# Fractal: пул GUI/native-кандидатов для совместного выбора\n\nТекущий этап — обсуждение методики и архитектуры с Astra. Пользователь предложил: Grok собирает кандидатов с минимальным суждением и фактами о рабочих механизмах; Sol6.1 high сравнивает; ведущий принимает выводы и выносит существенные развилки пользователю. Этот состав относится к текущей разведке, не постоянная обязательная цепь каждой работы.\n\nУточнено: только локальная работа; текущая машина Windows. Подхват native-сессий желателен, включая ранее начатые; обнаружение/просмотр/живое подключение/ввод/остановка различаются по реальным возможностям native. Пользователь указал DSH subagent_fork: дочерняя работа в фоне, по запросу боковая панель с композером и управлением. Root адресно прочитал установленный UI-код0.2.2-rc.1: reuse общего Conversation, parent/child/mode адрес и отдельная проверка read-only. Серверный fork/default hidden, actual input/stop и универсальный attach не переаттестованы.\n\nНа Desktop готов Grok-Brief-Fractal-GUI-Native-Candidates-20261116.txt и пакет Grok-Fractal-GUI-Native-Candidates-20261116.zip; внутри BRIEF.txt и ограниченные сведения прошлой разведки/Timon/DSH. Состояние и pins — dev/sol/gui-native-candidates-20261116/PREPARATION.json. Будущее поручение Sol high — REVIEW-BRIEF.md в той же зоне; не запускать до новой сдачи и актуализации входа. Пользователь сообщил, что Grok начал разведку; отдельная телеметрия процесса ведущим не проверялась. Sol high ожидает фактическую сдачу.\n\nОжидаемая сдача: fractal-gui-native-candidates-recon-20261116.zip. Затем адресная оценка Sol6.1 high по принятым требованиям, проверка решающих выводов ведущим и совместный выбор. Отдельный прокси/служба и другой вспомогательный стек допустимы при полезности; прежняя собственная реализация не имеет автоматического преимущества.\n\nЗавершение планирования означает согласованный текущий вход и план проверяемого перехода. Внедрение должно заменить старые действующие документы и реальные машинные потребители — шаблоны, схемы, загрузчики/автоподачу, проверки, память/индексы — и обеспечить обычную работу без прежних инвариантов/истории. Накопление редакций этого не доказывает. Существенное изменение цели/прав/обязательного свойства эскалируется; нулевой риск смысловой ошибки не обещается.\n\nШесть решений методики и режимы проверки сохраняются; актуален кандидат редакции6. Прежняя разведка механизмов оценена с поправками, источники.docx разобраны Sol6.1 medium; эти работы завершены, не перезапускать их и не начинать полный архивный аудит.\n\nПродукт, native/global-конфигурации, живые данные, перенос/удаление и main/GitHub этим обсуждением не изменяются. P1/P2 открыты. Защищённые источники и удалённые media сохраняют ограничения. Допустимы адресное чтение, собственные материалы обсуждения и точные текущие записи.\n\nОбсуждается сохранение Astra ведущей сессией для смысла, развилок, архитектуры и приёмки; Sol — ответственным за исполнение с делегацией в выданных границах. Это текущая рабочая схема для согласования, не постоянная монополия ролей. Для планирования использовать уже полученный контекст; полный архив повторно не читать.\n"
     }
   ],
   "requirements": [
@@ -5702,6 +5708,18 @@
       "verdict": "prepared_for_user_delivery; no_external_execution_or_architecture_selection",
       "limits": "DSH backend fork default, actual input/stop and generic external attach not verified. Grok not sent/run by Root; Sol high not spawned. Cutover and product implementation not performed.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-USER-REPORTED-GROK-START-20261116",
+      "kind": "direct_user_report_of_external_activity",
+      "source_commit": "3278be6f476ae2c1fa443909cd17cb46383224b3",
+      "scope": "User states Grok began prepared GUI/native reconnaissance; role arrangement with Astra leading and Sol executing is under discussion.",
+      "paths": [
+        "dev/sol/full-review-20261115/CURRENT.json"
+      ],
+      "verdict": "user_report_recorded; no_independent_process_or_role_acceptance_claim",
+      "limits": "No external process telemetry or delivered result yet; no new implementation or Sol high launch.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -7442,16 +7460,16 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Для локального GUI и native-сессий подготовлен адресный пул кандидатов: Grok собирает факты, Sol6.1 high сравнивает, ведущий принимает. Подхват сессий желателен; пример DSH sidebar исследован в UI-коде. Пакет на Desktop готов, внешняя работа не запущена Root. Переход от старых документов/машинных зависимостей остаётся целью внедрения.",
+    "summary": "По сообщению пользователя Grok начал GUI/native-разведку. После сдачи — Sol6.1 high для сравнения и приёмка ведущим. Обсуждается Astra как ведущая сессия и Sol как ответственный за исполнение; новое внедрение не назначено.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [],
     "next_steps": [
-      "Пользователь передаёт Grok пакет GUI/native-кандидатов; основной файл BRIEF.txt.",
+      "Получить фактическую сдачу начатой Grok GUI/native-разведки; состояние запуска известно из сообщения пользователя.",
       "После сдачи актуализировать REVIEW-BRIEF и запустить запрошенный Sol6.1 high для адресного сравнения.",
       "Принять решающие выводы, обсудить пользовательские/архитектурные развилки и подготовить согласованный переход документов и машинных потребителей."
     ],
     "parallel": [
-      "Grok и Sol high пока не запущены Root; прежние исследователи завершены."
+      "Grok ведёт разведку по сообщению пользователя; Sol high ещё не запущен и ждёт результата."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -9245,13 +9263,44 @@
         "source_ref": "SRC-USER-GUI-CANDIDATE-PIPELINE-AND-LOCAL-PICKUP-20261116"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "87364938450a566cd76468aeda59a06c0898c8e8538931d5d5bbc7655a0b96f4",
+      "after_sha256": "a9a748423837c76032eab011f50591df1bcd39da396c1cbba509de12a77b91f5",
+      "reason": "User reports external reconnaissance started and raises leading/execution role arrangement for discussion.",
+      "change": "Update reported external activity and preserve role proposal without claiming acceptance or launching implementation.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Continuation waits for actual Grok delivery rather than asking user to launch again; architecture/execution roles remain explicit discussion.",
+      "verification": "Direct user statement; no independent runtime proof claimed; current projection checks.",
+      "evidence_ids": [
+        "E-USER-REPORTED-GROK-START-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-GROK-STARTED-AND-LEAD-ROLE-DISCUSSION-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root records latest user statement and discussion topic",
+        "source_ref": "SRC-USER-GROK-STARTED-AND-LEAD-ROLE-DISCUSSION-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "GUI_NATIVE_CANDIDATE_RECON_PREPARED",
+    "status": "GROK_GUI_NATIVE_RECON_STARTED_REPORTED_BY_USER",
     "conditions": [
       "Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.",
-      "Grok brief/packet and future Sol6.1 high review task prepared; sending/execution not claimed.",
+      "User reports Grok started; independent process telemetry not checked. Sol6.1 high review remains pending actual delivery.",
       "Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input."
     ],
     "instructions": [
@@ -9278,7 +9327,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Prepared addressed external candidate reconnaissance and bounded DSH UI observations; architecture discussion only.",
+    "ready_scope": "Ongoing joint discussion with user-reported external reconnaissance in progress; no implementation or new executor launch.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
