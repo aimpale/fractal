@@ -238,6 +238,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-15:method-iterations-and-final-question-list",
       "scope": "User resumed discussion, provisionally accepted five methodological directions and candidate tool recommendations. Requests final methodological reconciliation, then joint architecture requirements/criteria/forks, then agreed project transition/archive. Architecture onlyUltra, Codex zone responsibilitymax, Grok/DSH maximum by default as requested. No installation/model launch or final architecture acceptance from discussion."
+    },
+    {
+      "id": "SRC-USER-METHOD-RECON-EGM-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:recon-before-final-method-and-egm-evaluation",
+      "scope": "User asks whether external recon should precede final method and inform document-development iterations; evaluate installed Goldfish before keeping/removing. Current response recommends that sequence; no Grok dispatch or deletion performed."
     }
   ],
   "definitions": [
@@ -327,7 +333,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: текущий этап — согласование методики\n\nПользователь продолжил обсуждение и предварительно принял направления методики. Сейчас подготовлен компактный кандидат для окончательного совместного согласования; затем согласуем архитектурные требования, критерии приёмки, гипотезы и развилки. После согласованного состава — внедрение в проект и отдельный архив исторических/конфликтующих материалов.\n\nМатериалы на Desktop: Fractal-Методика-к-согласованию-20261115.txt — текущий компактный кандидат; Fractal-Обновление-методики-рабочие-договорённости.txt — итерации и source pins; Grok-Brief-Fractal-Dev-Tools-Recon-20261115.txt — подготовленный внешний бриф. Версии и пределы — в dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE.json. Бриф не отправлялся, Grok и новые модельные прогоны не запускались.\n\nРабочая методика ещё не заменена. Прежние инварианты должны уйти из чтения всех исполнителей при согласованном переходе; архивирование и перестройка входов пока не выполнены. Генерация/формальные проверки действуют, но общий автоматический отзыв брифов, подтверждение применения и проверка свежести перед эффектом ещё не внедрены.\n\nПолного входа для автономного общего GUI-каркаса пока нет. Сайд-работа запускается после согласования относящихся сценариев, смысла действий, состояний и пользовательской приёмки; необходимая разведка входит в её задание. Всего backend для этого ждать не требуется.\n\nАрхитектурная работа запрошена только на Ultra; ответственность Codex-зон — max; Grok/DSH — максимальный режим по умолчанию. Запрос и подтверждённое применение различаются, неподтверждённое переключение не объявляется состоявшимся. Постоянные роли моделей и новая полная harness не назначены.\n\nПеред реализацией пункта — результат, существенные развилки, рекомендация и последствия в основной чат; после сдачи — сделанное, несделанное, проверка, остаток и нужный вопрос. Рутинные действия в выданных границах не требуют постоянных подтверждений.\n\nСуществующие source-bound результаты и отдельный проверенный native readonly-путь сохранены. Кандидат907 имеет реальный провал ReadOnly и не принят для пользовательской пробы. P1/P2 и финальная пользовательская проба открыты. Main/GitHub, native/global configs и пользовательские данные не менялись. Новая крупная реализация не начинается из самого обсуждения.\n"
+      "text": "# Fractal: текущий этап — согласование методики\n\nПользователь продолжил обсуждение и предварительно принял направления методики. Сейчас подготовлен компактный кандидат для окончательного совместного согласования; затем согласуем архитектурные требования, критерии приёмки, гипотезы и развилки. После согласованного состава — внедрение в проект и отдельный архив исторических/конфликтующих материалов.\n\nМатериалы на Desktop: Fractal-Методика-к-согласованию-20261115.txt — текущий компактный кандидат; Fractal-Обновление-методики-рабочие-договорённости.txt — итерации и source pins; Grok-Brief-Fractal-Dev-Tools-Recon-20261115.txt — подготовленный внешний бриф. Версии и пределы — в dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R2.json. Бриф не отправлялся, Grok и новые модельные прогоны не запускались.\n\nРабочая методика ещё не заменена. Прежние инварианты должны уйти из чтения всех исполнителей при согласованном переходе; архивирование и перестройка входов пока не выполнены. Генерация/формальные проверки действуют, но общий автоматический отзыв брифов, подтверждение применения и проверка свежести перед эффектом ещё не внедрены.\n\nПолного входа для автономного общего GUI-каркаса пока нет. Сайд-работа запускается после согласования относящихся сценариев, смысла действий, состояний и пользовательской приёмки; необходимая разведка входит в её задание. Всего backend для этого ждать не требуется.\n\nАрхитектурная работа запрошена только на Ultra; ответственность Codex-зон — max; Grok/DSH — максимальный режим по умолчанию. Запрос и подтверждённое применение различаются, неподтверждённое переключение не объявляется состоявшимся. Постоянные роли моделей и новая полная harness не назначены.\n\nПеред реализацией пункта — результат, существенные развилки, рекомендация и последствия в основной чат; после сдачи — сделанное, несделанное, проверка, остаток и нужный вопрос. Рутинные действия в выданных границах не требуют постоянных подтверждений.\n\nСуществующие source-bound результаты и отдельный проверенный native readonly-путь сохранены. Кандидат907 имеет реальный провал ReadOnly и не принят для пользовательской пробы. P1/P2 и финальная пользовательская проба открыты. Main/GitHub, native/global configs и пользовательские данные не менялись. Новая крупная реализация не начинается из самого обсуждения.\n\nУточнение обсуждения: предложено до окончательного вердикта получить внешнюю разведку механизмов ведения разработки и оценку EGM/Goldfish. Бриф редакции2 подготовлен, но не выдан; польза установленного EGM0.1.1 на наших задачах не измерена, удаление не выполнено.\n"
     }
   ],
   "requirements": [
@@ -5435,6 +5441,18 @@
       "verdict": "prepared_reviewed_candidate; final_user_verdict_and_implementation_pending",
       "limits": "No architecture/UI/native runtime acceptance; no archive or invariant removal; no external model run or installed plugin.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-METHOD-RECON-ADDENDUM-20261115",
+      "kind": "static_egm_evaluation_and_revised_recon_brief",
+      "source_commit": null,
+      "scope": "EGM0.1.1 public installed package inspected; useful mechanisms and workflow friction identified, recon briefR2 and candidate order revised.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE-R2.json"
+      ],
+      "verdict": "candidate_revised; independent_external_recon_and_efficacy_test_pending",
+      "limits": "No formal EGM workflow, new model test, plugin removal/installation or project-method implementation. Earlier R1 pins are historical snapshot.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -6946,7 +6964,7 @@
     {
       "id": "WS-METHOD-DISCUSSION",
       "title": "Совместное согласование методики и следующего архитектурного входа",
-      "status": "candidate_prepared_reviewed; awaiting_joint_final_verdict",
+      "status": "candidate_revised; external_recon_recommended; brief_not_issued",
       "owner": "Root with user",
       "branch": "dev",
       "base": "5b2a4ac6993b70fc873c489adbb8ed1c7fe0b9a7",
@@ -6954,7 +6972,8 @@
       "scope": "Discussion documents and accurate current-state pointers only; no proposed-method implementation",
       "request": "Reconcile compact candidate, then jointly define architecture requirements/criteria/forks before agreed project transition.",
       "evidence_ids": [
-        "E-METHOD-DISCUSSION-CANDIDATE-20261115"
+        "E-METHOD-DISCUSSION-CANDIDATE-20261115",
+        "E-METHOD-RECON-ADDENDUM-20261115"
       ],
       "debt_ids": []
     }
@@ -7080,13 +7099,13 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Идёт совместное согласование методики. Компактный кандидат и бриф разведки инструментов подготовлены и проверены в своём объёме; окончательный вердикт, архитектурные требования и внедрение ещё впереди. Автономный общий GUI-бриф пока не готов. P1/P2 и пользовательская проба открыты.",
+    "summary": "Методика остаётся кандидатом. Предложена внешняя разведка механизмов разработки до окончательного вердикта; бриф редакции2 подготовлен, но не выдан. EGM/Goldfish0.1.1 оценён по содержимому: польза на наших задачах ещё не измерена, workflow не запускался, удаления нет. Архитектурные требования, внедрение, P1/P2 и пользовательская проба остаются открытыми.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-METHOD-DISCUSSION"
     ],
     "next_steps": [
-      "Окончательно согласовать компактный кандидат методики по материалам обсуждения и фактическим ограничениям.",
+      "Предлагаемый ближайший шаг: получить внешнюю разведку по брифу редакции2, оценить механизмы/инструменты и Goldfish, при необходимости проверить решающие гипотезы; затем окончательно согласовать затронутый свод методики.",
       "Совместно разобрать гипотезы/развилки, определить архитектурные требования, сценарии и критерии приёмки; существенные варианты предъявлять с рекомендацией и последствиями.",
       "По достаточности входа выделить GUI-прототип в сайд-работу; затем выполнить согласованный переход проектных входов/архив и зависимую реализацию."
     ],
@@ -7120,7 +7139,8 @@
     "feedback_evidence_id": "E-LATEST-USER-OBSERVATIONS",
     "current_preparation_status": "accepted_current_entry_scope",
     "current_preparation_acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
-    "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+    "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
+    "method_candidate_evidence_id": "E-METHOD-RECON-ADDENDUM-20261115"
   },
   "plan_sections": [
     {
@@ -8444,11 +8464,43 @@
         "source_ref": "SRC-USER-METHOD-DISCUSSION-20261115"
       },
       "impact": "goal"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "f72152a462b20768891e6028a5d585968816e3bef3b5a2d6f2aa1dc4214b3210",
+      "after_sha256": "d07de8b47cbc513898d59fea8090afc26b50626b5e8dc75488cfda8be5ce6ca6",
+      "reason": "Keep current candidate pins and recon proposal accurate after latest user question.",
+      "change": "Update factual current pointer and explicitly label pending recommendation, without adopting a new method.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Current entry distinguishes static EGM evaluation from an executed workflow or received external report.",
+      "verification": "Installed package static review, updated artifact hashes and generated/current checks.",
+      "evidence_ids": [
+        "E-METHOD-RECON-ADDENDUM-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-METHOD-RECON-EGM-20261115"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root reconciles latest discussion artifacts",
+        "source_ref": "SRC-USER-METHOD-RECON-EGM-20261115"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "METHOD_CANDIDATE_REVIEW_ARCHITECTURE_NEXT",
+    "status": "METHOD_RECON_PROPOSED_CANDIDATE_OPEN",
     "conditions": [
+      "Бриф внешней разведки редакции2 подготовлен, но Grok не запускался; решение о Goldfish ждёт доказательств пользы.",
       "Методические направления предварительно приняты; окончательный вердикт и внедрение ещё не состоялись.",
       "Пользователь запросил архитектуру толькоUltra, владельцев Codex-зонmax и Grok/DSHmaximum; effective не выводится из записи запроса.",
       "Архив/исключение прежних инвариантов и общий автоматический контроль устаревших брифов ещё не внедрены.",
