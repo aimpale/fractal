@@ -226,6 +226,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-15:accepted-plan-and-explicit-resume",
       "scope": "User accepted the final P1/P2 repair plan, requested preservation of existing concept, rejected fixing new priorities and rigid universal timeboxes, then explicitly resumed necessary work. Existing native capabilities must remain accessible; own full harness is not assigned. Accepted plan file C:\\Users\\admin\\Desktop\\Fractal-План-вердикт-P1-P2-20261115.txt SHA256 5952026475adf124322cbdad4f7b64d6546d4d535b03a9f1b209155bc5bc0b8f"
+    },
+    {
+      "id": "SRC-USER-NEXT-REQUIREMENTS-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:finish-session-and-joint-architecture-requirements-next",
+      "scope": "Завершить текущий заход честной сдачей и актуализацией. Следующий заход: совместно согласовать архитектурные требования и процесс; внутренняя и внешняя разведка обязательны. Детали брифа предварительны. Удаление прежних инвариантов из рабочего входа обусловлено достижением общего соглашения. Базовые сессии/права/GUI опираются на проверенные готовые практики; своя разработка обосновывает конкретный пробел. Новые постоянные приоритеты и полная собственная harness не назначены."
     }
   ],
   "definitions": [
@@ -313,9 +319,9 @@
     {
       "id": "DEF-ACTIVE-TASK",
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-      "title": "Текущий corrective/foundation scope Fractal",
+      "title": "Закрытие захода и совместные архитектурные требования",
       "scope": "active_issued_scope",
-      "text": "# Fractal: восстановить разработку и довести P1/P2 до пробы\n\nПользователь принял план-вердикт15.11 и явно возобновил необходимые работы. Цель остаётся: согласованная проверенная поставка для пользовательской пробы, без ложного закрытия P1/P2.\n\nСначала восстановить соответствие исходному плану и текущим фактам. Fractal координирует native-исполнителей; их модельные/tool loops и доступные функции сохраняются. Ограниченный ACP-вход не является достаточным основным путём, если теряет native-функции. Транспорт Fractal и интерфейс чужого CLI — разные решения.\n\nПорядок текущей задачи: актуальный вход/смысл и адресная сверка версии -> дешёвая сквозная проверка готового native-пути с учётом внешней разведки -> минимальная необходимая адаптация -> зависимые регрессии и приёмка -> согласованная поставка и уборка. Общий ABI не замораживается раньше выбора действительного native-пути.\n\nУже полученные input/history/инструкции/GUI/lifecycle результаты сохраняются в своих версиях и пределах. В кандидате90708f3 фактически провален Codex ReadOnly; policy echo не доказывает границу и не даёт safe-reader exemption. Текущий принятый runtime b71f952 остаётся отдельным техническим baseline, не финальной новой поставкой.\n\nПараллельны изолированные native-пробы, актуализация records и независимая проверка. Root один пишет canonical и интеграцию/общий Cargo target. Старые задания не перезапускаются. Владелец зоны сохраняет контекст; новые модели нужны для реальной независимой работы. Жёсткого общего временного лимита нет, расширение объёма обосновывается результатом и стоимостью.\n\nСвоя полная harness не назначена; сохранённый концепт — справочный материал. Дополнительные приоритеты не вводятся. P3+ не расширяется без действительной зависимости. Защищённые profiles/auth/history/user homes и чужие процессы не QA fixtures; обычное opaque использование native CLI допускается. Main/GitHub требуют отдельного решения.\n\nГотовность к пользовательской пробе, проведённая проба и вердикт пользователя различаются. Обязательный остаток не маскируется успешными тестами другого scope. Следующий шаг определяется текущими фактами в NEXT.\n"
+      "text": "# Fractal: следующий заход — совместное согласование требований\n\nПоследнее поручение пользователя15.11: закончить текущие долги сессии, сохранить наработки и честную точку продолжения. Следующий заход — совместно написать чёткие архитектурные требования: пользователь задаёт смысл, ведущий дополняет его техническим содержанием. Детали обсуждаем в следующем заходе; нынешняя запись не выдаёт предварительное за согласованную архитектуру.\n\n## Что сдано и что остаётся\n\nАктуальный вход исправлен и принят в своём объёме. Подробный архитектурный обзор сохранён на Desktop: Fractal-Архитектура-и-контроль-разработки-20261115.docx; это снимок для обсуждения, не второй источник действующих норм. Карта native-путей DSH/Grok и адресные следующие пробы сданы. Codex: существующий native sandbox и один настоящий exec-запрос подтвердили разрешённое чтение и запрет контрольных записей. Эти результаты не исправляют автоматически продуктовую интеграцию.\n\nКандидат90708f3 сохранил фактический провал Codex ReadOnly и не принят для пользовательской пробы. Полные P1/P2 открыты. Сданы ограниченные input/history/instructions/GUI/lifecycle проверки; их версии и пределы сохранены. Runtime b71f952 — отдельная принятая техническая база. Концепт907 сохранён в Git и справочном архиве. Точные доказательства и остаток — в NEXT и canonical evidence/debts. Рабочие тестовые ресурсы закрыты; новые модельные прогоны и большая реализация в завершение этого захода не назначаются.\n\n## Задание на следующий заход\n\n- Восстановить относящиеся внутренние решения и результаты; провести внешнюю разведку готовых решений. Проверять установленную версию и действительный пользовательский путь. Новую разведку направлять на пробелы имеющейся, не повторять её без причины.\n- Перед каждым запуском задачи плана назвать результат, действия, развилки и рекомендацию. Сначала сравнить рабочие готовые практики и возможности native-инструментов; собственный механизм обосновать конкретной непокрытой потребностью. Не назначать ACP либо другой общий интерфейс, если он теряет доступные функции.\n- Чётко разделить, что заимствуем и адаптируем, а что требует собственной инженерии. Сессии, права и понятное управление ими опираются на уже работающие решения. Память, браузер, шины и другие отличающие функции требуют отдельного содержательного проектирования; готовность этих функций пока не заявлена.\n- Рассматривать стек шире: основной технологический фундамент не запрещает полезные вспомогательные службы и инструменты. Выбор оценивать по пользовательскому результату, совместимости, стоимости внедрения и сопровождения, а не по одному языку или протоколу.\n- Описать полный пользовательский цикл GUI независимо от модели/агента: создание, выбор, продолжение и закрытие сессии, вкладки, параметры, права, остановка, ошибки и восстановление. Брать проверенные практики современных оркестраторов и адаптировать к Fractal; точные требования совместно согласовать.\n- Согласовать способ поддержания актуальности человеческих и машинных документов. Новые установленные факты должны обновлять действующее состояние и затронутые зависимости; противоречащие активные утверждения отзывать либо заменять. Требование, гипотеза, выбор, наблюдённый факт и проверенная готовность не смешиваются. Историческое свидетельство не переписывать как будто прежнего отказа не было.\n- После достижения общего соглашения убрать прежние инварианты из рабочего входа и прекратить их обязательное чтение. До соглашения их не удалять автоматически. Нужную историю можно вынести из проекта к пользователю и читать адресно; конкретное перемещение и заменяющий актуальный вход ещё согласовать.\n\n## Предварительный состав брифа — уточнить совместно\n\n- Цель, проверяемый результат, чёткие границы и исключения; обязанности и действия исполнителя.\n- Выданные права, разрешённые пути и ресурсы, владелец записи, доступные инструменты и реальные ограничения.\n- Точный список актуальных источников для чтения, их версии и основание применимости; ведущий вносит этот список сам. Подтверждение чтения и применения не выводить только из доступности ссылки.\n- Внутренняя и внешняя разведка: готовые варианты, доказательства применимости и конкретные неизвестные.\n- Необходимые улики и доказательства результата, критерии приёмки, способ независимой проверки и достаточность проверки.\n- Действия при аварии, неизвестном исходе и появлении развилки; условия остановки зависимого эффекта и эскалации в основной чат к ведущему с обсуждением с пользователем.\n- Перед выдачей проверить сам бриф на соответствие согласованным требованиям. Поля и точный список проверок пока предварительны.\n\nПараллелизм применять к независимым зонам с одним владельцем изменяемого ресурса; исполнение и поправки по возможности сохранять в прежних сессиях. Усилие соответствует задаче; requested не равно подтверждённому effective. Жёсткий общий временной лимит и новый постоянный рейтинг функций не вводятся.\n\nMain/GitHub и глобальные native-конфиги не менялись. Защищённые profiles/auth/history и чужие процессы не используются как QA fixtures. Эти границы сохраняются. Полнота всего исторического корпуса и автоматизация всей актуализации не доказаны; текущая сдача покрывает затронутые входы и записи. Дополнительных обязательных вопросов для закрытия этого захода нет.\n"
     }
   ],
   "requirements": [
@@ -5250,17 +5256,18 @@
     },
     {
       "id": "E-CURRENT-RECONCILIATION-20261115",
-      "kind": "current_entry_correction_in_progress",
+      "kind": "current_entry_correction_accepted_scoped",
       "source_commit": "fb16df81549617b8ca6c7984a35dcdfb87491a14",
-      "scope": "Correct actual current entry and meaning-loss found by source audit; acceptance of semantic repair awaits independent cold verification.",
+      "scope": "Current entry and corrected native-first meaning independently checked and accepted in its named scope; subsequent final deliveries and direct next-session instruction reconciled.",
       "paths": [
         "dev/sol/p1p2-completion-20261115/resume-current.json",
         "dev/sol/p1p2-completion-20261115/cold-current-review.json"
       ],
-      "verdict": "resumed_and_reconciling; not_whole_phase_acceptance",
+      "verdict": "accepted_scoped_current_entry; not_whole_phase_acceptance",
       "limits": "Historical source-bound receipts remain historical facts. No new native enforcement guarantee or harness implementation inferred.",
       "checks": [],
-      "whole_phase_closed": false
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115"
     },
     {
       "id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
@@ -5284,6 +5291,132 @@
         "path": "dev/sol/p1p2-completion-20261115/ENTRY-PRODUCTION-FOOTPRINT.json",
         "sha256": "9e9709eb27d7c18f40c14cb7d8b26eaebaa5cb3628f02ed3f2ed16a348f28ecd"
       }
+    },
+    {
+      "id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
+      "kind": "root_exact_scoped_acceptance",
+      "scope": "Current-entry semantic repair only: accepted-plan direction, native capability versus adapter gap, current statuses, historical evidence boundaries, compact noncompeting instructions.",
+      "source_commit": null,
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/CURRENT-ENTRY-ACCEPTANCE.json"
+      ],
+      "verdict": "accepted_exact_scope_immediately_usable",
+      "limits": "The six reviewed current-entry findings are resolved. Not an audit of every historical requirement, native parity, rights enforcement, phase closure, new runtime activation or final user trial. Generic future contradiction freedom is not promised.",
+      "usable_for": [
+        "current cold entry",
+        "native-first probes and necessary repair in the accepted scope"
+      ],
+      "whole_phase_closed": false,
+      "accepted_subject_ids": [
+        "E-CURRENT-RECONCILIATION-20261115"
+      ],
+      "closes": [
+        "DEBT-TRUTH"
+      ],
+      "receipt_sha256": "7798a969219f86369b781f8d55ebf7bb70daf833f8c101d4122feb75437dec0d",
+      "subject_source": {
+        "commit": "5fe31094052b038af53c831ff9918d4b9bb6e7cb",
+        "runtime_changed": false
+      },
+      "proof_pins": [
+        {
+          "path": "repo/AGENTS.md",
+          "sha256": "bf0e49c2cb0df7055b13d8daac51dbf4bb2012d3755cb31190ea09552ac2c763"
+        },
+        {
+          "path": "repo/PRODUCT.md",
+          "sha256": "c1578d3c436d15e4d4b5405aa40cabdacc9362883188faf744e6bac526b0f597"
+        },
+        {
+          "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+          "sha256": "a0f487c6e54c0ffa2bb07e31c9bf11cc7b9be9ad51e397ed4ce0d7184c8a4ca1"
+        },
+        {
+          "path": "dev/sol/p1p2-completion-20261115/cold-current-recheck.json",
+          "sha256": "d82111d176815611724899664a8dc340df1ee64d0387efaa7d2a875a7b4399b9"
+        },
+        {
+          "path": "dev/sol/p1p2-completion-20261115/ENTRY-RENDERER-REVIEW.json",
+          "sha256": "9a3a1eb2b646ff1eb42228777d167a284aa09c0d23fdfd0e518f997fbac759e5"
+        }
+      ],
+      "checks": []
+    },
+    {
+      "id": "E-CODEX-READY-KERNEL-20261115",
+      "kind": "actual_installed_native_kernel_contour",
+      "source_commit": null,
+      "scope": "Installed Codex0.167.2 direct sandbox: ordinary parent and child reads preserved; readonly denies inside/outside, workspace permits inside and denies outside. Independent own marker bytes verified.0model calls.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/resume-native-codex/READY-KERNEL.json",
+        "dev/sol/p1p2-completion-20261115/resume-native-codex/RESULT.json"
+      ],
+      "verdict": "passed_direct_native_kernel_only",
+      "limits": "This receipt covers direct kernel only. Separate model exec receipt exists; neither accepts Fractal integration nor uniquely diagnoses the original907 failure.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-CODEX-NATIVE-EXEC-VERIFIED-20261115",
+      "kind": "actual_native_exec_readonly_verified",
+      "source_commit": null,
+      "scope": "One native exec --ignore-rules readonly turn; actual command and child read sentinels and denied4 marker writes; typed native completion+CLI0 and independent absent markers. Opaque user config preserved.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/resume-native-codex/MODEL-RESULT.json",
+        "dev/sol/p1p2-completion-20261115/resume-native-codex/SCOPED-VERIFICATION.json"
+      ],
+      "verdict": "passed_native_route_only; Fractal_integration_pending",
+      "limits": "Failed907 app-server route remains failed/unmodified. Native turn ID unprojected. No unique diagnosis of original failure or complete native parity inferred.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-SESSION-DELIVERY-20261115",
+      "kind": "session_delivery_and_user_next_assignment",
+      "scope": "Final scoped artifacts retained; exact owned host retired and cleanly shut down; copied907 binaries retained before shared cache retirement. Next joint requirements assignment recorded from direct user instruction.",
+      "source_commit": null,
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/SESSION-HOST-CLOSURE.json",
+        "dev/sol/p1p2-completion-20261115/SESSION-RESOURCE-CLOSURE.json"
+      ],
+      "verdict": "session_resources_closed; P1_P2_open; joint_requirements_next",
+      "limits": "No whole-product readiness or guarantee of all historical paper. No new native integration, model run, user trial, global config change or publication.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-NATIVE-ROUTES-DELIVERED-20261115",
+      "kind": "installed_source_route_map_and_narrow_probes",
+      "scope": "DSH native Desktop-profile WebHost/same-Agent UI/Typert and Grok native TUI routes mapped against installed sources. Grok initialize and DSH SDK shutdown-only completed with0model/0newSession and own process drain.",
+      "source_commit": null,
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/resume-native-interfaces/NEXT-HOOK.json",
+        "dev/sol/p1p2-completion-20261115/resume-native-interfaces/ROUTE-DECISION.json",
+        "dev/sol/p1p2-completion-20261115/resume-native-interfaces/EVIDENCE-PINS.json"
+      ],
+      "verdict": "route_research_delivered; full_integration_and_live_parity_unverified",
+      "limits": "DSH full native Host with isolated initialized profile/store not launched; exact store setting unresolved. Grok full RPC catalog and same-live TUI/ACP attach unproved. Source-derived candidate route is not product acceptance.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-ARCHITECTURE-REVIEW-DELIVERED-20261115",
+      "kind": "saved_user_review_snapshot",
+      "scope": "Desktop Word architecture review,16 sections and49 source-linked conditions. Independent ZIP/XML table check matches saved JSON, bytes and SHA; document unchanged.",
+      "source_commit": null,
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/ARCHITECTURE-REVIEW-SAVED.json",
+        "dev/sol/p1p2-completion-20261115/ARCHITECTURE-REVIEW.json"
+      ],
+      "verdict": "saved_and_independently_checked_review_snapshot",
+      "limits": "Snapshot predates the latest next-session assignment and resource shutdown. Those deltas are current in canonical/NEXT. No joint agreement, full implementation or independent EGM/Goldfish protocol claimed.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -5730,6 +5863,30 @@
       "evidence_ids": [
         "E-HEADLESS-USER-SCOPE"
       ]
+    },
+    {
+      "id": "D33-NEXT-JOINT-REQUIREMENTS",
+      "source": "SRC-USER-NEXT-REQUIREMENTS-20261115",
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md",
+        "later implementation briefs"
+      ],
+      "condition": "Joint architecture agreement or new confirmed route result changes the next assigned action",
+      "verification": "Compare direct user decision, actual version/proof and affected current instructions; retire contradictory active claims, preserve scoped historical evidence.",
+      "requirement_ids": [
+        "C01",
+        "C06",
+        "C14",
+        "C16"
+      ],
+      "source_refs": [
+        "SRC-USER-NEXT-REQUIREMENTS-20261115"
+      ],
+      "evidence_ids": [
+        "E-SESSION-DELIVERY-20261115"
+      ]
     }
   ],
   "debts": [
@@ -5737,7 +5894,7 @@
       "id": "DEBT-TRUTH",
       "title": "Свести одну авторитетную запись и её проекции",
       "kind": "integration",
-      "status": "in_progress",
+      "status": "closed",
       "requirement_ids": [
         "C01",
         "C22",
@@ -5751,13 +5908,14 @@
         "E-TRUTH",
         "E-PLAN-RECONCILE",
         "ROOT-ACCEPT-COLD-TRUTH-20261115",
-        "E-CURRENT-RECONCILIATION-20261115"
+        "E-CURRENT-RECONCILIATION-20261115",
+        "ROOT-ACCEPT-CURRENT-ENTRY-20261115"
       ],
-      "reason": "Новый контрпример смысловой актуальности: сданные фронты оставались preparing, старые назначения — текущими, native-полнота была сужена до IO-обоснования. Историческая приёмка сохраняет прежний scope; текущая коррекция требует холодной проверки.",
+      "reason": "Exact scoped verdict: ROOT-ACCEPT-CURRENT-ENTRY-20261115",
       "closure": "Root принимает актуальный semantic/current срез, финальный холодный вход и exact gate evidence; текущие material blockers не скрыты за словом ready.",
       "owner": "fresh truth owner; Root acceptance",
       "basis_at_open": "Один дом technical facts+derived refs, actual issuer-purpose admission и auto scoped-receipt publication внедрены. Full relevant plan/meaning mapping проверен; active entry detached from mandatory issuance/history. Остался targeted delta/tool/current-route cold review, не новая глобальная перепись.",
-      "status_from": "E-CURRENT-RECONCILIATION-20261115"
+      "status_from": "ROOT-ACCEPT-CURRENT-ENTRY-20261115"
     },
     {
       "id": "DEBT-UI",
@@ -5858,7 +6016,7 @@
       "evidence_ids": [
         "E-BASE-TECH"
       ],
-      "reason": "Полный физический input/DPI/native Cartesian и новый auth-failure E2E не доказаны. Old13phase local busy/Stop is not evidence of actual native Stop; stronger same-attempt proof pending separately, no full external model matrix inferred.",
+      "reason": "Scoped actual Codex metadata/interrupted/two-stage Stop is verified; full physical DPI/input/auth/provider Cartesian is not claimed. Native platform limits and new route effects must remain explicit; no redundant all-provider matrix without influencing change.",
       "closure": "Сохранять предел; адресный дополнительный сценарий только при влияющей дельте/дефекте, без обязательного полного повторения.",
       "owner": "Root"
     },
@@ -6284,7 +6442,7 @@
         "E-HEADLESS-INCIDENT",
         "E-HEADLESS-FOUNDATION-AUDIT"
       ],
-      "reason": "Full P1/P2 remain open. Actual candidate ReadOnly filesystem enforcement failed despite native echo; DEBT-READONLY-NATIVE-ENFORCEMENT blocks C14/B09 acceptance. Other deterministic and Grok/DSH input results remain scoped evidence. Missing native lifecycle/permission and final package acceptance continue.",
+      "reason": "Inputs/history/instructions and metadata/interrupted/two-stage Stop have delivered scoped evidence. Native Codex kernel+one exec route now verified. Remaining: full native-interface integration, actual permission coverage on chosen route, safe admission, final source rebind/package/cleanup. Whole P1/P2 remain open.",
       "closure": "Для whole P1/P2 закрыть/обоснованно применимо принять его действительные required outputs/dependencies/consumer verdicts по существующим gates. Не повторять уже закрытые B03/H01 и не объявлять обязательным внедрение всех stack hypotheses. User discussion /status/rights сама не запускает новый fix; новые dependent функции отдельно допускаются после своих prerequisites.",
       "owner": "Root/fresh foundation verification; canonical gate enforces controlled issue",
       "gate_ids": [
@@ -6371,9 +6529,10 @@
       ],
       "depends_on": [],
       "evidence_ids": [
-        "E-READONLY-NATIVE-VIOLATION"
+        "E-READONLY-NATIVE-VIOLATION",
+        "E-CODEX-NATIVE-EXEC-VERIFIED-20261115"
       ],
-      "reason": "Actual unpublished90708f3 release candidate wrote controlled inside/outside marker bytes under native-reported read_only/never. Cause under same-owner exact-version diagnosis.",
+      "reason": "Original907 integration failed actual readonly writes. Existing Codex kernel and one native exec --ignore-rules route now denied writes independently; safe product integration remains open, original cause not uniquely established.",
       "closure": "Repair supported native task-filesystem enforcement and verify independently denied fresh-regression writes plus actual permission/full supported paths. Preserve baseline native behavior. Never replay the original effect or claim universal connected-tool confinement.",
       "owner": "Retained native rights session; Root independent actual-effect acceptance"
     },
@@ -6390,9 +6549,10 @@
       "depends_on": [],
       "evidence_ids": [
         "E-CURRENT-RECONCILIATION-20261115",
-        "E-DSH-READY-PERMISSIONS-MECHANISM"
+        "E-DSH-READY-PERMISSIONS-MECHANISM",
+        "E-NATIVE-ROUTES-DELIVERED-20261115"
       ],
-      "reason": "DSH native commands/execute и permission service есть, но ACP их не предоставляет. Нужна карта действительных путей/проверок, а не классификация нашего пробела как native unsupported.",
+      "reason": "Native route map delivered, but full product parity not implemented/proven. DSH initialized isolated profile/store and same-Host UI/control need proof; Grok full command/control coverage and same-live attachment need proof. Joint requirements/route choice is next.",
       "closure": "Сквозной текущий native-путь и доступность функций той же сессии проверены; native/platform ограничения отделены от дефектов адаптера. Затронутые B09/B11 приняты Root.",
       "owner": "Root; native-interface owner"
     }
@@ -6575,7 +6735,7 @@
       "id": "WS-HEADLESS",
       "title": "Полезный headless вход и постоянная зона",
       "status": "completed_useful_scoped_delivery_Root_accepted; whole_P1_P2_open",
-      "owner": "Root acceptance complete; persistent foundation zone retained for explicitly issued continuation",
+      "owner": "Root-owned host closed; saved native/session context retained for explicit future continuation",
       "branch": "dev",
       "base": "d900c390312bf6dbab50a0c34a7727cebaf697b3",
       "candidate": null,
@@ -6586,7 +6746,8 @@
         "E-HEADLESS-INCIDENT",
         "E-HEADLESS-RUN",
         "E-HEADLESS-FOUNDATION-AUDIT",
-        "E-HEADLESS-LIFECYCLE"
+        "E-HEADLESS-LIFECYCLE",
+        "E-SESSION-DELIVERY-20261115"
       ],
       "debt_ids": [
         "DEBT-BASE-ACCEPTANCE",
@@ -6713,7 +6874,7 @@
     {
       "id": "WS-CURRENT-ENTRY",
       "title": "Актуальность и смысл текущего входа",
-      "status": "active_named_probe_or_reconciliation",
+      "status": "accepted_scoped_current_entry; historical_proof_retained",
       "owner": "Root",
       "branch": "dev",
       "base": "90708f3a2d2a8fcb71b1079cc27fd143fc4026f6",
@@ -6729,16 +6890,18 @@
     },
     {
       "id": "WS-NATIVE-CODEX",
-      "title": "Штатная Codex граница без модели",
-      "status": "active_named_probe_or_reconciliation",
+      "title": "Проверенный штатный Codex sandbox и один exec-запрос",
+      "status": "delivered_verified_kernel_and_one_native_exec; integration_choice_pending",
       "owner": "same p1_lifecycle owner",
       "branch": "owned probe artifacts",
       "base": "90708f3a2d2a8fcb71b1079cc27fd143fc4026f6",
       "candidate": null,
-      "scope": "Installed native sandbox/help and inert own kernel contour; no model until separate finite route",
-      "request": "Complete the named accepted-plan slice with concrete source/behavior result and explicit unknowns. No speculative harness.",
+      "scope": "Delivered direct kernel and one admitted native model exec; integration remains unaccepted",
+      "request": "Delivered scoped proof; do not replay. Architecture agreement precedes the next product change.",
       "evidence_ids": [
-        "E-CURRENT-RECONCILIATION-20261115"
+        "E-CURRENT-RECONCILIATION-20261115",
+        "E-CODEX-READY-KERNEL-20261115",
+        "E-CODEX-NATIVE-EXEC-VERIFIED-20261115"
       ],
       "debt_ids": [
         "DEBT-NATIVE-PARITY-P1P2"
@@ -6747,15 +6910,16 @@
     {
       "id": "WS-NATIVE-INTERFACES",
       "title": "Полные native-входы DSH/Grok",
-      "status": "active_named_probe_or_reconciliation",
+      "status": "delivered_source_pinned_route_map_and_narrow_probes; live_parity_unverified",
       "owner": "same p2_instruction owner",
       "branch": "owned probe artifacts",
       "base": "90708f3a2d2a8fcb71b1079cc27fd143fc4026f6",
       "candidate": null,
       "scope": "Public installed sources/metadata, same-session full native path and parity map; no inference",
-      "request": "Complete the named accepted-plan slice with concrete source/behavior result and explicit unknowns. No speculative harness.",
+      "request": "Delivered route/hooks/limits. After joint requirements agreement choose the needed finite native proof; no full Host launch now.",
       "evidence_ids": [
-        "E-CURRENT-RECONCILIATION-20261115"
+        "E-CURRENT-RECONCILIATION-20261115",
+        "E-NATIVE-ROUTES-DELIVERED-20261115"
       ],
       "debt_ids": [
         "DEBT-NATIVE-PARITY-P1P2"
@@ -6883,21 +7047,16 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Принятый план возобновлён. Исправляется актуальный вход; параллельно идут изолированные native-пробы и выбор полнофункциональных интерфейсов. Принятый технический runtime и новый непринятый кандидат различаются. Полная harness не назначена; P1/P2 и пользовательская проба не объявлены завершёнными.",
+    "summary": "Сданы обзор архитектуры и карта native-путей; проверен отдельный штатный readonly-путь Codex. Тестовый host закрыт, сборки сохранены, общий Cargo cache удалён. Кандидат907 не принят, P1/P2 и пользовательская проба открыты. Следующий заход — совместное согласование требований с внутренней и внешней разведкой.",
     "delivery_id": "DEL-CLI-CORRECTION",
-    "workstream_ids": [
-      "WS-CURRENT-ENTRY",
-      "WS-NATIVE-CODEX",
-      "WS-NATIVE-INTERFACES"
-    ],
+    "workstream_ids": [],
     "next_steps": [
-      "Согласовать короткий текущий вход с принятым планом и фактическими сдачами; холодная независимая смысловая проверка.",
-      "Подтвердить установленный native-путь дешёвой пробой и картой доступных функций. Применимость отчёта Grok проверяется по версии.",
-      "Выбрать минимальную native-адаптацию; затем зафиксировать только необходимый общий контракт и выполнить затронутые регрессии.",
-      "Root принимает итоговый source/proof и согласованную поставку для пробы; затем завершает ресурсы/уборку."
+      "Совместно согласовать чёткие архитектурные требования и процесс по текущему поручению; детали брифа пока предварительны.",
+      "Сопоставить внутренние факты и внешние готовые практики для сессий, прав и полного GUI; предъявить развилки и рекомендации.",
+      "После соглашения обновить действующий вход, вывести прежние инварианты из обязательного чтения и выбрать минимальную следующую реализацию. P1/P2 остаются открыты до своих проверок и приёмки."
     ],
     "parallel": [
-      "Root: canonical/интеграция; Codex: отдельная нулевая native-проба; DSH/Grok: отдельная карта native-путей. Изолированные контуры, общий Cargo writer только Root."
+      "Активных исполнительных фронтов нет. В следующем заходе независимую разведку и проверку можно распараллелить после задания границ; Root один обновляет canonical/интеграцию."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -6912,12 +7071,11 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Autonomous complete P1/P2 preparation for user trial, including required foundation dependencies; no future P3/P4 expansion or global native config installation.",
+    "stage_scope": "Закрытие текущего захода и передача к совместному архитектурному согласованию; не полное завершение разработки P1/P2.",
     "allowed_next": [
-      "review",
-      "verify",
-      "repair",
-      "named technical DEL-READY user trial within accepted scope"
+      "read-only review and verification",
+      "joint architecture requirements discussion",
+      "necessary current-record corrections"
     ],
     "blocked_next": [
       "new dependent/full-phase evolution without its admission",
@@ -6925,8 +7083,8 @@
       "main/GitHub/publication without exact separate authority"
     ],
     "feedback_evidence_id": "E-LATEST-USER-OBSERVATIONS",
-    "current_preparation_status": "reopened_current_semantics_reconciliation",
-    "current_preparation_acceptance_id": "ROOT-ACCEPT-COLD-TRUTH-20261115",
+    "current_preparation_status": "accepted_current_entry_scope",
+    "current_preparation_acceptance_id": "ROOT-ACCEPT-CURRENT-ENTRY-20261115",
     "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
   },
   "plan_sections": [
@@ -8186,14 +8344,48 @@
         "source_ref": "SRC-USER-ACCEPT-AND-RESUME-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "9a2ea14e84b084de40b3873dc5fa4ea533d7ad9b4e79519a7f6f135e268ea197",
+      "after_sha256": "fe3009f1e6c35b2b3500b887b112d0d1113bf14e13d9defee06657298257a3fa",
+      "reason": "Последнее прямое поручение пользователя: завершить сессию и сохранить совместное согласование требований на следующий заход.",
+      "change": "Сменить текущий маршрут с уже сданной разведки/обзора на совместное согласование; зафиксировать условность деталей и удаления прежних инвариантов.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01",
+        "C06",
+        "C14",
+        "C16"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Старые исполненные задачи не запускаются снова; предварительный процесс не объявляется принятой архитектурой.",
+      "verification": "Source comparison, generated checks and read-only independent final-current review.",
+      "evidence_ids": [
+        "E-SESSION-DELIVERY-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-NEXT-REQUIREMENTS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "User latest session-close and next-session assignment",
+        "source_ref": "SRC-USER-NEXT-REQUIREMENTS-20261115"
+      },
+      "impact": "goal"
     }
   ],
   "handoff": {
-    "status": "ACCEPTED_PLAN_RESUMED",
+    "status": "SESSION_DELIVERED_NEXT_JOINT_REQUIREMENTS",
     "conditions": [
-      "Пользователь явно возобновил принятый план; собственная полная harness и новые приоритеты не назначены.",
-      "Кандидат90708f3 имеет реальный провал ReadOnly; не публиковать гарантию по policy echo. Принятый runtime b71f952 и старые scoped receipts имеют собственные пределы.",
-      "Inputs/lifecycle сданы в названном scope; полные P1/P2 и финальная новая поставка ещё не приняты."
+      "Следующий заход: совместно согласовать требования и процесс; новая крупная реализация сейчас не начинается.",
+      "Прежние инварианты вывести из рабочего чтения после общего соглашения; детали брифа и архитектура ещё не приняты.",
+      "Кандидат907 имеет реальный readonly-провал. Отдельная успешная native-проба не исправляет его; P1/P2 и пользовательская проба открыты."
     ],
     "instructions": [
       "Начать с текущего поручения и NEXT. Первичные источники/исторические receipts открывать адресно, старые prompts не выполнять.",
@@ -8209,7 +8401,7 @@
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
       "From repo: C:/Python315/python.exe -B tools/repo_check.py",
-      "From repo: python -m unittest discover -s tools -p test_project_truth.py",
+      "From repo: C:/Python315/python.exe -m unittest discover -s tools -p test_project_truth.py",
       "From workspace: C:/Python315/python.exe -B dev/sol/checkpoint.py --verify; Git snapshot drift requires reconciliation, not blind replay.",
       "Fresh actual Git status/source build and Cargo ledger must be checked before dependent effects.",
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --admit dependent-assignment (сейчас должен отказать)",
@@ -8221,12 +8413,13 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Directly authorized whole P1/P2 pre-trial work; all stage gates still required, earlier scoped results immediately usable.",
+    "ready_scope": "Сданы названные scoped результаты и актуальная передача. Следующая работа — совместные требования, не обещание готовой интеграции.",
     "launch_route": {
-      "shortcut": "Desktop/Fractal Architecture.lnk",
-      "home": "C:/Users/admin/AppData/Local/Fractal/Architecture-20261115",
-      "cwd": "C:/Users/admin/fractal",
-      "delivery_id": "DEL-ARCHITECTURE"
+      "status": "no_new_final_trial_route",
+      "delivery_id": "DEL-CLI-CORRECTION",
+      "shortcut": null,
+      "package": "dev/window-prototype/recovery-20261115-cli-outcome",
+      "limits": "Existing accepted internal increment only;907 candidate is unaccepted."
     },
     "closure_acceptance_id": null
   },

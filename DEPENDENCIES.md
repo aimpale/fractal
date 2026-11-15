@@ -451,3 +451,17 @@
 Требования: H07; C05; C07; C12; C14; C34
 
 Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-BOUNDED-MXC; E-COMBINED-R6; E-COMPOSER-RESTORED; E-DELEGATION; E-HEADLESS-RUN; E-HYGIENE; E-LATEST-USER-OBSERVATIONS; E-PLAN; E-READONLY-NATIVE-VIOLATION
+
+## D33-NEXT-JOINT-REQUIREMENTS
+
+Источник: SRC-USER-NEXT-REQUIREMENTS-20261115
+
+Потребители: repo/tasks/SOL-PROJECT-TRUTH-20261114.md; repo/NEXT.md; dev/sol/RESUME.md; later implementation briefs
+
+Условие: Joint architecture agreement or new confirmed route result changes the next assigned action
+
+Проверка: Compare direct user decision, actual version/proof and affected current instructions; retire contradictory active claims, preserve scoped historical evidence.
+
+Требования: C01; C06; C14; C16
+
+Текущее evidence: E-AUTH-CAUSE-FIX; E-BASE-TECH; E-BOUNDED-MXC; E-COMBINED-R6; E-COMPOSER-RESTORED; E-CURRENT-RECONCILIATION-20261115; E-DELEGATION; E-FINAL-COLD-CONTINUATION; E-LATEST-USER-OBSERVATIONS; E-PLAN; E-READONLY-NATIVE-VIOLATION; E-TRUTH; E-TRUTH-INDEPENDENT; ROOT-ACCEPT-COLD-TRUTH-20261115
