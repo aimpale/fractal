@@ -176,6 +176,19 @@
       "kind": "recorded_user_decision",
       "ref": "conversation:2026-11-15:prepare-then-discuss-own-CLI-instructions",
       "scope": "Root relayed latest user scope: after preparation discuss own CLI instructions; first new-session turn reads/reconstructs/reports then waits for that discussion, not automatic paid-job/status/rights/feature execution."
+    },
+    {
+      "id": "SRC-USER-HEADLESS-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:headless-services-persistent-sessions-and-effort",
+      "scope": "Direct current user decisions: no-project means a clean chat in any directory, minimal useful Fractal synchronization without a project binding or development-context dump. Start from the selected native/base rights profile; full access may be used for this authorized development scope while retaining protected boundaries. Keep zone analysis, implementation and correction in the same session; requested max/high/medium by stage, proportionate escalation. User authorized connecting useful existing headless services and starting actual work with a done/notdone report. A persistent extension for direct native CLI is only a conditional discussion after demonstrated useful delivery; no current config/profile modification is authorized by that discussion."
+    },
+    {
+      "id": "SRC-ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
+      "kind": "root_scoped_acceptance",
+      "ref": "dev/sol/headless-20261115/ROOT-ACCEPTANCE.json",
+      "sha256": "5ca52be2db8ab57bbccf644c40d0a988906b17105b88c8fa3dcb46b1078b5f87",
+      "scope": "B00 shared ABI milestone/current consumer contract; useful owned headless development slice and exact completed-actor cleanup/idle-resume. B05 remains open due actual CLI Unknown/exit0."
     }
   ],
   "definitions": [
@@ -205,7 +218,7 @@
       "path": "repo/method/sol.md",
       "title": "Работа Sol",
       "scope": "dev_method",
-      "text": "# Работа Sol\n\nПосле каждого крупного шага Sol обновляет одну каноническую запись repo/project.json: существенное решение, точные версии, результат проверок, остаток, владельцев ресурсов и следующий шаг. NEXT, STATE, RESUME, план, coverage, зависимости и долги строятся из неё командой python tools/project_truth.py --write и проверяются --check. Их вручную как независимые состояния не редактируют. Контрольная точка/manifest проверяет доступность и целостность этой передачи, а не назначает ещё одного владельца статуса. На границе этапа отдельное чтение без истории проверяет смысловое восстановление; хеш не доказывает полноту. Под каждый шаг не создаётся отдельный журнал или датированная копия STATE.\n\nSol обеспечивает смысл и целостность продукта, пишет проектную бумагу и общую методику, выдаёт цельные задания и независимо принимает результат. Исследование и техническое исполнение могут делегироваться; архитектурное решение и написание продуктовой бумаги остаются у Sol.\n\nВход: [текущий ход](../NEXT.md) → [основа продукта](../PRODUCT.md) → [общая методика](README.md) → относящиеся источники и выданное поручение. При продолжении читать существенную дельту. Исторический каталог помогает найти основание и не назначает механизм по своему названию.\n\nSol самостоятельно сверяет доступные факты, синтезирует выводы и решает обычные технические и редакционные вопросы в правах. Юрию предъявляет реальные изменения цели, обязательств, полномочий и архитектурные развилки с последствиями. Возвращает исполнителю только дефект, меняющий полезный результат.\n\nДостаточность приёмки определяется полезным исходом и существенными отрицательными случаями. После их подтверждения Sol закрывает работу; новый общий круг требует конкретного основания. Архитектурный остаток и небольшие исправления Sol выполняет сам в выданных правах.\n\nЗадание охватывает весь разрешённый фронт с достаточным критерием сдачи. Перед выдачей Sol проверяет его полноту, отсутствие противоречий, лишнего повторения и зависимостей от нерелевантного. Функции исполнения и проверки назначаются по текущему поручению и возможностям; прежняя цепь dsh→Grok→Sol не обязательна каждому изменению. Новое внешнее исследование — Grok Bot через бриф на рабочем столе, инициирует Юрий. Все предназначенные Юрию брифы размещаются на его рабочем столе.\n\nПо последнему Плану14.11 ведущий выбирает усилие новой отдельной Sol-сессии\nв диапазоне high–ultra по сложности, неизвестному и цене ошибки; допускается\nснижение там, где качество точно не теряется. Простая\nограниченная работа не получает ultra автоматически; недостаточность основания,\nошибка или сложность требуют эскалации. Критерии качества и приёмки не ослабляются\nради экономии. Уровень — настройка текущего исполнения, не канон продукта;\nзапрошенный и реально подтверждённый уровни различаются.\n\nПри выдаче, приёмке и отмене Sol сверяет канонические records с первичными фактами и обновляет их вместе с зависимыми представлениями. Сводка dev/DEBTS.md — производная, последнее прямое решение пользователя имеет приоритет.\n\nПри фоновом запуске выдача, запуск, свежая активность, фактическая живость и\nзавершение проверяются отдельно. Receipt со словом running не доказывает, что\nпроцесс существует. Проверка учитывает идентичность собственного процесса,\nheartbeat, exit и выходные артефакты; отсутствие terminal/результата не означает\nуспех и не разрешает автоматический повтор возможных эффектов. После потери\nисполнителя сначала сохраняется и проверяется его фактическая дельта. Общий\nсборочный cache имеет одного явного писателя; передача владения подтверждается.\n\nПри существенном tool/exec отказе Sol перехватывает доступный результат до выхода обработчика и сокращения вывода: причина, стадия до/после запуска, request/decision refs и безопасный контекст. Полный raw stream, credentials и закрытые журналы для этого не собираются. Если остался только усечённый показ, подробная rationale неизвестна; утверждать, что её не было, нельзя. Данные инцидента не передаются оболочке как исполняемый сценарий; отказ записи метаданных и отказ первоначального действия фиксируются отдельно. Отказанный эффект не достигается сменой инструмента, обёртки или кодировки.\n\nЗакрытие включает фактическую уборку: Sol различает уникальное основание, достаточные свидетельства и пересоздаваемые сборки/кэши. После тяжёлых проверок сверяет относящиеся временные каталоги и их объёмы, убирает остаток закрытых исполнений и проверяет реальный эффект. Для оставленного производного называет конкретную текущую работу и событие очистки; «для воспроизводимости» без потребителя недостаточно. Для совместимых последовательных проверок переиспользует один рабочий сборочный кэш, а не плодит полный набор зависимостей на каждую копию. Активные процессы, источники, данные и защищённые территории сохраняются; незавершённая уборка остаётся явным долгом.\n\nПолитика собственных сессий — [здесь](session-policy.md). Одно authorable состояние находится в repo/project.json; NEXT/STATE/RESUME дают проверяемые представления для продолжения. Packet помогает получить назначенный snapshot, но не доказывает смыслового усвоения и не повышает reference до пользовательской команды. Завершённые выдачи адресуются точной версией в истории; достаточные свидетельства сохраняются один раз.\n\nПоследняя редакция14.11: зона получает отдельную Sol ultra без fast с ответственностью за глубокий анализ функции, зависимости, все относящиеся требования, цельное поручение Grok и фактическую приёмку/доведение. Root удерживает общие инварианты, согласует стыки, независимо принимает целое и сводит в проверенную поставку с Desktop ярлыком. Отдельный взгляд на весь план проверяет недостающие причинные связи, без нового обязательного состава команды продукта. Значимый checkpoint/блокировка/сдача сообщается инициатору адресным сигналом; запись артефакта сама не доставка. Неподтверждённое idle wake не обещать. Ограничений на общее число сессий/запусков нет, writers и ресурсы сериализуются. Ведущему ранее запрошен ultra fast; requested режим не actual без подтверждения. После более3 коррекций того же scope сообщить пользователю для сравнения с dsh. Текущий план/этап и реальные запуски — NEXT.\n\n## Применение принятого и gate следующего хода\n\nФакт результата имеет один authorable адрес в evidence/debts; требования и readable views ссылаются на него. Brief сохраняет outcome/критерий/scope/права. Формальная машинная проверка не заменяет semantic judgement. Exact-scope принятый полезный результат сразу действует для названного consumer/next action, не ждёт закрытия всей фазы. Whole-phase closure не допускает незакрытого обязательного результата внутри заявленного stage. Перед dependent выдачей/поставкой проверяется P1/P2 admission; repair/review/verify допускаются по отдельно закреплённому issuer purpose, не по model payload. Scoped verdict/receipt применяется к canonical и generated views сразу после проверки оснований/pins; отдельного буфера ручных статусов нет. Холодный вход отделяется от истории после проверки сохранения смысла/оснований, без возрождения старых ролей или обязательного replay архива.\n"
+      "text": "# Работа Sol\n\nПосле каждого крупного шага Sol обновляет одну каноническую запись repo/project.json: существенное решение, точные версии, результат проверок, остаток, владельцев ресурсов и следующий шаг. NEXT, STATE, RESUME, план, coverage, зависимости и долги строятся из неё командой python tools/project_truth.py --write и проверяются --check. Их вручную как независимые состояния не редактируют. Контрольная точка/manifest проверяет доступность и целостность этой передачи, а не назначает ещё одного владельца статуса. На границе этапа отдельное чтение без истории проверяет смысловое восстановление; хеш не доказывает полноту. Под каждый шаг не создаётся отдельный журнал или датированная копия STATE.\n\nSol обеспечивает смысл и целостность продукта, пишет проектную бумагу и общую методику, выдаёт цельные задания и независимо принимает результат. Исследование и техническое исполнение могут делегироваться; архитектурное решение и написание продуктовой бумаги остаются у Sol.\n\nВход: [текущий ход](../NEXT.md) → [основа продукта](../PRODUCT.md) → [общая методика](README.md) → относящиеся источники и выданное поручение. При продолжении читать существенную дельту. Исторический каталог помогает найти основание и не назначает механизм по своему названию.\n\nSol самостоятельно сверяет доступные факты, синтезирует выводы и решает обычные технические и редакционные вопросы в правах. Юрию предъявляет реальные изменения цели, обязательств, полномочий и архитектурные развилки с последствиями. Возвращает исполнителю только дефект, меняющий полезный результат.\n\nДостаточность приёмки определяется полезным исходом и существенными отрицательными случаями. После их подтверждения Sol закрывает работу; новый общий круг требует конкретного основания. Архитектурный остаток и небольшие исправления Sol выполняет сам в выданных правах.\n\nЗадание охватывает весь разрешённый фронт с достаточным критерием сдачи. Перед выдачей Sol проверяет его полноту, отсутствие противоречий, лишнего повторения и зависимостей от нерелевантного. Функции исполнения и проверки назначаются по текущему поручению и возможностям; прежняя цепь dsh→Grok→Sol не обязательна каждому изменению. Новое внешнее исследование — Grok Bot через бриф на рабочем столе, инициирует Юрий. Все предназначенные Юрию брифы размещаются на его рабочем столе.\n\nПо последнему Плану14.11 ведущий выбирает усилие новой отдельной Sol-сессии\nв диапазоне high–ultra по сложности, неизвестному и цене ошибки; допускается\nснижение там, где качество точно не теряется. Простая\nограниченная работа не получает ultra автоматически; недостаточность основания,\nошибка или сложность требуют эскалации. Критерии качества и приёмки не ослабляются\nради экономии. Уровень — настройка текущего исполнения, не канон продукта;\nзапрошенный и реально подтверждённый уровни различаются.\n\nПри выдаче, приёмке и отмене Sol сверяет канонические records с первичными фактами и обновляет их вместе с зависимыми представлениями. Сводка dev/DEBTS.md — производная, последнее прямое решение пользователя имеет приоритет.\n\nПри фоновом запуске выдача, запуск, свежая активность, фактическая живость и\nзавершение проверяются отдельно. Receipt со словом running не доказывает, что\nпроцесс существует. Проверка учитывает идентичность собственного процесса,\nheartbeat, exit и выходные артефакты; отсутствие terminal/результата не означает\nуспех и не разрешает автоматический повтор возможных эффектов. После потери\nисполнителя сначала сохраняется и проверяется его фактическая дельта. Общий\nсборочный cache имеет одного явного писателя; передача владения подтверждается.\n\nПри существенном tool/exec отказе Sol перехватывает доступный результат до выхода обработчика и сокращения вывода: причина, стадия до/после запуска, request/decision refs и безопасный контекст. Полный raw stream, credentials и закрытые журналы для этого не собираются. Если остался только усечённый показ, подробная rationale неизвестна; утверждать, что её не было, нельзя. Данные инцидента не передаются оболочке как исполняемый сценарий; отказ записи метаданных и отказ первоначального действия фиксируются отдельно. Отказанный эффект не достигается сменой инструмента, обёртки или кодировки.\n\nЗакрытие включает фактическую уборку: Sol различает уникальное основание, достаточные свидетельства и пересоздаваемые сборки/кэши. После тяжёлых проверок сверяет относящиеся временные каталоги и их объёмы, убирает остаток закрытых исполнений и проверяет реальный эффект. Для оставленного производного называет конкретную текущую работу и событие очистки; «для воспроизводимости» без потребителя недостаточно. Для совместимых последовательных проверок переиспользует один рабочий сборочный кэш, а не плодит полный набор зависимостей на каждую копию. Активные процессы, источники, данные и защищённые территории сохраняются; незавершённая уборка остаётся явным долгом.\n\nПолитика собственных сессий — [здесь](session-policy.md). Одно authorable состояние находится в repo/project.json; NEXT/STATE/RESUME дают проверяемые представления для продолжения. Packet помогает получить назначенный snapshot, но не доказывает смыслового усвоения и не повышает reference до пользовательской команды. Завершённые выдачи адресуются точной версией в истории; достаточные свидетельства сохраняются один раз.\n\nПоследняя редакция14.11: зона получает отдельную Sol ultra без fast с ответственностью за глубокий анализ функции, зависимости, все относящиеся требования, цельное поручение Grok и фактическую приёмку/доведение. Root удерживает общие инварианты, согласует стыки, независимо принимает целое и сводит в проверенную поставку с Desktop ярлыком. Отдельный взгляд на весь план проверяет недостающие причинные связи, без нового обязательного состава команды продукта. Значимый checkpoint/блокировка/сдача сообщается инициатору адресным сигналом; запись артефакта сама не доставка. Неподтверждённое idle wake не обещать. Ограничений на общее число сессий/запусков нет, writers и ресурсы сериализуются. Ведущему ранее запрошен ultra fast; requested режим не actual без подтверждения. После более3 коррекций того же scope сообщить пользователю для сравнения с dsh. Текущий план/этап и реальные запуски — NEXT.\n\n## Применение принятого и gate следующего хода\n\nФакт результата имеет один authorable адрес в evidence/debts; требования и readable views ссылаются на него. Brief сохраняет outcome/критерий/scope/права. Формальная машинная проверка не заменяет semantic judgement. Exact-scope принятый полезный результат сразу действует для названного consumer/next action, не ждёт закрытия всей фазы. Whole-phase closure не допускает незакрытого обязательного результата внутри заявленного stage. Перед dependent выдачей/поставкой проверяется P1/P2 admission; repair/review/verify допускаются по отдельно закреплённому issuer purpose, не по model payload. Scoped verdict/receipt применяется к canonical и generated views сразу после проверки оснований/pins; отдельного буфера ручных статусов нет. Холодный вход отделяется от истории после проверки сохранения смысла/оснований, без возрождения старых ролей или обязательного replay архива.\n\n\n## Текущий headless ход15.11\n\nПо прямому решению пользователя холодный вход и обсуждение выполнены. Root подключает полезные существующие службы через общий CLI без окна и выполняет ограниченную полезную работу. Зона сохраняет сессию: разбор max → исполнение high → определённая правка medium; повышение обосновано сложностью. Ведущий принимает и сводит на max. Эти текущие назначения выше прежней обязательной схемы Sol ultra/Grok; они не роли продукта. Запрошенное усилие не выдаётся за подтверждённое, отсутствие GUI не равно отсутствию владельца/результата. Full access допустим для выданного development scope с сохранением I-BOUNDARIES; продуктовая политика read-only/ask этим не закрыта. Расширение native конфига обсуждается только после доказанной полезной сдачи и сейчас не устанавливается.\n"
     },
     {
       "id": "DEF-LOCAL",
@@ -226,7 +239,7 @@
       "path": "repo/AGENTS.md",
       "title": "Fractal: вход и границы",
       "scope": "dev_entry",
-      "text": "# Fractal: вход и границы\n\nНачать с [текущего хода](NEXT.md) и [входа по условию](method/README.md#обязательный-вход-по-условию). Последнее прямое решение Юрия выше исторических инструкций. Основа продукта — [PRODUCT](PRODUCT.md); общая методика — [method](method/README.md); функции — [PARTICIPANTS](PARTICIPANTS.md). Единственная редактируемая запись требований, решений и текущих фактов — project.json; [PROJECT](PROJECT.md), NEXT и остальные текущие сводки генерируются из неё.\n\n- Рабочий корень — C:/Users/admin/fractal, локальный Git — repo. Действующие фронты и решения — [PROJECT](PROJECT.md)/NEXT, границы среды и выпуска раскрыты ниже из I-BOUNDARIES.\n- Требование, принятое решение, факт, вывод, предложение и неизвестное имеют разные статусы. Старые «каноны» служат источником пользы; неутверждённые механизмы не включаются в стабильную основу как обязательные.\n- Действовать самостоятельно в выданных правах. Согласовывать существенное изменение цели, обязательного свойства или полномочий. Сохранять чужую работу, данные и секреты.\n- Один мастер получает цельное поручение. Общее число fork не ограничено; фактическая одновременность зависит от среды. Права помощников не шире мастера; общие изменяемые ресурсы сериализуются.\n- Принятое направление: общий пользовательский/технический вход с роутингом; агностичные функции/критерии, native diff в адаптерах. Общий ACP/MCP не назначен. Текущий планP0–P12 и реальный статус — NEXT; старые launch-файлы не стартуют работу. По последнему решению отдельные Sol владельцы зон и обзора целого — ultra без fast: глубокий анализ, цельное задание Grok, приёмка/доведение, Root сведение. Уровни вспомогательных задач соразмерны; ведущему ранее запрошен ultra fast. Requested не выдаётся за фактическую настройку.\n- Перед вопросом о внешней библиотеке, API, CLI или версии обязателен Context7 resolve→query. Переиспользовать пригодное evidence; указывать library ID, покрытую версию или unknown. Без сверки зависимый вывод помечается «не сверено с документацией».\n- Sol пишет бумагу, решает архитектуру, принимает и сводит. План14.11 разрешает GUI силами Sol/Grok; технический объём — цельными фронтами, текущий приоритет Grok CLI с полезными subagents. После более3 коррекций одного scope сообщить пользователю для сравнения с dsh. Конкретные назначения не роли продукта. Брифы для Юрия — Desktop; внешняя разведка Grok Bot по конкретному вопросу.\n- Автоматическая память работает по умолчанию по [функциональному договору](MEMORY.md); явные команды пользователя дополняют обычный путь. Внешняя разведка — **Grok Bot**, инициирует Юрий по брифу на рабочем столе; Grok CLI не назначается исследователем автоматически.\n- Mini-obs относится к P2, пересмотр/замена старого варианта разрешены. Python/Conda-переход разрешено завершить в P0. Своя нейросеть и модели-классификаторы сейчас вне scope; точный результат и остаток находятся в records C03/C15/C39/H06.\n- `dev` — разработка; `main` — итоговый продукт только по отдельному «да» Юрия на конкретный commit. Детали — [локальная приёмка](method/local-acceptance.md). Правило Sol — [сессии](method/session-policy.md).\n- После крупного шага обновлять canonical records и согласованно строить/проверять проекции по [методике Sol](method/sol.md). Холодный вход — dev/sol/RESUME.md. При закрытии действуют [гигиена и сохранение основания](method/README.md#приёмка-и-продолжение): достаточное основание сохраняется один раз, завершённые копии выводятся из активного входа.\n",
+      "text": "# Fractal: вход и границы\n\nНачать с [текущего хода](NEXT.md) и [входа по условию](method/README.md#обязательный-вход-по-условию). Последнее прямое решение Юрия выше исторических инструкций. Основа продукта — [PRODUCT](PRODUCT.md); общая методика — [method](method/README.md); функции — [PARTICIPANTS](PARTICIPANTS.md). Единственная редактируемая запись требований, решений и текущих фактов — project.json; [PROJECT](PROJECT.md), NEXT и остальные текущие сводки генерируются из неё.\n\n- Рабочий корень — C:/Users/admin/fractal, локальный Git — repo. Действующие фронты и решения — [PROJECT](PROJECT.md)/NEXT, границы среды и выпуска раскрыты ниже из I-BOUNDARIES.\n- Требование, принятое решение, факт, вывод, предложение и неизвестное имеют разные статусы. Старые «каноны» служат источником пользы; неутверждённые механизмы не включаются в стабильную основу как обязательные.\n- Действовать самостоятельно в выданных правах. Согласовывать существенное изменение цели, обязательного свойства или полномочий. Сохранять чужую работу, данные и секреты.\n- Один мастер получает цельное поручение. Общее число fork не ограничено; фактическая одновременность зависит от среды. Права помощников не шире мастера; общие изменяемые ресурсы сериализуются.\n- Принятое направление: общий пользовательский/технический вход с роутингом; агностичные функции/критерии, native diff в адаптерах. Общий ACP/MCP не назначен. Текущий планP0–P12 и реальный статус — NEXT; старые launch-файлы не стартуют работу. По последнему решению отдельные Sol владельцы зон и обзора целого — ultra без fast: глубокий анализ, цельное задание Grok, приёмка/доведение, Root сведение. Уровни вспомогательных задач соразмерны; ведущему ранее запрошен ultra fast. Requested не выдаётся за фактическую настройку.\n- Перед вопросом о внешней библиотеке, API, CLI или версии обязателен Context7 resolve→query. Переиспользовать пригодное evidence; указывать library ID, покрытую версию или unknown. Без сверки зависимый вывод помечается «не сверено с документацией».\n- Sol пишет бумагу, решает архитектуру, принимает и сводит. План14.11 разрешает GUI силами Sol/Grok; технический объём — цельными фронтами, текущий приоритет Grok CLI с полезными subagents. После более3 коррекций одного scope сообщить пользователю для сравнения с dsh. Конкретные назначения не роли продукта. Брифы для Юрия — Desktop; внешняя разведка Grok Bot по конкретному вопросу.\n- Автоматическая память работает по умолчанию по [функциональному договору](MEMORY.md); явные команды пользователя дополняют обычный путь. Внешняя разведка — **Grok Bot**, инициирует Юрий по брифу на рабочем столе; Grok CLI не назначается исследователем автоматически.\n- Mini-obs относится к P2, пересмотр/замена старого варианта разрешены. Python/Conda-переход разрешено завершить в P0. Своя нейросеть и модели-классификаторы сейчас вне scope; точный результат и остаток находятся в records C03/C15/C39/H06.\n- `dev` — разработка; `main` — итоговый продукт только по отдельному «да» Юрия на конкретный commit. Детали — [локальная приёмка](method/local-acceptance.md). Правило Sol — [сессии](method/session-policy.md).\n- После крупного шага обновлять canonical records и согласованно строить/проверять проекции по [методике Sol](method/sol.md). Холодный вход — dev/sol/RESUME.md. При закрытии действуют [гигиена и сохранение основания](method/README.md#приёмка-и-продолжение): достаточное основание сохраняется один раз, завершённые копии выводятся из активного входа.\n\n\n## Последнее прямое решение15.11\n\nТекущий вход — разрешённый headless pilot полезных служб и работы, не ожидание обсуждения. Зона сохраняет одну сессию; начальный max, исполнение high, определённая правка medium при достаточности; ведущий max. Это supersedes прежние текущие назначения ultra/Grok. Full access относится к выданной разработке с сохранением I-BOUNDARIES. Непроектный чат не получает проект от одной текущей директории и не загружается инструкциями разработки; полезные службы и контекст доступны по необходимости. Постоянное расширение CLI-конфига пока условно обсуждается, не установлено.\n",
       "invariant_ids": [
         "I-BOUNDARIES",
         "I-ONEWRITER"
@@ -265,7 +278,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Текущий corrective/foundation scope Fractal",
       "scope": "active_issued_scope",
-      "text": "# Текущий corrective/foundation scope Fractal\n\nЕдинственный authorable current record — repo/project.json. Цель: довести\nсогласованное основание до технического результата, проверить P1/P2 обязательные\nвыходы и применить пригодную методику без потери accepted свойств. Новые\nзависимые функции/назначения и whole-phase claims не допускаются через open foundation. Точный Root-accepted technical preview имеет собственный named admission и не ждёт будущей user trial/whole P2; это не маскируется под repair и не закрывает фазу.\n\nУ требования полный критерий и ссылки на один дом факта; source/решение/код,\nреальный consumer/outcome, exact-scope verdict, integration/delivery и whole phase\nразличаются. Принятый bounded результат сразу пригоден только названному consumer.\nSource/issue gate проверяется фактическим вызовом; repair/review/verify идут в\nуже выданном issuer scope. Машинная структура не заменяет semantic judgement.\n\nТекущие версии, проверенные результаты, полномочия, незакрытые условия и next\nнаходятся в generated NEXT/PROJECT/RESUME. Рабочий вход self-contained; старые\nCONTEXT/BRIEF/архив — provenance/escalation по influencing gap, не startup replay.\nmain/GitHub/живые homes/native auth/history не получают новых прав от этой задачи.\n\n## Первый архитектурный ход\n\nБезопасный профиль — Fractal Architecture с authority home вне Fractal workspace и cwd C:/Users/admin/fractal; Ready/live homes не мигрируются. Первый новый ход читает/reconstructs current truth и reports goal/source/powers, done/notdone, затем ждёт обсуждения собственных CLI instructions пользователя. Это не авторизация автоматически продолжить все paid jobs или чинить /status/rights из обсуждения. Старый chat/memory, native full-access и tool parity не обещаются.\n"
+      "text": "# Fractal: принятый headless срез и обязательный остаток\n\nРазрешённый15.11 полезный headless pilot выполнен и принят Root в точном scope.\nТри полезных native хода одной зоны с requested max/high/medium завершены;\nсохранены logical/native ID и связь. Native-effective high/medium не подтверждены.\nПовторный запуск host подготовил тот же native ID без модельного запроса; свой\nhost, watcher и процессы закрыты. Это сохранённая сессия для допустимого продолжения,\nне утверждение живого фонового исполнения.\n\nB00 принят по текущему ABI/реальным consumers и сохранённым данным согласования,\nsafe-point и компиляции. B05 остаётся открытым: реальный CLI exit0 при exact Unknown.\nСохранённые bounded IO/диагностические проверки применимы в своих пределах;\ncontroller mitigation не считается исправлением продуктового CLI.\n\nСледующее конкретное corrective поручение — exact-attempt completion/exit в\nexecution/src/main.rs и deterministic consumer cases: Unknown/error[done],\nподтверждённый completed, чужой/stale/missing outcome и другие non-success исходы.\nНовый модельный прогон для воспроизведения этого классификатора не требуется.\nИсполнитель получает отдельную точную выдачу кода/проверок; старые prompt/receipts\nне являются командами запуска. Владелец зоны сохраняется; Root принимает и сводит.\n\nWhole P1/P2 остаются открыты: B05 и остальные обязательные outputs/dependencies,\nвключая общий rights/grant контракт. Full access относится к выданной разработке\nс сохранением I-BOUNDARIES, не закрывает продуктовые права. Main/GitHub/живые\nпрофили/auth/history/чужие процессы сохраняют прежние границы.\n\nПамять сопровождала3 эпизода, но новый полезный перенос опыта не доказан.\nПостоянное расширение native CLI обсуждается по готовому результату; конфиг,\nnative loop/tools/plugins не заменялись. Единственная запись проекта project.json;\nтекущие результаты/ограничения/следующий ход — NEXT и headless RESULT/ROOT-REVIEW.\n"
     }
   ],
   "requirements": [
@@ -655,7 +668,8 @@
       ],
       "evidence_ids": [
         "E-BASE-TECH",
-        "E-HYGIENE"
+        "E-HYGIENE",
+        "E-HEADLESS-RUN"
       ],
       "debt_ids": [
         "DEBT-CACHE-MEASURE",
@@ -723,7 +737,8 @@
         "E-BASE-TECH",
         "E-COMBINED-R6",
         "E-COMPOSER-RESTORED",
-        "E-AUTH-CAUSE-FIX"
+        "E-AUTH-CAUSE-FIX",
+        "E-HEADLESS-RUN"
       ],
       "debt_ids": [
         "DEBT-UI",
@@ -795,7 +810,8 @@
         "E-BASE-TECH",
         "E-COMBINED-R6",
         "E-COMPOSER-RESTORED",
-        "E-AUTH-CAUSE-FIX"
+        "E-AUTH-CAUSE-FIX",
+        "E-HEADLESS-RUN"
       ],
       "debt_ids": [
         "DEBT-UI",
@@ -940,12 +956,13 @@
       "label": "Обычный чат без выбранной директории, без обязательного тяжёлого work-процесса. План:P008/P011; уточнение PLAN-reply-decisions",
       "source_refs": [
         "SRC-PLAN#P008/P011",
-        "SRC-COVERAGE#C12"
+        "SRC-COVERAGE#C12",
+        "SRC-USER-HEADLESS-20261115"
       ],
       "source_status_markers": [
         "D"
       ],
-      "criterion": "Новая непроектная сессия отвечает и сохраняется в журнале без создания папки/брифа/делегации. Выбор проекта впоследствии не переносит молча выполняемое действие и не открывает все чужие данные. Дополнительная «личная область» не обязательна; область памяти/прав понятна",
+      "criterion": "Новая непроектная сессия отвечает и сохраняется в журнале без создания папки/брифа/делегации. Выбор проекта впоследствии не переносит молча выполняемое действие и не открывает все чужие данные. Дополнительная «личная область» не обязательна; область памяти/прав понятна. Уточнение15.11: непроектный чат допустим из любой директории без автоматической проектной привязки. Минимальный полезный пакет сохраняет связь с реализованными службами Fractal; дополнительные контекст и функции подаются по необходимости. Инструкции разработки Fractal не являются обычным пользовательским пакетом. Автоматизация/tool calling развиваются отдельными ходами и не объявлены готовыми этим решением.",
       "producer": "Optional project binding in ordinary HostSession",
       "consumer": "Session с optional project binding; обычный composer/журнал",
       "phase_ids": [
@@ -2112,7 +2129,8 @@
         }
       ],
       "evidence_ids": [
-        "E-HYGIENE"
+        "E-HYGIENE",
+        "E-HEADLESS-RUN"
       ],
       "debt_ids": [
         "DEBT-LIFECYCLE",
@@ -2551,12 +2569,13 @@
       "label": "План:P022/P026 — **D dev-only** текущие назначения моделей/режимов/запаса и коррекция после>3 итераций",
       "source_refs": [
         "SRC-PLAN#P022/P026",
-        "SRC-COVERAGE#H07"
+        "SRC-COVERAGE#H07",
+        "SRC-USER-HEADLESS-20261115"
       ],
       "source_status_markers": [
         "D dev-only"
       ],
-      "criterion": "Состав работ может идти параллельно; ответственны текущие поручения, не продуктовые role tables. Ведущий принимает/сводит, общие writers сериализованы. Права и фактическая concurrency среды не становятся бесконечностью из слова «неограничено» Короткие цельные брифы с territories/acceptance/stop; reuse session-cache по пользе; при повторной коррекции сообщить и сравнить альтернативу на том же scope. Продуктовая готовность не зависит от конкретной модели разработки",
+      "criterion": "Состав работ может идти параллельно; ответственны текущие поручения, не продуктовые role tables. Ведущий принимает/сводит, общие writers сериализованы. Права и фактическая concurrency среды не становятся бесконечностью из слова «неограничено» Короткие цельные брифы с territories/acceptance/stop; reuse session-cache по пользе; при повторной коррекции сообщить и сравнить альтернативу на том же scope. Продуктовая готовность не зависит от конкретной модели разработки. Последнее решение15.11: зона сохраняет одну сессию для разбора, исполнения и правки; начальный разбор max, исполнение high, определённая правка medium при достаточном качестве. Сложность и цена ошибки допускают повышение. Ведущий удерживает max для руководства и приёмки. Effort меняется на границе ходов поддержанным маршрутом; requested, sent и native-effective различаются. Сохранение сессии не доказывает cache hit.",
       "producer": "Архитектор/исполнитель по текущему dev поручению; механизм выбирается по достаточному consumer",
       "consumer": "Короткие цельные брифы с territories/acceptance/stop; reuse session-cache по пользе; при повторной коррекции сообщить и сравнить альтернативу на том же scope. Продуктовая готовность не зависит от конкретной модели разработки",
       "phase_ids": [
@@ -2596,7 +2615,8 @@
       "evidence_ids": [
         "E-PLAN",
         "E-DELEGATION",
-        "E-BOUNDED-MXC"
+        "E-BOUNDED-MXC",
+        "E-HEADLESS-RUN"
       ],
       "debt_ids": [
         "DEBT-DELEGATION",
@@ -4605,6 +4625,255 @@
         }
       ],
       "checks": []
+    },
+    {
+      "id": "E-HEADLESS-USER-SCOPE",
+      "kind": "direct_user_scope_not_runtime_evidence",
+      "scope": "Current conversation decisions and actual authorization for the bounded headless development pilot.",
+      "source_commit": null,
+      "paths": [],
+      "verdict": "authorized_bounded_headless_use_and_work; capability_and_effort_effect_not_yet_proved",
+      "limits": "No whole P1/P2 closure, no automatic product rights-policy waiver, no protected native state reads or config extension publication.",
+      "checks": [],
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-HEADLESS-INCIDENT",
+      "kind": "actual_owned_headless_false_cli_success_and_explicit_continuation",
+      "scope": "Shipped pinned CLI: prepare-only native session, normal idle host retirement, failed resume and durable Unknown while CLI exits0. Root public inspect/new_linked preserves the old unknown and prepares an explicit no-replay continuation. New active pilot uses a finite named status consumer and independent correlated terminal checks.",
+      "source_commit": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+      "paths": [
+        "dev/sol/headless-20261115/INCIDENT.json",
+        "dev/sol/headless-20261115/RECOVERY.json",
+        "dev/sol/headless-20261115/SERVICES-AUDIT.json"
+      ],
+      "verdict": "actual_cli_false_green_confirmed; useful_public_refusals_pass; product_completion_and_resume_repair_open",
+      "limits": "No raw vendor rationale, old native history, external profiles or user homes inspected. Local controller correction is not an upgraded product binary or proof of arbitrary native effect confinement.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-HEADLESS-RUN",
+      "kind": "actual_owned_native_same_binding_three_stage_useful_work",
+      "scope": "Actual ordinary Codex zone completed max/high/medium-requested turns on the same logical/native IDs, host and connection. Useful source/evidence audit delivered; busy-config and duplicate-stage refusals and safe doctor/activity observed. Root independently accepted the useful result.",
+      "source_commit": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+      "paths": [
+        "dev/sol/headless-20261115/ROOT-REVIEW.json",
+        "dev/sol/headless-20261115/SESSION-RESULT.json",
+        "dev/sol/headless-20261115/SERVICES-AUDIT.json"
+      ],
+      "verdict": "passed_exact_owned_headless_development_slice; native_effective_high_medium_unknown",
+      "limits": "No Root-current-thread effort control, universal tool parity, cache discount, general P3 wakeup, full provider matrix or CLI config installation claimed. Initial failed preparation/Unknown is preserved separately.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+    },
+    {
+      "id": "E-HEADLESS-FOUNDATION-AUDIT",
+      "kind": "source_bound_retained_consumer_outcomes_and_independent_root_review",
+      "scope": "Current typed ABI producer/host/window/CLI consumer bound to retained actual compile/tests/AppWindow evidence and current own CLI use. Root rehashed43 inputs plus frontend gate logs, read diagnostic-only source delta and named ABI READY/safe-base/carry records. B00 criterion supported; B05 partial mechanisms preserved but full output blocked by actual CLI false green.",
+      "source_commit": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+      "paths": [
+        "dev/sol/headless-20261115/zone-foundation/PROOF.json",
+        "dev/sol/headless-20261115/zone-foundation/FINAL.json",
+        "dev/sol/headless-20261115/ROOT-REVIEW.json"
+      ],
+      "verdict": "B00_supported_for_Root_scoped_acceptance; B05_full_output_open",
+      "limits": "111 audit checks are byte/provenance checks, not111 new behavior tests. No Rust build/model/native Cartesian rerun. Historical records have exact limited chronology; no full historical audit or whole-phase acceptance.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+    },
+    {
+      "id": "E-HEADLESS-LIFECYCLE",
+      "kind": "actual_owned_post_terminal_exact_retire_clean_shutdown_same_id_resume",
+      "scope": "After completed model turns, four owned processes versus baseline2 pinned the actor and shutdown refused. Exact last-attempt Stop released owned scope to process0, retained completed outcomes, and host cleanly exited. New host epoch4 prepared the same native ID without a model prompt and cleanly exited.",
+      "source_commit": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+      "paths": [
+        "dev/sol/headless-20261115/LIFECYCLE.json",
+        "dev/sol/headless-20261115/IDLE-RESUME.json",
+        "dev/sol/headless-20261115/FINAL-SHUTDOWN.json"
+      ],
+      "verdict": "passed_exact_completed_actor_cleanup_and_idle_native_resume_no_model_turn",
+      "limits": "Not active-turn Stop/permission/all-provider recovery proof. Prepare-only first-thread resume failure remains distinct. Resume reported native/base effort max while intent medium remained pending; past high/medium effective computation is not inferred.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+    },
+    {
+      "id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
+      "kind": "root_exact_scoped_acceptance",
+      "scope": "B00 shared ABI milestone/current consumer contract; useful owned headless development slice and exact completed-actor cleanup/idle-resume. B05 remains open due actual CLI Unknown/exit0.",
+      "source_commit": null,
+      "paths": [
+        "dev/sol/headless-20261115/ROOT-ACCEPTANCE.json"
+      ],
+      "verdict": "accepted_exact_scope_immediately_usable",
+      "limits": "B00 only in stage_subject_ids: no full B05/P1/P2/product acceptance. High/medium effective native computation and cache discounts unproved. No current Root-thread takeover, native-profile reads or config extension installation. Scope is current owned routes, not global/nested effect confinement.",
+      "usable_for": [
+        "named headless development review/verification/repair through explicit owned ordinary sessions",
+        "current shared ABI use by host/common CLI/window",
+        "same-session next-turn effort requests with honest effective-state limits",
+        "retained bounded IO subscopes behind authoritative outcome checks"
+      ],
+      "whole_phase_closed": false,
+      "accepted_subject_ids": [
+        "B00",
+        "E-HEADLESS-RUN",
+        "E-HEADLESS-FOUNDATION-AUDIT",
+        "E-HEADLESS-LIFECYCLE"
+      ],
+      "closes": [],
+      "receipt_sha256": "5ca52be2db8ab57bbccf644c40d0a988906b17105b88c8fa3dcb46b1078b5f87",
+      "subject_source": null,
+      "proof_pins": [
+        {
+          "path": "dev/sol/headless-20261115/ROOT-REVIEW.json",
+          "sha256": "39243c428b0fb1a71a1edafae386a21db48f7896a7afe073c07e34ff0b20beba"
+        },
+        {
+          "path": "dev/sol/headless-20261115/SESSION-RESULT.json",
+          "sha256": "c99718265275b01bd407e44f66332d34414eea0d6bf4219f278f567e33cce0dd"
+        },
+        {
+          "path": "dev/sol/headless-20261115/SERVICES-AUDIT.json",
+          "sha256": "9279e354a345ff1f187ad8f4554850029684f4bbdd57b73454ad9f273e755686"
+        },
+        {
+          "path": "dev/sol/headless-20261115/zone-foundation/PROOF.json",
+          "sha256": "e5d8d5f0b3409c6c96eb38895dfefd3d7e709d63f3af5f271827470740cc25d5"
+        },
+        {
+          "path": "dev/sol/headless-20261115/zone-foundation/FINAL.json",
+          "sha256": "fa049b3366036456ac718ec8e99134c8f571247f2a1dd356a14c69921652de43"
+        },
+        {
+          "path": "dev/sol/headless-20261115/INCIDENT.json",
+          "sha256": "941256974a08085525c63a45fd1d7204eb6845dd7784d76a5a6c8e95ea662eab"
+        },
+        {
+          "path": "dev/sol/headless-20261115/RECOVERY.json",
+          "sha256": "4109f9392d1d7c0b2002f0d7761386785faf9b63b048d08bfd121d61a60562a8"
+        },
+        {
+          "path": "dev/sol/headless-20261115/LIFECYCLE.json",
+          "sha256": "e0948b73b949f2580c164183e32c9e80a686bf9b8493399a9c13602b6cc159fd"
+        },
+        {
+          "path": "dev/sol/headless-20261115/IDLE-RESUME.json",
+          "sha256": "6ed2db0a7fb5db85abaf2f89d6ebc5b82cc338aaf08fab13d0c0690ce45e22b3"
+        },
+        {
+          "path": "dev/sol/headless-20261115/FINAL-SHUTDOWN.json",
+          "sha256": "bb28761010861efaead5f4103c7d73c3f4b842e9e642a6071cf25d47550a9c6a"
+        },
+        {
+          "path": "dev/sol/headless-20261115/controller.py",
+          "sha256": "2b091edb1e57c4d084f9933f67386da03fc7a72a7e3314bf42e20e363dd79f52"
+        },
+        {
+          "path": "dev/sol/headless-20261115/zone-foundation/verify_foundation.py",
+          "sha256": "de626375f07b723955d985318b3fdf09a217db27e8a5ad9797b58e290cf4ffc8"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/SHARED-ABI-READY-1.json",
+          "sha256": "b3ec86450b3946ce20820cc929b94cfdd12cd1b2dadf5d6beb73e6d9c10fe7bd"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/SHARED-ABI-READY-2.json",
+          "sha256": "1400fcd6c1b7126b6db079510989ffec3398af8e37e36ecb5a3b4299ecab5ab0"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/SHARED-ABI-READY.json",
+          "sha256": "2e41a7b4a6b2f622458ac19722b67751bb5ed11283f4be240d8560b74beb3f4a"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/frontend/RESULT-SOL.md",
+          "sha256": "1a18d42ef38f2bc72732dbe5bd9cd49c7e620b1ae93f7d390677b20a2250c2d1"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/frontend/ABI4-check-1.json",
+          "sha256": "b1e084cb396c95e316e3d9272cbf3501083e4b632dca96bd42d178cf68e22340"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/frontend/ABI4-test-2.json",
+          "sha256": "b0596b44496f6d3e92853c7d520718b793662d69abc3299a8886779ca2a31150"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/frontend/ABI4-check-1.log",
+          "sha256": "857ebf80f109ad0dc84cd6a637beaa0279e3b9eae273d0521b95dbbcf2d843ff"
+        },
+        {
+          "path": "dev/sol/p1p2-20261114/frontend/ABI4-test-2.log",
+          "sha256": "bee245c9067d857432ef4930d9b62830b646b028b7384678531591731b6f63b7"
+        },
+        {
+          "path": "dev/sol/recovery-20261115/auth-cause-fix/lease83/execution-full.log",
+          "sha256": "b0e086c00df756a90497d0a5fe9f0ad0422d23254551dedf29bfb2ae165f53e8"
+        },
+        {
+          "path": "dev/sol/recovery-20261115/code/lease73/window-release.log",
+          "sha256": "ddc362e9084c14f7a85b996b7302f5790030c9b865da6c28dd279a84889bd37f"
+        },
+        {
+          "path": "dev/sol/recovery-20261115/auth-cause-fix/public-ui/RESULT.json",
+          "sha256": "574c5e22cf89d6ec4f51984bc28ac1004f3d47637dd97645565755b56c2c7757"
+        },
+        {
+          "path": "repo/execution/src/protocol.rs",
+          "sha256": "b65c2e5e414a4f4f76cd75eae7d4b3bb664445af24fe4062b39ba4a9c6e1aefc"
+        },
+        {
+          "path": "repo/execution/src/presentation.rs",
+          "sha256": "4a751fe5bfcde366792da066ab42c92baeb2ca8092a09091ef48888c5612f1d4"
+        },
+        {
+          "path": "repo/window/Cargo.toml",
+          "sha256": "31201d64698a00d1c429b58642b31e8a0ec9ccd9415580929bd089df3529a32b"
+        }
+      ],
+      "checks": [],
+      "acceptance": {
+        "subject_ids": [
+          "B00"
+        ],
+        "consumer_paths": [
+          "repo/execution",
+          "repo/window"
+        ],
+        "source_pin": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+        "verdict": "accepted",
+        "scope": "B00 shared ABI milestone/current consumer contract; useful owned headless development slice and exact completed-actor cleanup/idle-resume. B05 remains open due actual CLI Unknown/exit0.",
+        "mandatory_remaining": [],
+        "verification_ids": [
+          "E-HEADLESS-FOUNDATION-AUDIT",
+          "E-HEADLESS-RUN"
+        ],
+        "outcome_evidence_ids": [
+          "E-HEADLESS-FOUNDATION-AUDIT",
+          "E-HEADLESS-RUN"
+        ],
+        "reviewer": "Root, independent exact criterion/source/consumer review",
+        "source_refs": [
+          "SRC-ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+        ]
+      }
     }
   ],
   "dependencies": [
@@ -5025,6 +5294,31 @@
       "requirement_ids": [
         "C15",
         "C17"
+      ]
+    },
+    {
+      "id": "D32-HEADLESS",
+      "source": "SRC-USER-HEADLESS-20261115",
+      "consumers": [
+        "Root headless controller",
+        "owned ordinary native zone",
+        "current continuation views"
+      ],
+      "condition": "Native zone turn, effort change, result acceptance or optional later direct-CLI extension",
+      "verification": "One owner, explicit session/config revision, fixed issued scope, useful independent result, requested/effective separation, no live profile reads or premature config publication.",
+      "requirement_ids": [
+        "H07",
+        "C05",
+        "C07",
+        "C12",
+        "C14",
+        "C34"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
       ]
     }
   ],
@@ -5575,9 +5869,11 @@
         "E-BASE-TECH",
         "E-COMBINED-R5",
         "E-P1-COLDWARM",
-        "E-PLAN-RECONCILE"
+        "E-PLAN-RECONCILE",
+        "E-HEADLESS-INCIDENT",
+        "E-HEADLESS-FOUNDATION-AUDIT"
       ],
-      "reason": "B01/B02/B03/B07 и applicable H01 retain decision уже приняты R2. Current corrective/preparation slice закрыт отдельно от whole P1/P2. Реальный whole-phase остаток включает невыданные native slash/status и unified session rights (с зависимостью от P3 rights), а также ещё не принятые полные matrix bindings B00/B04/B05/B06/B08/B09/B10/B11. Наличие scoped evidence не переименовывается в полную доставку этих функций; отсутствие binding не означает автоматически новый runtime bug.",
+      "reason": "Current scoped receipts apply only to named outputs. Actual B05 CLI Unknown/exit0 blocks full acceptance; B04/B06/B08/B09/B10/B11 and the common-rights dependency retain their own missing criteria. Existing B01/B02/B03/B07 and H01 retain disposition are not reopened without an affecting delta. Whole P1/P2 remain open.",
       "closure": "Для whole P1/P2 закрыть/обоснованно применимо принять его действительные required outputs/dependencies/consumer verdicts по существующим gates. Не повторять уже закрытые B03/H01 и не объявлять обязательным внедрение всех stack hypotheses. User discussion /status/rights сама не запускает новый fix; новые dependent функции отдельно допускаются после своих prerequisites.",
       "owner": "Root/fresh foundation verification; canonical gate enforces controlled issue",
       "gate_ids": [
@@ -5608,6 +5904,25 @@
       "owner": "/root/auth_cause_close_20261115; Root scoped acceptance",
       "basis_at_open": "Owner final correction/new native401 and samehost G proof are delivered in E-AUTH-CAUSE-FIX. Prior current counterexample remains source8a history; Root exact-scope receipt closes this correction immediately.",
       "status_from": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2"
+    },
+    {
+      "id": "DEBT-HEADLESS-CLI-OUTCOME",
+      "title": "CLI exit0 при коррелированном Unknown native исходе",
+      "kind": "rework",
+      "status": "open",
+      "requirement_ids": [
+        "C08",
+        "C09",
+        "C16",
+        "C34"
+      ],
+      "depends_on": [],
+      "evidence_ids": [
+        "E-HEADLESS-INCIDENT"
+      ],
+      "reason": "Реальный headless pilot: error-role сообщения со status done и Unknown outcome не сделали CLI exit ненулевым. Обычный idle host exit также выявил непроверенный prepare-only resume путь.",
+      "closure": "CLI завершение проверяет exact attempt/native terminal и ошибку/Unknown независимо fragment status; meaningful regression для зафиксированного exit0/Unknown. Prepare-only idle/resume разбирается отдельно с точной причиной, без повторения неизвестного хода. Controller mitigation не считается product repair.",
+      "owner": "Root; current native foundation zone reviews influence before product repair/build"
     }
   ],
   "workstreams": [
@@ -5783,6 +6098,31 @@
       "debt_ids": [
         "DEBT-AUTH-CAUSE"
       ]
+    },
+    {
+      "id": "WS-HEADLESS",
+      "title": "Полезный headless вход и постоянная зона",
+      "status": "completed_useful_scoped_delivery_Root_accepted; whole_P1_P2_open",
+      "owner": "Root acceptance complete; persistent foundation zone retained for explicitly issued continuation",
+      "branch": "dev",
+      "base": "d900c390312bf6dbab50a0c34a7727cebaf697b3",
+      "candidate": null,
+      "scope": "no-build actual ordinary CLI/session/effort/history/doctor; B00/B05 review, named next blocker",
+      "request": "Actual headless pilot delivered and independently reviewed. Next named repair: correlated CLI completion classification with deterministic consumer regressions. Same zone session may continue through public CLI; no automatic paid job or config installation.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE",
+        "E-HEADLESS-INCIDENT",
+        "E-HEADLESS-RUN",
+        "E-HEADLESS-FOUNDATION-AUDIT",
+        "E-HEADLESS-LIFECYCLE"
+      ],
+      "debt_ids": [
+        "DEBT-BASE-ACCEPTANCE",
+        "DEBT-DELEGATION-ENFORCEMENT",
+        "DEBT-HEADLESS-CLI-OUTCOME"
+      ],
+      "native_session_id": "session-1794704302015-1",
+      "authority_home": "C:\\Users\\admin\\AppData\\Local\\Fractal\\Headless-development-20261115"
     }
   ],
   "deliveries": [
@@ -5883,24 +6223,19 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Текущий corrective/preparation ход завершён и принят в точном scope: одна truth, readable method/entry, сохранённый план/права, actual producer→consumer proof, проверенные current runtime/package/launch routes и independent SAFE_SCOPED_CONTINUATION. Весь P1/P2/product, user trial и arbitrary model-effect confinement не закрыты. Следующий архитектурный ход — прочитать/reconstruct/report, затем обсуждать собственные CLI instructions пользователя; не запускать автоматически новые задания.",
+    "summary": "Полезный headless ход выполнен: три подтверждённых native хода одной зоны с requested max/high/medium, служебные отказы/наблюдение и exact cleanup/clean resume проверены. Root принял полезный контур и B00; B05 оставлен открытым из-за actual CLI exit0/Unknown. Польза памяти сверх записанного эпизода и native-effective high/medium не доказаны. Whole P1/P2 и установка CLI-расширения не закрыты.",
     "delivery_id": "DEL-ARCHITECTURE",
     "workstream_ids": [
-      "WS-ROOT"
+      "WS-HEADLESS"
     ],
     "next_steps": [
-      "Для архитектурного подхвата открыть Desktop/Fractal Architecture.lnk, а не выбирать весь Fractal root в Ready-профиле с home внутри этого root. Architecture использует тот же package, authority home C:/Users/admin/AppData/Local/Fractal/Architecture-20261115 вне workspace и cwd C:/Users/admin/fractal.",
-      "В первую пользовательскую реплику новой сессии передать PROMPT.txt. Сначала прочитать/reconstruct current source, сообщить goal/source/powers и что сделано/не сделано; затем ждать обсуждения собственных CLI instructions пользователя.",
-      "Не продолжать автоматически все paid jobs, /status/rights fix или новый feature scope. Проверки/review/repair допустимы только в действительно выданной цели; native full-access/tool parity не обещаны.",
-      {
-        "phase_outputs": true
-      },
-      {
-        "phase_acceptance": true
-      }
+      "Исправить exact-attempt completion/exit в common CLI и проверить deterministic Unknown/error[done], completed, missing/stale/failed cases; новый модельный прогон для воспроизведения этого дефекта не нужен.",
+      "Принять B05 лишь после соответствующего исправления/проверки; сохранить пригодное bounded IO evidence и новые exact lifecycle proof без приравнивания к whole B04/B06.",
+      "Далее довести обязательный P1/P2 остаток и конкретный общий rights/grant контракт; весь P3 не назначать обязательным предшественником P1.",
+      "Постоянное расширение прямого native CLI обсудить на основе доказанной пользы: узкий adapter к zone/turn/status/collect/stop с ленивым контекстом и сохранённым native loop/tools. Сейчас конфиг не изменён."
     ],
     "parallel": [
-      "Только уже разрешённые проверки/обзор/исправления agreed plan с правильным issuer/source/scope. New effectful route нуждается в своей фактической границе; arbitrary host/collaboration fence не выдумывается."
+      "Активных paid jobs нет. Следующий repair/review может использовать сохранённую native-зону по явной выдаче; Root остаётся единственным canonical/controller writer."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -5915,7 +6250,7 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2",
-    "stage_scope": "Completed current corrective/preparation and verified source/paper transfer; continue review/verify/repair of the agreed plan. Not whole P1/P2/product or permission for new dependent expansion.",
+    "stage_scope": "Completed useful owned headless development pilot and B00 scoped foundation acceptance, not whole P1/P2/product or config-extension delivery.",
     "allowed_next": [
       "review",
       "verify",
@@ -5929,7 +6264,8 @@
     ],
     "feedback_evidence_id": "E-LATEST-USER-OBSERVATIONS",
     "current_preparation_status": "closed_accepted_exact_scope",
-    "current_preparation_acceptance_id": "ROOT-ACCEPT-COLD-TRUTH-20261115"
+    "current_preparation_acceptance_id": "ROOT-ACCEPT-COLD-TRUTH-20261115",
+    "headless_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
   },
   "plan_sections": [
     {
@@ -6387,26 +6723,300 @@
         "source_ref": "SRC-USER-CLI-DISCUSSION-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "C12.criterion",
+      "before_sha256": "7315ef7070cddf577a6837333cb0dbd7d3f0522f180a9c7f8e32e5b8ecd6f54a",
+      "after_sha256": "5dcad9b4aaed08105b459cd47e6ff0fc6bfcaa49ade158afdcee352557a25733",
+      "reason": "Latest direct user clarification and authorization supersedes the cold-entry discussion stop and older dev staffing defaults.",
+      "change": "Preserve minimal useful no-project integration and same-session proportional effort; authorize the actual bounded headless pilot.",
+      "dependencies": [
+        "D03",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "C12",
+        "C05",
+        "C23"
+      ],
+      "consumers": [
+        "repo/PRODUCT.md",
+        "repo/execution",
+        "repo/window"
+      ],
+      "effect": "Current readers and zone owners receive the real current goal, powers and limits without a history replay or an inferred full-phase acceptance.",
+      "verification": "Canonical causal-record validation, regenerated views, source/paper checks, then actual owned headless session observations with requested/effective effort kept distinct.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "mandatory_property"
+    },
+    {
+      "field": "H07.criterion",
+      "before_sha256": "e278567936492e79bd873be04947dd7b897a0657a2c18e1ebd571e4dfb628da4",
+      "after_sha256": "44e78b420b71e95b55f0fda9a73e3c3f63be6aa6f54e5d4788f777742309b8fe",
+      "reason": "Latest direct user clarification and authorization supersedes the cold-entry discussion stop and older dev staffing defaults.",
+      "change": "Preserve minimal useful no-project integration and same-session proportional effort; authorize the actual bounded headless pilot.",
+      "dependencies": [
+        "D03",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "H07",
+        "C07",
+        "C34"
+      ],
+      "consumers": [
+        "repo/AGENTS.md",
+        "repo/method/sol.md"
+      ],
+      "effect": "Current readers and zone owners receive the real current goal, powers and limits without a history replay or an inferred full-phase acceptance.",
+      "verification": "Canonical causal-record validation, regenerated views, source/paper checks, then actual owned headless session observations with requested/effective effort kept distinct.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "same_intent"
+    },
+    {
+      "field": "DEF-SOL.text",
+      "before_sha256": "d1c2eff766013e51591dd3db56515ba4aee982dcbb5637cb9c4bd8bf12902113",
+      "after_sha256": "dd9b7b160ffcb07dad01ab67ea582d6c3555976cd01761264caf54d4b7b2ecbb",
+      "reason": "Latest direct user clarification and authorization supersedes the cold-entry discussion stop and older dev staffing defaults.",
+      "change": "Preserve minimal useful no-project integration and same-session proportional effort; authorize the actual bounded headless pilot.",
+      "dependencies": [
+        "D03",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "H07",
+        "C01",
+        "C07",
+        "C12",
+        "C14"
+      ],
+      "consumers": [
+        "repo/method/sol.md",
+        "repo/AGENTS.md"
+      ],
+      "effect": "Current readers and zone owners receive the real current goal, powers and limits without a history replay or an inferred full-phase acceptance.",
+      "verification": "Canonical causal-record validation, regenerated views, source/paper checks, then actual owned headless session observations with requested/effective effort kept distinct.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "rights"
+    },
+    {
+      "field": "DEF-AGENTS.text",
+      "before_sha256": "c6f401523e15841cf34a6aeaf205b77b77a73be2599719f21b60520bce92d21c",
+      "after_sha256": "a5d55c039e40c3a6fd5ec3d55f551613a72ee1a97b38d2de8b12b5060aef7c18",
+      "reason": "Latest direct user clarification and authorization supersedes the cold-entry discussion stop and older dev staffing defaults.",
+      "change": "Preserve minimal useful no-project integration and same-session proportional effort; authorize the actual bounded headless pilot.",
+      "dependencies": [
+        "D03",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "H07",
+        "C12",
+        "C14"
+      ],
+      "consumers": [
+        "repo/AGENTS.md",
+        "repo/method/sol.md"
+      ],
+      "effect": "Current readers and zone owners receive the real current goal, powers and limits without a history replay or an inferred full-phase acceptance.",
+      "verification": "Canonical causal-record validation, regenerated views, source/paper checks, then actual owned headless session observations with requested/effective effort kept distinct.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "rights"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "7889a186e473b587d3f0bf9994d0097296afff17152892c22a84f876f8093194",
+      "after_sha256": "5e34423e857c45211a069f368e3b6e1dd44e7ff893070dc743796eb8b2852436",
+      "reason": "Latest direct user clarification and authorization supersedes the cold-entry discussion stop and older dev staffing defaults.",
+      "change": "Preserve minimal useful no-project integration and same-session proportional effort; authorize the actual bounded headless pilot.",
+      "dependencies": [
+        "D03",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "C01",
+        "C04",
+        "H07",
+        "C07",
+        "C12"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "dev/sol/recovery-20261115/PROMPT.txt"
+      ],
+      "effect": "Current readers and zone owners receive the real current goal, powers and limits without a history replay or an inferred full-phase acceptance.",
+      "verification": "Canonical causal-record validation, regenerated views, source/paper checks, then actual owned headless session observations with requested/effective effort kept distinct.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "goal"
+    },
+    {
+      "field": "C12.source_refs",
+      "before_sha256": "7dfadce6a035b04d8b5d5235c020112f5f32738350de02b1cfba7df43d2dfcf9",
+      "after_sha256": "44e657ec6895fd0dce385529cff1ff756d515fd58f2bfebcc910856e18142459",
+      "reason": "Bind the already recorded direct current user clarification at the readable requirement source.",
+      "change": "Add the current headless/no-project/effort decision reference without removing earlier provenance.",
+      "dependencies": [
+        "D32-HEADLESS"
+      ],
+      "affected_ids": [
+        "C12"
+      ],
+      "consumers": [
+        "repo/project.json",
+        "dev/sol/architecture-plan-20261114/COVERAGE.md"
+      ],
+      "effect": "The exact current decision is discoverable from its requirement instead of only from the causal record.",
+      "verification": "Semantic guard, canonical render/check and repository link checks.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "same_intent"
+    },
+    {
+      "field": "H07.source_refs",
+      "before_sha256": "a7b9ad02dcebb4aed355ad947630ba2bf75b017d63caf19c57958389ea36a000",
+      "after_sha256": "01214da232c00cf2dbf60349ec894cbe9ab996e14a822e5d4bdc3cddcb142991",
+      "reason": "Bind the already recorded direct current user clarification at the readable requirement source.",
+      "change": "Add the current headless/no-project/effort decision reference without removing earlier provenance.",
+      "dependencies": [
+        "D32-HEADLESS"
+      ],
+      "affected_ids": [
+        "H07"
+      ],
+      "consumers": [
+        "repo/project.json",
+        "dev/sol/architecture-plan-20261114/COVERAGE.md"
+      ],
+      "effect": "The exact current decision is discoverable from its requirement instead of only from the causal record.",
+      "verification": "Semantic guard, canonical render/check and repository link checks.",
+      "evidence_ids": [
+        "E-HEADLESS-USER-SCOPE"
+      ],
+      "source_refs": [
+        "SRC-USER-HEADLESS-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-HEADLESS-20261115"
+      },
+      "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "5e34423e857c45211a069f368e3b6e1dd44e7ff893070dc743796eb8b2852436",
+      "after_sha256": "3450b22adc17501e61ccc2f21cba3f74e7f3eac5eef88296dbce7ff42e2c8ba2",
+      "reason": "Issued pilot actually completed and Root scoped acceptance applied; startup must not relaunch the finished zone.",
+      "change": "Replace active-pilot wording with accepted scope, actual shutdown/saved session, exact open defect and bounded next corrective issue.",
+      "dependencies": [
+        "D32-HEADLESS",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "C01",
+        "C04",
+        "H07",
+        "C07"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "dev/sol/recovery-20261115/PROMPT.txt"
+      ],
+      "effect": "Cold continuation recovers completed versus open work, real owner/state, powers and next step without automatic paid/model/config execution.",
+      "verification": "Applied Root receipt, same-ID actual lifecycle proof, source-to-view/check and final checkpoint.",
+      "evidence_ids": [
+        "ROOT-ACCEPT-HEADLESS-AND-B00-20261115",
+        "E-HEADLESS-RUN",
+        "E-HEADLESS-LIFECYCLE"
+      ],
+      "source_refs": [
+        "SRC-ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root closing the user-issued accepted slice",
+        "source_ref": "SRC-ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "READY_FOR_SCOPED_CONTINUATION",
+    "status": "READY_FOR_HEADLESS_SCOPED_CONTINUATION_NOT_WHOLE_PHASE",
     "conditions": [
-      "READY_FOR_SCOPED_CONTINUATION означает безопасный отдельный Architecture route и сохранение достаточного current состояния, а не automatic execution следующего этапа.",
-      "Первый ход read/reconstruct/report, затем обсуждение CLI instructions. Старый chat/memory и доступность/права всех инструментов не переносятся автоматически и не обещаются.",
-      "Default new dependent/full-phase admission DENY; новый эффект требует действительно выданной цели и применимого допуска. Whole P1/P2/product/global model-effect fence не закрыты.",
-      "Ready shortcut и live user homes не трогались; публикационные наблюдения timestamped. Trial feedback package unspecified/not accepted."
+      "B05 CLI false success and other mandatory P1/P2 outputs remain open; dependent/full-phase admission stays DENY.",
+      "Three completed stage turns kept the same native binding; max echo observed, high/medium effective echo unknown. No cache discount inference.",
+      "Own host/watch/jobs were closed; inspect actual source/state before a later continuation, never replay the initial Unknown.",
+      "Full access remains development authority inside retained boundaries; product rights policy and native-profile/config changes are separate."
     ],
     "instructions": [
-      "КОНКРЕТНЫЙ ВХОД: Desktop/Fractal Architecture.lnk. Authority home находится вне Fractal workspace: C:/Users/admin/AppData/Local/Fractal/Architecture-20261115; cwd C:/Users/admin/fractal. Старый Ready-профиль/home не мигрировать и не использовать для выбора всего Fractal root: separate_home корректно запретит пересечение.",
-      "ПЕРВЫЙ ХОД: получить этот PROMPT как пользовательскую реплику, прочитать/reconstruct current canonical/active instructions и кратко сообщить goal/source/powers, done/notdone и допустимый scope; затем ждать обсуждения собственных CLI instructions пользователя. Не возобновлять автоматически все платные задания и не начинать /status/rights/новый feature fix из обсуждения.",
-      "Продолжить только текущий corrective/foundation scope, сохранить полный принятый смысл и закрыть его обязательный технический результат. Whole P0–P12 и продукт завершёнными не объявлены.",
-      "Читать current canonical + active brief/contracts и ровно нужный proof scope. Подтвердить goal/source/powers до эффектов; проверить actual Git/ledger. Старые CONTEXT/BRIEF/receipts — provenance, не обязательный startup и не команды relaunch.",
-      "У уже принятого exact scope есть немедленно допустимый named consumer/next action. Проверять whole-phase и prerequisite admission отдельно; issuer purpose repair/review/verify не назначается model payload.",
-      "Source-edit→render/check. Пинованный Root scoped receipt применяется --accept-receipt вместе с dependent view publication, без ручного перевода статусов. Изменение цели/обязательного свойства/прав обсуждается по действующей методике; routine correction нового approval не требует.",
-      "Вновь раскрывать историческую первичку только при влияющем пробеле. Full relevant meaning preservation проверено; full historical corpus/chat completeness unknown. Ни старые роли, ни весь старый canon не становятся нормой.",
-      "После крупного шага checkpoint и адресная фактическая сдача. Clean continuation в принятом точном scope отличается от whole-phase closure, user delivery, model inference и неподтверждённого общего runtime fence.",
-      "После accepted closure сообщить в USER CHAT что сделано/не сделано с exact scope/source/evidence; file-only/assumed human read недостаточны, routine действие не ждёт user ACK. User observations не превращаются автоматически в новый feature scope."
+      "Read current canonical plus the compact headless RESULT/ROOT-REVIEW and actual controller state; old prompts/logs are provenance, not relaunch commands.",
+      "Next named repair is CLI correlated outcome classification. Preserve the foundation zone/session when issuing appropriate supported continuation, with one controller writer.",
+      "After accepted scoped work report done/notdone in user chat; preserve B05/P1/P2 gaps and conditional CLI-extension discussion."
     ],
     "read_refs": [
       "repo/project.json",
@@ -6415,7 +7025,10 @@
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "repo/method/sol.md",
       "repo/PRODUCT.md",
-      "repo/MEMORY.md"
+      "repo/MEMORY.md",
+      "dev/sol/headless-20261115/RESULT.json",
+      "dev/sol/headless-20261115/ROOT-REVIEW.json",
+      "dev/sol/headless-20261115/control.json"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -6432,14 +7045,14 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Current preparation accepted/closed after independent SAFE_SCOPED_CONTINUATION; self-contained current files and verified outside-home Architecture route. Context transfer/review scope only, not whole phase or new dependent/effectful hiring authority.",
+    "ready_scope": "Useful owned headless route and B00 accepted; exact user goal/result/rights/residual/session facts saved. No live host, automatic paid job or config extension claimed.",
     "launch_route": {
       "shortcut": "Desktop/Fractal Architecture.lnk",
       "home": "C:/Users/admin/AppData/Local/Fractal/Architecture-20261115",
       "cwd": "C:/Users/admin/fractal",
       "delivery_id": "DEL-ARCHITECTURE"
     },
-    "closure_acceptance_id": "ROOT-ACCEPT-COLD-TRUTH-20261115"
+    "closure_acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
   },
   "scope_references": true,
   "phase_outputs": [
@@ -6459,9 +7072,11 @@
       ],
       "evidence_ids": [
         "E-BASE-TECH",
-        "E-COMBINED-R6"
+        "E-COMBINED-R6",
+        "E-HEADLESS-FOUNDATION-AUDIT",
+        "E-HEADLESS-RUN"
       ],
-      "acceptance_id": null
+      "acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
     },
     {
       "id": "B01",
@@ -6567,7 +7182,8 @@
         "E-BASE-TECH",
         "E-COMBINED-R6",
         "E-COMPOSER-RESTORED",
-        "E-P1-AUTH-NEGATIVE"
+        "E-P1-AUTH-NEGATIVE",
+        "E-HEADLESS-LIFECYCLE"
       ],
       "acceptance_id": null
     },
@@ -6589,7 +7205,8 @@
       ],
       "evidence_ids": [
         "E-BASE-TECH",
-        "E-COMBINED-R6"
+        "E-COMBINED-R6",
+        "E-HEADLESS-FOUNDATION-AUDIT"
       ],
       "acceptance_id": null
     },
@@ -6611,7 +7228,8 @@
       "evidence_ids": [
         "E-BASE-TECH",
         "E-COMBINED-R6",
-        "E-P1-AUTH-NEGATIVE"
+        "E-P1-AUTH-NEGATIVE",
+        "E-HEADLESS-LIFECYCLE"
       ],
       "acceptance_id": null
     },
