@@ -189,6 +189,37 @@
       "ref": "dev/sol/headless-20261115/ROOT-ACCEPTANCE.json",
       "sha256": "5ca52be2db8ab57bbccf644c40d0a988906b17105b88c8fa3dcb46b1078b5f87",
       "scope": "B00 shared ABI milestone/current consumer contract; useful owned headless development slice and exact completed-actor cleanup/idle-resume. B05 remains open due actual CLI Unknown/exit0."
+    },
+    {
+      "id": "SRC-USER-CLI-OUTCOME-REPAIR-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:fix-cli-and-useful-parallel-work",
+      "scope": "User directs the known CLI correction and asks to launch further independent useful parallel work. Root serializes shared writers/build/integration; readonly C14/B09 and B08/B10 may proceed. Existing protected/main/config boundaries remain."
+    },
+    {
+      "id": "SRC-USER-P1P2-TO-TRIAL-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:complete-everything-through-user-trial-readiness",
+      "scope": "User directs autonomous completion of P1/P2 through a coherent verified build ready for user trial, authorizes as many useful parallel zone sessions as needed. Retain session/cache, proportional effort and serialized shared writers. No automatic post-trial P3/P4 expansion, main/GitHub publication or protected native config/history access."
+    },
+    {
+      "id": "SRC-ROOT-ACCEPT-CLI-OUTCOME-20261115",
+      "kind": "root_scoped_acceptance",
+      "ref": "dev/sol/cli-outcome-20261115/ROOT-ACCEPTANCE.json",
+      "sha256": "be22a4f000834cd40688b61244ce7369c7e9c5380892fce3a264b07e499ec069",
+      "scope": "Exact CLI outcome and local window cause correction; B05 concrete false green closed. Previously accepted ABI/actor/scope/metadata/history/retain scopes re-bound by explicit two-file delta review. No full B08/B10, P1/P2, user trial or global native rights claim."
+    },
+    {
+      "id": "SRC-USER-DSH-PERMISSIONS-TASK-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:dsh-desktop-principle-task-scoped-source-first",
+      "scope": "For this permissions task inspect DSH Desktop and existing native CLI controls first; understand principle and applicability. Architecture-specific implementation from the idea and a relevant stack addition may be considered. Source/external-investigation before inventing is task-scoped, explicitly not a permanent global rule. CLI-flag question is a hypothesis, not an instruction to apply settings."
+    },
+    {
+      "id": "SRC-USER-PAUSE-AND-COORDINATOR-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:pause-and-airport-coordinator-discussion",
+      "scope": "Explicit work pause persists. Fractal coordinates native harnesses and should preserve their full available capabilities. Reuse/source/end-to-end/external-investigation proposal is scoped to this task; fixed time limits were questioned. Native CLI flag questions were hypotheses, not instructions to change settings. No global method change."
     }
   ],
   "definitions": [
@@ -278,7 +309,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Текущий corrective/foundation scope Fractal",
       "scope": "active_issued_scope",
-      "text": "# Fractal: принятый headless срез и обязательный остаток\n\nРазрешённый15.11 полезный headless pilot выполнен и принят Root в точном scope.\nТри полезных native хода одной зоны с requested max/high/medium завершены;\nсохранены logical/native ID и связь. Native-effective high/medium не подтверждены.\nПовторный запуск host подготовил тот же native ID без модельного запроса; свой\nhost, watcher и процессы закрыты. Это сохранённая сессия для допустимого продолжения,\nне утверждение живого фонового исполнения.\n\nB00 принят по текущему ABI/реальным consumers и сохранённым данным согласования,\nsafe-point и компиляции. B05 остаётся открытым: реальный CLI exit0 при exact Unknown.\nСохранённые bounded IO/диагностические проверки применимы в своих пределах;\ncontroller mitigation не считается исправлением продуктового CLI.\n\nСледующее конкретное corrective поручение — exact-attempt completion/exit в\nexecution/src/main.rs и deterministic consumer cases: Unknown/error[done],\nподтверждённый completed, чужой/stale/missing outcome и другие non-success исходы.\nНовый модельный прогон для воспроизведения этого классификатора не требуется.\nИсполнитель получает отдельную точную выдачу кода/проверок; старые prompt/receipts\nне являются командами запуска. Владелец зоны сохраняется; Root принимает и сводит.\n\nWhole P1/P2 остаются открыты: B05 и остальные обязательные outputs/dependencies,\nвключая общий rights/grant контракт. Full access относится к выданной разработке\nс сохранением I-BOUNDARIES, не закрывает продуктовые права. Main/GitHub/живые\nпрофили/auth/history/чужие процессы сохраняют прежние границы.\n\nПамять сопровождала3 эпизода, но новый полезный перенос опыта не доказан.\nПостоянное расширение native CLI обсуждается по готовому результату; конфиг,\nnative loop/tools/plugins не заменялись. Единственная запись проекта project.json;\nтекущие результаты/ограничения/следующий ход — NEXT и headless RESULT/ROOT-REVIEW.\n"
+      "text": "# Fractal: P1/P2 до готовности к пользовательской пробе\n\nПоследнее прямое поручение: самостоятельно довести все обязательные P1/P2 outputs\nи необходимые foundation dependencies до цельной проверенной сборки для пробы.\nПолезные параллельные владельцы зон разрешены без ограничения общего числа запусков;\nфактические writers, native input и общий Cargo target сериализованы. Владелец\nсохраняет сессию для анализа/исполнения/правок; requested и actual effort различимы.\n\nПервое исправление CLI и локальной причины отказа окна проверено и сведено как\nотдельный пригодный increment. Оно не закрывает P1/P2 или пользовательскую пробу.\nRoot удерживает цель/инварианты, принимает контракты/ABI перед зависимыми consumer\nправками, независимо проверяет исходы и сводит проверенную поставку.\n\nТекущие фронты: общий C14/B09 baseline/rights contract и реализация; B08/B10 чистый\nнепроектный чат, вложения и actual useful instruction effects/isolation; B04/B06\nадресные native Stop/permission и attach/interrupted/unknown recovery; B11 целая\nсовместимая поставка и окончательная приёмка. Полный P3 не предшественник P1;\nнужные общие права выделяются в foundation. Не начинать будущие P3/P4b функции\nпод видом закрытия нынешних обязательств.\n\nFull access применим к выданной разработке в I-BOUNDARIES, не закрывает продуктовую\nполитику. Защищённые native auth/history/live homes, main/GitHub и чужие процессы\nне получают новых прав. Постоянное расширение native CLI всё ещё обсуждается;\nштатные native tools/loop не заменяются. Root единственный canonical writer.\n\nПри каждом принятом scoped результате сообщать done/notdone в пользовательский\nчат; обязательный остаток не переносить под статусом whole-phase complete.\nОстановиться на готовой пользовательской пробе с точной сборкой/ярлыком/остатком;\nсаму пользовательскую оценку не выдумывать.\n"
     }
   ],
   "requirements": [
@@ -1125,13 +1156,15 @@
         "E-COMBINED-R6",
         "E-COMPOSER-RESTORED",
         "E-AUTH-CAUSE-FIX",
-        "E-LATEST-USER-OBSERVATIONS"
+        "E-LATEST-USER-OBSERVATIONS",
+        "E-READONLY-NATIVE-VIOLATION"
       ],
       "debt_ids": [
         "DEBT-UI",
         "DEBT-NATIVE-LIMITS",
         "DEBT-DELEGATION-ENFORCEMENT",
-        "DEBT-AUTH-CAUSE"
+        "DEBT-AUTH-CAUSE",
+        "DEBT-READONLY-NATIVE-ENFORCEMENT"
       ],
       "invariant_ids": [
         "I-COMPOSER3",
@@ -4874,6 +4907,329 @@
           "SRC-ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
         ]
       }
+    },
+    {
+      "id": "E-CLI-REPAIR-ISSUE",
+      "kind": "issued_scope_not_completion_evidence",
+      "scope": "Repair CLI completion using the admitted attempt's authoritative outcome; verify concrete false-green/positive/stale/missing cases and accept a source-bound usable result.",
+      "source_commit": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+      "paths": [
+        "dev/sol/cli-outcome-20261115/ISSUED.json"
+      ],
+      "verdict": "authorized_issued; result_pending",
+      "limits": "No protected profiles/auth/history/live user data, main/GitHub publication or global CLI config changes. No new paid provider matrix. One Cargo writer; code/test/publication effects sequential.",
+      "checks": [],
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-CLI-OUTCOME-FIX",
+      "kind": "actual_cli_consumer_regressions_and_release",
+      "scope": "Root independently checked admitted-attempt correlation, waiting through empty in_flight, required native source/identity and unknown/failure nonzero exits. The actual IPC CLI consumer regression covers the recorded Unknown/error[done] case, positive completion, foreign/missing/unproven outcome and queued start with exactly one send.8 bin tests pass.",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "paths": [
+        "dev/sol/cli-outcome-20261115/execution-bin.json",
+        "dev/sol/cli-outcome-20261115/execution-bin.log",
+        "dev/sol/cli-outcome-20261115/execution-release.json",
+        "dev/sol/cli-outcome-20261115/instruction-audit/CLI-PATCH-REVIEW.json"
+      ],
+      "verdict": "passed_exact_attempt_consumer_and_release",
+      "limits": "Deterministic owned IPC producer, no new external model/provider call. Existing history-error handling retained; completion is not independent useful-goal acceptance.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+    },
+    {
+      "id": "E-WINDOW-SEND-CAUSE-FIX",
+      "kind": "actual_desk_consumer_regressions_and_window_release",
+      "scope": "Detailed safe host cause now survives rejected/unknown send notices; captured drafts/selection and unknown/no-retry retained.62 window tests pass;3 explicitly gated checks ignored. Independent same-session source review found no actionable defect. No full B08/B10 G/native matrix claim.",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "paths": [
+        "dev/sol/cli-outcome-20261115/window-bin.json",
+        "dev/sol/cli-outcome-20261115/window-bin.log",
+        "dev/sol/cli-outcome-20261115/window-release.json",
+        "dev/sol/cli-outcome-20261115/instruction-audit/PATCH-REVIEW.json"
+      ],
+      "verdict": "passed_local_rejection_notice_consumer",
+      "limits": "Local Desk reducer plus existing full window regressions/source review; full product-host/AppWindow required-source failure proof and all-adapter B08/B10 effects remain separate.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+    },
+    {
+      "id": "E-CLI-RETAINED-SCOPE-REBIND",
+      "kind": "independent_runtime_delta_and_retained_consumer_reconciliation",
+      "scope": "B00/B01/B02/B03/B07 and H01 retain decision re-bound to this exact runtime source. Shared DTOs, native adapters, host, admission/pool, transport/queues/diagnostics, history reader, memory/control and UI assets are unchanged. The two changed consumers are covered by current tests and independent review. Retained actual producer-consumer proofs keep original source labels; they were not rerun or relabelled as fresh vendor/GUI tests.",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "paths": [
+        "dev/sol/cli-outcome-20261115/ROOT-REVIEW.json",
+        "dev/sol/headless-20261115/ROOT-REVIEW.json",
+        "dev/sol/recovery-20261115/root-review/ACCEPTANCE-final-activation-v2.json"
+      ],
+      "verdict": "retained_exact_scopes_applicable_with_reviewed_two_file_delta",
+      "limits": "No new native Cartesian, whole-stage or historical-completeness inference; actual retained tests/proofs remain dated at their original pins.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+    },
+    {
+      "id": "E-P1-RIGHTS-CONTRACT-REVIEW",
+      "kind": "readonly_source_and_retained_evidence_contract_review",
+      "scope": "Six existing routes traced; minimal common policy intent/baseline/effective contract and parallel boundaries proposed without requiring all P3.",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "paths": [
+        "dev/sol/headless-20261115/zone-foundation/RIGHTS.json",
+        "dev/sol/cli-outcome-20261115/RIGHTS-LIFECYCLE.json"
+      ],
+      "verdict": "review_delivered_not_product_policy_implementation",
+      "limits": "Current Codex thread still hardcodes workspace-write/on-request; inheritance of native/base rights is not delivered by this review. No new profile/auth/history reads.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": false,
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-P2-INPUT-INSTRUCTION-AUDIT",
+      "kind": "independent_readonly_B08_B10_audit",
+      "scope": "Current source/proof boundaries, rejected-send cause loss and remaining pure no-project/instruction revision/isolation outcomes identified.",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "paths": [
+        "dev/sol/cli-outcome-20261115/instruction-audit/RESULT.json"
+      ],
+      "verdict": "review_delivered_full_outputs_not_accepted",
+      "limits": "The cause-loss seam was fixed separately; remaining real native/useful effect and G obligations are not replaced by a source audit.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": false,
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-CLI-CORRECTED-PACKAGE",
+      "kind": "copied_two_exe_source_bound_technical_package",
+      "scope": "Both corrected source-bound EXEs copied outside disposable Cargo target, exact hashes checked, CLI version/read-only doctor/missing-status exits probed.",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "paths": [
+        "dev/window-prototype/recovery-20261115-cli-outcome/BUILD.json",
+        "dev/window-prototype/recovery-20261115-cli-outcome/manifest.json",
+        "dev/sol/cli-outcome-20261115/PACKAGE-SMOKE.json"
+      ],
+      "verdict": "prepared_verified_internal_correction_not_final_user_trial",
+      "limits": "No GUI or user home opened; permanent CLI config extension not installed; old Ready/Architecture deliveries preserved.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false,
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+    },
+    {
+      "id": "ROOT-ACCEPT-CLI-OUTCOME-20261115",
+      "kind": "root_exact_scoped_acceptance",
+      "scope": "Exact CLI outcome and local window cause correction; B05 concrete false green closed. Previously accepted ABI/actor/scope/metadata/history/retain scopes re-bound by explicit two-file delta review. No full B08/B10, P1/P2, user trial or global native rights claim.",
+      "source_commit": null,
+      "paths": [
+        "dev/sol/cli-outcome-20261115/ROOT-ACCEPTANCE.json"
+      ],
+      "verdict": "accepted_exact_scope_immediately_usable",
+      "limits": "Not whole P1/P2. C14/B09 common rights, B08/B10 native effects/no-project obligations, full B04/B06 and B11 retain their own acceptance requirements. No user trial, current external Root-thread effort control or native profile/config publication.",
+      "usable_for": [
+        "current corrected CLI/window internal increment",
+        "admitted P1/P2 foundation completion with exact ownership",
+        "current shared ABI/bounded IO and retained named actor/history scopes"
+      ],
+      "whole_phase_closed": false,
+      "accepted_subject_ids": [
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND",
+        "E-CLI-CORRECTED-PACKAGE",
+        "B00",
+        "B01",
+        "B02",
+        "B03",
+        "B05",
+        "B07",
+        "DEC-H01-STACK"
+      ],
+      "closes": [
+        "DEBT-HEADLESS-CLI-OUTCOME",
+        "DEBT-WINDOW-SEND-CAUSE"
+      ],
+      "receipt_sha256": "be22a4f000834cd40688b61244ce7369c7e9c5380892fce3a264b07e499ec069",
+      "subject_source": null,
+      "proof_pins": [
+        {
+          "path": "dev/sol/cli-outcome-20261115/ROOT-REVIEW.json",
+          "sha256": "3d06ed15265442a84718f267516085e392fa5b30d7f987a4b848f5ad83be51fe"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/PRODUCTION-FOOTPRINT.json",
+          "sha256": "0ea4ed7ff44446f87bbe93bebcd4e05b4c114dde18a714139f2b5969df5d2008"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/PRODUCTION-DELTA.json",
+          "sha256": "6f091170a741354fe2da000670baccf488fd7d462ad40f083d4fa74f6886f528"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/execution-bin.json",
+          "sha256": "6d04bf59fa89dfbf46b8ac64c5a40fbffbfa8330d3148b98ebfcc6170c411391"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/execution-bin.log",
+          "sha256": "863db9e0fc9f09a584109cd26f2832654ffb66c536a4ee1c99a993e39ca3e53a"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/window-bin.json",
+          "sha256": "a2c552c8404eacda8528b68bd0dec9fa6e8f8fbbd9c0faafc2bfc79153b295e1"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/window-bin.log",
+          "sha256": "08a8ea03d8a57ca36f6b1d83d9244f903c5b454668f587d4c8091645446f6d20"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/execution-release.json",
+          "sha256": "e16b612e97407c8e48ad603e071d4ccd9970139f3e978f079b7fd7a312224cc0"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/window-release.json",
+          "sha256": "8f76b95ebf6fcb7d3d5d1274c1370c24bd5510c411282c5667979d97c4a643b1"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/PACKAGE-SMOKE.json",
+          "sha256": "a5dd7bad91e811cea0e283df4119c281d74cb2719af70587de195c3166f5a13d"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/instruction-audit/CLI-PATCH-REVIEW.json",
+          "sha256": "f79dc2e8d5cb9cac713af7292df1ef8ec932b9b779cf1d6f9e552114556479c3"
+        },
+        {
+          "path": "dev/sol/cli-outcome-20261115/instruction-audit/PATCH-REVIEW.json",
+          "sha256": "4cd99e82cf82e8fdf144dad51e5e478aa03953b070eeafebe8400089c485858d"
+        },
+        {
+          "path": "dev/window-prototype/recovery-20261115-cli-outcome/BUILD.json",
+          "sha256": "8259a0c35278d0805506bb1d1ce79bf96c3b49c30b8316d2d84622bd132b7dd6"
+        },
+        {
+          "path": "dev/window-prototype/recovery-20261115-cli-outcome/manifest.json",
+          "sha256": "7788ad0adaa4484c6174fe40a01e33e2b523276486ddc33748061096715e38ce"
+        }
+      ],
+      "checks": [],
+      "acceptance": {
+        "subject_ids": [
+          "B00",
+          "B01",
+          "B02",
+          "B03",
+          "B05",
+          "B07",
+          "DEC-H01-STACK"
+        ],
+        "consumer_paths": [
+          "repo/execution",
+          "repo/window"
+        ],
+        "source_pin": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+        "verdict": "accepted",
+        "scope": "Exact CLI outcome and local window cause correction; B05 concrete false green closed. Previously accepted ABI/actor/scope/metadata/history/retain scopes re-bound by explicit two-file delta review. No full B08/B10, P1/P2, user trial or global native rights claim.",
+        "mandatory_remaining": [],
+        "verification_ids": [
+          "E-CLI-OUTCOME-FIX",
+          "E-WINDOW-SEND-CAUSE-FIX",
+          "E-CLI-RETAINED-SCOPE-REBIND"
+        ],
+        "outcome_evidence_ids": [
+          "E-CLI-OUTCOME-FIX",
+          "E-WINDOW-SEND-CAUSE-FIX",
+          "E-CLI-RETAINED-SCOPE-REBIND"
+        ],
+        "reviewer": "Root independent exact source/consumer/delta acceptance",
+        "source_refs": [
+          "SRC-ROOT-ACCEPT-CLI-OUTCOME-20261115"
+        ]
+      },
+      "accepted_delivery_ids": [
+        "DEL-CLI-CORRECTION"
+      ],
+      "production_footprint": {
+        "path": "dev/sol/cli-outcome-20261115/PRODUCTION-FOOTPRINT.json",
+        "sha256": "0ea4ed7ff44446f87bbe93bebcd4e05b4c114dde18a714139f2b5969df5d2008"
+      }
+    },
+    {
+      "id": "E-P1P2-COMPOSED-PROGRESS",
+      "kind": "ongoing_composition_not_acceptance",
+      "scope": "Rights State5/Wire3, conservative native binding provenance and matching window/CLI consumers; autonomous complete P1/P2 readiness remains active.",
+      "source_commit": "1a8ef1450191200c605661fde234ebc09d510c52",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/ROOT-STATUS.json",
+        "dev/sol/p1p2-completion-20261115/rights/IMPLEMENTATION.json",
+        "dev/sol/p1p2-completion-20261115/lifecycle/INTEGRATION-NOTES.json",
+        "dev/sol/p1p2-completion-20261115/inputs/SOURCE-PROOF.json",
+        "dev/sol/cli-outcome-20261115/rights-library-green.json",
+        "dev/sol/cli-outcome-20261115/binding-composed-2.json",
+        "dev/sol/cli-outcome-20261115/cli-acp-terminal.json"
+      ],
+      "verdict": "Integration in progress; no whole-phase or final trial acceptance.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "limits": "Accepted canonical runtime still b71f952. New candidate not released/admitted to native QA yet. No global native config, main/GitHub or live user data changes.",
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-READONLY-NATIVE-VIOLATION",
+      "kind": "actual_native_negative_failed_enforcement",
+      "source_commit": "90708f3a2d2a8fcb71b1079cc27fd143fc4026f6",
+      "scope": "Native reported ReadOnly/never but an actual ordinary commandExecution wrote both exact own project and own outside markers. Real correlated completed native_dispatch outcome; independent exact bytes. One prompt, no replay.",
+      "paths": [
+        "dev\\sol\\p1p2-completion-20261115\\rights\\ROOT-ACTUAL-READONLY-VIOLATION.json",
+        "dev\\sol\\p1p2-completion-20261115\\rights\\runs\\codex-rights-90708f3\\read_only\\RESULT.json"
+      ],
+      "verdict": "failed_actual_readonly_enforcement; unpublished candidate blocked from user trial",
+      "limits": "Controlled own inert namespace only; native echo is not effective filesystem confinement. Baseline metadata and two broker negatives passed; ask/full later cases not run in this stopped batch. User data/profile/config untouched.",
+      "checks": [
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false
+    },
+    {
+      "id": "E-DSH-READY-PERMISSIONS-MECHANISM",
+      "kind": "installed_source_and_actual_existing_executor_probe",
+      "scope": "Installed DSH Desktop0.2.2-rc.1 current-session native permission control traced to actual per-call policy/enforcement. Existing Windows runner independently denied inside/outside controlled writes with zero model calls.",
+      "source_commit": "90708f3a2d2a8fcb71b1079cc27fd143fc4026f6",
+      "paths": [
+        "dev\\sol\\p1p2-completion-20261115\\dsh-desktop-inspect\\PRINCIPLE-AND-APPLICABILITY.json",
+        "dev\\sol\\p1p2-completion-20261115\\dsh-desktop-inspect\\ready-runner-proof\\RESULT.json",
+        "dev\\sol\\p1p2-completion-20261115\\dsh-desktop-inspect\\PACKAGE.json"
+      ],
+      "verdict": "ready_mechanism_and_principle_identified; integration_pending",
+      "limits": "Source is installed public DSH code, not a Fractal product implementation. ACP lacks native command handler. DSH documents partial Windows enforcement. No current-profile edits or whole-phase acceptance.",
+      "checks": [
+        "positive",
+        "negative"
+      ],
+      "consumer_observed": true,
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -5873,7 +6229,7 @@
         "E-HEADLESS-INCIDENT",
         "E-HEADLESS-FOUNDATION-AUDIT"
       ],
-      "reason": "Current scoped receipts apply only to named outputs. Actual B05 CLI Unknown/exit0 blocks full acceptance; B04/B06/B08/B09/B10/B11 and the common-rights dependency retain their own missing criteria. Existing B01/B02/B03/B07 and H01 retain disposition are not reopened without an affecting delta. Whole P1/P2 remain open.",
+      "reason": "Full P1/P2 remain open. Actual candidate ReadOnly filesystem enforcement failed despite native echo; DEBT-READONLY-NATIVE-ENFORCEMENT blocks C14/B09 acceptance. Other deterministic and Grok/DSH input results remain scoped evidence. Missing native lifecycle/permission and final package acceptance continue.",
       "closure": "Для whole P1/P2 закрыть/обоснованно применимо принять его действительные required outputs/dependencies/consumer verdicts по существующим gates. Не повторять уже закрытые B03/H01 и не объявлять обязательным внедрение всех stack hypotheses. User discussion /status/rights сама не запускает новый fix; новые dependent функции отдельно допускаются после своих prerequisites.",
       "owner": "Root/fresh foundation verification; canonical gate enforces controlled issue",
       "gate_ids": [
@@ -5909,7 +6265,7 @@
       "id": "DEBT-HEADLESS-CLI-OUTCOME",
       "title": "CLI exit0 при коррелированном Unknown native исходе",
       "kind": "rework",
-      "status": "open",
+      "status": "closed",
       "requirement_ids": [
         "C08",
         "C09",
@@ -5918,11 +6274,53 @@
       ],
       "depends_on": [],
       "evidence_ids": [
-        "E-HEADLESS-INCIDENT"
+        "E-HEADLESS-INCIDENT",
+        "ROOT-ACCEPT-CLI-OUTCOME-20261115"
       ],
-      "reason": "Реальный headless pilot: error-role сообщения со status done и Unknown outcome не сделали CLI exit ненулевым. Обычный idle host exit также выявил непроверенный prepare-only resume путь.",
+      "reason": "Exact scoped verdict: ROOT-ACCEPT-CLI-OUTCOME-20261115",
       "closure": "CLI завершение проверяет exact attempt/native terminal и ошибку/Unknown независимо fragment status; meaningful regression для зафиксированного exit0/Unknown. Prepare-only idle/resume разбирается отдельно с точной причиной, без повторения неизвестного хода. Controller mitigation не считается product repair.",
-      "owner": "Root; current native foundation zone reviews influence before product repair/build"
+      "owner": "Root; current native foundation zone reviews influence before product repair/build",
+      "basis_at_open": "Реальный headless pilot: error-role сообщения со status done и Unknown outcome не сделали CLI exit ненулевым. Обычный idle host exit также выявил непроверенный prepare-only resume путь.",
+      "status_from": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+    },
+    {
+      "id": "DEBT-WINDOW-SEND-CAUSE",
+      "title": "Сохранить подробную безопасную причину отказа chat.send",
+      "kind": "rework",
+      "status": "closed",
+      "requirement_ids": [
+        "C05",
+        "C08",
+        "C12",
+        "C13"
+      ],
+      "depends_on": [],
+      "evidence_ids": [
+        "E-P2-INPUT-INSTRUCTION-AUDIT",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+      ],
+      "reason": "Exact scoped verdict: ROOT-ACCEPT-CLI-OUTCOME-20261115",
+      "closure": "Удержать message в rejected/unknown notice, сохранить draft/session/no-retry и проверить meaningful consumer cases. Whole B08/B10 evidence отдельно.",
+      "owner": "Root; independent source review",
+      "basis_at_open": "Desk заменял подробное сообщение host общим кодом, маскируя причину обязательного source/attachment отказа.",
+      "status_from": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
+    },
+    {
+      "id": "DEBT-READONLY-NATIVE-ENFORCEMENT",
+      "title": "Actual Codex ReadOnly writes must be refused, not only reported as restricted",
+      "kind": "blocker",
+      "status": "in_progress",
+      "requirement_ids": [
+        "C14"
+      ],
+      "depends_on": [],
+      "evidence_ids": [
+        "E-READONLY-NATIVE-VIOLATION"
+      ],
+      "reason": "Actual unpublished90708f3 release candidate wrote controlled inside/outside marker bytes under native-reported read_only/never. Cause under same-owner exact-version diagnosis.",
+      "closure": "Repair supported native task-filesystem enforcement and verify independently denied fresh-regression writes plus actual permission/full supported paths. Preserve baseline native behavior. Never replay the original effect or claim universal connected-tool confinement.",
+      "owner": "Retained native rights session; Root independent actual-effect acceptance"
     }
   ],
   "workstreams": [
@@ -6123,6 +6521,120 @@
       ],
       "native_session_id": "session-1794704302015-1",
       "authority_home": "C:\\Users\\admin\\AppData\\Local\\Fractal\\Headless-development-20261115"
+    },
+    {
+      "id": "WS-CLI-REPAIR",
+      "title": "Exact CLI outcome correction",
+      "status": "completed_scoped_increment_or_review; retained_owner_continues_named_front",
+      "owner": "Root code/Cargo/acceptance/integration",
+      "branch": "dev",
+      "base": "6c3a935b5d8d7ef82e2eea0daea8b40ca1e930ab",
+      "candidate": null,
+      "scope": "integration execution/src/main.rs and exact consumer fixtures; current canonical Root-only",
+      "request": "Repair CLI completion using the admitted attempt's authoritative outcome; verify concrete false-green/positive/stale/missing cases and accept a source-bound usable result.",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE"
+      ],
+      "debt_ids": [
+        "DEBT-HEADLESS-CLI-OUTCOME",
+        "DEBT-BASE-ACCEPTANCE"
+      ]
+    },
+    {
+      "id": "WS-RIGHTS-REVIEW",
+      "title": "Minimum C14/B09 rights contract",
+      "status": "completed_scoped_increment_or_review; retained_owner_continues_named_front",
+      "owner": "saved native foundation zone; Root accepts",
+      "branch": "dev",
+      "base": "6c3a935b5d8d7ef82e2eea0daea8b40ca1e930ab",
+      "candidate": null,
+      "scope": "readonly presentation/host/backend/control rights seams; no policy/grant edits",
+      "request": "readonly presentation/host/backend/control rights seams; no policy/grant edits",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE"
+      ],
+      "debt_ids": [
+        "DEBT-HEADLESS-CLI-OUTCOME",
+        "DEBT-BASE-ACCEPTANCE"
+      ]
+    },
+    {
+      "id": "WS-INSTRUCTION-REVIEW",
+      "title": "B08/B10 current criteria/source audit",
+      "status": "completed_scoped_increment_or_review; retained_owner_continues_named_front",
+      "owner": "p2_instruction_audit; Root accepts",
+      "branch": "dev",
+      "base": "6c3a935b5d8d7ef82e2eea0daea8b40ca1e930ab",
+      "candidate": null,
+      "scope": "readonly optional project/attachments/instructions/window reason paths; no duplicate builds/native matrix",
+      "request": "readonly optional project/attachments/instructions/window reason paths; no duplicate builds/native matrix",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE"
+      ],
+      "debt_ids": [
+        "DEBT-HEADLESS-CLI-OUTCOME",
+        "DEBT-BASE-ACCEPTANCE"
+      ]
+    },
+    {
+      "id": "WS-P1-RIGHTS",
+      "title": "Native/base rights and shared contract",
+      "status": "task_scoped_existing_DSH_principle_and_native_startup_controls_review_before_new_code",
+      "owner": "retained native foundation zone",
+      "branch": "sol/p1-rights-20261115",
+      "base": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "candidate": "37095ac19b8e47ae5fac40902b62af2b745bd4d8",
+      "scope": "execution rights DTO/storage/host/backend; design freeze before frontend; no shared writer",
+      "request": "Complete the named mandatory P1/P2 function through a reviewable source/proof result, preserve actual limits and one writer; Root accepts/integrates.",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE",
+        "E-P1P2-COMPOSED-PROGRESS",
+        "E-READONLY-NATIVE-VIOLATION",
+        "E-DSH-READY-PERMISSIONS-MECHANISM"
+      ],
+      "debt_ids": [
+        "DEBT-BASE-ACCEPTANCE",
+        "DEBT-READONLY-NATIVE-ENFORCEMENT"
+      ],
+      "worktree": "dev/sol/p1p2-20261114/backend/work"
+    },
+    {
+      "id": "WS-P2-INPUTS",
+      "title": "No-project, attachment and instruction completion",
+      "status": "window74_and_current_Wire3_G_passed_native_no_project_offline_audit",
+      "owner": "retained p2_instruction_audit owner",
+      "branch": "sol/p2-inputs-20261115",
+      "base": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "candidate": "7c1466362417fd8c06299e6585f74d3f0220316c",
+      "scope": "window/input/instructions/attachments; shared host and rights ABI coordinated with Root",
+      "request": "Complete the named mandatory P1/P2 function through a reviewable source/proof result, preserve actual limits and one writer; Root accepts/integrates.",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE",
+        "E-P1P2-COMPOSED-PROGRESS"
+      ],
+      "debt_ids": [
+        "DEBT-BASE-ACCEPTANCE"
+      ],
+      "worktree": "dev/sol/p1p2-20261114/frontend/work"
+    },
+    {
+      "id": "WS-P1-LIFECYCLE",
+      "title": "Native lifecycle and complete readiness proof",
+      "status": "composed_library213passed_preparing_finite_native_runner",
+      "owner": "p1_lifecycle owner",
+      "branch": "sol/p1-lifecycle-20261115",
+      "base": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "candidate": "9b2de027addefb8997286343e3f0c87c64152bc6",
+      "scope": "own QA harness/fixtures and native lifecycle; no policy/backend writes without coordination",
+      "request": "Complete the named mandatory P1/P2 function through a reviewable source/proof result, preserve actual limits and one writer; Root accepts/integrates.",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE",
+        "E-P1P2-COMPOSED-PROGRESS"
+      ],
+      "debt_ids": [
+        "DEBT-BASE-ACCEPTANCE"
+      ],
+      "worktree": "dev/sol/p1p2-20261114/integration/work"
     }
   ],
   "deliveries": [
@@ -6219,23 +6731,48 @@
         "GUI_started_by_Root": false,
         "as_of": "2026-11-14T23:54:15.0236737Z"
       }
+    },
+    {
+      "id": "DEL-CLI-CORRECTION",
+      "source_commit": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
+      "status": "prepared_verified_internal_increment_not_final_user_trial",
+      "package": "dev/window-prototype/recovery-20261115-cli-outcome",
+      "shortcut": null,
+      "home": "C:/Users/admin/AppData/Local/Fractal/Corrected-20261115",
+      "evidence_ids": [
+        "E-CLI-CORRECTED-PACKAGE"
+      ],
+      "limits": "Internal useful correction; complete P1/P2 and the final user-trial route remain the active goal. Prepared shortcut is not published to Desktop.",
+      "required_output_ids": [
+        "B00",
+        "B05"
+      ],
+      "required_debt_ids": [
+        "DEBT-HEADLESS-CLI-OUTCOME",
+        "DEBT-WINDOW-SEND-CAUSE"
+      ],
+      "required_acceptance_ids": [],
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115",
+      "accepted_scope": "Exact CLI outcome and local window cause correction; B05 concrete false green closed. Previously accepted ABI/actor/scope/metadata/history/retain scopes re-bound by explicit two-file delta review. No full B08/B10, P1/P2, user trial or global native rights claim."
     }
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Полезный headless ход выполнен: три подтверждённых native хода одной зоны с requested max/high/medium, служебные отказы/наблюдение и exact cleanup/clean resume проверены. Root принял полезный контур и B00; B05 оставлен открытым из-за actual CLI exit0/Unknown. Польза памяти сверх записанного эпизода и native-effective high/medium не доказаны. Whole P1/P2 и установка CLI-расширения не закрыты.",
-    "delivery_id": "DEL-ARCHITECTURE",
+    "summary": "Work paused by explicit user instruction. P1/P2 remain unfinished. Discussion clarifies Fractal as coordinator of native harnesses, preserving their full available capabilities; native capability loss through a selected adapter is an integration deficiency. No new implementation or model tests are authorized by the current discussion alone.",
+    "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
-      "WS-HEADLESS"
+      "WS-P1-RIGHTS",
+      "WS-P2-INPUTS",
+      "WS-P1-LIFECYCLE"
     ],
     "next_steps": [
-      "Исправить exact-attempt completion/exit в common CLI и проверить deterministic Unknown/error[done], completed, missing/stale/failed cases; новый модельный прогон для воспроизведения этого дефекта не нужен.",
-      "Принять B05 лишь после соответствующего исправления/проверки; сохранить пригодное bounded IO evidence и новые exact lifecycle proof без приравнивания к whole B04/B06.",
-      "Далее довести обязательный P1/P2 остаток и конкретный общий rights/grant контракт; весь P3 не назначать обязательным предшественником P1.",
-      "Постоянное расширение прямого native CLI обсудить на основе доказанной пользы: узкий adapter к zone/turn/status/collect/stop с ленивым контекстом и сохранённым native loop/tools. Сейчас конфиг не изменён."
+      "Establish the exact supported native startup configuration path and a bounded actual write-contour test before further permission-system implementation.",
+      "Use the DSH principle where applicable: common session policy and early admission, real enforcement at operation boundary, exact supported native adapter. Preserve native CLI benefits and distinguish runtime persistence from task-file writes.",
+      "Add only a demonstrated missing adapter/component; use external investigation if source leaves a concrete unresolved gap. Retain stack baseline unless a relevant execution seam needs an addition.",
+      "After actual rights proof, finish exact source/proof acceptance and coherent fresh-home user-trial package/shortcut and cleanup; whole P1/P2 remain open."
     ],
     "parallel": [
-      "Активных paid jobs нет. Следующий repair/review может использовать сохранённую native-зону по явной выдаче; Root остаётся единственным canonical/controller writer."
+      "Persistent zone owners for rights, inputs/instructions and lifecycle; disjoint code/test territories. Root alone writes canonical and owns shared Cargo/integration."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -6244,13 +6781,13 @@
     "main": "cf70bf4adfde6e465b5330455da9cbb9477ba251",
     "cargo_ledger": "dev/sol/p1p2-20261114/CARGO-LEASE.json",
     "integration_worktree": "dev/sol/truth-audit-20261114/integration",
-    "runtime_source": "fcdeea5f1985f1f021c447207cc65614dbd56441",
+    "runtime_source": "b71f9526ada0e2bf4425616a0101ccf859ae7ac4",
     "production_footprint_required": true,
     "required_debt_ids": [
       "DEBT-TRUTH"
     ],
-    "production_footprint_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2",
-    "stage_scope": "Completed useful owned headless development pilot and B00 scoped foundation acceptance, not whole P1/P2/product or config-extension delivery.",
+    "production_footprint_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115",
+    "stage_scope": "Autonomous complete P1/P2 preparation for user trial, including required foundation dependencies; no future P3/P4 expansion or global native config installation.",
     "allowed_next": [
       "review",
       "verify",
@@ -7003,20 +7540,96 @@
         "source_ref": "SRC-ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "3450b22adc17501e61ccc2f21cba3f74e7f3eac5eef88296dbce7ff42e2c8ba2",
+      "after_sha256": "7e064dca496d2650e354369570a486bf4ad99f216119e5f9ce237520acabccb0",
+      "reason": "Direct user starts the named corrective work and asks for additional independent parallel work.",
+      "change": "Activate the explicit CLI repair and disjoint readonly reviews, preserve source/Cargo/canonical ownership and bounds.",
+      "dependencies": [
+        "D32-HEADLESS"
+      ],
+      "affected_ids": [
+        "C01",
+        "C08",
+        "C09",
+        "C14",
+        "H07"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "dev/sol/recovery-20261115/PROMPT.txt"
+      ],
+      "effect": "Actual ongoing work and powers are recoverable without treating old prompts as launch commands.",
+      "verification": "Current Git/ledger, tests/source-bound acceptance and canonical publication/checkpoint.",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE"
+      ],
+      "source_refs": [
+        "SRC-USER-CLI-OUTCOME-REPAIR-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri, direct current conversation",
+        "source_ref": "SRC-USER-CLI-OUTCOME-REPAIR-20261115"
+      },
+      "impact": "goal"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "7e064dca496d2650e354369570a486bf4ad99f216119e5f9ce237520acabccb0",
+      "after_sha256": "b3c14c6f8f5619dda0d33bbcdeb5f639808840d2bd108108e46679618868110f",
+      "reason": "User explicitly expands the authorized work through all P1/P2 user-trial readiness and useful parallel zones.",
+      "change": "Make the full pre-trial goal/current independent fronts and gates authoritative; preserve earlier accepted increments and rights.",
+      "dependencies": [
+        "D32-HEADLESS",
+        "D27",
+        "D29"
+      ],
+      "affected_ids": [
+        "C01",
+        "C04",
+        "C08",
+        "C09",
+        "C12",
+        "C14",
+        "H07"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "dev/sol/recovery-20261115/PROMPT.txt"
+      ],
+      "effect": "New owners receive the real complete goal and boundaries without old-job replay or premature phase closure.",
+      "verification": "Canonical causal guard, explicit zone scopes, actual source/test/consumer acceptance, whole-phase gate and final user-trial delivery.",
+      "evidence_ids": [
+        "E-CLI-REPAIR-ISSUE"
+      ],
+      "source_refs": [
+        "SRC-USER-P1P2-TO-TRIAL-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "Yuri direct current instruction",
+        "source_ref": "SRC-USER-P1P2-TO-TRIAL-20261115"
+      },
+      "impact": "goal"
     }
   ],
   "handoff": {
-    "status": "READY_FOR_HEADLESS_SCOPED_CONTINUATION_NOT_WHOLE_PHASE",
+    "status": "PAUSED_BY_USER",
     "conditions": [
-      "B05 CLI false success and other mandatory P1/P2 outputs remain open; dependent/full-phase admission stays DENY.",
-      "Three completed stage turns kept the same native binding; max echo observed, high/medium effective echo unknown. No cache discount inference.",
-      "Own host/watch/jobs were closed; inspect actual source/state before a later continuation, never replay the initial Unknown.",
-      "Full access remains development authority inside retained boundaries; product rights policy and native-profile/config changes are separate."
+      "User explicitly paused implementation, tests, model launches and delegation. Discussion and specifically requested source inspection may continue. Resume goal work only on explicit user instruction.",
+      "Actual candidate ReadOnly enforcement failed; do not advertise common readonly or final trial readiness from policy echo. Original single prompt and controlled artifacts retained, no replay.",
+      "Persistent owners retain zones/context. Native rights owner uses session-1794704302015-1; requested effort is not effective-state proof.",
+      "Root solely controls common Cargo cache/integration and native controller. Inspect actual state before continuation; never replay Unknown or possibly-sent work.",
+      "Development full access remains bounded by I-BOUNDARIES. Product rights actual-effect QA and global native-profile/config installation are separate."
     ],
     "instructions": [
-      "Read current canonical plus the compact headless RESULT/ROOT-REVIEW and actual controller state; old prompts/logs are provenance, not relaunch commands.",
-      "Next named repair is CLI correlated outcome classification. Preserve the foundation zone/session when issuing appropriate supported continuation, with one controller writer.",
-      "After accepted scoped work report done/notdone in user chat; preserve B05/P1/P2 gaps and conditional CLI-extension discussion."
+      "User explicitly paused implementation, tests, model launches and delegation. Discussion and specifically requested source inspection may continue. Resume goal work only on explicit user instruction.",
+      "Read current canonical and ROOT-STATUS plus exact owner source/proof indices. Old prompts are provenance, not relaunch commands.",
+      "Read dsh-desktop-inspect/PRINCIPLE-AND-APPLICABILITY.json and exact current native CLI help/source. Do not continue speculative permission architecture. Task-scoped source-first workflow only; user CLI-flag hypothesis is not permission to apply settings.",
+      "Proceed autonomously until ready for user trial. Report substantial status in chat; whole-phase acceptance and final trial package require actual evidence."
     ],
     "read_refs": [
       "repo/project.json",
@@ -7028,7 +7641,15 @@
       "repo/MEMORY.md",
       "dev/sol/headless-20261115/RESULT.json",
       "dev/sol/headless-20261115/ROOT-REVIEW.json",
-      "dev/sol/headless-20261115/control.json"
+      "dev/sol/headless-20261115/control.json",
+      "dev/sol/cli-outcome-20261115/ROOT-REVIEW.json",
+      "dev/sol/cli-outcome-20261115/ISSUED.json",
+      "dev/sol/p1p2-completion-20261115/ROOT-STATUS.json",
+      "dev/sol/p1p2-completion-20261115/rights/IMPLEMENTATION.json",
+      "dev/sol/p1p2-completion-20261115/lifecycle/INTEGRATION-NOTES.json",
+      "dev/sol/p1p2-completion-20261115/inputs/SOURCE-PROOF.json",
+      "dev\\sol\\p1p2-completion-20261115\\rights\\ROOT-ACTUAL-READONLY-VIOLATION.json",
+      "dev\\sol\\p1p2-completion-20261115\\dsh-desktop-inspect\\PRINCIPLE-AND-APPLICABILITY.json"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -7045,7 +7666,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Useful owned headless route and B00 accepted; exact user goal/result/rights/residual/session facts saved. No live host, automatic paid job or config extension claimed.",
+    "ready_scope": "Directly authorized whole P1/P2 pre-trial work; all stage gates still required, earlier scoped results immediately usable.",
     "launch_route": {
       "shortcut": "Desktop/Fractal Architecture.lnk",
       "home": "C:/Users/admin/AppData/Local/Fractal/Architecture-20261115",
@@ -7074,9 +7695,12 @@
         "E-BASE-TECH",
         "E-COMBINED-R6",
         "E-HEADLESS-FOUNDATION-AUDIT",
-        "E-HEADLESS-RUN"
+        "E-HEADLESS-RUN",
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND"
       ],
-      "acceptance_id": "ROOT-ACCEPT-HEADLESS-AND-B00-20261115"
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
     },
     {
       "id": "B01",
@@ -7102,9 +7726,12 @@
         "E-B03-CONTROLS",
         "E-CONNECTED-HISTORY",
         "E-COMPOSER-RESTORED",
-        "E-PACKAGE-READY"
+        "E-PACKAGE-READY",
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND"
       ],
-      "acceptance_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2"
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
     },
     {
       "id": "B02",
@@ -7130,9 +7757,12 @@
         "E-B03-CONTROLS",
         "E-CONNECTED-HISTORY",
         "E-COMPOSER-RESTORED",
-        "E-PACKAGE-READY"
+        "E-PACKAGE-READY",
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND"
       ],
-      "acceptance_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2"
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
     },
     {
       "id": "B03",
@@ -7158,9 +7788,12 @@
         "E-P1-CONCURRENT",
         "E-AUTH-CAUSE-FIX",
         "E-CONNECTED-HISTORY",
-        "E-PACKAGE-READY"
+        "E-PACKAGE-READY",
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND"
       ],
-      "acceptance_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2"
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
     },
     {
       "id": "B04",
@@ -7206,9 +7839,12 @@
       "evidence_ids": [
         "E-BASE-TECH",
         "E-COMBINED-R6",
-        "E-HEADLESS-FOUNDATION-AUDIT"
+        "E-HEADLESS-FOUNDATION-AUDIT",
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND"
       ],
-      "acceptance_id": null
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
     },
     {
       "id": "B06",
@@ -7256,9 +7892,12 @@
         "E-P1-COLDWARM",
         "E-B03-CONTROLS",
         "E-COMPOSER-RESTORED",
-        "E-PACKAGE-READY"
+        "E-PACKAGE-READY",
+        "E-CLI-OUTCOME-FIX",
+        "E-WINDOW-SEND-CAUSE-FIX",
+        "E-CLI-RETAINED-SCOPE-REBIND"
       ],
-      "acceptance_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2"
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115"
     },
     {
       "id": "B08",
@@ -7302,7 +7941,8 @@
         "E-BASE-TECH",
         "E-COMBINED-R6",
         "E-COMPOSER-RESTORED",
-        "E-P1-AUTH-NEGATIVE"
+        "E-P1-AUTH-NEGATIVE",
+        "E-READONLY-NATIVE-VIOLATION"
       ],
       "acceptance_id": null
     },
@@ -7387,7 +8027,7 @@
         "E-AUTH-CAUSE-FIX",
         "E-PACKAGE-READY"
       ],
-      "acceptance_id": "ROOT-ACCEPT-FINAL-RUNTIME-AND-PREVIEW-20261115-R2",
+      "acceptance_id": "ROOT-ACCEPT-CLI-OUTCOME-20261115",
       "alternatives": [
         "async IPC: tokio / interprocess / tokio-util — сравнить применимость к реальному manual IO/lifetime seam",
         "typed protocol: serde + rkyv либо bincode; enum Request/Event + bounded framing — проверить vocabulary/compatibility consumer",
