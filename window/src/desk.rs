@@ -1075,10 +1075,15 @@ impl Desk {
         let capture = self.sends.remove(&reply.request_id)?;
         let _ = self.tickets.remove(&reply.request_id);
         if reply.outcome != "accepted" {
-            self.last_notice = if reply.outcome == "unknown" {
-                format!("Исход отправки неизвестен ({}); повтора нет, черновик сохранён", reply.code)
+            let reason = if reply.message.trim().is_empty() {
+                reply.code.clone()
             } else {
-                format!("Отправка не принята ({}); черновик сохранён", reply.code)
+                format!("{}: {}", reply.code, reply.message.trim())
+            };
+            self.last_notice = if reply.outcome == "unknown" {
+                format!("Исход отправки неизвестен ({reason}); повтора нет, черновик сохранён")
+            } else {
+                format!("Отправка не принята ({reason}); черновик сохранён")
             };
             if reply.outcome == "unknown" {
                 self.composers.entry(capture.session_id.clone()).or_default().uncertain = true;
@@ -2455,6 +2460,49 @@ mod tests {
         }))).unwrap();
         assert_eq!(desk.composer("A"), Some(""));
         assert_eq!(desk.composer("B"), Some("ход B"));
+    }
+
+    #[test]
+    fn send_refusal_keeps_the_source_cause_and_both_session_drafts() {
+        for (code, cause) in [
+            ("instruction_unavailable", "project passport exceeds 32KiB; draft preserved"),
+            ("instruction_unavailable", "project passport is not UTF-8; draft preserved"),
+            ("stale_attachment", "selected file changed; draft preserved"),
+            ("stale_attachment", "selected file is missing; draft preserved"),
+        ] {
+            let mut desk = Desk::new();
+            desk.bind_host_draft("A", "", 1);
+            desk.set_composer("A", "unsent A".into());
+            let capture = desk.capture_send("A", "unsent A", 7).unwrap();
+            desk.remember_send("send-a".into(), capture);
+            desk.select_local("B");
+            desk.bind_host_draft("B", "", 1);
+            desk.set_composer("B", "unsent B".into());
+            let mut rejected = reply("send-a", "chat.send", "rejected", code, Value::Null);
+            rejected.message = cause.into();
+            assert!(desk.observe_send(&rejected).is_none());
+            assert!(desk.last_notice.contains(code) && desk.last_notice.contains(cause));
+            assert_eq!(desk.composer("A"), Some("unsent A"));
+            assert_eq!(desk.composer("B"), Some("unsent B"));
+            assert_eq!(desk.selected.as_deref(), Some("B"));
+        }
+    }
+
+    #[test]
+    fn unknown_send_keeps_its_cause_uncertainty_and_no_retry_guard() {
+        let mut desk = Desk::new();
+        desk.bind_host_draft("A", "", 1);
+        desk.set_composer("A", "retained draft".into());
+        let capture = desk.capture_send("A", "retained draft", 7).unwrap();
+        desk.remember_send("send-a".into(), capture);
+        let mut unknown = reply("send-a", "chat.send", "unknown", "ipc_unknown", Value::Null);
+        unknown.message = "No matching host acknowledgment".into();
+        assert!(desk.observe_send(&unknown).is_none());
+        assert!(desk.last_notice.contains("No matching host acknowledgment"));
+        assert!(desk.last_notice.contains("повтора нет"));
+        assert_eq!(desk.composer("A"), Some("retained draft"));
+        assert_eq!(desk.send_target("send-a"), Some("A"));
+        assert!(desk.composers["A"].uncertain);
     }
 
     #[test]

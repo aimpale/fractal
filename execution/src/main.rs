@@ -354,6 +354,31 @@ fn wait_shutdown_postcondition(home: &Path, epoch: u64, timeout: Duration) -> Re
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatCompletion { Pending, Completed, Failed, Unconfirmed }
+
+/// The admitted attempt's authoritative outcome is the completion contract.
+/// An empty in_flight or a rendered message marked done is not a terminal.
+fn chat_completion(session: Option<&fractal_execution::Session>, attempt_id: &str) -> ChatCompletion {
+    use fractal_execution::model::OutcomeSource;
+    let Some(session) = session else { return ChatCompletion::Unconfirmed; };
+    let Some(outcome) = session.last_outcome.as_ref().filter(|outcome| outcome.attempt_id == attempt_id) else {
+        return ChatCompletion::Pending;
+    };
+    if matches!(outcome.state.as_str(), "failed" | "cancelled" | "interrupted" | "refused" | "max_tokens") {
+        return ChatCompletion::Failed;
+    }
+    let identity_confirmed = outcome.native_session_id.as_deref().is_some_and(|id|
+        !id.trim().is_empty() && session.native_session_id.as_deref() == Some(id))
+        && outcome.native_turn_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        && outcome.connection_epoch.is_some_and(|epoch| epoch > 0);
+    if outcome.state == "completed" && outcome.source == OutcomeSource::NativeTerminal && identity_confirmed {
+        ChatCompletion::Completed
+    } else {
+        ChatCompletion::Unconfirmed
+    }
+}
+
 fn command_chat(args: &[String]) -> Result<(), CliError> {
     if args.first().map(String::as_str) == Some("history") { return chat_history(&args[1..]); }
     if args.first().map(String::as_str) != Some("send") {
@@ -443,26 +468,27 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     println!("REQUEST {}", receipt.request_id);
     println!("OUTCOME {}", receipt.outcome);
     println!("SESSION {}", session.id);
+    let admitted: fractal_execution::presentation::ChatSendResult = serde_json::from_value(receipt.result.clone())
+        .map_err(|_| CliError::code("accepted chat receipt has no valid attempt result; inspect the request before any retry", 3))?;
+    if admitted.attempt_id.trim().is_empty() {
+        return Err(CliError::code("accepted chat receipt has no attempt_id; inspect the request before any retry", 3));
+    }
+    println!("ATTEMPT {}", admitted.attempt_id);
     let wait = value(args, "--wait-secs").and_then(|v| v.parse::<u64>().ok()).unwrap_or(240);
     let deadline = Instant::now() + Duration::from_secs(wait);
-    let mut final_snapshot = snapshot;
-    let mut ended = false;
-    while Instant::now() < deadline {
+    let mut final_snapshot = reply.snapshot.unwrap_or(snapshot);
+    let mut completion = chat_completion(find_session(&final_snapshot, &session.id), &admitted.attempt_id);
+    while completion == ChatCompletion::Pending && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
         final_snapshot = get_snapshot(&client)?;
-        if let Some(s) = find_session(&final_snapshot, &session.id) {
-            if s.in_flight.is_none() {
-                ended = true;
-                break;
-            }
-        }
+        completion = chat_completion(find_session(&final_snapshot, &session.id), &admitted.attempt_id);
     }
     let Some(s) = find_session(&final_snapshot, &session.id) else {
         return Err(CliError::new("session disappeared from host projection"));
     };
     println!("NATIVE {:?}", s.native_session_id);
     println!("MODEL {} EFFORT {}", s.model, s.effort);
-    let mut failed = !ended;
+    let mut failed = false;
     let mut printed = false;
     let mut cursor = Value::Null;
     let mut complete = false;
@@ -491,6 +517,13 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     if !complete { return Err(CliError::new("history output page budget exceeded; use chat history to continue")); }
     if !printed {
         println!("STATUS {}", final_snapshot.status_line);
+    }
+    match completion {
+        ChatCompletion::Pending | ChatCompletion::Unconfirmed => return Err(CliError::code(
+            format!("chat attempt {} has no confirmed completed native outcome; inspect unknown/partial output; no retry performed", admitted.attempt_id), 3)),
+        ChatCompletion::Failed => return Err(CliError::code(
+            format!("chat attempt {} ended without success; inspect retained output; no retry performed", admitted.attempt_id), 2)),
+        ChatCompletion::Completed => {},
     }
     if failed {
         return Err(CliError::code("chat turn not confirmed complete; inspect unknown/partial output", 2));
@@ -833,5 +866,185 @@ mod status_tests {
     fn status_of_a_missing_home_is_read_only() {
         let dir=tempfile::tempdir().unwrap();let home=dir.path().join("absent-home");
         assert!(observe_status(&home).is_err());assert!(!home.exists());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod chat_completion_tests {
+    use super::*;
+    use fractal_execution::model::{ObservedOutcome, OutcomeSource};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    fn outcome(attempt: &str, state: &str, source: OutcomeSource) -> ObservedOutcome {
+        ObservedOutcome { attempt_id: attempt.into(), state: state.into(), source, observed_at: 1,
+            connection_epoch: Some(1), native_session_id: Some("fixture-native".into()),
+            native_turn_id: Some("fixture-turn".into()), cause: None }
+    }
+
+    fn session() -> fractal_execution::Session {
+        let mut session = fractal_execution::Session::new("codex", "fixture");
+        session.native_session_id = Some("fixture-native".into());
+        session
+    }
+
+    #[test]
+    fn only_matching_confirmed_native_completion_is_success() {
+        let mut session = session();
+        session.last_outcome = Some(outcome("issued", "completed", OutcomeSource::NativeTerminal));
+        assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Completed);
+        assert_eq!(chat_completion(Some(&session), "foreign"), ChatCompletion::Pending);
+        for source in [OutcomeSource::Recovery, OutcomeSource::TransportFailure, OutcomeSource::AdapterRejection, OutcomeSource::HostPreDispatchStop] {
+            session.last_outcome = Some(outcome("issued", "completed", source));
+            assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Unconfirmed);
+        }
+        for field in ["native_session", "native_turn", "connection"] {
+            let mut observed = outcome("issued", "completed", OutcomeSource::NativeTerminal);
+            match field { "native_session" => observed.native_session_id = Some("another-native".into()),
+                "native_turn" => observed.native_turn_id = Some(" ".into()), _ => observed.connection_epoch = None }
+            session.last_outcome = Some(observed);
+            assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Unconfirmed, "{field}");
+        }
+        for state in ["failed", "cancelled", "interrupted", "refused", "max_tokens"] {
+            session.last_outcome = Some(outcome("issued", state, OutcomeSource::NativeTerminal));
+            assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Failed, "{state}");
+        }
+        session.last_outcome = Some(outcome("issued", "unknown", OutcomeSource::TransportFailure));
+        assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Unconfirmed);
+        session.last_outcome = None;
+        session.in_flight = None;
+        assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Pending);
+        assert_eq!(chat_completion(None, "issued"), ChatCompletion::Unconfirmed);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Case { UnknownErrorDone, Completed, Foreign, Missing, Unproven, Failed, QueuedThenComplete }
+
+    fn snapshot(state: AppState) -> Snapshot {
+        Snapshot { protocol: PROTOCOL, kind: "snapshot".into(), home: "fixture".into(), host_epoch: 92, seq: 1,
+            state, catalogs: Default::default(), contexts: Default::default(), connected_sessions: vec![],
+            permissions: vec![], status_line: "fixture".into(), process_label: String::new(), process_text: String::new(),
+            notices: vec![], history_truncated: false, runtime: Default::default(), runtime_truncated: false }
+    }
+
+    fn inspection(session: &fractal_execution::Session) -> Value {
+        json!({"summary": {"id": session.id, "project_id": null, "title": "fixture", "provider": "codex",
+            "updated_at": 0, "message_count": 0, "draft_revision": 0, "config_revision": 0, "mode": "chat", "work_id": null, "recovery_state": "idle"},
+            "draft": "", "draft_revision": 0, "attachment_refs": [],
+            "config": {"revision": 0, "requested_model": "", "requested_effort": "", "requested_mode": null,
+                "effective_model": null, "effective_effort": null, "effective_mode": null, "pending": false, "models": [], "modes": [], "session_trust": false},
+            "runtime": {"session_id": session.id, "actor_id": null, "attempt_id": null, "connection_epoch": null,
+                "host_epoch": 92, "phase": "idle", "busy": false, "ready": true, "observed_at": 0, "cause": null, "timings": []},
+            "permissions": [], "commands_status": "unknown", "commands": [], "attachment_capabilities": [],
+            "recovery": {"state": "idle", "reason": null, "can_reattach": false, "can_continue": false,
+                "continuation_kind": null, "basis_revision": 0}, "instructions": []})
+    }
+
+    /// Exercises the actual CLI send/wait/history consumer against an owned IPC
+    /// producer. The producer emits no native commands and never starts a model.
+    fn exercise(case: Case) -> (Result<(), CliError>, usize, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().to_path_buf();
+        let mut state = AppState::default_for(&home);
+        let id = state.new_session("codex").unwrap();
+        state.session_mut(&id).unwrap().native_session_id = Some("fixture-native".into());
+        let initial = snapshot(state.clone());
+        let inspect = inspection(state.session(&id).unwrap());
+        let server = fractal_execution::ipc::start_server(&home, 92).unwrap();
+        let ready_by = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(client) = Client::attach(&home, "cli-fixture-ready") { drop(client); break; }
+            assert!(Instant::now() < ready_by);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sends = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (sends_peer, polls_peer) = (sends.clone(), polls.clone());
+        let session_id = id.clone();
+        let peer = std::thread::spawn(move || {
+            let mut sent = false;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let observed = |case: Case, final_poll: bool| {
+                let mut state = state.clone();
+                state.session_mut(&id).unwrap().last_outcome = match case {
+                    Case::UnknownErrorDone => { let mut o = outcome("issued", "unknown", OutcomeSource::TransportFailure); o.native_turn_id = None; Some(o) },
+                    Case::Completed => Some(outcome("issued", "completed", OutcomeSource::NativeTerminal)),
+                    Case::Foreign => Some(outcome("another-attempt", "completed", OutcomeSource::NativeTerminal)),
+                    Case::Unproven => { let mut o = outcome("issued", "completed", OutcomeSource::NativeTerminal); o.native_turn_id = None; Some(o) },
+                    Case::Failed => Some(outcome("issued", "failed", OutcomeSource::NativeTerminal)),
+                    Case::QueuedThenComplete if final_poll => Some(outcome("issued", "completed", OutcomeSource::NativeTerminal)),
+                    _ => None,
+                };
+                snapshot(state)
+            };
+            loop {
+                assert!(Instant::now() < deadline, "CLI consumer did not finish its finite fixture");
+                let incoming = match server.incoming.recv_timeout(Duration::from_millis(100)) {
+                    Ok(value) => value, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(error) => panic!("fixture closed: {error}"),
+                };
+                let fractal_execution::ipc::ServerIncoming::Command { command, reply } = incoming else { continue; };
+                let mut receipt = fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, 1, "fixture");
+                let mut current = None;
+                let mut done = false;
+                match command.op.as_str() {
+                    OP_SNAPSHOT => current = Some(if sent {
+                        let poll = polls_peer.fetch_add(1, Ordering::SeqCst) + 1;
+                        observed(case, poll >= 2)
+                    } else { initial.clone() }),
+                    OP_SESSION_INSPECT => receipt.result = inspect.clone(),
+                    OP_CHAT_SEND => {
+                        assert_eq!(sends_peer.fetch_add(1, Ordering::SeqCst), 0, "a CLI wait must not resend");
+                        sent = true;
+                        receipt.result = json!({"attempt_id": "issued", "config_revision": 0,
+                            "draft_ack": {"session_id": id, "draft_revision": 0, "client_edit_id": "fixture", "cleared": false}});
+                        current = Some(observed(case, false));
+                    },
+                    OP_HISTORY if command.payload["head_only"] == true => receipt.result = json!({"message_count": 0}),
+                    OP_HISTORY => {
+                        receipt.result = if matches!(case, Case::UnknownErrorDone) {
+                            json!({"fragments": [{"role": "error", "status": "done", "author": "SYSTEM", "body_offset": 0,
+                                "body": "resume outcome unknown; no replay", "message_complete": true}], "complete": true, "next": null})
+                        } else { json!({"fragments": [], "complete": true, "next": null}) };
+                        done = true;
+                    },
+                    other => panic!("unexpected effect {other}"),
+                }
+                reply.send(WireReply { protocol: PROTOCOL, kind: "reply".into(), receipt, snapshot_seq: 1, snapshot: current }).unwrap();
+                if done { std::thread::sleep(Duration::from_millis(10)); server.stop(); break; }
+            }
+        });
+        let wait = if matches!(case, Case::Foreign | Case::Missing) { "0" } else { "2" };
+        let args = vec!["send".into(), "--home".into(), home.to_string_lossy().into_owned(),
+            "--session".into(), session_id, "--text".into(), "fixture".into(), "--wait-secs".into(), wait.into()];
+        let result = command_chat(&args);
+        peer.join().unwrap();
+        (result, sends.load(Ordering::SeqCst), polls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn real_cli_consumer_rejects_unknown_error_done_without_replay() {
+        let (result, sends, _) = exercise(Case::UnknownErrorDone);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, 3);
+        assert!(error.message.contains("issued") && error.message.contains("no retry"));
+        assert_eq!(sends, 1);
+    }
+
+    #[test]
+    fn real_cli_consumer_requires_its_own_complete_proven_outcome() {
+        let (result, sends, _) = exercise(Case::Completed);
+        assert!(result.is_ok()); assert_eq!(sends, 1);
+        for case in [Case::Foreign, Case::Missing, Case::Unproven] {
+            let (result, sends, _) = exercise(case);
+            assert_eq!(result.unwrap_err().code, 3); assert_eq!(sends, 1);
+        }
+        let (result, sends, _) = exercise(Case::Failed);
+        assert_eq!(result.unwrap_err().code, 2); assert_eq!(sends, 1);
+    }
+
+    #[test]
+    fn real_cli_consumer_waits_through_queued_empty_in_flight() {
+        let (result, sends, polls) = exercise(Case::QueuedThenComplete);
+        assert!(result.is_ok()); assert_eq!(sends, 1); assert!(polls >= 2);
     }
 }
