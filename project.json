@@ -232,6 +232,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-15:finish-session-and-joint-architecture-requirements-next",
       "scope": "Завершить текущий заход честной сдачей и актуализацией. Следующий заход: совместно согласовать архитектурные требования и процесс; внутренняя и внешняя разведка обязательны. Детали брифа предварительны. Удаление прежних инвариантов из рабочего входа обусловлено достижением общего соглашения. Базовые сессии/права/GUI опираются на проверенные готовые практики; своя разработка обосновывает конкретный пробел. Новые постоянные приоритеты и полная собственная harness не назначены."
+    },
+    {
+      "id": "SRC-USER-METHOD-DISCUSSION-20261115",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-15:method-iterations-and-final-question-list",
+      "scope": "User resumed discussion, provisionally accepted five methodological directions and candidate tool recommendations. Requests final methodological reconciliation, then joint architecture requirements/criteria/forks, then agreed project transition/archive. Architecture onlyUltra, Codex zone responsibilitymax, Grok/DSH maximum by default as requested. No installation/model launch or final architecture acceptance from discussion."
     }
   ],
   "definitions": [
@@ -319,9 +325,9 @@
     {
       "id": "DEF-ACTIVE-TASK",
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-      "title": "Закрытие захода и совместные архитектурные требования",
+      "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: следующий заход — совместное согласование требований\n\nПоследнее поручение пользователя15.11: закончить текущие долги сессии, сохранить наработки и честную точку продолжения. Следующий заход — совместно написать чёткие архитектурные требования: пользователь задаёт смысл, ведущий дополняет его техническим содержанием. Детали обсуждаем в следующем заходе; нынешняя запись не выдаёт предварительное за согласованную архитектуру.\n\n## Что сдано и что остаётся\n\nАктуальный вход исправлен и принят в своём объёме. Подробный архитектурный обзор сохранён на Desktop: Fractal-Архитектура-и-контроль-разработки-20261115.docx; это снимок для обсуждения, не второй источник действующих норм. Карта native-путей DSH/Grok и адресные следующие пробы сданы. Codex: существующий native sandbox и один настоящий exec-запрос подтвердили разрешённое чтение и запрет контрольных записей. Эти результаты не исправляют автоматически продуктовую интеграцию.\n\nКандидат90708f3 сохранил фактический провал Codex ReadOnly и не принят для пользовательской пробы. Полные P1/P2 открыты. Сданы ограниченные input/history/instructions/GUI/lifecycle проверки; их версии и пределы сохранены. Runtime b71f952 — отдельная принятая техническая база. Концепт907 сохранён в Git и справочном архиве. Точные доказательства и остаток — в NEXT и canonical evidence/debts. Рабочие тестовые ресурсы закрыты; новые модельные прогоны и большая реализация в завершение этого захода не назначаются.\n\n## Задание на следующий заход\n\n- Восстановить относящиеся внутренние решения и результаты; провести внешнюю разведку готовых решений. Проверять установленную версию и действительный пользовательский путь. Новую разведку направлять на пробелы имеющейся, не повторять её без причины.\n- Перед каждым запуском задачи плана назвать результат, действия, развилки и рекомендацию. Сначала сравнить рабочие готовые практики и возможности native-инструментов; собственный механизм обосновать конкретной непокрытой потребностью. Не назначать ACP либо другой общий интерфейс, если он теряет доступные функции.\n- Чётко разделить, что заимствуем и адаптируем, а что требует собственной инженерии. Сессии, права и понятное управление ими опираются на уже работающие решения. Память, браузер, шины и другие отличающие функции требуют отдельного содержательного проектирования; готовность этих функций пока не заявлена.\n- Рассматривать стек шире: основной технологический фундамент не запрещает полезные вспомогательные службы и инструменты. Выбор оценивать по пользовательскому результату, совместимости, стоимости внедрения и сопровождения, а не по одному языку или протоколу.\n- Описать полный пользовательский цикл GUI независимо от модели/агента: создание, выбор, продолжение и закрытие сессии, вкладки, параметры, права, остановка, ошибки и восстановление. Брать проверенные практики современных оркестраторов и адаптировать к Fractal; точные требования совместно согласовать.\n- Согласовать способ поддержания актуальности человеческих и машинных документов. Новые установленные факты должны обновлять действующее состояние и затронутые зависимости; противоречащие активные утверждения отзывать либо заменять. Требование, гипотеза, выбор, наблюдённый факт и проверенная готовность не смешиваются. Историческое свидетельство не переписывать как будто прежнего отказа не было.\n- После достижения общего соглашения убрать прежние инварианты из рабочего входа и прекратить их обязательное чтение. До соглашения их не удалять автоматически. Нужную историю можно вынести из проекта к пользователю и читать адресно; конкретное перемещение и заменяющий актуальный вход ещё согласовать.\n\n## Предварительный состав брифа — уточнить совместно\n\n- Цель, проверяемый результат, чёткие границы и исключения; обязанности и действия исполнителя.\n- Выданные права, разрешённые пути и ресурсы, владелец записи, доступные инструменты и реальные ограничения.\n- Точный список актуальных источников для чтения, их версии и основание применимости; ведущий вносит этот список сам. Подтверждение чтения и применения не выводить только из доступности ссылки.\n- Внутренняя и внешняя разведка: готовые варианты, доказательства применимости и конкретные неизвестные.\n- Необходимые улики и доказательства результата, критерии приёмки, способ независимой проверки и достаточность проверки.\n- Действия при аварии, неизвестном исходе и появлении развилки; условия остановки зависимого эффекта и эскалации в основной чат к ведущему с обсуждением с пользователем.\n- Перед выдачей проверить сам бриф на соответствие согласованным требованиям. Поля и точный список проверок пока предварительны.\n\nПараллелизм применять к независимым зонам с одним владельцем изменяемого ресурса; исполнение и поправки по возможности сохранять в прежних сессиях. Усилие соответствует задаче; requested не равно подтверждённому effective. Жёсткий общий временной лимит и новый постоянный рейтинг функций не вводятся.\n\nMain/GitHub и глобальные native-конфиги не менялись. Защищённые profiles/auth/history и чужие процессы не используются как QA fixtures. Эти границы сохраняются. Полнота всего исторического корпуса и автоматизация всей актуализации не доказаны; текущая сдача покрывает затронутые входы и записи. Дополнительных обязательных вопросов для закрытия этого захода нет.\n"
+      "text": "# Fractal: текущий этап — согласование методики\n\nПользователь продолжил обсуждение и предварительно принял направления методики. Сейчас подготовлен компактный кандидат для окончательного совместного согласования; затем согласуем архитектурные требования, критерии приёмки, гипотезы и развилки. После согласованного состава — внедрение в проект и отдельный архив исторических/конфликтующих материалов.\n\nМатериалы на Desktop: Fractal-Методика-к-согласованию-20261115.txt — текущий компактный кандидат; Fractal-Обновление-методики-рабочие-договорённости.txt — итерации и source pins; Grok-Brief-Fractal-Dev-Tools-Recon-20261115.txt — подготовленный внешний бриф. Версии и пределы — в dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE.json. Бриф не отправлялся, Grok и новые модельные прогоны не запускались.\n\nРабочая методика ещё не заменена. Прежние инварианты должны уйти из чтения всех исполнителей при согласованном переходе; архивирование и перестройка входов пока не выполнены. Генерация/формальные проверки действуют, но общий автоматический отзыв брифов, подтверждение применения и проверка свежести перед эффектом ещё не внедрены.\n\nПолного входа для автономного общего GUI-каркаса пока нет. Сайд-работа запускается после согласования относящихся сценариев, смысла действий, состояний и пользовательской приёмки; необходимая разведка входит в её задание. Всего backend для этого ждать не требуется.\n\nАрхитектурная работа запрошена только на Ultra; ответственность Codex-зон — max; Grok/DSH — максимальный режим по умолчанию. Запрос и подтверждённое применение различаются, неподтверждённое переключение не объявляется состоявшимся. Постоянные роли моделей и новая полная harness не назначены.\n\nПеред реализацией пункта — результат, существенные развилки, рекомендация и последствия в основной чат; после сдачи — сделанное, несделанное, проверка, остаток и нужный вопрос. Рутинные действия в выданных границах не требуют постоянных подтверждений.\n\nСуществующие source-bound результаты и отдельный проверенный native readonly-путь сохранены. Кандидат907 имеет реальный провал ReadOnly и не принят для пользовательской пробы. P1/P2 и финальная пользовательская проба открыты. Main/GitHub, native/global configs и пользовательские данные не менялись. Новая крупная реализация не начинается из самого обсуждения.\n"
     }
   ],
   "requirements": [
@@ -5417,6 +5423,18 @@
       "verdict": "saved_and_independently_checked_review_snapshot",
       "limits": "Snapshot predates the latest next-session assignment and resource shutdown. Those deltas are current in canonical/NEXT. No joint agreement, full implementation or independent EGM/Goldfish protocol claimed.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-METHOD-DISCUSSION-CANDIDATE-20261115",
+      "kind": "prepared_external_method_candidate_and_scoped_read_only_review",
+      "source_commit": null,
+      "scope": "Compact candidate methodology reconciled to discussion and actual manual/automated limits; public dev-tools recon brief prepared, not issued.",
+      "paths": [
+        "dev/sol/p1p2-completion-20261115/METHOD-DISCUSSION-CANDIDATE.json"
+      ],
+      "verdict": "prepared_reviewed_candidate; final_user_verdict_and_implementation_pending",
+      "limits": "No architecture/UI/native runtime acceptance; no archive or invariant removal; no external model run or installed plugin.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -6924,6 +6942,21 @@
       "debt_ids": [
         "DEBT-NATIVE-PARITY-P1P2"
       ]
+    },
+    {
+      "id": "WS-METHOD-DISCUSSION",
+      "title": "Совместное согласование методики и следующего архитектурного входа",
+      "status": "candidate_prepared_reviewed; awaiting_joint_final_verdict",
+      "owner": "Root with user",
+      "branch": "dev",
+      "base": "5b2a4ac6993b70fc873c489adbb8ed1c7fe0b9a7",
+      "candidate": null,
+      "scope": "Discussion documents and accurate current-state pointers only; no proposed-method implementation",
+      "request": "Reconcile compact candidate, then jointly define architecture requirements/criteria/forks before agreed project transition.",
+      "evidence_ids": [
+        "E-METHOD-DISCUSSION-CANDIDATE-20261115"
+      ],
+      "debt_ids": []
     }
   ],
   "deliveries": [
@@ -7047,16 +7080,18 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Сданы обзор архитектуры и карта native-путей; проверен отдельный штатный readonly-путь Codex. Тестовый host закрыт, сборки сохранены, общий Cargo cache удалён. Кандидат907 не принят, P1/P2 и пользовательская проба открыты. Следующий заход — совместное согласование требований с внутренней и внешней разведкой.",
+    "summary": "Идёт совместное согласование методики. Компактный кандидат и бриф разведки инструментов подготовлены и проверены в своём объёме; окончательный вердикт, архитектурные требования и внедрение ещё впереди. Автономный общий GUI-бриф пока не готов. P1/P2 и пользовательская проба открыты.",
     "delivery_id": "DEL-CLI-CORRECTION",
-    "workstream_ids": [],
+    "workstream_ids": [
+      "WS-METHOD-DISCUSSION"
+    ],
     "next_steps": [
-      "Совместно согласовать чёткие архитектурные требования и процесс по текущему поручению; детали брифа пока предварительны.",
-      "Сопоставить внутренние факты и внешние готовые практики для сессий, прав и полного GUI; предъявить развилки и рекомендации.",
-      "После соглашения обновить действующий вход, вывести прежние инварианты из обязательного чтения и выбрать минимальную следующую реализацию. P1/P2 остаются открыты до своих проверок и приёмки."
+      "Окончательно согласовать компактный кандидат методики по материалам обсуждения и фактическим ограничениям.",
+      "Совместно разобрать гипотезы/развилки, определить архитектурные требования, сценарии и критерии приёмки; существенные варианты предъявлять с рекомендацией и последствиями.",
+      "По достаточности входа выделить GUI-прототип в сайд-работу; затем выполнить согласованный переход проектных входов/архив и зависимую реализацию."
     ],
     "parallel": [
-      "Активных исполнительных фронтов нет. В следующем заходе независимую разведку и проверку можно распараллелить после задания границ; Root один обновляет canonical/интеграцию."
+      "Подготовленный внешний бриф инструментов можно выдать отдельно; он ещё не запущен. GUI-каркас ждёт достаточного согласованного входа. Общие mutable records остаются у Root."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7071,11 +7106,11 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Закрытие текущего захода и передача к совместному архитектурному согласованию; не полное завершение разработки P1/P2.",
+    "stage_scope": "Обсуждение и окончательное согласование методики перед совместными архитектурными требованиями; не внедрение и не whole P1/P2 closure.",
     "allowed_next": [
-      "read-only review and verification",
-      "joint architecture requirements discussion",
-      "necessary current-record corrections"
+      "discussion and source reconciliation",
+      "read-only verification",
+      "candidate-document and factual-current corrections"
     ],
     "blocked_next": [
       "new dependent/full-phase evolution without its admission",
@@ -8378,14 +8413,46 @@
         "source_ref": "SRC-USER-NEXT-REQUIREMENTS-20261115"
       },
       "impact": "goal"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "fe3009f1e6c35b2b3500b887b112d0d1113bf14e13d9defee06657298257a3fa",
+      "after_sha256": "f72152a462b20768891e6028a5d585968816e3bef3b5a2d6f2aa1dc4214b3210",
+      "reason": "Record resumed discussion and latest direct user sequence, replacing stale next-session pointer.",
+      "change": "Update current assignment/stage only; proposed methodology and architecture remain unimplemented.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Next agent sees present discussion stage and explicit gates, without replaying delivered investigations or assuming final adoption.",
+      "verification": "Independent read-only candidate review, generated/current checks and checkpoint.",
+      "evidence_ids": [
+        "E-METHOD-DISCUSSION-CANDIDATE-20261115"
+      ],
+      "source_refs": [
+        "SRC-USER-METHOD-DISCUSSION-20261115"
+      ],
+      "authority": {
+        "kind": "user_decision",
+        "actor": "User resumed and provisionally agreed methodology discussion",
+        "source_ref": "SRC-USER-METHOD-DISCUSSION-20261115"
+      },
+      "impact": "goal"
     }
   ],
   "handoff": {
-    "status": "SESSION_DELIVERED_NEXT_JOINT_REQUIREMENTS",
+    "status": "METHOD_CANDIDATE_REVIEW_ARCHITECTURE_NEXT",
     "conditions": [
-      "Следующий заход: совместно согласовать требования и процесс; новая крупная реализация сейчас не начинается.",
-      "Прежние инварианты вывести из рабочего чтения после общего соглашения; детали брифа и архитектура ещё не приняты.",
-      "Кандидат907 имеет реальный readonly-провал. Отдельная успешная native-проба не исправляет его; P1/P2 и пользовательская проба открыты."
+      "Методические направления предварительно приняты; окончательный вердикт и внедрение ещё не состоялись.",
+      "Пользователь запросил архитектуру толькоUltra, владельцев Codex-зонmax и Grok/DSHmaximum; effective не выводится из записи запроса.",
+      "Архив/исключение прежних инвариантов и общий автоматический контроль устаревших брифов ещё не внедрены.",
+      "Кандидат907 не принят, P1/P2 и финальная пользовательская проба открыты."
     ],
     "instructions": [
       "Начать с текущего поручения и NEXT. Первичные источники/исторические receipts открывать адресно, старые prompts не выполнять.",
@@ -8401,11 +8468,8 @@
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
       "From repo: C:/Python315/python.exe -B tools/repo_check.py",
-      "From repo: C:/Python315/python.exe -m unittest discover -s tools -p test_project_truth.py",
-      "From workspace: C:/Python315/python.exe -B dev/sol/checkpoint.py --verify; Git snapshot drift requires reconciliation, not blind replay.",
-      "Fresh actual Git status/source build and Cargo ledger must be checked before dependent effects.",
-      "From repo: C:/Python315/python.exe -B tools/project_truth.py --admit dependent-assignment (сейчас должен отказать)",
-      "From repo: C:/Python315/python.exe -B tools/project_truth.py --admit repair (разрешено только по закреплённому issuer purpose)"
+      "From workspace: C:/Python315/python.exe -B dev/sol/checkpoint.py --verify; reconcile changed sources instead of replay.",
+      "Before effects inspect actual Git/source, owner/resource and the current accepted scope."
     ],
     "provenance_refs": [
       "dev/sol/recovery-20261115/CONTEXT.md",
@@ -8413,7 +8477,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Сданы названные scoped результаты и актуальная передача. Следующая работа — совместные требования, не обещание готовой интеграции.",
+    "ready_scope": "Prepared reviewed methodology candidate and external recon brief only; no final user acceptance or implementation.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",
