@@ -310,6 +310,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-16:proxy-allowed-if-useful-and-user-sources-medium-agent",
       "scope": "User submits reconnaissance, permits a separate new proxy when benefit is clear, supplies Desktop/источники.docx and proposes Sol6.1 medium for source analysis. Root identifies actual new delivery, evaluates evidence and delegates bounded source mapping. No product rollout."
+    },
+    {
+      "id": "SRC-USER-GUI-CANDIDATE-PIPELINE-AND-LOCAL-PICKUP-20261116",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-16:candidate-pool-grok-sol-high-root-local-session-pickup-dsh-sidebar",
+      "scope": "User proposes Grok factual candidate pool, Sol6.1 high comparison and Root acceptance; reiterates planning cutover must remove old paper and adapt machine consumers. Answers: local only; native session pickup desired, DSH subagent_fork side-panel chat as UI reference. Explicitly asks for Grok brief. Architecture choices remain discussion."
     }
   ],
   "definitions": [
@@ -399,7 +405,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: разведка оценена, пользовательские источники разобраны\n\nПродолжается совместное обсуждение методики и архитектуры с Astra. Шесть решений методики приняты с режимами без независимой проверки / чистый контекст того же средства / другой исполнитель. Один исполнитель — штатный случай. Пользователь уточнил: отдельный новый прокси допустим при явной пользе; вспомогательный стек не блокируется нынешней реализацией.\n\nНовая сдача Grok фактически находится в dev/sol/fractal-method-mechanisms-recon-20261116.zip. Указанный ранее fractal-dev-tools-recon-20261115.zip оказался побайтовым прежним архивом. Root прочитал четыре файла новой сдачи, проверил влияющие участки первичных исходников и повторил предоставленную безопасную SQLite-иллюстрацию. Приёмка с поправками: dev/sol/mechanisms-recon-20261116/ASSESSMENT.md и RECON-ACCEPTANCE.json. Концепции пригодны; общие выводы об отказе от служб и достаточности одного журнала не приняты.\n\nПо предложению пользователя отдельная Sol6.1 medium полностью разобрала Desktop/источники.docx и адресно посмотрела Timon. Карта — dev/sol/source-map-20261116/REPORT.md; точное происхождение/охват — SOURCE-IDENTITY.json. Работа завершена; Root прочитал карту, изображение и тело proxy. Timon — кандидат для native/контекстных/памятных механизмов, не принятая замена Fractal. Первичная статья за инфографикой не установлена.\n\nНа Desktop актуальна редакция6 Fractal-Методика-к-согласованию-20261115.txt; журнал получил итерацию18. Следующий ход — согласовать пользовательские сценарии и границы native-сессии/GUI/Fractal, затем адресно сравнивать существующее, готовое и адаптацию. Материалы, способные отменить лишнюю работу, учитываются до реализации независимо от прежнего номера этапа.\n\nПредыдущая ревизия завершена в полезной ограниченной области, её итоговые отчёты уже прочитаны; полного чтения всего архива не заявлено. Новая широкая диагностика и повторный запуск завершённых владельцев не требуются. Передача текущего состояния — CONTEXT-FOR-RESUME.md и NEXT.\n\nПродуктовое внедрение, native/global-конфигурации, live data, перенос/удаление и main/GitHub не входят в нынешнее обсуждение. Новые native/model/host/build/GUI-прогоны не назначены. Защищённые источники и удалённые media сохраняют ограничения. Разрешённая пользователем карта источников завершена; P1/P2 открыты.\n"
+      "text": "# Fractal: пул GUI/native-кандидатов для совместного выбора\n\nТекущий этап — обсуждение методики и архитектуры с Astra. Пользователь предложил: Grok собирает кандидатов с минимальным суждением и фактами о рабочих механизмах; Sol6.1 high сравнивает; ведущий принимает выводы и выносит существенные развилки пользователю. Этот состав относится к текущей разведке, не постоянная обязательная цепь каждой работы.\n\nУточнено: только локальная работа; текущая машина Windows. Подхват native-сессий желателен, включая ранее начатые; обнаружение/просмотр/живое подключение/ввод/остановка различаются по реальным возможностям native. Пользователь указал DSH subagent_fork: дочерняя работа в фоне, по запросу боковая панель с композером и управлением. Root адресно прочитал установленный UI-код0.2.2-rc.1: reuse общего Conversation, parent/child/mode адрес и отдельная проверка read-only. Серверный fork/default hidden, actual input/stop и универсальный attach не переаттестованы.\n\nНа Desktop готов Grok-Brief-Fractal-GUI-Native-Candidates-20261116.txt и пакет Grok-Fractal-GUI-Native-Candidates-20261116.zip; внутри BRIEF.txt и ограниченные сведения прошлой разведки/Timon/DSH. Состояние и pins — dev/sol/gui-native-candidates-20261116/PREPARATION.json. Будущее поручение Sol high — REVIEW-BRIEF.md в той же зоне; не запускать до новой сдачи и актуализации входа. Grok ещё не отправлен/не запущен Root.\n\nОжидаемая сдача: fractal-gui-native-candidates-recon-20261116.zip. Затем адресная оценка Sol6.1 high по принятым требованиям, проверка решающих выводов ведущим и совместный выбор. Отдельный прокси/служба и другой вспомогательный стек допустимы при полезности; прежняя собственная реализация не имеет автоматического преимущества.\n\nЗавершение планирования означает согласованный текущий вход и план проверяемого перехода. Внедрение должно заменить старые действующие документы и реальные машинные потребители — шаблоны, схемы, загрузчики/автоподачу, проверки, память/индексы — и обеспечить обычную работу без прежних инвариантов/истории. Накопление редакций этого не доказывает. Существенное изменение цели/прав/обязательного свойства эскалируется; нулевой риск смысловой ошибки не обещается.\n\nШесть решений методики и режимы проверки сохраняются; актуален кандидат редакции6. Прежняя разведка механизмов оценена с поправками, источники.docx разобраны Sol6.1 medium; эти работы завершены, не перезапускать их и не начинать полный архивный аудит.\n\nПродукт, native/global-конфигурации, живые данные, перенос/удаление и main/GitHub этим обсуждением не изменяются. P1/P2 открыты. Защищённые источники и удалённые media сохраняют ограничения. Допустимы адресное чтение, собственные материалы обсуждения и точные текущие записи.\n"
     }
   ],
   "requirements": [
@@ -5684,6 +5690,18 @@
       "verdict": "accepted_research_with_corrections; candidate_mechanisms_not_architecture_selection",
       "limits": "No full upstream/runtime audit, complete Timon evaluation, proven cost savings, native isolation or product implementation. Proxy dependencies/callers/tests and infographic primary paper remain unverified.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-GUI-NATIVE-CANDIDATE-BRIEF-20261116",
+      "kind": "prepared_gui_native_recon_and_addressed_dsh_ui_read",
+      "source_commit": "3bd7fa1e01bc797f57ba553853ef3f925d913f1f",
+      "scope": "Addressed installed DSH0.2.2-rc.1 UI body read via existing Electron-as-Node source-inspection route, no app/profile/model startup. Grok candidate-pool brief, packet and future Sol6.1 high review brief prepared.",
+      "paths": [
+        "dev/sol/gui-native-candidates-20261116/PREPARATION.json"
+      ],
+      "verdict": "prepared_for_user_delivery; no_external_execution_or_architecture_selection",
+      "limits": "DSH backend fork default, actual input/stop and generic external attach not verified. Grok not sent/run by Root; Sol high not spawned. Cutover and product implementation not performed.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -7424,16 +7442,16 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Новая разведка механизмов принята с поправками; пользователь разрешил отдельный прокси при пользе. Источники.docx разобраны Sol6.1 medium: Timon и инфографика, адресная карта готова. Актуальна методика6. Дальше — совместные пользовательские сценарии и архитектурные развилки; внедрения нет.",
+    "summary": "Для локального GUI и native-сессий подготовлен адресный пул кандидатов: Grok собирает факты, Sol6.1 high сравнивает, ведущий принимает. Подхват сессий желателен; пример DSH sidebar исследован в UI-коде. Пакет на Desktop готов, внешняя работа не запущена Root. Переход от старых документов/машинных зависимостей остаётся целью внедрения.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [],
     "next_steps": [
-      "Согласовать пользовательские сценарии и границы native-сессии, общего GUI и Fractal.",
-      "По влияющей развилке сравнить текущую реализацию, готовые механизмы и адаптацию; Timon учитывать адресно.",
-      "Уточнить способы исполнения методики и критерии, затем подготовить согласованный план внедрения."
+      "Пользователь передаёт Grok пакет GUI/native-кандидатов; основной файл BRIEF.txt.",
+      "После сдачи актуализировать REVIEW-BRIEF и запустить запрошенный Sol6.1 high для адресного сравнения.",
+      "Принять решающие выводы, обсудить пользовательские/архитектурные развилки и подготовить согласованный переход документов и машинных потребителей."
     ],
     "parallel": [
-      "Sol6.1 medium завершил карту источников; Root завершил оценку Grok. Новых активных исследовательских зон нет."
+      "Grok и Sol high пока не запущены Root; прежние исследователи завершены."
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7448,7 +7466,7 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Joint architecture discussion after scoped mechanism research assessment and user source mapping; no product rollout.",
+    "stage_scope": "Joint local GUI/native architecture discussion; candidate reconnaissance and review pipeline prepared; no product or documentation-consumer cutover implemented.",
     "allowed_next": [
       "addressed read-only investigation supporting agreed discussion",
       "own discussion/brief artifacts and accurate current-record updates",
@@ -9196,26 +9214,57 @@
         "source_ref": "SRC-USER-PROXY-AND-SOURCES-20261116"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "42b58b4976d59171e140bb395905dea0af7dad3cc23d38086082a3b7dfc58d7d",
+      "after_sha256": "87364938450a566cd76468aeda59a06c0898c8e8538931d5d5bbc7655a0b96f4",
+      "reason": "User explicitly requests candidate reconnaissance brief and answers local/session-pickup questions.",
+      "change": "Record current candidate pipeline, exact sources, prepared task and required future cutover without adopting architecture.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Continuation knows exact pending delivery/review, user constraints and no-implementation boundary.",
+      "verification": "Addressed DSH UI bodies, packet integrity and current-entry checks.",
+      "evidence_ids": [
+        "E-GUI-NATIVE-CANDIDATE-BRIEF-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-GUI-CANDIDATE-PIPELINE-AND-LOCAL-PICKUP-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "User candidate-recon and local UI clarification; Root prepares brief",
+        "source_ref": "SRC-USER-GUI-CANDIDATE-PIPELINE-AND-LOCAL-PICKUP-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "MECHANISM_RECON_ASSESSED_USER_SOURCES_MAPPED",
+    "status": "GUI_NATIVE_CANDIDATE_RECON_PREPARED",
     "conditions": [
-      "Six methodology decisions accepted; separate proxy allowed if useful; architecture choices remain open.",
-      "New Grok delivery assessed with corrections; user DOCX source map complete and Root-reviewed.",
-      "No product/native configuration/archive rollout; no blanket reliability or integration claims."
+      "Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.",
+      "Grok brief/packet and future Sol6.1 high review task prepared; sending/execution not claimed.",
+      "Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input."
     ],
     "instructions": [
-      "Начать с текущего поручения/NEXT и редакции6 методики. Последние прямые пользовательские решения выше прежних сводок.",
-      "Grok-результат уже получен и оценён; внешнего запуска больше не ждём. Sol6.1 medium завершил карту источников.",
-      "Исторические задания и receipts не назначают новое исследование. Для следующей развилки использовать адресные источники и уже полученные результаты."
+      "Начать с NEXT/текущего поручения и PREPARATION.json нового GUI/native-фронта.",
+      "Ожидается новая сдача fractal-gui-native-candidates-recon-20261116.zip; прежние механизмы и пользовательские источники уже разобраны.",
+      "Существенные архитектурные решения обсуждаются с пользователем; исторические поручения и старые инварианты не текущие команды."
     ],
     "read_refs": [
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "repo/NEXT.md",
       "dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md",
-      "dev/sol/mechanisms-recon-20261116/ASSESSMENT.md",
-      "dev/sol/source-map-20261116/REPORT.md"
+      "dev/sol/gui-native-candidates-20261116/PREPARATION.json",
+      "dev/sol/gui-native-candidates-20261116/DSH-SIDEBAR-NOTES.md"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -9229,7 +9278,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Scoped research assessment and source map ready for joint architectural discussion only.",
+    "ready_scope": "Prepared addressed external candidate reconnaissance and bounded DSH UI observations; architecture discussion only.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",

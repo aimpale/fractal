@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-16.
 
-Новая разведка механизмов принята с поправками; пользователь разрешил отдельный прокси при пользе. Источники.docx разобраны Sol6.1 medium: Timon и инфографика, адресная карта готова. Актуальна методика6. Дальше — совместные пользовательские сценарии и архитектурные развилки; внедрения нет.
+Для локального GUI и native-сессий подготовлен адресный пул кандидатов: Grok собирает факты, Sol6.1 high сравнивает, ведущий принимает. Подхват сессий желателен; пример DSH sidebar исследован в UI-коде. Пакет на Desktop готов, внешняя работа не запущена Root. Переход от старых документов/машинных зависимостей остаётся целью внедрения.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **MECHANISM_RECON_ASSESSED_USER_SOURCES_MAPPED**. Six methodology decisions accepted; separate proxy allowed if useful; architecture choices remain open.; New Grok delivery assessed with corrections; user DOCX source map complete and Root-reviewed.; No product/native configuration/archive rollout; no blanket reliability or integration claims.
+Передача: **GUI_NATIVE_CANDIDATE_RECON_PREPARED**. Local-only scope and desired session pickup recorded; DSH sidebar is a bounded source reference.; Grok brief/packet and future Sol6.1 high review task prepared; sending/execution not claimed.; Final planning/cutover must establish current entry and adapted real consumers; old history does not become mandatory input.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,13 +32,13 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Согласовать пользовательские сценарии и границы native-сессии, общего GUI и Fractal.
-- По влияющей развилке сравнить текущую реализацию, готовые механизмы и адаптацию; Timon учитывать адресно.
-- Уточнить способы исполнения методики и критерии, затем подготовить согласованный план внедрения.
+- Пользователь передаёт Grok пакет GUI/native-кандидатов; основной файл BRIEF.txt.
+- После сдачи актуализировать REVIEW-BRIEF и запустить запрошенный Sol6.1 high для адресного сравнения.
+- Принять решающие выводы, обсудить пользовательские/архитектурные развилки и подготовить согласованный переход документов и машинных потребителей.
 
 ### Параллельно
 
-- Sol6.1 medium завершил карту источников; Root завершил оценку Grok. Новых активных исследовательских зон нет.
+- Grok и Sol high пока не запущены Root; прежние исследователи завершены.
 
 ### Права и сохранность
 
