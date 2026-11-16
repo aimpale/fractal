@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-16.
 
-Архитектурная работа идёт через Astra в одном окне. Astra max исследует историю/Python-память, её Sol max — нынешний код; отдельный Sol6.1 max сравнивает полученную сдачу Grok Bot по GUI/native. Grok CLI и внешний Grok Bot различены. Продуктовые изменения и переход старой бумаги ещё не выполнены.
+Принят полный курс: факты → замысел/идеи → развилки → выбор → согласованный пакет → миграция/приёмка → архив/очистка → разработка. SQL памяти и SQL-поле/классификатор разделены. ACP отклонён. Старый архитектурный черновик не принят. Sol6.1 max уже получил координацию dsh-фактической разведки; прежние исследования завершены.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **PARALLEL_MEMORY_AND_GUI_RESEARCH_RUNNING**. One primary Astra communication window; current execution/review subagents use requested Sol6.1 max.; Memory origin/Python history and current code have separate owners; GUI/native delivered pool has another Sol max owner.; Grok CLI may be used within assignments; Grok Bot is external via user.; Research results, architecture and document-consumer cutover are not yet accepted; context settings unchanged.
+Передача: **COMPLETE_PACKAGE_COURSE_SAVED_SOL_FACT_COORDINATION_STARTED**. Facts first, then intended meaning/development ideas, forks, choice, full agreed package, migration/acceptance, history detachment and cleanup, development.; SQL in memory and SQL field/classifier are distinct; static classifiers and cache layers require explicit coverage.; ACP rejected; premature architecture draft not accepted or an execution basis.; Same Sol6.1 max assigned actual dsh scout coordination; native dsh launch awaits evidence.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,14 +32,14 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Принять адресные результаты истории/кода памяти и сравнения GUI/native; существенные выводы сверить с основаниями.
-- Совместно подготовить чистые архитектурные требования/сценарии/развилки/критерии и достаточный контракт для параллельного GUI-каркаса.
-- По согласованному результату выполнить переход документов/машинных потребителей, затем уточнять методику разработки по архитектуре.
+- Sol поднимает устойчивого dsh-разведчика и принимает начальную карту раздельных SQL-механизмов, статических классификаторов и кэшей.
+- По фактам восстановить намерение/поздние идеи всех элементов, связи и существенные развилки; инициировать нужную адресную внешнюю разведку.
+- Согласовать полный пакет/план, затем мигрировать реальные потребители, принять новый вход, архивировать/очистить и только затем разрабатывать.
 
 ### Параллельно
 
-- Astra max: Python/origin/history memory; её Sol max: current memory code/proofs.
-- Отдельный Sol6.1 max: GUI/native candidates; не дублирует память.
+- Sol6.1 max координирует новую фактическую зону; Root сохраняет общий текущий вход.
+- Прежние memory/GUI исследования завершены; не перезапускать их автоматически.
 
 ### Права и сохранность
 
@@ -50,5 +50,4 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 | Фронт | Статус / владелец | Source / кандидат | Объём и запрос | Evidence / долги |
 |---|---|---|---|---|
-| WS-MEMORY-ARCHITECTURE-20261116: История и преемственность памяти | running_read_only_research; /root/memory_history_architecture_20261116 | read-only; separate own report territories; base `e285b89ee6280e2bb5c559a006e9778ba71ed318`; candidate `—` | Astra max old Python/origin/history plus its Sol max current-code helper<br>Complete assigned scoped research, preserve evidence limits, submit to Root; no product edits. | E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116; — |
-| WS-GUI-NATIVE-COMPARISON-20261116: Сравнение GUI/native-кандидатов | running_read_only_research; /root/gui_native_candidates_review_20261116 | read-only; separate own report territories; base `e285b89ee6280e2bb5c559a006e9778ba71ed318`; candidate `—` | Sol6.1 max addressed comparison of delivered candidate pool<br>Complete assigned scoped research, preserve evidence limits, submit to Root; no product edits. | E-MEMORY-AND-GUI-RESEARCH-ASSIGNED-20261116; — |
+| WS-SYSTEM-FACT-MAP-20261116: Фактическая карта системы до архитектурного выбора | Sol_coordination_issued; dsh_launch_not_yet_confirmed; /root/gui_native_candidates_review_20261116 | read-only facts; own report territories; base `547ba7ad2a28e01fe016a0742d712257eedb8bc6`; candidate `—` | Separate SQL in memory, SQL field/classifier, static classifiers and cache layers; complete all-element functional map using existing reports.<br>Issue persistent dsh factual scout, accept evidence, propose judgement; no product development or cleanup. | E-COMPLETE-PACKAGE-COURSE-AND-FACT-SCOUT-20261116; — |
