@@ -340,6 +340,12 @@
       "kind": "direct_user_decision",
       "ref": "conversation:2026-11-16:full-package-migration-history-detachment-facts-first-distinct-sql-start-now-save",
       "scope": "User accepts full plan and agreed package before migration/transition acceptance/archive-cleanup/development; requires detached historical/invariant input while preserving all intended understanding. dsh supplies facts, Sol briefs/accepts/judges, optional Grok CLI judgement, final Astra/Sol verdict. Explicitly distinguishes SQL in memory from SQL as field/classifier and retains later development ideas for every element. User asks to save and to start work immediately while saving."
+    },
+    {
+      "id": "SRC-USER-PARALLEL-FACTS-CLEAN-REVIEW-COMPACT-20261116",
+      "kind": "direct_user_decision",
+      "ref": "conversation:2026-11-16:parallel-facts-mechanisms-sol-verdict-clean-astra-review-new-session-prompt-and-compact",
+      "scope": "User orders parallel factual/mechanism analysis with multiple Sol lanes, available raw facts, independent clean-context Astra review after Sol, fresh primary session before planning, and immediate phased archive with objective current documentation. Hypotheses require practical purpose/conditions/trigger; dsh facts only, Sol judgement."
     }
   ],
   "definitions": [
@@ -429,7 +435,7 @@
       "path": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
       "title": "Согласование методики и архитектурных требований",
       "scope": "active_issued_scope",
-      "text": "# Fractal: фактическая карта и полный пакет до миграции и разработки\n\nПоследний прямой курс пользователя: факты → что хотели/поздние идеи → противоречия и развилки → выбор → полный подробный план и согласованный пакет → миграция → приёмка перехода → открепление от старой основы, архив/очистка проекта и dev → разработка. Новая рабочая основа даёт понимание всего намеченного БЕЗ обязательного чтения истории и прежних инвариантов. Обоснованная реорганизация допускается через явные решения.\n\nОсновной текущий документ: Desktop/Fractal-План-подготовки-пакета-20261116.txt. SQL В ПАМЯТИ и SQL КАК ПОЛЕ/КЛАССИФИКАТОР — отдельные объекты. Статические классификаторы и уровни кэшей не склеивать по имени технологии; изучать функции, источники, consumers, старое/нынешнее и идеи развития для ВСЕХ элементов. Непрочитанное или невыбранное не является доказанным мусором.\n\nACP ОТКЛОНЁН для целевой Fractal. Прежнее «общий ACP не назначен» было ошибочным ослаблением. Исторические факты использования ACP сохраняются как факты, не решения. Конфликт ACP с нужным native-путём предъявляется пользователю до принятия варианта. Архитектурный черновик Desktop/Fractal-Архитектура-к-согласованию-20261116.txt неполон, НЕ принят и снят с роли основы исполнения; из него не выдавать реализацию.\n\nРабота уже выдана: тому же /root/gui_native_candidates_review_20261116 (Sol6.1 max) поручены постановка задачи устойчивому мастеру dsh и приёмка фактической карты. Его новая зона dev/sol/system-fact-map-20261116/coordination и /dsh. Первым — SQL-хранение памяти, отдельное SQL-поле/классификатор, статические классификаторы и уровни кэшей; далее общая карта связей с повторным использованием готовых исследований. Root сохраняет общие записи. Фактический старт dsh требует собственного launch/session свидетельства; пока подтверждена выдача Sol.\n\nРоли: dsh поставляет факты, не выбирает архитектуру/очистку. Sol ставит и принимает задачи, выносит вердикт. Grok CLI может дать дополнительное суждение, если полезен; обязательной накладкой не является. Финальный вердикт — семейство Astra/Sol, ведущий определяет достаточный состав. Grok Bot — внешний канал через пользователя; ведущий инициирует адресную внешнюю разведку и готовит Desktop-брифы. Не смешивать Grok CLI и Grok Bot. Параллелизм — по независимым зонам, writer общих состояний один; число участников не цель.\n\nПредыдущие исследования завершены: Astra max — история/Python-память и исходный нейродокумент; её Sol max — нынешняя память; Sol max — GUI/native-пул. Root прочитал финальные основные отчёты и вопросы памяти, принял их как ограниченные фактические исследования. Их архитектурные рекомендации ещё сверяются с закрытыми решениями, особенно ACP. Нового полного повторного аудита всего архива не требуется. Полнота SQL-поля/классификаторов/кэшей и общей связной карты не доказана.\n\nПамять — главная уникальная инженерная область, но остальные элементы учитываются до выбора. Локальная Windows-работа, чистый чат без проекта, сохранение native-возможностей, желательный подхват сессий, боковой child Conversation и полезный вспомогательный стек/прокси остаются условиями. Новый GUI-каркас пока не запущен; ему нужен достаточный согласованный пользовательский контракт.\n\nПодготовительная разведка/адресные проверки/необходимые миграционные helpers идут по конкретным заданиям; массовая продуктовая разработка до принятого плана/перехода не начинается. Сейчас не переносить/удалять материалы и не менять продукт/global/native-конфиги/live БД. Очистка разрешена как будущий этап по согласованному плану: уникальное/нужное сохранить, старую неактуальную бумагу и разобранные конфликты вынести отдельно на Desktop, только проверенный ненужный остаток удалить. Защищённые auth/native personal history/private/live homes и чужие процессы не затрагивать. Контекстные настройки пользователь попросил оставить, они не менялись. P1/P2 открыты.\n"
+      "text": "# Fractal: приёмка фактов по трём зонам и независимая проверка\n\nТекущий вход — dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md и ARCHITECTURE-WORKSTATE-20261116.json. Работают три Sol6.1 max: SQL-memory/SQL-field/static/cache + единственный dsh dispatcher; bus/reflex/codebox/execution/graph; paper consumers/schemas/loaders/currentness/install-recovery/GUI-browser-media. Native dsh поставил пилот и FULL-MAP raw, Sol принимают факты и пишут отдельные вердикты. Сырые ответы доступны в dev/sol/system-fact-map-20261116/dsh.\n\nПосле готовности трёх срезов нужна отдельная Astra max с чистым контекстом: текущие условия, raw facts/первоисточники и вердикты Sol. До составления плана пользователь перейдёт в новую ведущую сессию; подробный промпт на Desktop/Fractal-Промпт-для-чистой-сессии-20261116.txt. Не запускать дубли текущих владельцев.\n\ndsh даёт факты, Sol делает выводы. Гипотеза имеет практическую цель, условия применимости, наблюдаемый триггер и действие/критерий. SQL памяти и SQL-поле/классификатор раздельны. Рабочая бумага описывает текущее и целевое состояние; историю читать адресно при конфликте/непонимании. Отсечённое архивировать поэтапно с обновлением указателей. Архив старого черновика и журнала — Desktop/не удалять/Fractal-история; обычным входом они не являются.\n\nПорядок: факты → намерение/идеи → развилки → выбор → подробный согласованный пакет → миграция/приёмка/очистка → разработка. Целевой native-контур без ACP. Продуктовая разработка и GUI-каркас не запущены. Подготовительные действия только в выданном scope, защищённые данные и native/global configs сохраняются. Контекстные настройки не менять. P1/P2 открыты.\n"
     }
   ],
   "requirements": [
@@ -5777,6 +5783,19 @@
       "verdict": "course_saved; Sol_coordination_issued; product_development_not_started",
       "limits": "Full package, migration, archive/removal/cleanup and development not executed. Grok Bot remains external via user.",
       "whole_phase_closed": false
+    },
+    {
+      "id": "E-PARALLEL-FACT-LANES-AND-COMPACT-SAVE-20261116",
+      "kind": "actual_parallel_assignments_and_current_saved_state",
+      "source_commit": "64c94168bc9518e0b513e91e0558990791b9943a",
+      "scope": "Three Sol6.1 max lanes active; native dsh pilot and FULL-MAP raw delivered; old draft/journal archived with identities; clean-review trigger and fresh-session prompt saved.",
+      "paths": [
+        "dev/sol/ARCHITECTURE-WORKSTATE-20261116.json",
+        "dev/sol/full-review-20261115/AUTOCOMPACT-STATE.json"
+      ],
+      "verdict": "parallel_fact_acceptance_running; clean_review_pending; continuation_saved",
+      "limits": "No final architecture/complete package/cutover/product acceptance; no broad cleanup or product implementation.",
+      "whole_phase_closed": false
     }
   ],
   "dependencies": [
@@ -7432,12 +7451,12 @@
     {
       "id": "WS-SYSTEM-FACT-MAP-20261116",
       "title": "Фактическая карта системы до архитектурного выбора",
-      "status": "Sol_coordination_issued; dsh_launch_not_yet_confirmed",
+      "status": "dsh_raw_delivered; three_Sol_fact_acceptance_lanes_running",
       "owner": "/root/gui_native_candidates_review_20261116",
       "branch": "read-only facts; own report territories",
       "base": "547ba7ad2a28e01fe016a0742d712257eedb8bc6",
       "candidate": null,
-      "scope": "Separate SQL in memory, SQL field/classifier, static classifiers and cache layers; complete all-element functional map using existing reports.",
+      "scope": "SQL/static/cache, bus/reflex/execution/graph and document-consumer/GUI zones; sole dsh dispatcher, separate Sol verdicts, clean Astra review next.",
       "request": "Issue persistent dsh factual scout, accept evidence, propose judgement; no product development or cleanup.",
       "evidence_ids": [
         "E-COMPLETE-PACKAGE-COURSE-AND-FACT-SCOUT-20261116"
@@ -7567,19 +7586,20 @@
   ],
   "current": {
     "active_task": "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-    "summary": "Принят полный курс: факты → замысел/идеи → развилки → выбор → согласованный пакет → миграция/приёмка → архив/очистка → разработка. SQL памяти и SQL-поле/классификатор разделены. ACP отклонён. Старый архитектурный черновик не принят. Sol6.1 max уже получил координацию dsh-фактической разведки; прежние исследования завершены.",
+    "summary": "Три Sol6.1 max принимают фактические зоны. Native dsh выдал pilot/full-map raw; следом отдельная Astra max проверяет факты и вердикты с чистым контекстом. Подробный промпт для новой ведущей сессии сохранён. Отсечённый черновик и журнал уже в архиве.",
     "delivery_id": "DEL-CLI-CORRECTION",
     "workstream_ids": [
       "WS-SYSTEM-FACT-MAP-20261116"
     ],
     "next_steps": [
-      "Sol поднимает устойчивого dsh-разведчика и принимает начальную карту раздельных SQL-механизмов, статических классификаторов и кэшей.",
-      "По фактам восстановить намерение/поздние идеи всех элементов, связи и существенные развилки; инициировать нужную адресную внешнюю разведку.",
-      "Согласовать полный пакет/план, затем мигрировать реальные потребители, принять новый вход, архивировать/очистить и только затем разрабатывать."
+      "Завершить приёмку трёх фактических зон и доступных raw/source оснований.",
+      "Запустить независимую Astra max с чистым контекстом на факты и вердикты Sol.",
+      "Перед планом передать пользователю текущий подробный промпт и вход для новой ведущей сессии."
     ],
     "parallel": [
-      "Sol6.1 max координирует новую фактическую зону; Root сохраняет общий текущий вход.",
-      "Прежние memory/GUI исследования завершены; не перезапускать их автоматически."
+      "/root/gui_native_candidates_review_20261116: SQL memory / SQL field-classifier / static classifiers / cache layers",
+      "/root/bus_execution_fact_verdict_20261116: bus / reflex / codebox / execution / impact graph",
+      "/root/consumers_gui_fact_verdict_20261116: document consumers / schemas / loaders / currentness / install-recovery / residual GUI-browser-media"
     ],
     "protected": [
       "I-BOUNDARIES",
@@ -7594,7 +7614,7 @@
       "DEBT-TRUTH"
     ],
     "production_footprint_id": "ROOT-ACCEPT-ENTRY-RENDERER-20261115",
-    "stage_scope": "Accepted preparation course and factual complete-system map in progress; no architecture selection, migration/cleanup or product development.",
+    "stage_scope": "Parallel factual acceptance and independent clean review preparation; fresh primary session before planning; no product implementation.",
     "allowed_next": [
       "addressed read-only investigation supporting agreed discussion",
       "own discussion/brief artifacts and accurate current-record updates",
@@ -9540,27 +9560,56 @@
         "source_ref": "SRC-USER-COMPLETE-PACKAGE-FACTS-CUTOVER-START-20261116"
       },
       "impact": "same_intent"
+    },
+    {
+      "field": "DEF-ACTIVE-TASK.text",
+      "before_sha256": "6209d67004a2539bf94af624634fb55dcec754f7436999ffff3bb1273082b9ea",
+      "after_sha256": "7239b5885f0d3ed73d2aa04ec8a4f1afa9b7ab9bd18aa81e717e429381f1ed83",
+      "reason": "Record actual parallel assignments, phased archive and clean-review/fresh-session handoff requested by user.",
+      "change": "Replace stale dsh preflight with delivered raw facts and active acceptance lanes; persist next review and compact entry.",
+      "dependencies": [],
+      "affected_ids": [
+        "DEF-ACTIVE-TASK",
+        "C01"
+      ],
+      "consumers": [
+        "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
+        "repo/NEXT.md",
+        "dev/sol/RESUME.md"
+      ],
+      "effect": "Continuation preserves real owners/results/limits and does not start planning before independent review.",
+      "verification": "Actual collaboration assignments, dispatcher raw delivery, archive identities, context hash and current checks.",
+      "evidence_ids": [
+        "E-PARALLEL-FACT-LANES-AND-COMPACT-SAVE-20261116"
+      ],
+      "source_refs": [
+        "SRC-USER-PARALLEL-FACTS-CLEAN-REVIEW-COMPACT-20261116"
+      ],
+      "authority": {
+        "kind": "existing_scope",
+        "actor": "Root records user-directed parallel work and saves continuation",
+        "source_ref": "SRC-USER-PARALLEL-FACTS-CLEAN-REVIEW-COMPACT-20261116"
+      },
+      "impact": "same_intent"
     }
   ],
   "handoff": {
-    "status": "COMPLETE_PACKAGE_COURSE_SAVED_SOL_FACT_COORDINATION_STARTED",
+    "status": "PARALLEL_FACT_ACCEPTANCE_SAVED_CLEAN_REVIEW_PENDING",
     "conditions": [
-      "Facts first, then intended meaning/development ideas, forks, choice, full agreed package, migration/acceptance, history detachment and cleanup, development.",
-      "SQL in memory and SQL field/classifier are distinct; static classifiers and cache layers require explicit coverage.",
-      "ACP rejected; premature architecture draft not accepted or an execution basis.",
-      "Same Sol6.1 max assigned actual dsh scout coordination; native dsh launch awaits evidence."
+      "Three Sol lanes active; dsh raw delivered; independent clean Astra review not started yet.",
+      "Fresh primary session before planning; current prompt and source locations saved.",
+      "Archive contains removed draft/history; ordinary entry uses current facts and conditions."
     ],
     "instructions": [
-      "Начать с CONTEXT-FOR-RESUME и Desktop/Fractal-План-подготовки-пакета-20261116.txt. Последние прямые решения пользователя выше прежних сводок.",
-      "Не выдавать реализацию по старому архитектурному черновику или историческим инвариантам. Три прежние исследовательские зоны завершены; новый владелец — сохранённая Sol-сессия фактической карты.",
-      "Root один обновляет общие records. dsh факты, Sol постановка/приёмка/вердикт, Grok CLI опциональное суждение, финал Astra/Sol; Grok Bot через пользователя."
+      "Начать с CONTEXT-FOR-RESUME и ARCHITECTURE-WORKSTATE; не перепроходить архив и не спавнить дубли.",
+      "Факты dsh доступны напрямую; Sol verdict не заменяет первичку.",
+      "После сдач выполнить чистую Astra-проверку и затем передать работу в свежую ведущую сессию."
     ],
     "read_refs": [
       "dev/sol/full-review-20261115/CONTEXT-FOR-RESUME.md",
+      "dev/sol/ARCHITECTURE-WORKSTATE-20261116.json",
       "repo/tasks/SOL-PROJECT-TRUTH-20261114.md",
-      "repo/NEXT.md",
-      "dev/sol/system-fact-map-20261116/ROOT-SCOPE.json",
-      "dev/sol/ARCHITECTURE-WORKSTATE-20261116.json"
+      "repo/NEXT.md"
     ],
     "checks": [
       "From repo: C:/Python315/python.exe -B tools/project_truth.py --check",
@@ -9574,7 +9623,7 @@
       "dev/sol/recovery-20261115/CODE-BRIEF.md",
       "dev/sol/recovery-20261115/ASSURANCE-BRIEF.md"
     ],
-    "ready_scope": "Accepted preparation course saved and Sol factual coordination launched; clear full architecture package and actual cutover still pending.",
+    "ready_scope": "Saved continuation while factual acceptance runs; planning/package/cutover not accepted.",
     "launch_route": {
       "status": "no_new_final_trial_route",
       "delivery_id": "DEL-CLI-CORRECTION",

@@ -6,7 +6,7 @@
 
 Актуально: 2026-11-16.
 
-Принят полный курс: факты → замысел/идеи → развилки → выбор → согласованный пакет → миграция/приёмка → архив/очистка → разработка. SQL памяти и SQL-поле/классификатор разделены. ACP отклонён. Старый архитектурный черновик не принят. Sol6.1 max уже получил координацию dsh-фактической разведки; прежние исследования завершены.
+Три Sol6.1 max принимают фактические зоны. Native dsh выдал pilot/full-map raw; следом отдельная Astra max проверяет факты и вердикты с чистым контекстом. Подробный промпт для новой ведущей сессии сохранён. Отсечённый черновик и журнал уже в архиве.
 
 | Поле | Состояние |
 |---|---|
@@ -14,7 +14,7 @@
 | Main | `cf70bf4adfde6e465b5330455da9cbb9477ba251` |
 | Cargo ledger | `dev/sol/p1p2-20261114/CARGO-LEASE.json` |
 
-Передача: **COMPLETE_PACKAGE_COURSE_SAVED_SOL_FACT_COORDINATION_STARTED**. Facts first, then intended meaning/development ideas, forks, choice, full agreed package, migration/acceptance, history detachment and cleanup, development.; SQL in memory and SQL field/classifier are distinct; static classifiers and cache layers require explicit coverage.; ACP rejected; premature architecture draft not accepted or an execution basis.; Same Sol6.1 max assigned actual dsh scout coordination; native dsh launch awaits evidence.
+Передача: **PARALLEL_FACT_ACCEPTANCE_SAVED_CLEAN_REVIEW_PENDING**. Three Sol lanes active; dsh raw delivered; independent clean Astra review not started yet.; Fresh primary session before planning; current prompt and source locations saved.; Archive contains removed draft/history; ordinary entry uses current facts and conditions.
 
 Принятая техническая база: `ROOT-ACCEPT-ENTRY-RENDERER-20261115`. Исторические scoped-приёмки (13) и их пределы сохранены в `dev/sol/architecture-plan-20261114/COVERAGE.md`. Они не заменяют текущие долги и не означают закрытия P1/P2.
 
@@ -32,14 +32,15 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 ### Следующие действия
 
-- Sol поднимает устойчивого dsh-разведчика и принимает начальную карту раздельных SQL-механизмов, статических классификаторов и кэшей.
-- По фактам восстановить намерение/поздние идеи всех элементов, связи и существенные развилки; инициировать нужную адресную внешнюю разведку.
-- Согласовать полный пакет/план, затем мигрировать реальные потребители, принять новый вход, архивировать/очистить и только затем разрабатывать.
+- Завершить приёмку трёх фактических зон и доступных raw/source оснований.
+- Запустить независимую Astra max с чистым контекстом на факты и вердикты Sol.
+- Перед планом передать пользователю текущий подробный промпт и вход для новой ведущей сессии.
 
 ### Параллельно
 
-- Sol6.1 max координирует новую фактическую зону; Root сохраняет общий текущий вход.
-- Прежние memory/GUI исследования завершены; не перезапускать их автоматически.
+- /root/gui_native_candidates_review_20261116: SQL memory / SQL field-classifier / static classifiers / cache layers
+- /root/bus_execution_fact_verdict_20261116: bus / reflex / codebox / execution / impact graph
+- /root/consumers_gui_fact_verdict_20261116: document consumers / schemas / loaders / currentness / install-recovery / residual GUI-browser-media
 
 ### Права и сохранность
 
@@ -50,7 +51,7 @@ Evidence: E-CLI-CORRECTED-PACKAGE. Предел: Internal useful correction; com
 
 | Фронт | Статус / владелец | Source / кандидат | Объём и запрос | Evidence / долги |
 |---|---|---|---|---|
-| WS-SYSTEM-FACT-MAP-20261116: Фактическая карта системы до архитектурного выбора | Sol_coordination_issued; dsh_launch_not_yet_confirmed; /root/gui_native_candidates_review_20261116 | read-only facts; own report territories; base `547ba7ad2a28e01fe016a0742d712257eedb8bc6`; candidate `—` | Separate SQL in memory, SQL field/classifier, static classifiers and cache layers; complete all-element functional map using existing reports.<br>Issue persistent dsh factual scout, accept evidence, propose judgement; no product development or cleanup. | E-COMPLETE-PACKAGE-COURSE-AND-FACT-SCOUT-20261116; — |
+| WS-SYSTEM-FACT-MAP-20261116: Фактическая карта системы до архитектурного выбора | dsh_raw_delivered; three_Sol_fact_acceptance_lanes_running; /root/gui_native_candidates_review_20261116 | read-only facts; own report territories; base `547ba7ad2a28e01fe016a0742d712257eedb8bc6`; candidate `—` | SQL/static/cache, bus/reflex/execution/graph and document-consumer/GUI zones; sole dsh dispatcher, separate Sol verdicts, clean Astra review next.<br>Issue persistent dsh factual scout, accept evidence, propose judgement; no product development or cleanup. | E-COMPLETE-PACKAGE-COURSE-AND-FACT-SCOUT-20261116; — |
 
 ## Назначение
 
