@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 slint::include_modules!();
+// grokbot: approved static r4 window drawn over the bridge facade.
+mod r4;
 
 mod terminal;
 
@@ -371,6 +373,10 @@ struct Ui {
     terminal_endpoint: String,
     terminal_thread: String,
     pending_terminal: Option<String>,
+    // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
+    pending_emergency: Option<String>,
+    emergency: Option<std::process::Child>,
+    emergency_endpoint: String,
     suggested_page: Option<i32>,
     force_help: bool,
     force_scroll: bool,
@@ -478,6 +484,9 @@ impl Ui {
     terminal_endpoint: String::new(),
     terminal_thread: String::new(),
     pending_terminal: None,
+    pending_emergency: None,
+    emergency: None,
+    emergency_endpoint: String::new(),
             suggested_page: None,
             force_help: false,
             force_scroll: false,
@@ -948,6 +957,10 @@ impl Ui {
                         if self.pending_terminal.as_deref() == Some(session) {
                             self.pending_terminal = None;
                             self.start_terminal(&view);
+                        }
+                        if self.pending_emergency.as_deref() == Some(session) {
+                            self.pending_emergency = None;
+                            self.start_emergency(&view);
                         }
                         if view.summary.id == session {
                             self.session_projects.insert(session.to_string(), view.summary.project_id.clone());
@@ -1740,6 +1753,89 @@ impl Ui {
                 self.status = format!("Native TUI не запущен: {}", short_chars(&error, 300));
             }
         }
+    }
+
+    // grokbot: emergency path only. The standard E1 terminal view (native
+    // menu / and /clear inside the Fractal window, GUI -> terminal -> GUI)
+    // stays on open_terminal/start_terminal above; its view technology is an
+    // open question to Sol (REQUESTS-SOL.md, question 3).
+    fn open_emergency(&mut self) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте сессию".into();
+            return;
+        };
+        if self.emergency.is_some() { self.status = "Аварийный терминал уже открыт".into(); return; }
+        if self.terminal.is_some() { self.status = "Сначала верните управление из терминала".into(); return; }
+        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), serde_json::json!({})) {
+            Ok(_) => {
+                self.pending_emergency = Some(session_id);
+                self.status = "Аварийный терминал: запрашиваю приватный native endpoint…".into();
+            }
+            Err(error) => self.status = format!("Аварийный терминал недоступен: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn start_emergency(&mut self, view: &fractal_execution::presentation::SessionView) {
+        let terminal = &view.terminal;
+        if !terminal.available {
+            self.status = format!("Аварийный терминал недоступен: {}", if terminal.reason.is_empty() { "socket backend is not active" } else { &terminal.reason });
+            return;
+        }
+        if self.state.session(&view.summary.id).is_some_and(|session| session.in_flight.is_some()) {
+            self.status = "Аварийный терминал ждёт завершения текущего хода".into();
+            return;
+        }
+        let thread = if terminal.history { Some(terminal.thread_id.as_str()) } else { None };
+        let profile = std::env::var("FRACTAL_CODEX_HOME").ok();
+        // Same lease as the in-window path: the GUI stops writing to this thread.
+        let _ = self.command(
+            OP_TERMINAL_LEASE,
+            serde_json::json!({"session_id": view.summary.id}),
+            serde_json::json!({"owner":"terminal","endpoint":terminal.endpoint,"thread_id":terminal.thread_id}),
+        );
+        match terminal::spawn_codex_console(&terminal.endpoint, thread, &terminal.cwd, profile.as_deref()) {
+            Ok(child) => {
+                self.emergency = Some(child);
+                self.emergency_endpoint = terminal.endpoint.clone();
+                r4::set_external_terminal(true);
+                self.status = format!("Аварийный терминал открыт во внешнем окне · {}", if terminal.history { "resume" } else { "new thread" });
+            }
+            Err(error) => {
+                let _ = self.command(
+                    OP_TERMINAL_LEASE,
+                    serde_json::json!({"session_id": view.summary.id}),
+                    serde_json::json!({"owner":"gui","endpoint":terminal.endpoint}),
+                );
+                self.status = format!("Аварийный терминал не запущен: {}", short_chars(&error, 300));
+            }
+        }
+    }
+
+    fn poll_emergency(&mut self) {
+        let exited = self.emergency.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if exited { self.reclaim_emergency(); }
+    }
+
+    fn reclaim_emergency(&mut self) {
+        if let Some(mut child) = self.emergency.take() {
+            if matches!(child.try_wait(), Ok(None)) { let _ = child.kill(); }
+            let _ = child.wait();
+        }
+        if !self.emergency_endpoint.is_empty() {
+            let _ = self.command(
+                OP_TERMINAL_LEASE,
+                serde_json::json!({"session_id": self.state.active_session.clone().unwrap_or_default()}),
+                serde_json::json!({"owner":"gui","endpoint":self.emergency_endpoint}),
+            );
+            self.emergency_endpoint.clear();
+        }
+        r4::set_external_terminal(false);
+        self.status = "Ввод возвращён Fractal; родная история продолжается".into();
+    }
+
+    fn terminal_reclaim(&mut self) {
+        if self.emergency.is_some() || !self.emergency_endpoint.is_empty() { self.reclaim_emergency(); }
+        else if self.terminal_open || self.terminal.is_some() { self.terminal_close(); }
     }
 
     fn terminal_send(&mut self, text: &str) {
@@ -2540,6 +2636,12 @@ impl Ui {
     }
 
     fn sync(&mut self, ui: &AppWindow) {
+        self.poll_emergency();
+        self.sync_bridge(ui);
+        r4::project(ui);
+    }
+
+    fn sync_bridge(&mut self, ui: &AppWindow) {
         if let Some(session) = self.terminal.as_ref() {
             ui.set_terminal_text(session.snapshot().into());
         }
@@ -3002,6 +3104,25 @@ fn parse_arg(args: &[String], name: &str) -> Option<String> {
 
 fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
     {
+        // grokbot: standard E1 path (Sol 18.11): existing ConPTY + real Codex TUI in the tab.
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_terminal_open_native(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_terminal(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_terminal_emergency(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_emergency(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_terminal_reclaim(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().terminal_reclaim(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
         let weak = ui.as_weak();
         ui.on_navigation_picked(move |kind,id| { if let Some(ui)=weak.upgrade() {
             if kind == "session" { ui.invoke_session_picked(id); }
@@ -3423,6 +3544,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 1 => { if let Some(ui) = ui_handle.upgrade() { ui.window().set_maximized(!ui.window().is_maximized()); } }
                 _ => { if let Some(ui) = ui_handle.upgrade() { let _ = ui.hide(); } let _ = slint::quit_event_loop(); }
             });
+            r4::bind(&ui);
+            r4::project(&ui);
             ui.run()?;
             std::process::exit(EXIT_CODE.load(Ordering::SeqCst));
         }
@@ -3439,6 +3562,8 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let state = Rc::new(RefCell::new(bridge));
     bind_callbacks(&ui, state.clone());
+    r4::bind(&ui);
+    state.borrow_mut().sync(&ui);
 
     let mascot_timer = slint::Timer::default();
     let mut mascot_clock = fractal_execution::model::now_ms();

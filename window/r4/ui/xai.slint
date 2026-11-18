@@ -1,0 +1,190 @@
+// r4 example surface: how a real page (x.ai, captured 17.11.2026 14:30 MSK via HTTP GET of https://x.ai)
+// renders inside Fractal. Text and structure are taken verbatim from the page's HTML; colours are the
+// site's own CSS tokens (dark theme: --color-jet / white / fog / dove / umbra / charcoal).
+// Decision: the page keeps ITS OWN background inside an outlined viewport; Fractal's chrome stays palette G.
+// Not a browser engine: elements are redrawn natively (as if lifted from devtools), fonts are Inter/JetBrains Mono.
+import { Palette, Motion, Copy, Caption, Mono, Label } from "theme.slint";
+import { WebState } from "state.slint";
+
+global X {
+    out property <color> jet: #0A0A0A;       // hsl(0 0% 4%)   --background (dark)
+    out property <color> charcoal: #1A1A1A;  // hsl(0 0% 10%)  cards
+    out property <color> umbra: #1F2228;     // hsl(221 12% 14%) --border (dark)
+    out property <color> white: #FFFFFF;     // --primary (dark)
+    out property <color> dove: #D5D9E2;      // hsl(222 19% 86%)
+    out property <color> fog: #7D8187;       // hsl(216 4% 51%) --secondary
+}
+
+component XT inherits Text { font-family: "Inter"; color: X.white; wrap: word-wrap; vertical-alignment: center; }
+component XPill inherits Rectangle {
+    in property <string> label; in property <bool> solid: false;
+    height: 36px; width: xl.preferred-width + 32px; border-radius: 18px;
+    background: root.solid ? (ta.has-hover ? X.dove : X.white) : (ta.has-hover ? X.umbra : transparent);
+    border-width: root.solid ? 0px : 1px; border-color: X.umbra;
+    animate background { duration: Motion.fast; }
+    xl := XT { text: root.label; font-size: 13.5px; font-weight: 560; color: root.solid ? X.jet : X.white; wrap: no-wrap; horizontal-alignment: center; }
+    ta := TouchArea { mouse-cursor: pointer; }
+}
+component XCard inherits Rectangle {
+    in property <string> name; in property <string> line1: ""; in property <string> line2: "";
+    in property <bool> code: false;
+    background: X.charcoal; border-radius: 16px; border-width: 1px; border-color: X.umbra;
+    VerticalLayout { padding: 18px; spacing: 10px; alignment: start;
+        if root.line1 != "": Rectangle { background: X.jet; border-radius: 10px; height: inner.preferred-height;
+            inner := VerticalLayout { padding: 12px; spacing: 6px;
+                if !root.code: XT { text: root.line1; font-size: 12.5px; font-weight: 560; }
+                if !root.code: XT { text: root.line2; font-size: 12px; color: X.fog; }
+                if root.code: Mono { text: "❯ " + root.line1; font-size: 11.5px; color: X.white; wrap: word-wrap; overflow: clip; }
+                if root.code: Mono { text: root.line2; font-size: 11px; color: X.fog; wrap: word-wrap; overflow: clip; }
+            } }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout { XT { text: root.name; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
+            XT { text: "Explore →"; font-size: 12.5px; color: X.fog; horizontal-stretch: 0; } }
+    }
+}
+component Stat inherits VerticalLayout {
+    in property <string> v; in property <string> k;
+    spacing: 2px;
+    XT { text: root.v; font-size: 28px; font-weight: 600; }
+    XT { text: root.k; font-size: 12.5px; color: X.fog; }
+}
+component News inherits Rectangle {
+    in property <string> tag; in property <string> date; in property <string> title;
+    height: 64px;
+    Rectangle { y: 0; height: 1px; background: X.umbra; }
+    HorizontalLayout { spacing: 24px; padding-top: 1px;
+        XT { width: 160px; text: root.tag + " · " + root.date; font-size: 12px; color: X.fog; horizontal-stretch: 0; }
+        XT { text: root.title; font-size: 15px; font-weight: 520; }
+    }
+}
+
+export component XaiView inherits Rectangle {
+    // Our chrome strip: what this is, where the content comes from.
+    VerticalLayout { padding-left: 14px; padding-right: 14px; padding-bottom: 14px; spacing: 6px;
+        HorizontalLayout { height: 18px; spacing: 10px;
+            Label { text: "ПРИМЕР ОТРИСОВКИ · x.ai"; horizontal-stretch: 0; min-width: self.preferred-width; overflow: clip; }
+            Caption { text: "текст и структура — с x.ai 17.11.2026 · цвета — токены сайта · нарисовано элементами Fractal, не браузером"; font-size: 11px; color: Palette.tertiary; horizontal-alignment: left; horizontal-stretch: 1; }
+        }
+        vp := Rectangle { vertical-stretch: 1; background: X.jet; border-radius: 8px; clip: true;
+            border-width: 1px; border-color: Palette.term-line;
+            fl := Flickable { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                content-y <=> WebState.page-scroll;
+                content-height: pg.preferred-height;
+                property <length> cw: min(self.width - 64px, 1040px);
+                pg := VerticalLayout { x: (fl.width - fl.cw) / 2; width: fl.cw; spacing: 0px; padding-bottom: 40px;
+                    // nav
+                    HorizontalLayout { height: 64px; spacing: 22px;
+                        XT { text: "SpaceXSI"; font-size: 17px; font-weight: 700; horizontal-stretch: 0; letter-spacing: 0.2px; }
+                        Rectangle { width: 8px; }
+                        for n in ["Products", "Solutions", "Developer", "Company", "Pricing", "News"]: XT { text: n; font-size: 13px; color: X.dove; horizontal-stretch: 0; wrap: no-wrap; }
+                        Rectangle { horizontal-stretch: 1; }
+                        VerticalLayout { alignment: center; XPill { label: "Contact Sales"; } }
+                        VerticalLayout { alignment: center; XPill { label: "Try for free"; solid: true; } }
+                    }
+                    Rectangle { height: 1px; background: X.umbra; }
+                    // hero
+                    VerticalLayout { padding-top: 72px; padding-bottom: 56px; spacing: 20px; alignment: start;
+                        HorizontalLayout { alignment: center;
+                            Rectangle { height: 30px; width: bl.preferred-width + 24px; border-radius: 15px; border-width: 1px; border-color: X.umbra; background: X.charcoal.transparentize(0.4);
+                                bl := HorizontalLayout { x: 12px; spacing: 8px;
+                                    Rectangle { width: nb.preferred-width + 14px; height: 20px; y: 5px; border-radius: 10px; background: X.white;
+                                        nb := XT { text: "New"; font-size: 11px; font-weight: 640; color: X.jet; wrap: no-wrap; horizontal-alignment: center; } }
+                                    XT { text: "Meet Grok 4.7 · Our new model"; font-size: 12.5px; color: X.dove; wrap: no-wrap; }
+                                } } }
+                        XT { text: "Frontier AI models for everything you build."; font-size: 50px; font-weight: 600; horizontal-alignment: center; letter-spacing: -1px; }
+                        XT { text: "Reasoning, code, voice, images, and video. Trained on the world's largest supercluster."; font-size: 17px; color: X.fog; horizontal-alignment: center; }
+                        HorizontalLayout { alignment: center; spacing: 12px; padding-top: 8px;
+                            XPill { label: "Get API Access"; solid: true; } XPill { label: "View Documentation"; } }
+                    }
+                    // product cards
+                    HorizontalLayout { spacing: 14px; height: 250px;
+                        XCard { name: "Chat"; line1: "Explain quantum entanglement simply"; line2: "Two particles become linked — measuring one instantly determines the other, regardless of distance."; horizontal-stretch: 1; }
+                        XCard { name: "Build"; code: true; line1: "Migrate auth from sessions to JWT."; line2: "▸ read_file src/middleware/auth.ts · 68 lines\n▸ grep \"session\" src/ · 4 matches\n▸ read_file src/lib/jwt.ts · 42 lines"; horizontal-stretch: 1; }
+                    }
+                    Rectangle { height: 14px; }
+                    HorizontalLayout { spacing: 14px; height: 120px;
+                        XCard { name: "Bot"; horizontal-stretch: 1; } XCard { name: "Imagine"; horizontal-stretch: 1; } XCard { name: "Voice"; horizontal-stretch: 1; } }
+                    // developers
+                    VerticalLayout { padding-top: 96px; spacing: 14px; alignment: start;
+                        XT { text: "For developers"; font-size: 13px; color: X.fog; }
+                        XT { text: "One API.\nEvery modality."; font-size: 40px; font-weight: 600; letter-spacing: -0.8px; }
+                        XT { text: "Text, code, voice, images, and video — all through a single unified API. Start building in seconds."; font-size: 16px; color: X.fog; }
+                        HorizontalLayout { alignment: start; spacing: 12px; padding-top: 4px; XPill { label: "Get API Key"; solid: true; } XPill { label: "Read Docs"; } }
+                        HorizontalLayout { spacing: 56px; padding-top: 24px; alignment: start;
+                            Stat { v: "1M+"; k: "API calls per day"; } Stat { v: "<200ms"; k: "Median latency"; } Stat { v: "5+"; k: "Model families"; } }
+                    }
+                    // code sample
+                    Rectangle { height: 30px; }
+                    Rectangle { background: X.charcoal; border-radius: 14px; border-width: 1px; border-color: X.umbra; height: cb.preferred-height;
+                        cb := VerticalLayout { spacing: 0px;
+                            HorizontalLayout { height: 42px; padding-left: 16px; padding-right: 12px; spacing: 18px;
+                                XT { text: "Python"; font-size: 12.5px; font-weight: 600; horizontal-stretch: 0; wrap: no-wrap; }
+                                XT { text: "TypeScript"; font-size: 12.5px; color: X.fog; horizontal-stretch: 0; wrap: no-wrap; }
+                                XT { text: "TypeScript (OpenAI SDK)"; font-size: 12.5px; color: X.fog; horizontal-stretch: 0; wrap: no-wrap; }
+                                XT { text: "cURL"; font-size: 12.5px; color: X.fog; horizontal-stretch: 0; wrap: no-wrap; }
+                                Rectangle { horizontal-stretch: 1; }
+                                XT { text: "Copy"; font-size: 12px; color: X.fog; horizontal-stretch: 0; }
+                            }
+                            Rectangle { height: 1px; background: X.umbra; }
+                            HorizontalLayout { padding: 18px;
+                                Mono { font-size: 12.5px; color: X.dove; wrap: no-wrap; overflow: clip; vertical-alignment: top;
+                                    text: "import os\nfrom xai_sdk import Client\nfrom xai_sdk.chat import user\n\nclient = Client(\n    api_key=os.getenv(\"XAI_API_KEY\")\n)\n\nchat = client.chat.create(model=\"grok-4.7\")\nchat.append(user(\"Explain quantum computing\"))\n\nresponse = chat.sample()\nprint(response.content)"; }
+                            }
+                        }
+                    }
+                    // scale
+                    HorizontalLayout { padding-top: 96px; spacing: 80px; alignment: start;
+                        VerticalLayout { spacing: 4px; XT { text: "300M+"; font-size: 56px; font-weight: 600; letter-spacing: -1px; } XT { text: "queries processed daily"; font-size: 14px; color: X.fog; } }
+                        VerticalLayout { spacing: 4px; XT { text: "150K"; font-size: 56px; font-weight: 600; letter-spacing: -1px; } XT { text: "GPUs in 90 days to build Colossus"; font-size: 14px; color: X.fog; } }
+                    }
+                    // news
+                    VerticalLayout { padding-top: 96px; spacing: 0px; alignment: start;
+                        HorizontalLayout { height: 48px; XT { text: "Latest news"; font-size: 24px; font-weight: 600; horizontal-stretch: 1; } XT { text: "All posts"; font-size: 13px; color: X.fog; horizontal-stretch: 0; wrap: no-wrap; } }
+                        News { tag: "Product"; date: "Nov 2, 2026"; title: "Introducing Grok Bot 1.0"; }
+                        News { tag: "Product"; date: "Nov 2, 2026"; title: "Giving every team a data scientist with Grok Bot"; }
+                        News { tag: "Product"; date: "Oct 27, 2026"; title: "Your next sales teammate should be a Grok Bot"; }
+                        News { tag: "Company"; date: "Oct 22, 2026"; title: "Introducing the SpaceX Super Intelligence Partner Network"; }
+                    }
+                    // get started
+                    VerticalLayout { padding-top: 96px; spacing: 18px; alignment: start;
+                        XT { text: "Choose how to get started"; font-size: 32px; font-weight: 600; horizontal-alignment: center; }
+                        HorizontalLayout { spacing: 14px;
+                            Rectangle { horizontal-stretch: 1; background: X.charcoal; border-radius: 16px; border-width: 1px; border-color: X.umbra; height: g1.preferred-height;
+                                g1 := VerticalLayout { padding: 24px; spacing: 8px;
+                                    XT { text: "Build on your own"; font-size: 18px; font-weight: 600; }
+                                    XT { text: "Launch your AI-powered product with:"; font-size: 13.5px; color: X.fog; }
+                                    for b in ["Access to all Grok models", "Usage-based pricing", "Automatically increasing rate limits", "Comprehensive documentation and guides"]: XT { text: "✓  " + b; font-size: 13.5px; color: X.dove; }
+                                    HorizontalLayout { alignment: start; padding-top: 8px; XPill { label: "Start Building"; solid: true; } }
+                                } }
+                            Rectangle { horizontal-stretch: 1; background: X.charcoal; border-radius: 16px; border-width: 1px; border-color: X.umbra; height: g2.preferred-height;
+                                g2 := VerticalLayout { padding: 24px; spacing: 8px;
+                                    XT { text: "Get extra support"; font-size: 18px; font-weight: 600; }
+                                    XT { text: "Custom rate limits and hands-on support for your team."; font-size: 13.5px; color: X.fog; }
+                                    for b in ["Dedicated onboarding support", "Custom rate limits", "Billing via monthly invoices", "Single sign-on and audit logging", "Data residency options"]: XT { text: "✓  " + b; font-size: 13.5px; color: X.dove; }
+                                    HorizontalLayout { alignment: start; padding-top: 8px; XPill { label: "Contact Sales"; } }
+                                } }
+                        }
+                    }
+                    // footer
+                    VerticalLayout { padding-top: 80px; spacing: 0px;
+                        Rectangle { height: 1px; background: X.umbra; }
+                        HorizontalLayout { height: 56px; XT { text: "© 2026 SpaceX Super Intelligence LLC"; font-size: 12px; color: X.fog; horizontal-stretch: 1; } XT { text: "Built with Grok"; font-size: 12px; color: X.fog; horizontal-stretch: 0; wrap: no-wrap; } }
+                    }
+                }
+            }
+            // r4 DS overlay scrollbar: 6px thumb, widens to 8px on hover, fades with Motion.fast.
+            property <length> vh: fl.height;
+            property <length> ch: max(fl.height, fl.content-height);
+            sb := TouchArea { x: parent.width - 14px; width: 12px; y: 2px; height: parent.height - 4px; mouse-cursor: default; }
+            Rectangle {
+                width: sb.has-hover ? 8px : 6px; x: parent.width - self.width - 3px;
+                height: max(28px, (parent.height - 8px) * vp.vh / vp.ch);
+                y: 4px + (parent.height - 8px - self.height) * (-fl.content-y) / max(1px, vp.ch - vp.vh);
+                border-radius: self.width / 2;
+                background: sb.has-hover ? Palette.scroll-thumb-hover : Palette.scroll-thumb;
+                visible: vp.ch > vp.vh + 1px;
+                animate width, background { duration: Motion.fast; }
+            }
+        }
+    }
+}

@@ -1,0 +1,372 @@
+import { Palette, Motion, Copy, Caption, Mono, Glyph, Label, Icon, Hair } from "theme.slint";
+import { Btn, IconBtn, Choice, Menu, Switch } from "widgets.slint";
+import { Shell, ChatState, MediaState, WebState, SideState, NavItem, Track, SettingRow, ProviderRow } from "state.slint";
+import { Feed } from "feed.slint";
+import { XaiView } from "xai.slint";
+
+component PageHead inherits HorizontalLayout {
+    in property <string> title; in property <string> note;
+    spacing: 12px; height: 64px; padding-top: 14px;
+    VerticalLayout { spacing: 3px; alignment: center; horizontal-stretch: 1;
+        Copy { text: root.title; font-size: 17px; font-weight: 600; }
+        Caption { text: root.note; font-size: 12px; }
+    }
+    VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: "Вернуться к беседе"; kind: "soft"; has-icon: true; icon: @image-url("../assets/glyphs/arrow-left.svg"); hint: "Esc"; activated => { Shell.overlay = ""; } } }
+}
+
+export component JournalPage inherits Rectangle {
+    // r4: top-level page enters with a short fade (Fluent 2 "top level" transition).
+    opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
+    property <length> colw: min(root.width - 56px, 820px);
+    VerticalLayout { x: (root.width - root.colw) / 2; width: root.colw; spacing: 8px; padding-bottom: 16px;
+        PageHead { title: "Журнал сессий"; note: "Закрытие вкладки завершает её CLI, история остаётся здесь. Удаление — отдельное действие."; }
+        Flickable { vertical-stretch: 1; content-height: jl.preferred-height;
+            jl := VerticalLayout { spacing: 2px; alignment: start;
+                for j in Shell.journal: Rectangle {
+                    height: j.kind == "group" ? 34px : 54px; border-radius: 9px;
+                    background: j.kind != "group" && jt.has-hover ? Palette.quiet : transparent;
+                    if j.kind == "group": HorizontalLayout { padding-top: 12px; padding-left: 10px; Label { text: j.title; } }
+                    if j.kind != "group": HorizontalLayout { padding-left: 12px; padding-right: 8px; spacing: 10px;
+                        VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                            Copy { text: j.title; font-size: 13px; font-weight: 520; }
+                            Caption { text: j.detail; font-size: 11.5px; color: Palette.tertiary; }
+                        }
+                        HorizontalLayout { width: 214px; horizontal-stretch: 0; spacing: 7px;
+                            Rectangle { width: 7px; Rectangle { y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 3.5px; background: j.state == "open" ? Palette.ok : Palette.tertiary.transparentize(0.3); } }
+                            Caption { text: j.state == "open" ? "открыта во вкладке" : j.state == "closed" ? "вкладка закрыта · CLI завершён" : j.state; font-size: 11.5px; vertical-alignment: center; } }
+                        VerticalLayout { alignment: center; width: 150px; horizontal-stretch: 0; Btn { label: j.state == "open" ? "Перейти" : "Вернуть во вкладку"; kind: "soft"; activated => { Shell.journal-action(j.id, "open"); } } }
+                        VerticalLayout { alignment: center; width: 84px; horizontal-stretch: 0; Btn { label: "Удалить…"; kind: "danger"; enabled: Shell.delete-available; hint: Shell.delete-available ? "Удаляет сохранённую историю этой сессии в Fractal. Спросит подтверждение." : "Удаление недоступно: в host нет операции session.delete (запрос к Sol)"; activated => { Shell.journal-action(j.id, "delete"); } } }
+                    }
+                    jt := TouchArea { enabled: false; }
+                }
+            }
+        }
+    }
+}
+
+// Settings: sections on the left, one section on the right. Quiet rows, small group captions.
+component NavRow inherits Rectangle {
+    in property <string> id; in property <string> label;
+    height: 34px; border-radius: 8px;
+    background: Shell.settings-section == root.id ? Palette.hover : (ta.has-hover ? Palette.quiet : transparent);
+    animate background { duration: Motion.fast; }
+    accessible-role: button; accessible-label: root.label;
+    // r4: active-section indicator (2px accent bar), grows in 160ms.
+    Rectangle { x: 0; width: 2px; border-radius: 1px; background: Palette.accent;
+        height: Shell.settings-section == root.id ? 16px : 0px; y: (parent.height - self.height) / 2;
+        animate height { duration: Motion.base; easing: cubic-bezier(0.2, 0, 0, 1); } }
+    HorizontalLayout { padding-left: 12px; padding-right: 8px;
+        Copy { text: root.label; vertical-alignment: center; font-weight: Shell.settings-section == root.id ? 600 : 400;
+            color: Shell.settings-section == root.id ? Palette.fg : Palette.secondary; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { Shell.settings-nav(root.id); } }
+}
+component GroupCap inherits HorizontalLayout { in property <string> text; in property <string> hint: "";
+    padding-top: 20px; padding-bottom: 6px; padding-right: 4px; spacing: 12px;
+    Label { text: root.text; horizontal-stretch: 0; }
+    // r4: the explanation moves out of the caps label into a quiet right-aligned hint.
+    if root.hint != "": Caption { text: root.hint; font-size: 11px; color: Palette.tertiary; horizontal-stretch: 1; horizontal-alignment: right; }
+}
+// r4: grouped list surface (Windows 11 / macOS settings pattern): one quiet card per group, hairline separators.
+component Card inherits Rectangle { background: Palette.quiet; border-radius: 10px; clip: true; }
+component Sep inherits Rectangle { height: 1px; Rectangle { x: 12px; width: parent.width - 24px; height: 1px; background: Palette.line; } }
+component Dot inherits Rectangle { in property <string> state;
+    width: 7px; height: 7px; border-radius: 3.5px;
+    background: root.state == "ok" ? Palette.ok : (root.state == "login" ? Palette.warn : Palette.tertiary); }
+component ProvLine inherits Rectangle {
+    in property <ProviderRow> p; in property <string> action: "Настроить";
+    callback act();
+    height: 56px; background: ta.has-hover ? Palette.hover : transparent;
+    animate background { duration: Motion.fast; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.act(); } }
+    HorizontalLayout { padding-left: 12px; padding-right: 8px; spacing: 12px;
+        VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Copy { text: root.p.title; font-weight: 560; }
+            Caption { text: root.p.detail; font-size: 11.5px; }
+        }
+        // r4: status as a colour-coded chip (dot + word), same states as before.
+        if root.p.status != "": VerticalLayout { alignment: center; horizontal-stretch: 0;
+            Rectangle { height: 22px; border-radius: 11px; width: chip.preferred-width;
+                background: root.p.state == "ok" ? Palette.ok-bg : root.p.state == "login" ? Palette.warn-bg : Palette.quiet;
+                chip := HorizontalLayout { padding-left: 8px; padding-right: 10px; spacing: 6px;
+                    Rectangle { width: 7px; Dot { y: (parent.height - 7px) / 2; state: root.p.state; } }
+                    Caption { text: root.p.status; font-size: 11.5px; vertical-alignment: center; color: root.p.state == "login" ? Palette.warn : root.p.state == "ok" ? Palette.ok : Palette.secondary; }
+                } } }
+        VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: root.action; kind: "soft"; activated => { root.act(); } } }
+    }
+}
+component KV inherits HorizontalLayout { in property <string> k; in property <string> v; in property <bool> mono: false;
+    spacing: 16px; padding-top: 6px; padding-bottom: 6px; padding-left: 12px; padding-right: 12px;
+    Caption { text: root.k; width: 150px; horizontal-stretch: 0; vertical-alignment: center; }
+    if !root.mono: Copy { text: root.v; wrap: word-wrap; overflow: clip; horizontal-stretch: 1; vertical-alignment: center; }
+    if root.mono: Mono { text: root.v; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+}
+
+export component SettingsPage inherits Rectangle {
+    // r4: top-level page enters with a short fade (Fluent 2 "top level" transition).
+    opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
+    property <length> colw: min(root.width - 56px, 900px);
+    property <string> sub: Shell.settings-sub;
+    property <bool> sub-native: sub == "native:codex" || sub == "native:grok" || sub == "native:deepseek";
+    property <bool> sub-agg: sub == "agg:openrouter" || sub == "agg:ollama";
+    VerticalLayout { x: (root.width - root.colw) / 2; width: root.colw; spacing: 6px; padding-bottom: 16px;
+        PageHead { title: "Настройки"; note: "Слева — разделы, справа — один раздел"; }
+        HorizontalLayout { spacing: 28px; vertical-stretch: 1;
+            VerticalLayout { width: 176px; horizontal-stretch: 0; spacing: 2px; alignment: start; padding-top: 14px;
+                NavRow { id: "view"; label: "Вид"; }
+                NavRow { id: "providers"; label: "Поставщики"; }
+                NavRow { id: "assistant"; label: "Ассистент"; }
+                NavRow { id: "memory"; label: "Память"; }
+                NavRow { id: "diag"; label: "Диагностика"; }
+            }
+            Flickable { horizontal-stretch: 1; content-height: sl.preferred-height;
+                sl := VerticalLayout { spacing: 2px; alignment: start; padding-bottom: 24px; padding-top: 0px;
+                    // ---- Providers: list ----
+                    if Shell.settings-section == "providers" && sub == "": VerticalLayout { spacing: 2px;
+                        GroupCap { text: "РОДНЫЕ · СВОЯ ОБВЯЗКА CLI"; hint: "модели выбирает сам CLI"; }
+                        Card { height: nl.preferred-height; nl := VerticalLayout { spacing: 0px;
+                            for p[k] in Shell.natives: VerticalLayout { if k > 0: Sep { } ProvLine { p: p; act => { Shell.provider-act("open-native", p.id); } } } } }
+                        GroupCap { text: "АГРЕГАТОРЫ"; hint: "здесь выбираются модели для композера"; }
+                        if Shell.aggregators.length > 0: Card { height: al.preferred-height; al := VerticalLayout { spacing: 0px;
+                            for p[k] in Shell.aggregators: VerticalLayout { if k > 0: Sep { } ProvLine { p: p; act => { Shell.provider-act("open-agg", p.id); } } } } }
+                        if Shell.aggregators.length > 0: Rectangle { height: 6px; }
+                        Rectangle { height: 46px; border-radius: 10px; border-width: 1px; border-color: Palette.strong-line;
+                            background: ad.has-hover ? Palette.quiet : transparent;
+                            // dashed look: gaps over a solid hairline
+                            for k in 60: Rectangle { x: 14px + k * 14px; y: 0; width: 6px; height: 1px; background: Palette.bg; visible: self.x < parent.width - 16px; }
+                            for k in 60: Rectangle { x: 14px + k * 14px; y: parent.height - 1px; width: 6px; height: 1px; background: Palette.bg; visible: self.x < parent.width - 16px; }
+                            HorizontalLayout { padding-left: 14px; spacing: 8px; alignment: start;
+                                Copy { text: "+"; font-size: 16px; color: Palette.secondary; vertical-alignment: center; }
+                                Copy { text: "Добавить поставщика"; color: Palette.secondary; vertical-alignment: center; }
+                            }
+                            ad := TouchArea { mouse-cursor: pointer; clicked => { Shell.provider-act("add", ""); } }
+                        }
+                        if Shell.aggregators.length == 0: HorizontalLayout { padding-left: 14px; padding-top: 6px;
+                            Caption { text: "Пока ни одного. Модели появятся здесь после добавления агрегатора."; font-size: 11.5px; } }
+                    }
+                    // ---- Providers: native detail ----
+                    if Shell.settings-section == "providers" && root.sub-native: VerticalLayout { spacing: 2px;
+                        HorizontalLayout { alignment: start; padding-top: 8px; Btn { label: "Поставщики"; has-icon: true; icon: @image-url("../assets/glyphs/arrow-left.svg"); activated => { Shell.provider-act("back", ""); } } }
+                        HorizontalLayout { padding-left: 12px; padding-top: 10px; spacing: 10px;
+                            VerticalLayout { spacing: 3px; horizontal-stretch: 1;
+                                Copy { text: Shell.sub-title; font-size: 16px; font-weight: 600; }
+                                Caption { text: Shell.sub-detail; }
+                            }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0;
+                                Rectangle { height: 22px; border-radius: 11px; width: hc.preferred-width;
+                                    background: Shell.sub-state == "ok" ? Palette.ok-bg : Shell.sub-state == "login" ? Palette.warn-bg : Palette.quiet;
+                                    hc := HorizontalLayout { padding-left: 8px; padding-right: 10px; spacing: 6px;
+                                        Rectangle { width: 7px; Dot { y: (parent.height - 7px) / 2; state: Shell.sub-state; } }
+                                        Caption { text: Shell.sub-status; font-size: 11.5px; vertical-alignment: center; color: Shell.sub-state == "login" ? Palette.warn : Shell.sub-state == "ok" ? Palette.ok : Palette.secondary; } } } }
+                        }
+                        GroupCap { text: "ВХОД"; }
+                        Card { height: lg.preferred-height; lg := HorizontalLayout { padding-left: 12px; padding-right: 8px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
+                            Copy { text: Shell.sub-state == "ok" ? "Вход выполнен в родном CLI" : "Нужно войти в родном CLI"; vertical-alignment: center; horizontal-stretch: 1; }
+                            Btn { min-width: self.preferred-width; horizontal-stretch: 0; label: Shell.sub-state == "ok" ? "Войти заново" : "Войти"; kind: Shell.sub-state == "ok" ? "soft" : "strong"; activated => { Shell.provider-act("login", ""); } }
+                        } }
+                        GroupCap { text: "ПУТЬ К CLI"; }
+                        Card { height: pt.preferred-height; pt := HorizontalLayout { padding-left: 12px; padding-right: 8px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
+                            Mono { text: Shell.sub-path + "   · из PATH (демо, не проверяется)"; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                            Btn { min-width: self.preferred-width; horizontal-stretch: 0; label: "Изменить…"; kind: "soft"; activated => { Shell.provider-act("path", ""); } }
+                        } }
+                        GroupCap { text: "ПРАВА ДЕЛЕГАТА"; hint: "из общего контракта Fractal"; }
+                        Card { height: rl.preferred-height; rl := VerticalLayout { spacing: 0px;
+                            for r[k] in Shell.sub-rows: VerticalLayout { if k > 0: Sep { }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px; padding-top: 4px; padding-bottom: 4px; Switch { label: r.title; detail: r.detail; on: r.on; enabled: false; } } } } }
+                        HorizontalLayout { padding-left: 12px; padding-top: 8px;
+                            Caption { text: "Права одинаковы для всех родных и меняются в одном месте — в контракте. Модели здесь не выбираются: их выбирает сам CLI."; wrap: word-wrap; overflow: clip; font-size: 11.5px; } }
+                    }
+                    // ---- Providers: add (choose aggregator) ----
+                    if Shell.settings-section == "providers" && sub == "agg-new": VerticalLayout { spacing: 2px;
+                        HorizontalLayout { alignment: start; padding-top: 8px; Btn { label: "Поставщики"; has-icon: true; icon: @image-url("../assets/glyphs/arrow-left.svg"); activated => { Shell.provider-act("back", ""); } } }
+                        HorizontalLayout { padding-left: 12px; padding-top: 10px; VerticalLayout { spacing: 3px;
+                            Copy { text: "Добавить поставщика"; font-size: 16px; font-weight: 600; }
+                            Caption { text: "Агрегатор даёт много моделей под одним ключом. Выбор моделей — внутри поставщика."; wrap: word-wrap; overflow: clip; } } }
+                        GroupCap { text: "ДОСТУПНЫЕ АГРЕГАТОРЫ · ДЕМО"; }
+                        if Shell.agg-candidates.length > 0: Card { height: cl.preferred-height; cl := VerticalLayout { spacing: 0px;
+                            for p[k] in Shell.agg-candidates: VerticalLayout { if k > 0: Sep { } ProvLine { p: p; action: "Открыть"; act => { Shell.provider-act("open-agg", p.id); } } } } }
+                        if Shell.agg-candidates.length == 0: HorizontalLayout { padding-left: 12px; Caption { text: "Все демо-агрегаторы уже добавлены."; } }
+                    }
+                    // ---- Providers: aggregator screen ----
+                    if Shell.settings-section == "providers" && root.sub-agg: VerticalLayout { spacing: 2px;
+                        HorizontalLayout { alignment: start; padding-top: 8px; Btn { label: "Поставщики"; has-icon: true; icon: @image-url("../assets/glyphs/arrow-left.svg"); activated => { Shell.provider-act("back", ""); } } }
+                        HorizontalLayout { padding-left: 12px; padding-top: 10px; padding-right: 8px; spacing: 10px;
+                            VerticalLayout { spacing: 3px; horizontal-stretch: 1;
+                                Copy { text: Shell.sub-title; font-size: 16px; font-weight: 600; }
+                                Caption { text: Shell.sub-detail; }
+                            }
+                            if Shell.sub-state != "ok": VerticalLayout { alignment: center; horizontal-stretch: 0;
+                                Btn { min-width: self.preferred-width; label: "Добавить"; kind: "strong"; activated => { Shell.provider-act("confirm-add", Shell.sub-title == "Ollama" ? "ollama" : "openrouter"); } } }
+                            if Shell.sub-state == "ok": VerticalLayout { alignment: center; horizontal-stretch: 0;
+                                Btn { min-width: self.preferred-width; label: "Убрать из списка"; kind: "soft"; activated => { Shell.provider-act("remove", Shell.sub-title == "Ollama" ? "ollama" : "openrouter"); } } }
+                        }
+                        GroupCap { text: "ОПЛАТА И ДОСТУП"; }
+                        Card { height: pa.preferred-height; pa := VerticalLayout { spacing: 0px; padding-top: 2px; padding-bottom: 2px;
+                        KV { k: "Кто платит"; v: Shell.sub-payer; }
+                        Sep { }
+                        KV { k: "Обвязка"; v: Shell.sub-path; }
+                        Sep { }
+                        HorizontalLayout { spacing: 16px; padding-top: 6px; padding-bottom: 6px; padding-left: 12px; padding-right: 8px;
+                            Caption { text: "Ключ"; width: 150px; horizontal-stretch: 0; vertical-alignment: center; }
+                            Mono { text: Shell.sub-title == "Ollama" ? "не нужен — локально" : "•••• демо: ключ не вводится и не хранится"; color: Palette.secondary; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+                            if Shell.sub-title != "Ollama": Btn { min-width: self.preferred-width; horizontal-stretch: 0; label: "Указать ключ…"; kind: "soft"; activated => { Shell.provider-act("key", ""); } }
+                        } } }
+                        GroupCap { text: "МОДЕЛИ"; hint: "включённые показываются в композере"; }
+                        HorizontalLayout { padding-left: 12px; padding-right: 8px; padding-bottom: 6px;
+                            Rectangle { height: 34px; border-radius: 8px; background: Palette.quiet; border-width: 1px; border-color: si.has-focus ? Palette.strong-line : transparent;
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                    Icon { source: @image-url("../assets/glyphs/scan.svg"); size: 13px; tint: Palette.tertiary; }
+                                    Rectangle { horizontal-stretch: 1;
+                                        if si.text == "": Caption { x: 0; width: parent.width; height: parent.height; vertical-alignment: center; text: "Поиск модели"; color: Palette.tertiary; }
+                                        si := TextInput { width: parent.width; height: parent.height; vertical-alignment: center; single-line: true; font-family: "Inter"; font-size: 13px; color: Palette.fg;
+                                            text <=> Shell.agg-search; edited => { Shell.agg-search-edited(self.text); } }
+                                    }
+                                }
+                            }
+                        }
+                        if Shell.sub-rows.length > 0: Card { height: ml.preferred-height; ml := VerticalLayout { spacing: 0px;
+                            for r[k] in Shell.sub-rows: VerticalLayout { if k > 0: Sep { }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px; padding-top: 2px; padding-bottom: 2px;
+                                    Switch { label: r.title; detail: r.detail; on: r.on; toggled(v) => { Shell.setting-toggled(r.id, v); } } } } } }
+                        if Shell.sub-rows.length == 0: HorizontalLayout { padding-left: 12px; padding-top: 6px; Caption { text: "Ничего не найдено."; } }
+                        HorizontalLayout { padding-left: 12px; padding-top: 10px;
+                            Caption { text: Shell.sub-state == "ok" ? "Включённые модели появляются в выборе модели композера." : "Модели станут доступны композеру после «Добавить». Демо: ничего не подключается."; wrap: word-wrap; overflow: clip; font-size: 11.5px; } }
+                    }
+                    // ---- Other sections: grouped rows as before ----
+                    for s[i] in Shell.settings: VerticalLayout {
+                        if s.section == Shell.settings-section && (i == 0 || Shell.settings[i - 1].group != s.group): GroupCap { text: s.group; }
+                        if s.section == Shell.settings-section && s.id == "memory-detail": Rectangle { background: Palette.quiet; border-radius: 8px; height: md.preferred-height;
+                            md := VerticalLayout { padding: 12px; spacing: 6px;
+                                Copy { text: s.title; font-weight: 560; }
+                                Text { text: s.detail; wrap: word-wrap; color: Palette.secondary; font-size: 12px; }
+                                HorizontalLayout { alignment: start; spacing: 4px;
+                                    Btn { label: "Исправить запись"; kind: "soft"; activated => { Shell.setting-toggled("memory-fix", true); } }
+                                    // grokbot: «Забыть запись» removed — automatic memory function (решение Юрия 18.11).
+                                }
+                            } }
+                        // r4: rows of one group read as one card (rounded first/last, hairline between).
+                        if s.section == Shell.settings-section && s.id != "memory-detail" && s.detail != "@button": seg := Rectangle {
+                            property <bool> first: i == 0 || Shell.settings[i - 1].group != s.group || Shell.settings[i - 1].detail == "@button";
+                            property <bool> last: i == Shell.settings.length - 1 || Shell.settings[i + 1].group != s.group || Shell.settings[i + 1].detail == "@button" || Shell.settings[i + 1].id == "memory-detail";
+                            background: Palette.quiet; height: sw.preferred-height;
+                            border-top-left-radius: self.first ? 10px : 0px; border-top-right-radius: self.first ? 10px : 0px;
+                            border-bottom-left-radius: self.last ? 10px : 0px; border-bottom-right-radius: self.last ? 10px : 0px;
+                            if !seg.first: Rectangle { x: 12px; y: 0; width: parent.width - 24px; height: 1px; background: Palette.line; }
+                            sw := HorizontalLayout { padding-left: 12px; padding-right: 12px; padding-top: 4px; padding-bottom: 4px;
+                                Switch { label: s.title; detail: s.detail; on: s.on; enabled: s.enabled; toggled(v) => { Shell.setting-toggled(s.id, v); } } } }
+                        if s.section == Shell.settings-section && s.detail == "@button": HorizontalLayout { alignment: start; padding-top: 2px; padding-left: 8px; Btn { label: s.title; kind: s.on ? "strong" : "soft"; activated => { Shell.setting-toggled(s.id, true); } } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component DiffPage inherits Rectangle {
+    // r4: top-level page enters with a short fade (Fluent 2 "top level" transition).
+    opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
+    property <length> colw: min(root.width - 56px, 880px);
+    VerticalLayout { x: (root.width - root.colw) / 2; width: root.colw; spacing: 6px;
+        PageHead { title: Shell.diff-title; note: "Полный diff из ответа · демо-данные"; }
+        Feed { vertical-stretch: 1; items: Shell.diff-feed; column: root.colw; }
+    }
+}
+
+component Para inherits TextInput {
+    in property <int> index;
+    read-only: true; single-line: false; wrap: word-wrap;
+    font-family: "Inter"; font-size: 14.5px; color: Palette.fg;
+    selection-background-color: Palette.accent.transparentize(0.65); selection-foreground-color: Palette.fg;
+    changed cursor-position-byte-offset => { WebState.select(root.index, self.anchor-position-byte-offset, self.cursor-position-byte-offset); }
+    changed anchor-position-byte-offset => { WebState.select(root.index, self.anchor-position-byte-offset, self.cursor-position-byte-offset); }
+}
+
+export component WebPage inherits Rectangle {
+    property <length> colw: min(root.width - 48px, 720px);
+    VerticalLayout {
+        // Browser bar = ordinary layout rows of fixed height; the page always starts below them.
+        // Row 1: back / forward / reload + address (elides). Row 2: chat toggle and "hide bar" on the right.
+        if WebState.chrome: Rectangle { height: 40px;
+            HorizontalLayout { padding-left: 14px; padding-right: 14px; padding-top: 6px; padding-bottom: 2px; spacing: 4px;
+                IconBtn { icon: @image-url("../assets/glyphs/arrow-left.svg"); hint: "Назад (демо)"; enabled: false; }
+                IconBtn { icon: @image-url("../assets/glyphs/arrow-right.svg"); hint: "Вперёд (демо)"; enabled: false; }
+                IconBtn { icon: @image-url("../assets/glyphs/refresh.svg"); hint: "Обновить страницу"; activated => { WebState.go("reload"); } }
+                Rectangle { border-radius: 8px; background: Palette.quiet; horizontal-stretch: 1; min-width: 60px;
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 8px;
+                        Icon { source: @image-url("../assets/glyphs/globe.svg"); size: 13px; tint: Palette.tertiary; }
+                        Mono { text: WebState.url; font-size: 12px; color: Palette.secondary; horizontal-stretch: 1; min-width: 0px; }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 34px;
+            HorizontalLayout { padding-left: 14px; padding-right: 14px; padding-top: 2px; padding-bottom: 4px; spacing: 4px; alignment: end;
+                Btn { label: root.width < 420px ? "" : (WebState.split ? "Только страница" : "Рядом с беседой"); has-icon: true; icon: @image-url("../assets/glyphs/columns.svg"); selected: WebState.split;
+                    hint: WebState.split ? "Скрыть чат рядом в этой вкладке" : "Показать чат рядом в этой вкладке"; activated => { WebState.split-toggle(); } }
+                Btn { label: WebState.chrome ? "Скрыть панель" : (root.width < 420px ? "Адрес" : "Показать адресную строку");
+                    hint: WebState.chrome ? "Скрыть адресную строку" : "Вернуть адресную строку"; activated => { WebState.chrome-toggle(); } }
+            }
+        }
+        // One-time choice, asked on the first web tab only.
+        if WebState.ask: HorizontalLayout { padding-left: 14px; padding-right: 14px; padding-bottom: 6px;
+            Rectangle { background: Palette.quiet; border-radius: 10px; height: ak.preferred-height;
+                ak := HorizontalLayout { padding: 10px; padding-left: 14px; spacing: 10px;
+                    VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                        Copy { text: "Как открывать веб-вкладки?"; font-weight: 560; }
+                        Caption { text: "Спрашиваем один раз. Потом в любой вкладке — кнопка справа сверху."; font-size: 11.5px; wrap: word-wrap; overflow: clip; }
+                    }
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: "Только страница"; kind: "soft"; activated => { WebState.choose(false); } } }
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: "Рядом с беседой"; kind: "soft"; activated => { WebState.choose(true); } } }
+                }
+            }
+        }
+        if WebState.site == "xai": XaiView { vertical-stretch: 1; }
+        if WebState.site != "xai": Rectangle { vertical-stretch: 1;
+            fl := Flickable { width: parent.width; height: parent.height; content-height: page.preferred-height;
+                page := VerticalLayout { x: (fl.width - root.colw) / 2; width: root.colw; padding-top: 12px; padding-bottom: 120px; spacing: 12px;
+                    Label { text: "ДЕМО-СТРАНИЦА · ЛОКАЛЬНО · СЕТЬ НЕ ИСПОЛЬЗУЕТСЯ"; }
+                    Copy { text: WebState.title; font-size: 26px; font-weight: 640; wrap: word-wrap; overflow: clip; }
+                    for p[i] in WebState.paragraphs: Para { text: p; index: i; }
+                    Rectangle { height: 8px; }
+                    Copy { text: "Треки"; font-size: 16px; font-weight: 600; }
+                    for t in WebState.tracks: Rectangle { height: 52px; border-radius: 8px; background: tt.has-hover ? Palette.quiet : transparent;
+                        tt := TouchArea { }
+                        HorizontalLayout { padding-left: 8px; padding-right: 6px; spacing: 6px;
+                            VerticalLayout { alignment: center; spacing: 1px; horizontal-stretch: 1;
+                                Copy { text: t.title; font-weight: 520; }
+                                Caption { text: t.artist + " · " + t.length; font-size: 11.5px; }
+                            }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: t.playing && MediaState.playing ? "Играет" : "Слушать"; has-icon: true; icon: @image-url("../assets/glyphs/play.svg"); kind: "soft"; activated => { MediaState.play(t.id); } } }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: t.queued ? "В очереди" : "В очередь"; enabled: !t.queued; activated => { MediaState.queue-add(t.id); } } }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Btn { min-width: self.preferred-width; label: t.saved ? "В коллекции" : "В коллекцию"; enabled: !t.saved; hint: "Сохраняет ссылку на трек, не скачивает файл"; activated => { MediaState.collect(t.id); } } }
+                        }
+                    }
+                }
+            }
+            // Selection actions: recipient and content visible; nothing is sent automatically.
+            if WebState.selection != "": Rectangle {
+                x: (parent.width - self.width) / 2; y: parent.height - self.height - 16px;
+                width: min(parent.width - 32px, 640px); height: sb.preferred-height;
+                background: Palette.chrome; border-radius: 12px; border-width: 1px; border-color: Palette.line;
+                drop-shadow-blur: 18px; drop-shadow-color: #10182830;
+                sb := VerticalLayout { padding: 12px; spacing: 8px;
+                    HorizontalLayout { spacing: 8px;
+                        Caption { text: "Выделено:"; horizontal-stretch: 0; font-size: 11.5px; }
+                        Copy { text: "«" + WebState.selection + "»"; font-size: 12.5px; }
+                        IconBtn { size: 24px; glyph: 12px; icon: @image-url("../assets/lucide/x.svg"); hint: "Снять выделение · Esc"; activated => { WebState.sel-action("clear"); } }
+                    }
+                    HorizontalLayout { spacing: 4px; alignment: start;
+                        Btn { label: "Обсудить с ассистентом"; kind: "soft"; hint: "Откроет боковую беседу с ассистентом и вставит цитату в её черновик"; activated => { WebState.sel-action("assistant"); } }
+                        Btn { label: "В материалы"; kind: "soft"; hint: "Сохранить фрагмент с источником"; activated => { WebState.sel-action("save"); } }
+                        tgt := Btn { label: "Прикрепить к: " + WebState.target-label; kind: "soft"; hint: "Добавить вложением в черновик выбранной сессии. Не отправляет."; activated => { WebState.sel-action("attach"); } }
+                        Btn { label: "▾"; hint: "Выбрать сессию-получателя"; activated => { tp.show(); } }
+                    }
+                    Caption { text: WebState.note != "" ? WebState.note : "Сохранение и прикрепление ничего не отправляют; черновик получателя не затирается."; font-size: 11px; color: Palette.tertiary; wrap: word-wrap; overflow: clip; }
+                }
+                tp := PopupWindow { x: parent.width - 320px; y: -self.height - 6px; width: 300px; height: tm.height;
+                    tm := Menu { heading: "ПОЛУЧАТЕЛЬ"; entries: WebState.targets; selected: ""; picked(id) => { WebState.target-picked(id); tp.close(); } }
+                }
+            }
+        }
+    }
+}

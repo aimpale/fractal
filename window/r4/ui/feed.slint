@@ -1,0 +1,220 @@
+import { Palette, Motion, Copy, Caption, Mono, Glyph, Label, Icon, Hair } from "theme.slint";
+import { Btn, Choice } from "widgets.slint";
+
+export struct DiffRow { sign: string, text: string, old: int, new: int }
+// One row of a turn. A turn = head + quiet process + analysis + answer + tools/diff.
+export struct FeedItem { kind: string, title: string, body: string, meta: string, open: bool, lines: [DiffRow], action: string, link: string, adds: int, dels: int, options: [Choice] }
+
+component Para inherits Text {
+    in property <length> max-w;
+    max-width: root.max-w; min-width: 0px;
+    wrap: word-wrap;
+    font-family: "Inter"; font-weight: 450;
+    color: Palette.fg; font-size: 14px;
+    horizontal-alignment: left;
+}
+
+export component Feed inherits Flickable {
+    in property <[FeedItem]> items;
+    in property <length> column: min(root.width - 48px, 780px);
+    in property <bool> empty-hint: false;
+    in property <bool> live: false;          // r4: a turn is being written -> quiet caret after the last row
+    in property <image> empty-mark;
+    in property <string> empty-title: "Новая беседа";
+    in property <string> empty-body: "";
+    callback toggle(int);
+    callback act(string, string); // action, ref
+    public function to-bottom() { root.content-y = min(0px, root.height - root.content-height); }
+    public function at-bottom() -> bool { return root.content-y <= root.height - root.content-height + 24px; }
+    content-width: root.width;
+    content-height: max(root.height, colv.preferred-height);
+    // Fixed, dense rhythm: the column never stretches to the viewport height (no gaps that change on expand).
+    property <length> left: (root.width - root.column) / 2;
+    if root.items.length == 0 && root.empty-hint: VerticalLayout {
+        x: root.left; y: max(40px, root.height * 0.28); width: root.column;
+        spacing: 8px; alignment: start;
+        // r4: brand mark on the empty state only (calm, 56px, no motion).
+        HorizontalLayout { alignment: center; padding-bottom: 10px;
+            Image { width: 56px; height: 56px; source: root.empty-mark; image-fit: contain; opacity: 0.92; } }
+        Copy { text: root.empty-title; font-size: 20px; font-weight: 560; horizontal-alignment: center; }
+        Caption { text: root.empty-body; wrap: word-wrap; horizontal-alignment: center; font-size: 13px; }
+    }
+    colv := VerticalLayout {
+        x: root.left; y: 0; width: root.column; height: self.preferred-height;
+        alignment: start;
+        padding-top: 18px; padding-bottom: 28px; spacing: 0px;
+        for it[i] in root.items: VerticalLayout {
+            alignment: start;
+            padding-top: it.kind == "user" ? 22px : it.kind == "turn-head" ? 22px : it.kind == "system" ? 16px : it.kind == "process" ? 2px : it.kind == "answer" ? 6px : it.kind == "diff" ? 8px : 6px;
+            padding-bottom: it.kind == "system" ? 6px : 0px;
+            // User text: separate, above and to the right, width by content.
+            if it.kind == "user": HorizontalLayout {
+                alignment: end;
+                Rectangle {
+                    background: Palette.bubble; border-radius: 12px;
+                    border-width: 1px; border-color: Palette.edge; drop-shadow-blur: 14px; drop-shadow-color: Palette.glow-soft.transparentize(0.4);
+                    width: min(ub.preferred-width, root.column * 0.72); height: ub.preferred-height;
+                    ub := VerticalLayout { padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 12px; spacing: 4px;
+                        Caption { text: it.meta; font-size: 10.5px; }
+                        Para { text: it.body; max-w: root.column * 0.72 - 32px; }
+                        if it.title != "": Caption { text: it.title; font-size: 11px; color: Palette.accent; }
+                    }
+                }
+            }
+            if it.kind == "turn-head": HorizontalLayout { spacing: 8px; alignment: start;
+                Label { text: it.title; horizontal-stretch: 0; }
+                Caption { text: it.meta; font-size: 10.5px; color: Palette.tertiary; horizontal-stretch: 0; }
+            }
+            // Process / thoughts: very quiet, expandable.
+            if it.kind == "process": VerticalLayout { spacing: 2px; alignment: start;
+                HorizontalLayout { alignment: start;
+                    Rectangle { width: ph.preferred-width; height: 22px;
+                        ph := HorizontalLayout { spacing: 6px;
+                            Icon { size: 12px; source: it.open ? @image-url("../assets/lucide/chevron-down.svg") : @image-url("../assets/lucide/chevron-right.svg"); tint: Palette.tertiary; }
+                            Caption { text: it.title; font-size: 11.5px; color: Palette.tertiary; }
+                        }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.toggle(i); } }
+                    }
+                }
+                if it.open: HorizontalLayout { padding-left: 18px; alignment: start; Para { text: it.body; max-w: root.column - 18px; font-size: 12px; color: Palette.tertiary; } }
+            }
+            if it.kind == "analysis": HorizontalLayout { alignment: start; Para { text: it.body; max-w: root.column; font-size: 13px; color: Palette.secondary; } }
+            if it.kind == "answer": HorizontalLayout { alignment: start; Para { text: it.body; max-w: min(root.column, 720px); font-size: 14.5px; color: Palette.fg; } }
+            // Tools on a quiet backing.
+            if it.kind == "tool": HorizontalLayout { alignment: start;
+                Rectangle { background: Palette.quiet; border-radius: 6px; width: min(root.column, tl.preferred-width); height: tl.preferred-height;
+                    tl := HorizontalLayout { padding-left: 10px; padding-right: 12px; padding-top: 5px; padding-bottom: 5px; spacing: 8px;
+                        Mono { text: it.title; font-size: 11.5px; color: Palette.secondary; horizontal-stretch: 0; }
+                        Mono { text: it.body; font-size: 11.5px; color: Palette.tertiary; }
+                    }
+                }
+            }
+            // r4: diff card = one unit. File header (path + collapse + "+N −M" counters), industry-standard rows
+            // (tinted background, old/new line numbers, +/- gutter), and the "open full diff" action as the card's
+            // own footer bar instead of a separate button and a prose summary.
+            if it.kind == "diff": HorizontalLayout { alignment: start;
+                property <length> head-w: dh.preferred-width;
+                property <length> code-w: lc.preferred-width;
+                property <length> card-w: min(root.column, max(320px, max(self.head-w, self.code-w)));
+                property <bool> collapsed: it.open;   // `open` = collapsed for diff rows (default: expanded)
+                property <bool> has-foot: it.action != "";
+                property <length> row-h: 22px;
+                property <length> body-h: self.collapsed ? 0px : it.lines.length * self.row-h + 8px;
+                Rectangle {
+                    width: parent.card-w;
+                    height: 32px + parent.body-h + (parent.has-foot ? 33px : 0px);
+                    animate height { duration: Motion.slow; easing: cubic-bezier(0.2, 0, 0, 1); }
+                    background: Palette.term-bg; border-radius: 8px; clip: true;
+                    border-width: 1px; border-color: Palette.term-line;
+                    accessible-role: groupbox;
+                    accessible-label: "diff \{it.title}: добавлено \{it.adds}, удалено \{it.dels}";
+                    // header
+                    Rectangle { y: 0; height: 32px; background: hd.has-hover && has-foot ? Palette.term-head.brighter(0.08) : Palette.term-head;
+                        animate background { duration: Palette.hover-time; }
+                        hd := TouchArea { enabled: has-foot; mouse-cursor: has-foot ? pointer : default; clicked => { root.toggle(i); } }
+                        dh := HorizontalLayout { padding-left: 10px; padding-right: 12px; spacing: 8px;
+                            if has-foot: Rectangle { width: 12px; horizontal-stretch: 0;
+                                Glyph { x: 0; y: (parent.height - 12px) / 2; width: 12px; height: 12px; tint: Palette.tertiary;
+                                    source: @image-url("../assets/lucide/chevron-down.svg");
+                                    transform-rotation: collapsed ? -90deg : 0deg;
+                                    animate transform-rotation { duration: Motion.fast; easing: ease-out; } } }
+                            Mono { text: it.title; font-size: 11.5px; color: Palette.fg; horizontal-stretch: 1; }
+                            if it.adds > 0: Mono { text: "+\{it.adds}"; font-size: 11.5px; font-weight: 600; color: Palette.add-fg; horizontal-stretch: 0; }
+                            if it.dels > 0: Mono { text: "−\{it.dels}"; font-size: 11.5px; font-weight: 600; color: Palette.del-fg; horizontal-stretch: 0; }
+                            // five-cell change bar (GitHub-style), proportional to + / −
+                            bar5 := HorizontalLayout { spacing: 2px; horizontal-stretch: 0; alignment: center;
+                                property <int> tot: max(1, it.adds + it.dels);
+                                property <int> na: it.adds + it.dels == 0 ? 0 : Math.round(5 * it.adds / self.tot);
+                                for k in 5: VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 1.5px;
+                                    background: k < bar5.na ? Palette.add-fg : (k < 5 && it.adds + it.dels > 0 ? Palette.del-fg : Palette.line); } }
+                            }
+                        }
+                    }
+                    Rectangle { y: 32px; height: 1px; background: Palette.term-line.transparentize(0.5); visible: !collapsed; }
+                    Flickable { y: 32px + 4px; width: parent.width; height: max(0px, parent.height - 32px - 8px - (has-foot ? 33px : 0px));
+                        content-width: max(self.width, lc.preferred-width); content-height: it.lines.length * row-h;
+                        interactive: !collapsed;
+                        lc := VerticalLayout { width: max(parent.width, self.preferred-width); spacing: 0px;
+                            for l in it.lines: Rectangle {
+                                height: row-h;
+                                background: l.sign == "-" ? Palette.del-bg : l.sign == "+" ? Palette.add-bg : transparent;
+                                HorizontalLayout { padding-right: 16px; spacing: 0px;
+                                    // line-number gutter: old | new
+                                    Rectangle { width: 64px; horizontal-stretch: 0;
+                                        background: l.sign == "-" ? Palette.del-gutter : l.sign == "+" ? Palette.add-gutter : transparent;
+                                        HorizontalLayout { padding-right: 6px; spacing: 0px;
+                                            Mono { width: 28px; text: l.old > 0 ? "\{l.old}" : ""; font-size: 11px; color: Palette.gutter-fg; horizontal-alignment: right; }
+                                            Mono { width: 30px; text: l.new > 0 ? "\{l.new}" : ""; font-size: 11px; color: Palette.gutter-fg; horizontal-alignment: right; }
+                                        }
+                                    }
+                                    Mono { width: 22px; text: l.sign == "-" ? "−" : l.sign == "+" ? "+" : ""; horizontal-alignment: center;
+                                        color: l.sign == "-" ? Palette.del-fg : Palette.add-fg; font-weight: 600; }
+                                    Mono { text: l.text; color: l.sign == " " ? Palette.secondary : Palette.fg; overflow: clip; horizontal-stretch: 0; }
+                                }
+                            }
+                        }
+                    }
+                    // footer action bar (part of the card)
+                    if has-foot: Rectangle { y: parent.height - 33px; height: 33px;
+                        background: ft.has-hover ? (ft.pressed ? Palette.pressed : Palette.hover) : transparent;
+                        animate background { duration: Palette.hover-time; }
+                        accessible-role: button; accessible-label: it.action;
+                        Rectangle { y: 0; height: 1px; background: Palette.term-line.transparentize(0.5); }
+                        HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 8px;
+                            Copy { text: it.action; font-size: 12px; font-weight: 520; color: ft.has-hover ? Palette.fg : Palette.secondary; horizontal-stretch: 1; }
+                            Icon { size: 13px; source: @image-url("../assets/lucide/arrow-up-right.svg"); tint: ft.has-hover ? Palette.accent : Palette.tertiary; }
+                        }
+                        ft := TouchArea { mouse-cursor: pointer; clicked => { root.act("diff", it.link); } }
+                    }
+                }
+            }
+            // Background delegation: quiet single line, opens the sub-agent session.
+            if it.kind == "delegation": HorizontalLayout { alignment: start;
+                Rectangle { height: 28px; width: dg.preferred-width; border-radius: 7px; background: dt.has-hover ? Palette.hover : transparent;
+                    dg := HorizontalLayout { padding-left: 8px; padding-right: 10px; spacing: 8px;
+                        Rectangle { width: 7px; horizontal-stretch: 0; Rectangle { y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 3.5px; background: it.meta == "готово" ? Palette.ok : it.meta == "ошибка" ? Palette.danger : Palette.accent; } }
+                        Caption { text: it.title; color: Palette.fg; font-size: 12px; horizontal-stretch: 0; }
+                        Caption { text: it.body; font-size: 12px; }
+                        Caption { text: it.action; font-size: 12px; color: Palette.accent; horizontal-stretch: 0; }
+                    }
+                    dt := TouchArea { mouse-cursor: pointer; clicked => { root.act("work", it.link); } }
+                }
+            }
+            // grokbot (approved 3.1): native permission request, notice style, one button per offered option.
+            if it.kind == "permission": Rectangle {
+                background: Palette.warn-bg; border-radius: 9px; height: pq.preferred-height;
+                pq := VerticalLayout { padding: 10px; padding-left: 14px; spacing: 6px;
+                    Copy { text: it.title; font-weight: 560; color: Palette.warn; wrap: word-wrap; overflow: clip; }
+                    if it.body != "": Caption { text: it.body; wrap: word-wrap; overflow: clip; color: Palette.fg; font-size: 12.5px; }
+                    HorizontalLayout { alignment: start; spacing: 6px;
+                        for o in it.options: Btn { label: o.title; hint: o.detail; kind: "soft"; enabled: o.enabled; activated => { root.act("permission", o.id); } }
+                    }
+                }
+            }
+            if it.kind == "notice": Rectangle {
+                background: Palette.warn-bg; border-radius: 9px; height: nt.preferred-height;
+                nt := HorizontalLayout { padding: 10px; padding-left: 14px; spacing: 12px;
+                    VerticalLayout { spacing: 3px; alignment: center;
+                        Copy { text: it.title; font-weight: 560; color: Palette.warn; wrap: word-wrap; overflow: clip; }
+                        if it.body != "": Caption { text: it.body; wrap: word-wrap; overflow: clip; color: Palette.fg; font-size: 12.5px; }
+                    }
+                    if it.action != "": VerticalLayout { alignment: center; Btn { label: it.action; kind: "soft"; activated => { root.act(it.link, ""); } } }
+                }
+            }
+            if it.kind == "stopped": HorizontalLayout { spacing: 8px; alignment: start;
+                Icon { size: 12px; source: @image-url("../assets/glyphs/stop.svg"); tint: Palette.secondary; }
+                Caption { text: it.title; font-size: 12px; }
+            }
+            if it.kind == "system": HorizontalLayout { spacing: 10px;
+                Hair { }
+                Caption { text: it.title; font-size: 11.5px; horizontal-stretch: 0; color: Palette.tertiary; }
+                Hair { }
+            }
+        }
+        // r4: streaming caret (soft pulse, ~1.1s period; solid when motion is off).
+        if root.live: HorizontalLayout { alignment: start; padding-top: 10px;
+            Rectangle { width: 7px; height: 15px; border-radius: 1.5px; background: Palette.accent;
+                opacity: Motion.on ? 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(animation-tick() / 1ms * 0.33deg)) : 1; }
+        }
+    }
+}

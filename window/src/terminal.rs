@@ -163,3 +163,26 @@ mod tests {
         panic!("PTY screen did not contain the command output: {}", session.snapshot());
     }
 }
+
+/// grokbot: emergency standalone CLI (r4 "Открыть в терминале (аварийно)").
+/// The same native session continues in a separate console window, without
+/// Fractal processing. Not the standard E1 in-window path.
+pub fn spawn_codex_console(endpoint: &str, thread: Option<&str>, cwd: &str, profile: Option<&str>) -> Result<std::process::Child, String> {
+    let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
+        r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
+    });
+    let mut cmd = std::process::Command::new(&exe);
+    match thread.filter(|thread| !thread.is_empty()) {
+        Some(thread) => { cmd.args(["resume", "--remote", endpoint, "--cd", cwd, thread]); }
+        None => { cmd.args(["--remote", endpoint, "--cd", cwd]); }
+    }
+    if !cwd.is_empty() { cmd.current_dir(cwd); }
+    if let Some(profile) = profile.filter(|profile| !profile.is_empty()) { cmd.env("CODEX_HOME", profile); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    cmd.spawn().map_err(|error| format!("{exe}: {error}"))
+}
