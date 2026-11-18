@@ -119,7 +119,7 @@ impl ViewerFixture {
             let mut observed = 0;
             while Instant::now() < deadline {
                 let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(30)) else { continue; };
-                let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue; };
+                let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue; };
                 commands.lock().unwrap().push(command.clone());
                 let id = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
                 snapshot.seq += 1;
@@ -265,7 +265,7 @@ fn appwindow_scope_held_preserves_send_and_addresses_stop_before_switching_tabs(
         let mut saw_stop=false; let mut saw_select=false;
         while !(saw_stop && saw_select) && Instant::now()<deadline {
             let Ok(event)=server.incoming.recv_timeout(Duration::from_millis(20)) else {continue;};
-            let fractal_execution::ipc::ServerIncoming::Command{command,reply}=event else {continue;};
+            let fractal_execution::ipc::ServerIncoming::Command{command,reply,..}=event else {continue;};
             assert_ne!(command.op,OP_CHAT_SEND,"Stop and a tab switch must not send a prompt");
             if command.op==OP_CHAT_STOP {
                 saw_stop=true; stop_seen.send(command.clone()).unwrap();
@@ -505,7 +505,7 @@ fn actual_mode_picker_uses_offered_id_and_waits_for_native_effective_fact() {
         let server=FixtureServer(Some(server));
         let deadline=Instant::now()+Duration::from_secs(3);
         while Instant::now()<deadline {
-            let Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply})=server.incoming.recv_timeout(Duration::from_millis(20))else{continue;};
+            let Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply,..})=server.incoming.recv_timeout(Duration::from_millis(20))else{continue;};
             let wanted=command.op==OP_CHAT_CONFIG;
             let mut receipt=fractal_execution::CommandReceipt::accepted(&command.request_id,&command.op,2,"owned mode peer");
             if wanted {
@@ -729,7 +729,7 @@ fn appwindow_callbacks_keep_the_other_session_and_the_stop_target() {
         let mut config_revision=0u64;
         while !stopped_worker.load(Ordering::SeqCst) {
             let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
-            let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue };
             captured_worker.lock().unwrap().push(command.clone());
             seq += 1;
             let id = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
@@ -931,7 +931,7 @@ fn real_window_reader_reaches_a_large_middle_tool_through_history_wire() {
         let worker_deadline=Instant::now()+Duration::from_secs(45);
         while !stopped_worker.load(Ordering::SeqCst) && Instant::now()<worker_deadline {
             let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
-            let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue };
             seq += 1;
             let receipt = if command.op == fractal_execution::protocol::OP_HISTORY {
                 history_calls_worker.fetch_add(1,Ordering::SeqCst);

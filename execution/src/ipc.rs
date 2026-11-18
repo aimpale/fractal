@@ -20,7 +20,7 @@ use crate::protocol::{
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -70,7 +70,15 @@ static IO_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
 static RETIRED_IO: OnceLock<Mutex<Vec<PendingIo>>> = OnceLock::new();
 
 pub enum ServerIncoming {
+    Connected {
+        client_id: String,
+        client_generation: u64,
+    },
     Command {
+        client_id: String,
+        /// Host-issued generation from the accepted hello. It is not the native
+        /// connection epoch; the two values stay separate.
+        client_generation: u64,
         command: CommandEnvelope,
         reply: SyncSender<WireReply>,
     },
@@ -141,13 +149,14 @@ pub fn start_server(home: &Path, host_epoch: u64) -> std::io::Result<ServerHandl
     let stop = Arc::new(AtomicBool::new(false));
     let clients = Arc::new(AtomicUsize::new(0));
     let shutdown_replies = Arc::new(AtomicUsize::new(0));
+    let generations = Arc::new(AtomicU64::new(0));
     let thread_stop = stop.clone();
     let thread_clients = clients.clone();
     let thread_home = home.clone();
     let thread_shutdown_replies = shutdown_replies.clone();
     thread::Builder::new()
         .name("fractal-ipc-listener".into())
-        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients, thread_shutdown_replies))?;
+        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients, thread_shutdown_replies, generations))?;
     Ok(ServerHandle {
         incoming: rx,
         home,
@@ -166,6 +175,7 @@ fn listener_loop(
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     shutdown_replies: Arc<AtomicUsize>,
+    generations: Arc<AtomicU64>,
 ) {
     let mut next_client = 1u64;
     let mut first_instance = true;
@@ -201,10 +211,11 @@ fn listener_loop(
         let clients = clients.clone();
         let stop = stop.clone();
         let shutdown_replies = shutdown_replies.clone();
+        let generations = generations.clone();
         let count_on_failure = clients.clone();
         if thread::Builder::new()
             .name(format!("fractal-ipc-{client_id}"))
-            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop, shutdown_replies)).is_err() {
+            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop, shutdown_replies, generations)).is_err() {
             count_on_failure.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -522,6 +533,7 @@ fn write_hello(
     pipe: &Pipe,
     home: &Path,
     epoch: u64,
+    client_generation: u64,
     seq: u64,
     ok: bool,
     error: &str,
@@ -533,6 +545,7 @@ fn write_hello(
             kind: "hello".into(),
             home: home.display().to_string(),
             host_epoch: epoch,
+            client_generation,
             seq,
             ok,
             error: error.into(),
@@ -549,6 +562,7 @@ fn connection_loop(
     clients: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     shutdown_replies: Arc<AtomicUsize>,
+    generations: Arc<AtomicU64>,
 ) {
     struct ClientCount(Arc<AtomicUsize>);
     impl Drop for ClientCount {
@@ -563,34 +577,45 @@ fn connection_loop(
     let hello: ClientHello = match serde_json::from_slice(&hello_bytes) {
         Ok(hello) => hello,
         Err(e) => {
-            let _ = write_hello(&pipe, &home, host_epoch, 0, false, &format!("invalid hello: {e}"));
+            let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, &format!("invalid hello: {e}"));
             return;
         }
     };
     if hello.protocol != PROTOCOL || hello.kind != "hello" {
-        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "protocol/hello mismatch");
+        let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "protocol/hello mismatch");
         return;
     }
     let requested = match std::fs::canonicalize(&hello.home) {
         Ok(path) => path,
         Err(_) => {
-            let _ = write_hello(&pipe, &home, host_epoch, 0, false, "hello home unavailable");
+            let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "hello home unavailable");
             return;
         }
     };
     if requested != home {
-        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "hello home mismatch");
+        let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "hello home mismatch");
         return;
     }
     if !peer_is_current_user(pipe.handle()) || !pipe_sessions(pipe.handle()).is_some_and(|(client, server)| client == server) {
-        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "peer SID does not match host user");
+        let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "peer SID does not match host user");
         return;
     }
     if hello.role.is_empty() {
-        let _ = write_hello(&pipe, &home, host_epoch, 0, false, "client role missing");
+        let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "client role missing");
         return;
     }
-    if write_hello(&pipe, &home, host_epoch, 0, true, "").is_err() {
+    let client_generation = generations.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+    if incoming
+        .try_send(ServerIncoming::Connected {
+            client_id: client_id.clone(),
+            client_generation,
+        })
+        .is_err()
+    {
+        let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "host is not accepting connections");
+        return;
+    }
+    if write_hello(&pipe, &home, host_epoch, client_generation, 0, true, "").is_err() {
         return;
     }
     loop {
@@ -614,12 +639,12 @@ fn connection_loop(
         let command: CommandEnvelope = match serde_json::from_slice(&frame) {
             Ok(c) => c,
             Err(e) => {
-                let _ = write_hello(&pipe, &home, host_epoch, 0, false, &format!("invalid command JSON: {e}"));
+                let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, &format!("invalid command JSON: {e}"));
                 break;
             }
         };
         if command.protocol != PROTOCOL || command.kind != "command" {
-            let _ = write_hello(&pipe, &home, host_epoch, 0, false, "command protocol mismatch");
+            let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "command protocol mismatch");
             break;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -636,7 +661,12 @@ fn connection_loop(
             shutdown_replies.fetch_add(1, Ordering::SeqCst);
             Some(shutdown_replies.clone())
         } else { None });
-        if incoming.try_send(ServerIncoming::Command { command, reply: reply_tx }).is_err() {
+        if incoming.try_send(ServerIncoming::Command {
+            client_id: client_id.clone(),
+            client_generation,
+            command,
+            reply: reply_tx,
+        }).is_err() {
             break;
         }
         match reply_rx.recv_timeout(Duration::from_secs(70)) {
@@ -665,7 +695,7 @@ fn connection_loop(
                 }
             }
             Err(_) => {
-                let _ = write_hello(&pipe, &home, host_epoch, 0, false, "host reply deadline");
+                let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "host reply deadline");
                 break;
             }
         }

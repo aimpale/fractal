@@ -15,8 +15,9 @@ use fractal_execution::model::{
 };
 use fractal_execution::protocol::{
     CommandEnvelope, PermissionView, Snapshot,
-    OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_PROJECT_ENSURE,
-    OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
+    OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_MEMORY_RULE,
+    OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT, OP_WORK_REVOKE,
+    OP_WORK_START, PROTOCOL,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -265,6 +266,9 @@ struct Ui {
     draft_save_at: Instant,
     last_history_refresh: Instant,
     last_feed_sig: u64,
+    /// Last committed E1 rule revision per logical session. It addresses the
+    /// next explicit correction/withdraw from the same history.
+    last_rule: HashMap<String, fractal_execution::handoff::E1Revision>,
     suggested_page: Option<i32>,
     force_help: bool,
     force_scroll: bool,
@@ -356,6 +360,7 @@ impl Ui {
             draft_save_at: Instant::now(),
             last_history_refresh: Instant::now(),
             last_feed_sig: 0,
+    last_rule: HashMap::new(),
             suggested_page: None,
             force_help: false,
             force_scroll: false,
@@ -851,6 +856,22 @@ impl Ui {
             desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
             OP_CHAT_SEND => { let _ = self.desk.observe_send(&host); }
+            OP_MEMORY_RULE => {
+                if host.outcome == "accepted" {
+                    if let Ok(receipt) = serde_json::from_value::<fractal_execution::handoff::E1RuleReceipt>(host.result.clone()) {
+                        self.status = format!(
+                            "Память: {} · r{} · {}/{}",
+                            receipt.status, receipt.revision.revision,
+                            receipt.revision.memory_id, receipt.revision.source_id
+                        );
+                        if receipt.status == "withdrawn" {
+                            self.last_rule.remove(session);
+                        } else {
+                            self.last_rule.insert(session.to_string(), receipt.revision);
+                        }
+                    }
+                }
+            }
             OP_CHAT_CONFIG => self.desk.observe_config(session, &host),
             OP_CHAT_STOP => { let _ = self.desk.observe_stop(&host); }
             desk::OP_SESSION_CONTINUE => {
@@ -1285,7 +1306,140 @@ impl Ui {
             }
             "/stop" => self.stop(),
             "/compact" => self.status = "Ручное сжатие не подключено; контекст не изменён".into(),
+            "/remember" => self.memory_remember(&rest),
+            "/correct" => self.memory_correct(&rest),
+            "/forget" => self.memory_forget(),
+            "/memory" => self.memory_view(),
             _ => self.status = format!("Команда {command} не из списка Fractal и не подтверждена native-каталогом; ввод сохранён"),
+        }
+    }
+
+    fn memory_remember(&mut self, rest: &str) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте сессию".into();
+            return;
+        };
+        let mut parts = rest.split('|');
+        let instruction = parts.next().unwrap_or("").trim();
+        let condition = parts.next().unwrap_or("").trim();
+        let exception_text = parts.next().unwrap_or("").trim();
+        if instruction.is_empty() || condition.is_empty() {
+            self.status = "Использование: /remember <инструкция> | <условие> | <исключения через ;>".into();
+            return;
+        }
+        let exceptions: Vec<String> = exception_text
+            .split(';')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect();
+        let payload = serde_json::json!({
+            "user_text": rest,
+            "change": {
+                "kind": "confirm",
+                "rule": {
+                    "instruction": instruction,
+                    "condition": condition,
+                    "exceptions": exceptions,
+                }
+            },
+        });
+        match self.command(OP_MEMORY_RULE, serde_json::json!({"session_id": session_id}), payload) {
+            Ok(_) => {
+                self.status = "Подтверждение правила отправлено; commit появится в этой истории".into();
+                self.clear_local_draft();
+            }
+            Err(error) => self.status = format!("Правило не отправлено: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn memory_correct(&mut self, rest: &str) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте сессию".into();
+            return;
+        };
+        let Some(target) = self.last_rule.get(&session_id).cloned() else {
+            self.status = "Сначала подтвердите правило через /remember; адрес редакции неизвестен".into();
+            return;
+        };
+        if rest.trim().is_empty() {
+            self.status = "Использование: /correct <новая формулировка инструкции>".into();
+            return;
+        }
+        let Some(session) = self.state.session(&session_id).cloned() else {
+            self.status = "Сессия не найдена".into();
+            return;
+        };
+        let edit_id = if session.draft_edit_id.len() <= 160 && !session.draft_edit_id.is_empty() {
+            session.draft_edit_id.clone()
+        } else {
+            new_id("mem-edit")
+        };
+        let request = fractal_execution::presentation::ChatSendRequest {
+            text: rest.to_string(),
+            expected_draft_revision: session.draft_revision,
+            expected_config_revision: session.config_revision,
+            client_edit_id: edit_id,
+            attachment_refs: Vec::new(),
+        };
+        let payload = match serde_json::to_value(request) {
+            Ok(value) => value,
+            Err(error) => { self.status = error.to_string(); return; }
+        };
+        // The correction is an ordinary reply in the same native thread; the
+        // typed commit is bound to that exact accepted input afterwards.
+        let send = self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id}), payload);
+        let rule = self.command(
+            OP_MEMORY_RULE,
+            serde_json::json!({"session_id": session_id}),
+            serde_json::json!({
+                "user_text": "",
+                "bind_last_user": true,
+                "change": {"kind": "correct", "target": target, "instruction": rest},
+            }),
+        );
+        match (send, rule) {
+            (Ok(_), Ok(_)) => {
+                self.status = format!(
+                    "Поправка отправлена обычной репликой; commit r{} будет в этой же истории",
+                    target.revision
+                )
+            }
+            (Err(error), _) => self.status = format!("Реплика не отправлена: {}", short_chars(&error, 300)),
+            (_, Err(error)) => self.status = format!("Реплика отправлена, commit не отправлен: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn memory_forget(&mut self) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте сессию".into();
+            return;
+        };
+        let Some(target) = self.last_rule.get(&session_id).cloned() else {
+            self.status = "Нет подтверждённого правила для отзыва".into();
+            return;
+        };
+        let payload = serde_json::json!({
+            "user_text": "Отзываю правило памяти",
+            "change": {"kind": "withdraw", "target": target},
+        });
+        match self.command(OP_MEMORY_RULE, serde_json::json!({"session_id": session_id}), payload) {
+            Ok(_) => self.status = format!("Отзыв r{} отправлен; новые допуски закрываются", target.revision),
+            Err(error) => self.status = format!("Отзыв не отправлен: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn memory_view(&mut self) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте сессию".into();
+            return;
+        };
+        match self.last_rule.get(&session_id) {
+            Some(revision) => self.status = format!(
+                "Правило: r{} · {}/{}; /correct <текст>, /forget",
+                revision.revision, revision.memory_id, revision.source_id
+            ),
+            None => self.status = "Правило не подтверждено. /remember <инструкция> | <условие> | <исключения через ;>".into(),
         }
     }
 
@@ -1889,6 +2043,7 @@ impl Ui {
                 id: entry.message_id, role: entry.role, author: entry.author, body: entry.body,
                 status: if entry.complete { entry.status } else { format!("{} · фрагмент", entry.status) },
                 meta: String::new(), updated_at: 0,
+                origin_id: String::new(),
             };
             page1.push(self.message_card(&session.id, &message));
         }

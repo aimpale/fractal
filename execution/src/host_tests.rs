@@ -5,6 +5,7 @@
 mod auth_cause;
 
 use super::*;
+use crate::handoff::{E1Revision, E1RuleText};
 use crate::model::MODE_CHAT;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -84,6 +85,7 @@ impl Fixture {
                 work_session: None,
                 shutdown: false,
                 no_clients_since: None,
+                client: None,
             },
             native,
             spawned,
@@ -188,6 +190,677 @@ impl Fixture {
         self.host.work_session = Some(current_session.clone());
         (old_session, current_session, stop)
     }
+}
+
+/// Deterministic local E1 memory fixture. It is deliberately not a memory
+/// engine: it only proves the published host boundary (typed operations,
+/// prepare → admit → write order, visible commit and replay/conflict) without a
+/// model, network, user database or real native process.
+#[derive(Default)]
+struct E1FixtureState {
+    prepares: Vec<E1Context>,
+    admits: Vec<E1Context>,
+    rules: Vec<E1RuleCommand>,
+    receipts: HashMap<String, E1RuleReceipt>,
+    payloads: HashMap<String, String>,
+    current: Option<(E1Revision, E1RuleText)>,
+    memory_seq: u64,
+}
+
+struct E1FixtureMemory {
+    state: Arc<std::sync::Mutex<E1FixtureState>>,
+}
+
+impl E1Memory for E1FixtureMemory {
+    fn e1_rule(&mut self, command: &E1RuleCommand) -> Result<E1RuleReceipt, String> {
+        let canonical = serde_json::to_string(&command.change).map_err(|error| error.to_string())?;
+        let mut state = self.state.lock().unwrap();
+        state.rules.push(command.clone());
+        if let Some(previous) = state.receipts.get(&command.event_id) {
+            if state.payloads.get(&command.event_id) == Some(&canonical) {
+                return Ok(previous.clone());
+            }
+            return Err("conflict: the same event ID was reused with another payload".into());
+        }
+        let receipt = match &command.change {
+            E1RuleChange::Confirm { rule } => {
+                rule.validate()?;
+                state.memory_seq += 1;
+                let revision = E1Revision {
+                    source_id: command.context.owner_id.clone(),
+                    memory_id: format!("mem-{}", state.memory_seq),
+                    revision: 1,
+                };
+                state.current = Some((revision.clone(), rule.clone()));
+                E1RuleReceipt {
+                    event_id: command.event_id.clone(),
+                    revision,
+                    status: "committed".into(),
+                    previous: None,
+                }
+            }
+            E1RuleChange::Correct { target, instruction } => {
+                let Some((current, mut text)) = state.current.clone() else {
+                    return Err("conflict: corrected rule is not current".into());
+                };
+                if current.memory_id != target.memory_id || current.revision != target.revision {
+                    return Err("conflict: corrected revision is not current".into());
+                }
+                text.instruction = instruction.clone();
+                text.validate()?;
+                let revision = E1Revision { revision: target.revision + 1, ..target.clone() };
+                state.current = Some((revision.clone(), text));
+                E1RuleReceipt {
+                    event_id: command.event_id.clone(),
+                    revision,
+                    status: "committed".into(),
+                    previous: Some(target.clone()),
+                }
+            }
+            E1RuleChange::Withdraw { target } => {
+                let Some((current, _)) = state.current.clone() else {
+                    return Err("conflict: withdrawn rule is not current".into());
+                };
+                if current.memory_id != target.memory_id || current.revision != target.revision {
+                    return Err("conflict: withdrawn revision is not current".into());
+                }
+                state.current = None;
+                E1RuleReceipt {
+                    event_id: command.event_id.clone(),
+                    revision: target.clone(),
+                    status: "withdrawn".into(),
+                    previous: Some(target.clone()),
+                }
+            }
+        };
+        state.receipts.insert(command.event_id.clone(), receipt.clone());
+        state.payloads.insert(command.event_id.clone(), canonical);
+        Ok(receipt)
+    }
+
+    fn e1_prepare(&mut self, context: &E1Context) -> Option<E1Packet> {
+        let mut state = self.state.lock().unwrap();
+        state.prepares.push(context.clone());
+        let (revision, text) = state.current.clone()?;
+        Some(E1Packet {
+            packet_id: format!("pkt-{}", revision.revision),
+            owner_id: context.owner_id.clone(),
+            visibility: context.scope.clone(),
+            revisions: vec![revision],
+            text: text.render(),
+        })
+    }
+
+    fn e1_admit(&mut self, context: &E1Context, packet: &E1Packet) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        state.admits.push(context.clone());
+        let Some((current, _)) = state.current.clone() else {
+            return Err("rule is no longer current".into());
+        };
+        let Some(revision) = packet.revisions.first() else {
+            return Err("packet has no revision".into());
+        };
+        if current != *revision {
+            return Err("packet revision is no longer current".into());
+        }
+        if packet.owner_id != context.owner_id {
+            return Err("packet owner does not match the turn owner".into());
+        }
+        if packet.visibility != context.scope {
+            return Err("packet visibility does not match the turn scope".into());
+        }
+        if context.native.as_ref().map(|native| native.thread_id.is_empty()).unwrap_or(true) {
+            return Err("native thread is not confirmed".into());
+        }
+        packet.validate()
+    }
+}
+
+impl Fixture {
+    fn install_e1_memory(&mut self, session: &str) -> Arc<std::sync::Mutex<E1FixtureState>> {
+        let state = Arc::new(std::sync::Mutex::new(E1FixtureState::default()));
+        self.host.live.get_mut(session).unwrap().e1_fixture =
+            Some(Box::new(E1FixtureMemory { state: state.clone() }));
+        state
+    }
+
+    fn ready_codex(&mut self, session: &str) {
+        let live = self.host.live.get_mut(session).unwrap();
+        live.connected = true;
+        if !live.catalog.models.iter().any(|model| model.id == "fixture-model") {
+            live.catalog.models.push(crate::model::ModelChoice {
+                id: "fixture-model".into(),
+                label: "Fixture".into(),
+                detail: String::new(),
+                efforts: vec![],
+                default_effort: String::new(),
+            });
+        }
+        live.effective_model = "fixture-model".into();
+        live.effective_effort = "low".into();
+    }
+
+    fn finish_turn(&mut self, session: &str) {
+        let attempt = self
+            .host
+            .state
+            .session(session)
+            .unwrap()
+            .in_flight
+            .clone()
+            .expect("turn in flight");
+        self.host.apply_native(
+            session,
+            NativeEvent::TurnStarted {
+                turn_id: format!("native-{attempt}"),
+                attempt_id: attempt.clone(),
+            },
+        );
+        self.host.apply_native(
+            session,
+            NativeEvent::NativeTerminal {
+                attempt_id: attempt.clone(),
+                status: "completed".into(),
+                native_turn_id: Some(format!("native-{attempt}")),
+            },
+        );
+    }
+
+    fn next_prompt(&mut self) -> String {
+        match self.native.try_recv().expect("native prompt") {
+            NativeCommand::Prompt { text, .. } => text,
+            NativeCommand::PromptWithMemo { text, memo, .. } => format!("{}\n\n{}", memo.text, text),
+            other => panic!("expected prompt, got {other:?}"),
+        }
+    }
+
+    fn rule_request(&self, id: &str, session: &str, payload: serde_json::Value) -> CommandEnvelope {
+        self.command(
+            id,
+            OP_MEMORY_RULE,
+            serde_json::json!({ "session_id": session }),
+            payload,
+        )
+    }
+}
+
+fn confirm_rule(instruction: &str) -> serde_json::Value {
+    serde_json::json!({
+        "user_text": "Подтверждаю правило",
+        "change": {
+            "kind": "confirm",
+            "rule": {
+                "instruction": instruction,
+                "condition": "во внутрикомандной сводке",
+                "exceptions": [
+                    "для учебного разбора оставляй шаги",
+                    "для писем клиенту сохраняй тон черновика"
+                ]
+            }
+        }
+    })
+}
+
+const R1: &str = "Сначала строка «Итог», затем короткие пункты.";
+const R2: &str = "Сначала строка «Риски», затем короткие пункты.";
+
+#[test]
+fn e1_typed_rule_is_prepared_admitted_and_written_as_a_short_memo() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+
+    let plain = f.host.handle_command(f.command(
+        "e1-plain",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("обычная задача"),
+    ));
+    assert_eq!(plain.receipt.outcome, "accepted", "{}", plain.receipt.message);
+    let prompt = f.next_prompt();
+    assert!(prompt.ends_with("обычная задача"), "{prompt}");
+    assert!(!prompt.contains("Условие:"), "no rule exists yet: {prompt}");
+    assert!(state.lock().unwrap().admits.is_empty());
+    let first_origin = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|message| message.role == "you")
+        .unwrap()
+        .origin_id
+        .clone();
+    assert_eq!(first_origin.len(), 36, "origin must be a UUID v4 string");
+    f.finish_turn(&session);
+
+    let confirmed = f
+        .host
+        .handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1)));
+    assert_eq!(confirmed.receipt.outcome, "accepted", "{}", confirmed.receipt.message);
+    assert_eq!(confirmed.receipt.result["revision"]["revision"], 1);
+    let commit = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|message| message.author == "ПАМЯТЬ")
+        .expect("visible memory commit")
+        .body
+        .clone();
+    assert!(commit.contains("r1"), "{commit}");
+
+    let memo = f.host.handle_command(f.command(
+        "e1-memo",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("сводка по синтетическим фактам"),
+    ));
+    assert_eq!(memo.receipt.outcome, "accepted", "{}", memo.receipt.message);
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let prompt = f.next_prompt();
+    let memo_block = "Сначала строка «Итог», затем короткие пункты.\nУсловие: во внутрикомандной сводке\nИсключения:\n- для учебного разбора оставляй шаги\n- для писем клиенту сохраняй тон черновика";
+    let memo_at = prompt.find(memo_block).unwrap_or_else(|| panic!("memo block missing: {prompt}"));
+    let user_at = prompt.rfind("сводка по синтетическим фактам").expect("user text");
+    assert!(memo_at < user_at, "memo must precede the user text: {prompt}");
+    assert!(prompt.ends_with("сводка по синтетическим фактам"), "{prompt}");
+    let user = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|message| message.id == format!("user-{attempt}"))
+        .unwrap();
+    assert_eq!(user.body, "сводка по синтетическим фактам", "memo must not rewrite the user origin");
+    assert!(!user.body.contains("Итог"));
+    assert_ne!(user.origin_id, first_origin, "each accepted input gets its own origin");
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.prepares.len(), 2, "selection runs on each accepted direct input");
+    assert_eq!(guard.admits.len(), 1, "only the turn with a ready memo reaches final admission");
+    assert_eq!(guard.admits[0].turn.attempt_id, attempt);
+    assert_eq!(guard.admits[0].native.as_ref().unwrap().thread_id, "thread-a");
+    assert_eq!(guard.admits[0].turn.owner_epoch, 7);
+    assert!(guard.admits[0].turn.client_generation > 0);
+    assert_eq!(guard.admits[0].scope, E1Scope::Project { project_id: f.host.state.project_of_session(&session).unwrap().id.clone() });
+}
+
+#[test]
+fn e1_correction_in_the_same_history_supplies_r2_and_not_r1() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-first", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("первая сводка"))).receipt.outcome,
+        "accepted"
+    );
+    let first = f.next_prompt();
+    assert!(first.contains("«Итог»"), "{first}");
+    f.finish_turn(&session);
+
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let corrected = f.host.handle_command(f.rule_request(
+        "e1-correct",
+        &session,
+        serde_json::json!({
+            "user_text": "Поправка к правилу",
+            "change": { "kind": "correct", "target": target, "instruction": R2 }
+        }),
+    ));
+    assert_eq!(corrected.receipt.outcome, "accepted", "{}", corrected.receipt.message);
+    assert_eq!(corrected.receipt.result["revision"]["revision"], 2);
+    assert_eq!(corrected.receipt.result["previous"]["revision"], 1);
+    let commit = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|message| message.author == "ПАМЯТЬ" && message.body.contains("r2"))
+        .expect("visible r2 commit")
+        .body
+        .clone();
+    assert!(commit.contains("ранее r1"), "{commit}");
+    let correction = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|message| message.meta == "memory_rule" && message.role == "you")
+        .last()
+        .expect("the correction stays in the same history")
+        .body
+        .clone();
+    assert_eq!(correction, "Поправка к правилу");
+
+    assert_eq!(
+        f.host.handle_command(f.command("e1-second", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("вторая сводка"))).receipt.outcome,
+        "accepted"
+    );
+    let second = f.next_prompt();
+    assert!(second.contains("«Риски»"), "{second}");
+    assert!(!second.contains("«Итог»"), "r1 must not be supplied again: {second}");
+    assert!(second.contains("во внутрикомандной сводке"), "condition is preserved: {second}");
+    assert!(second.contains("для писем клиенту сохраняй тон черновика"), "exception is preserved: {second}");
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.admits.len(), 2, "the second turn admits only the new revision");
+    assert_eq!(guard.current.as_ref().unwrap().0.revision, 2);
+}
+
+#[test]
+fn e1_withdraw_closes_the_next_admission_and_plain_text_continues() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let withdrawn = f.host.handle_command(f.rule_request(
+        "e1-withdraw",
+        &session,
+        serde_json::json!({ "user_text": "Отзываю правило", "change": { "kind": "withdraw", "target": target } }),
+    ));
+    assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
+    assert_eq!(withdrawn.receipt.result["status"], "withdrawn");
+    assert!(state.lock().unwrap().current.is_none());
+    let commit = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|message| message.author == "ПАМЯТЬ")
+        .last()
+        .expect("visible withdraw commit")
+        .body
+        .clone();
+    assert!(commit.contains("Правило отозвано"), "{commit}");
+
+    assert_eq!(
+        f.host.handle_command(f.command("e1-after-withdraw", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("обычная задача после отзыва"))).receipt.outcome,
+        "accepted"
+    );
+    let prompt = f.next_prompt();
+    assert!(prompt.ends_with("обычная задача после отзыва"), "{prompt}");
+    assert!(!prompt.contains("Условие:"), "withdrawn rule must not be supplied: {prompt}");
+    assert!(state.lock().unwrap().admits.is_empty());
+}
+
+#[test]
+fn e1_rule_replay_is_idempotent_and_a_changed_payload_conflicts() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let _state = f.install_e1_memory(&session);
+    let mut payload = confirm_rule(R1);
+    payload["origin_id"] = serde_json::json!("origin-rule-1");
+    let first = f.host.handle_command(f.rule_request("e1-replay-1", &session, payload.clone()));
+    assert_eq!(first.receipt.outcome, "accepted");
+    let replay = f.host.handle_command(f.rule_request("e1-replay-2", &session, payload.clone()));
+    assert_eq!(replay.receipt.outcome, "accepted", "{}", replay.receipt.message);
+    assert_eq!(replay.receipt.result["revision"], first.receipt.result["revision"]);
+    assert_eq!(
+        f.host.state.session(&session).unwrap().messages.iter().filter(|message| message.author == "ПАМЯТЬ").count(),
+        1,
+        "a replayed event must not duplicate the visible commit"
+    );
+
+    let mut conflicting = payload;
+    conflicting["change"]["rule"]["instruction"] = serde_json::json!("Сначала строка «Другое».");
+    let conflict = f.host.handle_command(f.rule_request("e1-replay-3", &session, conflicting));
+    assert_eq!(conflict.receipt.outcome, "rejected");
+    assert_eq!(conflict.receipt.code, "conflict");
+    assert_eq!(
+        f.host.state.session(&session).unwrap().messages.iter().filter(|message| message.author == "ПАМЯТЬ").count(),
+        1
+    );
+}
+
+#[test]
+fn e1_admit_gate_rejects_stale_generations_and_an_unconfirmed_thread() {
+    let identity = E1TurnIdentity {
+        session_id: "session-1".into(),
+        attempt_id: "attempt-1".into(),
+        origin_id: "origin-1".into(),
+        owner_epoch: 7,
+        client_generation: 11,
+        context_generation: 3,
+    };
+    let context = E1Context {
+        turn: identity.clone(),
+        owner_id: "local:fixture".into(),
+        cwd: PathBuf::from(r"C:\fixture"),
+        scope: E1Scope::NoProject,
+        native: None,
+    };
+    let binding = E1NativeBinding {
+        adapter: "codex".into(),
+        connection_id: "session-1/11".into(),
+        thread_id: "thread-1".into(),
+        turn_id: None,
+    };
+    assert!(e1_admit_gate(&identity, &context, 12, 3, Some(binding.clone())).is_err(), "client generation changed");
+    assert!(e1_admit_gate(&identity, &context, 11, 4, Some(binding.clone())).is_err(), "context generation changed");
+    assert!(e1_admit_gate(&identity, &context, 11, 3, None).is_err(), "thread is required");
+    let unconfirmed = E1NativeBinding { thread_id: String::new(), ..binding.clone() };
+    assert!(e1_admit_gate(&identity, &context, 11, 3, Some(unconfirmed)).is_err());
+    let admitted = e1_admit_gate(&identity, &context, 11, 3, Some(binding)).unwrap();
+    assert_eq!(admitted.native.unwrap().thread_id, "thread-1");
+}
+
+#[test]
+fn e1_stop_before_send_abandons_the_prepared_memo_and_keeps_history_plain() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    f.host.live.get_mut(&session).unwrap().connected = false;
+    let queued = f.host.handle_command(f.command(
+        "e1-queued",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("отмена до отправки"),
+    ));
+    assert_eq!(queued.receipt.outcome, "accepted", "{}", queued.receipt.message);
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    assert_eq!(state.lock().unwrap().prepares.len(), 1);
+    f.no_effect();
+
+    let stop = f.host.handle_command(f.command(
+        "e1-stop",
+        OP_CHAT_STOP,
+        serde_json::json!({ "session_id": session }),
+        serde_json::json!({ "attempt_id": attempt }),
+    ));
+    assert_eq!(stop.receipt.outcome, "accepted");
+    assert!(f.host.live.get(&session).unwrap().queued.is_none());
+    f.ready_codex(&session);
+    f.host.apply_native(&session, NativeEvent::SessionReady { native_id: "thread-a".into() });
+    f.host.poll_native();
+    f.no_effect();
+    let guard = state.lock().unwrap();
+    assert!(guard.prepares.len() == 1);
+    assert!(guard.admits.is_empty(), "cancelled input must never admit a memo");
+    let durable = f.host.state.session(&session).unwrap();
+    assert!(durable.in_flight.is_none());
+    assert_eq!(durable.messages.iter().find(|message| message.id == format!("user-{attempt}")).unwrap().status, "cancelled");
+    assert!(!durable.messages.iter().find(|message| message.id == format!("user-{attempt}")).unwrap().body.contains("Условие:"));
+}
+
+#[test]
+fn e1_first_native_binding_does_not_stale_the_first_memo() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    // A clean tab: the logical session exists, but no native thread yet.
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.connected = false;
+        live.binding_native.clear();
+    }
+    f.host.state.session_mut(&session).unwrap().native_session_id = None;
+    assert_eq!(f.host.state.session(&session).unwrap().context_generation, 0);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+
+    let queued = f.host.handle_command(f.command(
+        "e1-first-clean-tab",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("первая задача в чистой вкладке"),
+    ));
+    assert_eq!(queued.receipt.outcome, "accepted", "{}", queued.receipt.message);
+    assert!(f.host.live.get(&session).unwrap().queued.is_some());
+    assert_eq!(state.lock().unwrap().prepares.len(), 1);
+
+    f.host.apply_native(&session, NativeEvent::SessionReady { native_id: "thread-first".into() });
+    f.host.try_send_queued(&session).expect("first binding accepts the queued send");
+    let prompt = f.next_prompt();
+    assert!(prompt.contains("Условие: во внутрикомандной сводке"), "{prompt}");
+    assert!(prompt.ends_with("первая задача в чистой вкладке"), "{prompt}");
+    assert_eq!(
+        f.host.state.session(&session).unwrap().context_generation, 0,
+        "the first binding establishes the context; it does not invalidate it"
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.admits.len(), 1);
+    assert_eq!(guard.admits[0].native.as_ref().unwrap().thread_id, "thread-first");
+}
+
+#[test]
+fn e1_handshake_client_generation_reaches_the_actor_admission() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let _state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    let reply = f.host.handle_command_with_client(
+        f.command("e1-handshake", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("проверка поколения клиента")),
+        Some(ClientContext { client_id: "client-test".into(), generation: 9 }),
+    );
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    let (memo, fence) = match f.native.try_recv().expect("prompt") {
+        NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
+        other => panic!("expected a memo prompt, got {other:?}"),
+    };
+    assert_eq!(memo.client_generation, 9, "handshake generation, not the native connection epoch");
+    assert!(fence.check(&memo).is_ok());
+    assert_eq!(
+        f.host.live.get(&session).unwrap().e1_client_generation, 9,
+        "the session owner records the confirmed client generation"
+    );
+}
+
+#[test]
+fn e1_withdraw_between_admission_and_actor_write_is_fenced() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-memo", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("сводка до отзыва"))).receipt.outcome,
+        "accepted"
+    );
+    let (memo, fence) = match f.native.try_recv().expect("prompt") {
+        NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
+        other => panic!("expected a memo prompt, got {other:?}"),
+    };
+    assert!(fence.check(&memo).is_ok(), "the memo is current when queued");
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let withdrawn = f.host.handle_command(f.rule_request(
+        "e1-withdraw-fence",
+        &session,
+        serde_json::json!({ "user_text": "Отзываю", "change": { "kind": "withdraw", "target": target } }),
+    ));
+    assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
+    assert!(
+        fence.check(&memo).is_err(),
+        "a withdrawal between queue and the actor write must drop the memo"
+    );
+}
+
+#[test]
+fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    let correction = "Замените в сводке первую строку на «Риски».";
+    assert_eq!(
+        f.host.handle_command(f.command("e1-correction-turn", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload(correction))).receipt.outcome,
+        "accepted"
+    );
+    let origin = f
+        .host
+        .state
+        .session(&session)
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.body == correction)
+        .expect("ordinary correction row")
+        .origin_id
+        .clone();
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let corrected = f.host.handle_command(f.rule_request(
+        "e1-correct-bind",
+        &session,
+        serde_json::json!({
+            "user_text": "",
+            "bind_last_user": true,
+            "change": { "kind": "correct", "target": target, "instruction": R2 },
+        }),
+    ));
+    assert_eq!(corrected.receipt.outcome, "accepted", "{}", corrected.receipt.message);
+    assert_eq!(corrected.receipt.result["revision"]["revision"], 2);
+    let session_state = f.host.state.session(&session).unwrap();
+    assert_eq!(
+        session_state.messages.iter().filter(|message| message.body == correction).count(),
+        1,
+        "the typed correction must not duplicate the accepted reply"
+    );
+    let commit = session_state.messages.iter().filter(|message| message.author == "ПАМЯТЬ").last().unwrap();
+    assert!(
+        commit.meta.contains(&format!("event_id={origin}/correct")),
+        "the correction is bound to the same origin: {}",
+        commit.meta
+    );
 }
 
 impl Drop for Fixture {

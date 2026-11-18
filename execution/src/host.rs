@@ -9,7 +9,11 @@
 use crate::admission::{self, ScopeKind, WriteScope};
 use crate::backend::{Backend, Command as NativeCommand, Event as NativeEvent, PermissionRequest};
 use crate::diagnostics::DiagBatch;
-use crate::handoff::{MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome};
+use crate::handoff::{
+    E1Admission, E1Context, E1Memory, E1NativeBinding, E1Packet, E1RuleChange, E1RuleCommand,
+    E1RuleReceipt, E1Scope, E1TurnIdentity, MemoryHooks, NormalizedEvent, ToolRecord, TurnContext,
+    TurnOutcome,
+};
 use crate::ipc::{self, ServerHandle, ServerIncoming};
 use crate::memory::AutomaticMemory;
 use crate::model::{
@@ -22,10 +26,10 @@ use crate::protocol::{
     bounded_snapshot_state, CatalogView, CommandEnvelope, PermissionView, Snapshot,
     WireReply, OP_ACTIVITY_PAGE, OP_ATTACHMENT_PREPARE, OP_ATTACHMENT_REMOVE, OP_CHAT_CONFIG,
     OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
-    OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE, OP_SESSION_CONTINUE,
-    OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST, OP_SESSION_PREPARE, OP_SESSION_SELECT,
-    OP_SHUTDOWN, OP_SNAPSHOT, OP_VIEWER_SAVE, OP_WORK_INSPECT, OP_WORK_REVOKE, OP_WORK_START,
-    OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
+    OP_MEMORY_RULE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE,
+    OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
+    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_VIEWER_SAVE, OP_WORK_INSPECT,
+    OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
 use crate::store;
 use crate::work::{self, Bridge, BridgeCommand, BridgeEvent, GeneralWorkRequest, ReturnPermit};
@@ -64,6 +68,17 @@ struct QueuedPrompt {
     native_command: bool,
     draft_cleared: bool,
     draft_revision_after: u64,
+    /// E1 identity, context and the already prepared (not yet admitted) memo.
+    /// The final admission runs immediately before the native write; a packet
+    /// that is not admitted is dropped whole and ordinary text still goes.
+    e1: Option<E1Envelope>,
+}
+
+#[derive(Clone)]
+struct E1Envelope {
+    identity: E1TurnIdentity,
+    context: E1Context,
+    packet: Option<E1Packet>,
 }
 
 struct TurnState {
@@ -129,6 +144,15 @@ struct LiveSession {
     last_attempt: Option<String>,
     diagnostics_lost: u64,
     memory: AutomaticMemory,
+    /// Test-only E1 seam override. Production uses the host's real
+    /// `AutomaticMemory` (memory.rs) through the same trait.
+    e1_fixture: Option<Box<dyn E1Memory>>,
+    /// Shared with the native actor: the final admission is re-checked there at
+    /// the actual `turn/start` serialization.
+    e1_fence: crate::backend::E1Fence,
+    /// Host-issued generation of the client whose accepted input owns this
+    /// logical session.
+    e1_client_generation: u64,
     binding_cwd: String,
     binding_policy: String,
     binding_provider: String,
@@ -156,6 +180,27 @@ struct LiveSession {
 }
 
 impl LiveSession {
+    fn e1_rule(&mut self, command: &E1RuleCommand) -> Result<E1RuleReceipt, String> {
+        match self.e1_fixture.as_mut() {
+            Some(fixture) => fixture.e1_rule(command),
+            None => self.memory.e1_rule(command),
+        }
+    }
+
+    fn e1_prepare(&mut self, context: &E1Context) -> Option<E1Packet> {
+        match self.e1_fixture.as_mut() {
+            Some(fixture) => fixture.e1_prepare(context),
+            None => self.memory.e1_prepare(context),
+        }
+    }
+
+    fn e1_admit(&mut self, context: &E1Context, packet: &E1Packet) -> Result<(), String> {
+        match self.e1_fixture.as_mut() {
+            Some(fixture) => fixture.e1_admit(context, packet),
+            None => self.memory.e1_admit(context, packet),
+        }
+    }
+
     fn new(home: &Path) -> Self {
         Self {
             backend: None,
@@ -186,6 +231,9 @@ impl LiveSession {
             last_attempt: None,
             diagnostics_lost: 0,
             memory: AutomaticMemory::new(home),
+            e1_fixture: None,
+            e1_fence: crate::backend::E1Fence::new(Some(home.to_path_buf())),
+            e1_client_generation: 0,
             binding_cwd: String::new(),
             binding_policy: String::new(),
             binding_provider: String::new(),
@@ -247,6 +295,15 @@ pub struct HostOptions {
     pub cwd: Option<PathBuf>,
 }
 
+/// The confirmed IPC connection that issued the command currently in the
+/// reactor. `client_generation` is host-issued at the hello, not the native
+/// connection epoch.
+#[derive(Clone, Default)]
+struct ClientContext {
+    client_id: String,
+    generation: u64,
+}
+
 struct PreparedActor {
     backend: Backend,
     events: crate::queue::Receiver<NativeEvent>,
@@ -287,6 +344,7 @@ pub struct Host {
     work_session: Option<String>,
     shutdown: bool,
     no_clients_since: Option<Instant>,
+    client: Option<ClientContext>,
 }
 
 pub fn run(options: HostOptions) -> Result<(), String> {
@@ -361,6 +419,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         work_session,
         shutdown: false,
         no_clients_since: None,
+        client: None,
     };
     host.notice("Host epoch запущен; fresh state version3; focus does not prepare a native actor");
     host.run_loop()
@@ -383,12 +442,21 @@ impl Host {
         while !self.shutdown {
             for _ in 0..32 {
                 match self.server.incoming.try_recv() {
-                    Ok(ServerIncoming::Command { command, reply }) => {
+                    Ok(ServerIncoming::Connected { client_id, client_generation }) => {
+                        // The handshake itself establishes the client
+                        // generation; the first command carries it explicitly.
+                        let _ = (client_id, client_generation);
+                        self.no_clients_since = None;
+                    }
+                    Ok(ServerIncoming::Command { client_id, client_generation, command, reply }) => {
                         if std::env::var_os("FRACTAL_DEBUG_IPC").is_some() {
                             eprintln!("fractal host: command id={} op={}", command.request_id, command.op);
                         }
                         let op = command.op.clone();
-                        let mut response = self.handle_command(command);
+                        let mut response = self.handle_command_with_client(
+                            command,
+                            Some(ClientContext { client_id, generation: client_generation }),
+                        );
                         if !matches!(op.as_str(), OP_SNAPSHOT | OP_HISTORY | OP_WORK_STATUS | OP_WORK_INSPECT) {
                             self.seq = self.seq.saturating_add(1);
                         }
@@ -701,6 +769,13 @@ fn payload_hash(command: &CommandEnvelope) -> String {
 }
 
 impl Host {
+    fn handle_command_with_client(&mut self, command: CommandEnvelope, client: Option<ClientContext>) -> WireReply {
+        let previous = std::mem::replace(&mut self.client, client);
+        let reply = self.handle_command(command);
+        self.client = previous;
+        reply
+    }
+
     fn handle_command(&mut self, command: CommandEnvelope) -> WireReply {
         let op = command.op.clone();
         let request_id = command.request_id.clone();
@@ -811,6 +886,7 @@ impl Host {
             OP_CHAT_PERMISSION => self.command_permission(&command),
             OP_CHAT_CONFIG => self.command_config(&command),
             OP_CHAT_NATIVE => self.command_native(&command),
+            OP_MEMORY_RULE => self.command_memory_rule(&command),
             OP_ATTACHMENT_PREPARE => self.command_attachment_prepare(&command),
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
@@ -1938,6 +2014,259 @@ impl Host {
         items
     }
 
+    fn e1_owner_id(&self) -> String {
+        format!("local:{}", ipc::home_key(&self.home))
+    }
+
+    /// Host-issued client generation from the confirmed IPC handshake. The
+    /// native connection epoch is a separate fencing value and is used only as
+    /// a local/test fallback when no command context exists.
+    fn e1_client_generation(&self, session_id: &str) -> u64 {
+        self.client
+            .as_ref()
+            .map(|client| client.generation)
+            .filter(|generation| *generation > 0)
+            .unwrap_or_else(|| {
+                self.live
+                    .get(session_id)
+                    .map(|live| live.connection_epoch)
+                    .unwrap_or(0)
+            })
+    }
+
+    /// Canonical actual cwd and explicit scope. `None` means this session has
+    /// no usable local context, so optional memory is skipped rather than
+    /// guessed.
+    fn e1_context(&self, session_id: &str, turn: E1TurnIdentity) -> Option<E1Context> {
+        let session = self.state.session(session_id)?;
+        let project = self.state.project_of_session(session_id);
+        let cwd = project
+            .map(|project| project.path.clone())
+            .filter(|path| !path.is_empty())
+            .or_else(|| (!session.scratch_path.is_empty()).then(|| session.scratch_path.clone()))?;
+        let scope = match project {
+            Some(project) => E1Scope::Project { project_id: project.id.clone() },
+            None => E1Scope::NoProject,
+        };
+        let native = self.live.get(session_id).and_then(|live| {
+            let thread_id = if !live.binding_native.is_empty() {
+                live.binding_native.clone()
+            } else {
+                session.native_session_id.clone().unwrap_or_default()
+            };
+            if thread_id.is_empty() { return None; }
+            Some(E1NativeBinding {
+                adapter: session.provider.clone(),
+                connection_id: format!("{session_id}/{}", live.connection_epoch),
+                thread_id,
+                turn_id: None,
+            })
+        });
+        Some(E1Context {
+            turn,
+            owner_id: self.e1_owner_id(),
+            cwd: PathBuf::from(cwd),
+            scope,
+            native,
+        })
+    }
+
+    /// Explicit typed confirm/correct/withdraw. Ordinary text never reaches
+    /// this path; a non-memory session keeps ordinary chat available.
+    fn command_memory_rule(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(session_id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(session) = self.state.session(&session_id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.is_work() {
+            return self.reject(command, "unsupported", "coordinated work session does not accept a memory rule");
+        }
+        let Some(change) = command.payload.get("change").cloned() else {
+            return self.reject(command, "invalid_argument", "typed change missing");
+        };
+        let change: E1RuleChange = match serde_json::from_value(change) {
+            Ok(change) => change,
+            Err(error) => return self.reject(command, "invalid_argument", format!("change is not a typed E1RuleChange: {error}")),
+        };
+        match &change {
+            E1RuleChange::Confirm { rule } => {
+                if let Err(error) = rule.validate() {
+                    return self.reject(command, "invalid_argument", error);
+                }
+            }
+            E1RuleChange::Correct { instruction, .. } => {
+                if instruction.trim().is_empty() {
+                    return self.reject(command, "invalid_argument", "corrected instruction is empty");
+                }
+            }
+            E1RuleChange::Withdraw { .. } => {}
+        }
+        let bind_last_user = command
+            .payload
+            .get("bind_last_user")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let bound_origin = if bind_last_user {
+            session.in_flight.as_ref().and_then(|attempt| {
+                session
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| {
+                        message.id == format!("user-{attempt}")
+                            && message.meta == "direct_user"
+                            && !message.origin_id.is_empty()
+                    })
+                    .map(|message| message.origin_id.clone())
+            })
+        } else {
+            None
+        };
+        if bind_last_user && bound_origin.is_none() {
+            return self.reject(
+                command,
+                "not_found",
+                "нет принятой реплики для привязки поправки; сначала отправьте обычную реплику",
+            );
+        }
+        let origin_id = command
+            .payload
+            .get("origin_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty() && value.len() <= 160)
+            .map(str::to_string)
+            .or(bound_origin)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let identity = E1TurnIdentity {
+            session_id: session_id.clone(),
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            origin_id,
+            owner_epoch: self.epoch,
+            client_generation: self.e1_client_generation(&session_id),
+            context_generation: session.context_generation,
+        };
+        let Some(context) = self.e1_context(&session_id, identity) else {
+            return self.reject(command, "not_found", "session has no cwd/scope for a memory operation");
+        };
+        let event_id = command
+            .payload
+            .get("event_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty() && value.len() <= 320)
+            .map(str::to_string)
+            .unwrap_or_else(|| context.event_id(change.kind()));
+        let user_text = command
+            .payload
+            .get("user_text")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        let rule_command = E1RuleCommand { event_id: event_id.clone(), context, user_text, change };
+        // An explicit rule operation does not need a native turn; make the
+        // logical session's memory seam available even before the first send.
+        if !self.live.contains_key(&session_id) {
+            self.live.insert(session_id.clone(), LiveSession::new(&self.home));
+        }
+        let result = match self.live.get_mut(&session_id) {
+            Some(live) => live.e1_rule(&rule_command),
+            None => return self.reject(command, "native_unavailable", "live session not found"),
+        };
+        let receipt: E1RuleReceipt = match result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let code = if error.to_ascii_lowercase().contains("conflict") {
+                    "conflict"
+                } else {
+                    "memory_rejected"
+                };
+                return self.reject(command, code, error);
+            }
+        };
+        if receipt.event_id != event_id || receipt.revision.revision <= 0 {
+            return self.reject(command, "memory_rejected", "memory returned a receipt for another event or an invalid revision");
+        }
+        // Any committed rule operation invalidates memos that were prepared
+        // before it, including one already sitting in the native actor queue.
+        for live in self.live.values_mut() {
+            live.e1_fence.bump_memory_epoch();
+        }
+        crate::handoff::e1_observe(
+            &self.home,
+            "rule-committed",
+            serde_json::json!({
+                "event_id": receipt.event_id,
+                "status": receipt.status,
+                "source_id": receipt.revision.source_id,
+                "memory_id": receipt.revision.memory_id,
+                "revision": receipt.revision.revision,
+                "previous": receipt.previous.as_ref().map(|previous| previous.revision),
+                "origin_id": rule_command.context.turn.origin_id,
+                "attempt_id": rule_command.context.turn.attempt_id,
+                "client_generation": rule_command.context.turn.client_generation,
+                "context_generation": rule_command.context.turn.context_generation,
+            }),
+        );
+        let label = if receipt.status == "withdrawn" {
+            "Правило отозвано"
+        } else if receipt.previous.is_some() {
+            "Правило исправлено"
+        } else {
+            "Правило подтверждено"
+        };
+        let mut body = format!(
+            "{label} · r{} · {}/{}",
+            receipt.revision.revision, receipt.revision.memory_id, receipt.revision.source_id
+        );
+        if let Some(previous) = &receipt.previous {
+            body.push_str(&format!(" · ранее r{}", previous.revision));
+        }
+        let message_id = format!("mem-{}", sha256(&receipt.event_id));
+        let already = self
+            .state
+            .session(&session_id)
+            .is_some_and(|session| session.messages.iter().any(|message| message.id == message_id));
+        if !already {
+            if !rule_command.user_text.trim().is_empty() {
+                // The explicit correction/confirmation is part of the same
+                // visible history; the commit below is a separate row.
+                let mut user = ChatMessage::new(
+                    "you",
+                    &format!("ВЫ · {}", provider_display(&session.provider)),
+                    rule_command.user_text.trim(),
+                );
+                user.id = format!("user-memory-{}", sha256(&receipt.event_id));
+                user.meta = "memory_rule".into();
+                user.origin_id = rule_command.context.turn.origin_id.clone();
+                if let Some(target) = self.state.session_mut(&session_id) {
+                    target.messages.push(user);
+                }
+            }
+            let mut message = ChatMessage::new("notice", "ПАМЯТЬ", &body);
+            message.id = message_id;
+            message.meta = format!("memory_rule event_id={} status={}", receipt.event_id, receipt.status);
+            if let Some(target) = self.state.session_mut(&session_id) {
+                target.messages.push(message);
+                target.updated_at = now_ms();
+            }
+            self.dirty = true;
+        }
+        let mut reply = CommandReceipt::accepted(
+            &command.request_id,
+            &command.op,
+            self.seq.saturating_add(1),
+            "typed memory rule committed",
+        );
+        reply.result = serde_json::to_value(&receipt).unwrap_or(serde_json::Value::Null);
+        if let Err(error) = self.save_state() {
+            reply.outcome = "unknown".into();
+            reply.code = "history_not_durable".into();
+            reply.message = format!("memory commit exists but the visible history was not saved; no retry: {error}");
+        }
+        reply
+    }
+
     fn command_chat_send(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         let request:presentation::ChatSendRequest=match serde_json::from_value(command.payload.clone()) {
             Ok(v)=>v,Err(_)=>return self.reject(command,"invalid_argument","send requires canonical text/revisions/String edit ID/attachment refs"),
@@ -2011,6 +2340,69 @@ impl Host {
             }
         }
         let attempt_id = new_id("turn");
+        let origin_id = command
+            .payload
+            .get("origin_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty() && value.len() <= 160)
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let client_generation = self.e1_client_generation(&session_id);
+        let identity = E1TurnIdentity {
+            session_id: session_id.clone(),
+            attempt_id: attempt_id.clone(),
+            origin_id: origin_id.clone(),
+            owner_epoch: self.epoch,
+            client_generation,
+            context_generation: session.context_generation,
+        };
+        let e1_context = self.e1_context(&session_id, identity.clone());
+        // The selection is made on accepted direct input, never on a retrieved
+        // block or model payload. A packet that does not validate is dropped
+        // whole; ordinary sending is not blocked by optional memory.
+        let suppress_memo = command.payload.get("suppress_memo").and_then(|value| value.as_bool()).unwrap_or(false);
+        let e1_packet = if native_command || suppress_memo {
+            None
+        } else {
+            let prepared = e1_context.as_ref().and_then(|context| {
+                self.live
+                    .get_mut(&session_id)
+                    .and_then(|live| live.e1_prepare(context))
+            });
+            match prepared {
+                Some(packet) => match packet.validate() {
+                    Ok(()) => Some(packet),
+                    Err(error) => {
+                        self.notice(format!("Память: памятка опущена целиком: {error}"));
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        if let (Some(packet), Some(context)) = (e1_packet.as_ref(), e1_context.as_ref()) {
+            crate::handoff::e1_observe(
+                &self.home,
+                "prepared",
+                serde_json::json!({
+                    "attempt_id": attempt_id,
+                    "origin_id": origin_id,
+                    "packet_id": packet.packet_id,
+                    "revision_key": packet.revision_key(),
+                    "scope": context.scope,
+                    "cwd": context.cwd,
+                    "thread_id": context.native.as_ref().map(|native| native.thread_id.clone()),
+                    "owner_epoch": self.epoch,
+                    "client_generation": client_generation,
+                    "context_generation": session.context_generation,
+                }),
+            );
+        }
+        if let Some(live) = self.live.get_mut(&session_id) {
+            live.e1_fence.set_identity(self.epoch, client_generation, session.context_generation);
+            live.e1_client_generation = client_generation;
+        }
+        let e1 = e1_context.map(|context| E1Envelope { identity, context, packet: e1_packet });
         let (project_id_owned, project_path) = if let Some(project) = self.state.project_of_session(&session_id) {
             (project.id.clone(), project.path.clone())
         } else if !session.scratch_path.is_empty() {
@@ -2056,6 +2448,7 @@ impl Host {
         message.id = format!("user-{attempt_id}");
         message.status = "pending".into();
         message.meta = if native_command {"native_command"} else {"direct_user"}.into();
+        message.origin_id = origin_id;
         target.messages.push(message);
         target.in_flight = Some(attempt_id.clone());
         target.recovery_state="idle".into();
@@ -2124,6 +2517,7 @@ impl Host {
             native_command,
             draft_cleared: cleared,
             draft_revision_after: draft_revision,
+            e1,
         });
         live.status = "Подготовка хода…".into();
         if let Err(error)=self.save_state() {
@@ -2283,6 +2677,16 @@ impl Host {
                 }
             }
         }
+        let e1_envelope = queued.e1.clone();
+        let owner_epoch = self.epoch;
+        let e1_home = self.home.clone();
+        let context_generation = self
+            .state
+            .session(session_id)
+            .map(|session| session.context_generation)
+            .unwrap_or(0);
+        let mut e1_admit_error: Option<String> = None;
+        let mut e1_admission: Option<E1Admission> = None;
         let mut ctx = queued.ctx.clone();
         let (sent_text, notices, send_ok) = {
             let Some(live) = self.live.get_mut(session_id) else {
@@ -2292,6 +2696,35 @@ impl Host {
             // Reference/delegated/system never reaches this method.
             let prefix = if queued.native_command {None} else {live.memory.before_send(&ctx)};
             let notices = live.memory.take_notices();
+            // Host-side memory admission: checks the exact prepared revision,
+            // visibility and confirmed thread. The actor re-checks the sealed
+            // admission at the actual turn/start serialization below.
+            let mut admitted_packet: Option<(E1Packet, E1Context)> = None;
+            if !queued.native_command {
+                if let Some(envelope) = e1_envelope.as_ref() {
+                    if let Some(packet) = envelope.packet.as_ref() {
+                        let binding = (!live.binding_native.is_empty()).then(|| E1NativeBinding {
+                            adapter: queued.ctx.provider.clone(),
+                            connection_id: format!("{session_id}/{}", live.connection_epoch),
+                            thread_id: live.binding_native.clone(),
+                            turn_id: None,
+                        });
+                        match e1_admit_gate(
+                            &envelope.identity,
+                            &envelope.context,
+                            live.e1_client_generation,
+                            context_generation,
+                            binding,
+                        ) {
+                            Ok(admitted) => match live.e1_admit(&admitted, packet) {
+                                Ok(()) => admitted_packet = Some((packet.clone(), admitted)),
+                                Err(error) => e1_admit_error = Some(error),
+                            },
+                            Err(error) => e1_admit_error = Some(error),
+                        }
+                    }
+                }
+            }
             let mut sent_text = String::new();
             if !queued.instructions.reference_block.is_empty() {
                 sent_text.push_str(&queued.instructions.reference_block);
@@ -2305,25 +2738,90 @@ impl Host {
                 sent_text.push_str(&prefix);
                 sent_text.push_str("\n\n");
             }
+            if let Some((packet, _admitted_context)) = &admitted_packet {
+                let origin_id = e1_envelope
+                    .as_ref()
+                    .map(|envelope| envelope.identity.origin_id.clone())
+                    .unwrap_or_default();
+                e1_admission = Some(E1Admission::from_packet(
+                    &queued.attempt_id,
+                    &origin_id,
+                    packet,
+                    owner_epoch,
+                    live.e1_client_generation,
+                    context_generation,
+                    live.e1_fence.memory_epoch(),
+                ));
+                if let Some(admission) = &e1_admission {
+                    crate::handoff::e1_observe(
+                        &e1_home,
+                        "admitted",
+                        serde_json::json!({
+                            "attempt_id": admission.attempt_id,
+                            "origin_id": admission.origin_id,
+                            "packet_id": admission.packet_id,
+                            "revision_key": admission.revision_key,
+                            "client_generation": admission.client_generation,
+                            "context_generation": admission.context_generation,
+                            "memory_epoch": admission.memory_epoch,
+                            "thread_id": live.binding_native,
+                        }),
+                    );
+                }
+            }
             let reference=sent_text.clone();
             if queued.native_command { sent_text=format!("{}\n\n{}",queued.original,reference); }
             else { sent_text.push_str(&queued.original); }
             ctx.model = model.clone();
             ctx.effort = effort.clone();
-            ctx.sent_text = sent_text.clone();
+            ctx.sent_text = match &e1_admission {
+                Some(admission) => format!("{}\n\n{}", admission.text, sent_text),
+                None => sent_text.clone(),
+            };
             live.turn.ctx = Some(ctx.clone());
             live.status = "Отправка…".into();
             let send_ok = live.backend.as_ref().map(|backend| {
                 if queued.native_command {
                     backend.send(NativeCommand::SlashPrompt{attempt_id:queued.attempt_id.clone(),text:queued.original.clone(),reference,model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone()})
+                } else if let Some(admission) = &e1_admission {
+                    backend.send(NativeCommand::PromptWithMemo {
+                        attempt_id: queued.attempt_id.clone(),
+                        text: sent_text.clone(),
+                        memo: admission.clone(),
+                        fence: live.e1_fence.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        expected_mode: queued.requested_mode.clone(),
+                    })
                 } else {
                     backend.send(NativeCommand::Prompt { attempt_id:queued.attempt_id.clone(),text:sent_text.clone(),model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone() })
                 }
             }).unwrap_or(false);
             (sent_text, notices, send_ok)
         };
+        if let Some(admission) = &e1_admission {
+            crate::handoff::e1_observe(
+                &self.home,
+                if send_ok { "queued" } else { "queue-rejected" },
+                serde_json::json!({
+                    "attempt_id": admission.attempt_id,
+                    "origin_id": admission.origin_id,
+                    "packet_id": admission.packet_id,
+                    "revision_key": admission.revision_key,
+                    "input_bytes": admission.text.len() + sent_text.len(),
+                    "client_generation": admission.client_generation,
+                    "context_generation": admission.context_generation,
+                    "memory_epoch": admission.memory_epoch,
+                }),
+            );
+        }
         for notice in notices {
             self.notice(notice);
+        }
+        if let Some(error) = e1_admit_error {
+            // Optional memory never blocks the ordinary answer; only the memo
+            // is dropped. A required-right failure is a different path.
+            self.notice(format!("Память: памятка не подана, обычная отправка продолжена: {error}"));
         }
         if !send_ok {
             self.fail_queued_before_send(session_id, &queued, "unknown", "adapter admission failed; no automatic retry");
@@ -2451,6 +2949,30 @@ fn provider_display(provider: &str) -> &'static str {
         "dsh" => "DSH",
         _ => "CODEX",
     }
+}
+
+/// The short local admission boundary for an already prepared memo. It fails
+/// closed on any generation change or missing confirmed native thread, so a
+/// stale packet can never ride into a different client/context/turn.
+fn e1_admit_gate(
+    identity: &E1TurnIdentity,
+    context: &E1Context,
+    live_generation: u64,
+    context_generation: u64,
+    binding: Option<E1NativeBinding>,
+) -> Result<E1Context, String> {
+    if identity.client_generation != live_generation {
+        return Err("client generation changed; prepared memo is stale".into());
+    }
+    if identity.context_generation != context_generation {
+        return Err("context generation changed; prepared memo is stale".into());
+    }
+    let Some(binding) = binding.filter(|binding| !binding.thread_id.trim().is_empty()) else {
+        return Err("native thread is not confirmed; no final admission".into());
+    };
+    let mut admitted = context.clone();
+    admitted.native = Some(binding);
+    Ok(admitted)
 }
 
 fn actor_pinned(session_id: &str, work_session: Option<&str>, session_is_work: bool, live: &LiveSession) -> bool {
@@ -2835,8 +3357,11 @@ impl Host {
             if self.poll_native() | self.poll_work() { self.seq = self.seq.saturating_add(1); }
             for _ in 0..4 {
                 let Ok(incoming) = self.server.incoming.try_recv() else { break };
-                if let ServerIncoming::Command { command, reply } = incoming {
-                    let mut response = self.handle_command(command);
+                if let ServerIncoming::Command { client_id, client_generation, command, reply } = incoming {
+                    let mut response = self.handle_command_with_client(
+                        command,
+                        Some(ClientContext { client_id, generation: client_generation }),
+                    );
                     self.seq = self.seq.saturating_add(1);
                     response.snapshot_seq = self.seq;
                     response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
@@ -3534,12 +4059,25 @@ impl Host {
                 true
             }
             NativeEvent::SessionReady { native_id } => {
-                if let Some(target) = self.state.session_mut(session_id) {
+                let context_generation = if let Some(target) = self.state.session_mut(session_id) {
+                    // The first binding establishes the initial context; only a
+                    // replacement binding invalidates a prepared admission.
+                    if target
+                        .native_session_id
+                        .as_deref()
+                        .is_some_and(|previous| previous != native_id)
+                    {
+                        target.context_generation = target.context_generation.saturating_add(1);
+                    }
                     target.native_session_id = Some(native_id.clone());
                     target.updated_at = now_ms();
-                }
+                    target.context_generation
+                } else {
+                    0
+                };
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.binding_native = native_id.clone();
+                    live.e1_fence.set_context_generation(context_generation);
                     live.connected = true;
                     live.phase = if live.busy() { "busy".into() } else { "ready".into() };
                     if !live.busy() { live.idle_since = Some(Instant::now()); }
@@ -3681,6 +4219,15 @@ impl Host {
                 if !matches {
                     return false;
                 }
+                crate::handoff::e1_observe(
+                    &self.home,
+                    "native-accepted",
+                    serde_json::json!({
+                        "attempt_id": attempt_id.clone(),
+                        "turn_id": turn_id.clone(),
+                        "thread_id": self.state.session(session_id).and_then(|session| session.native_session_id.clone()),
+                    }),
+                );
                 if attempt_id.starts_with("return-") {
                     let notification_id = attempt_id.trim_start_matches("return-").to_string();
                     let thread = self.state.session(session_id).and_then(|s| s.native_session_id.clone()).unwrap_or_default();
@@ -3853,6 +4400,7 @@ impl Host {
         self.finish_direct_turn_observed(session_id,status,detail,source,None)
     }
     fn finish_direct_turn_observed(&mut self, session_id: &str, status: String, detail: String, source:crate::model::OutcomeSource, native_turn_id:Option<String>) -> bool {
+        let e1_home = self.home.clone();
         let Some(live) = self.live.get_mut(session_id) else {
             return false;
         };
@@ -3914,6 +4462,17 @@ impl Host {
         } else if !live.scope_retained() {live.scope_expanded=false;}
         let original = ctx.as_ref().map(|ctx| ctx.user_text.clone());
         let observed=crate::model::ObservedOutcome{attempt_id:attempt.clone().unwrap_or_default(),state:normalized_terminal(&status).into(),source,observed_at:now_ms(),connection_epoch:Some(live.connection_epoch),native_session_id:self.state.session(session_id).and_then(|s|s.native_session_id.clone()),native_turn_id,cause:safe_cause(live)};
+        crate::handoff::e1_observe(
+            &e1_home,
+            "terminal",
+            serde_json::json!({
+                "attempt_id": observed.attempt_id.clone(),
+                "state": observed.state.clone(),
+                "native_turn_id": observed.native_turn_id.clone(),
+                "connection_epoch": observed.connection_epoch,
+                "status": status,
+            }),
+        );
         if attempt.as_deref().unwrap_or("").starts_with("return-") {
             let attempt_id = attempt.clone().unwrap_or_default();
             let notification_id = attempt_id.trim_start_matches("return-").to_string();

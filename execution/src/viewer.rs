@@ -751,12 +751,12 @@ mod tests {
                     release = true;
                 }
                 if release {
-                    if let Some(ipc::ServerIncoming::Command { command, reply }) = held.take() {
+                    if let Some(ipc::ServerIncoming::Command { command, reply, .. }) = held.take() {
                         let _ = reply.send(accept(&command));
                     }
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -766,9 +766,10 @@ mod tests {
                         } else if release {
                             let _ = reply.send(accept(&command));
                         } else {
-                            held = Some(ipc::ServerIncoming::Command { command, reply });
+                            held = Some(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, command, reply });
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {
                         let _ = seen_tx.send(Seen::Disconnected);
                     }
@@ -776,7 +777,7 @@ mod tests {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            if let Some(ipc::ServerIncoming::Command { command, reply }) = held.take() {
+            if let Some(ipc::ServerIncoming::Command { command, reply, .. }) = held.take() {
                 let _ = reply.send(accept(&command));
             }
             server.stop();
@@ -828,13 +829,13 @@ mod tests {
                 }
                 if release {
                     for item in held.drain(..) {
-                        if let ipc::ServerIncoming::Command { command, reply } = item {
+                        if let ipc::ServerIncoming::Command { command, reply, .. } = item {
                             let _ = reply.send(accept(&command));
                         }
                     }
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -844,16 +845,17 @@ mod tests {
                         } else if release {
                             let _ = reply.send(accept(&command));
                         } else {
-                            held.push(ipc::ServerIncoming::Command { command, reply });
+                            held.push(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, command, reply });
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             for item in held.drain(..) {
-                if let ipc::ServerIncoming::Command { command, reply } = item {
+                if let ipc::ServerIncoming::Command { command, reply, .. } = item {
                     let _ = reply.send(accept(&command));
                 }
             }
@@ -942,7 +944,7 @@ mod tests {
                     drop(held.take());
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -957,6 +959,7 @@ mod tests {
                             drop(reply);
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {
                         let _ = seen_tx.send(Seen::Disconnected);
                     }
@@ -1061,7 +1064,7 @@ mod tests {
                     break;
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -1071,6 +1074,7 @@ mod tests {
                             parked.push(reply);
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {
                         let _ = seen_tx.send(Seen::Disconnected);
                     }
@@ -1134,7 +1138,7 @@ mod tests {
                     break;
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         if command.op == OP_SNAPSHOT {
                             if fail_worker.load(Ordering::SeqCst) {
                                 let _ = reply.send(rejected_snapshot(&command));
@@ -1149,6 +1153,7 @@ mod tests {
                             let _ = reply.send(accept(&command));
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,

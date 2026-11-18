@@ -212,6 +212,17 @@ pub enum Command {
         effort: String,
         expected_mode: String,
     },
+    /// The sealed E1 memo. The actor composes it with `text` only after the
+    /// fence check at `turn/start` serialization; a stale memo is dropped whole.
+    PromptWithMemo {
+        attempt_id: String,
+        text: String,
+        memo: crate::handoff::E1Admission,
+        fence: E1Fence,
+        model: String,
+        effort: String,
+        expected_mode: String,
+    },
     Cancel {
         attempt_id: String,
     },
@@ -251,6 +262,72 @@ pub struct OfferedMode {
 pub fn event_channel() -> (crate::queue::Sender<Event>, crate::queue::Receiver<Event>) {
     crate::queue::channel(2048, 32 * 1024 * 1024, crate::queue::serialized_cost,
         |_| Event::Disconnected("native event queue overflow; partial state unknown, no replay".into()))
+}
+
+#[derive(Debug, Default)]
+struct E1FenceState {
+    memory_epoch: AtomicU64,
+    owner_epoch: AtomicU64,
+    client_generation: AtomicU64,
+    context_generation: AtomicU64,
+}
+
+/// A small local fence shared by the host and the native actor. The host sets
+/// the identity for the accepted input and bumps `memory_epoch` on every rule
+/// commit/withdraw; the actor re-checks the sealed admission at the actual
+/// `turn/start` serialization. This is the short final admission boundary.
+#[derive(Clone, Debug)]
+pub struct E1Fence {
+    state: Arc<E1FenceState>,
+    home: Option<PathBuf>,
+}
+
+impl E1Fence {
+    pub fn new(home: Option<PathBuf>) -> Self {
+        Self { state: Arc::new(E1FenceState::default()), home }
+    }
+
+    pub fn set_identity(&self, owner_epoch: u64, client_generation: u64, context_generation: u64) {
+        self.state.owner_epoch.store(owner_epoch, Ordering::SeqCst);
+        self.state.client_generation.store(client_generation, Ordering::SeqCst);
+        self.state.context_generation.store(context_generation, Ordering::SeqCst);
+    }
+
+    pub fn set_context_generation(&self, context_generation: u64) {
+        self.state.context_generation.store(context_generation, Ordering::SeqCst);
+    }
+
+    pub fn bump_memory_epoch(&self) -> u64 {
+        self.state.memory_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    pub fn memory_epoch(&self) -> u64 {
+        self.state.memory_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Fail closed unless the exact admitted identity is still current at the
+    /// moment the actor serializes `turn/start`.
+    pub fn check(&self, admission: &crate::handoff::E1Admission) -> Result<(), String> {
+        if self.state.owner_epoch.load(Ordering::SeqCst) != admission.owner_epoch {
+            return Err("owner epoch changed after admission".into());
+        }
+        if self.state.client_generation.load(Ordering::SeqCst) != admission.client_generation {
+            return Err("client generation changed after admission".into());
+        }
+        if self.state.context_generation.load(Ordering::SeqCst) != admission.context_generation {
+            return Err("context generation changed after admission".into());
+        }
+        if self.state.memory_epoch.load(Ordering::SeqCst) != admission.memory_epoch {
+            return Err("memory revision changed or rule withdrawn after admission".into());
+        }
+        Ok(())
+    }
+
+    pub fn observe(&self, stage: &str, fields: Value) {
+        if let Some(home) = &self.home {
+            crate::handoff::e1_observe(home, stage, fields);
+        }
+    }
 }
 
 pub struct Backend {
@@ -1713,6 +1790,16 @@ fn send_acp_notification(a: &mut Acp, method: &str, params: Value) -> Result<(),
         .write(&acp_message(json!({"method": method, "params": params})))
 }
 
+fn e1_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 fn turn_failed(tx: &crate::queue::Sender<Event>, attempt_id: &str, detail: impl Into<String>) {
     let _ = tx.send(Event::TurnDone {
         attempt_id: attempt_id.to_string(),
@@ -1738,6 +1825,16 @@ fn emit_write_failed(
 }
 
 fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
+    // The sealed memo is extracted before the ordinary router so every existing
+    // command arm keeps its shape. Only the Codex prompt arm uses it.
+    let mut e1_memo: Option<(crate::handoff::E1Admission, E1Fence)> = None;
+    let cmd = match cmd {
+        Command::PromptWithMemo { attempt_id, text, memo, fence, model, effort, expected_mode } => {
+            e1_memo = Some((memo, fence));
+            Command::Prompt { attempt_id, text, model, effort, expected_mode }
+        }
+        other => other,
+    };
     if let Command::Bind{model,effort,resume}=cmd {
         match l {
             Live::Codex(c)=>{
@@ -1805,14 +1902,66 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             if model_unconfirmed||effort_unconfirmed {
                 let _=tx.send(Event::ConfigUnconfirmed{model:model_unconfirmed,effort:effort_unconfirmed});
             }
+            // Final local admission boundary: the sealed memo is checked here,
+            // at the serialization of the actual turn/start, not when it was
+            // queued. A withdrawal or generation change in between drops only
+            // the optional memo; the ordinary user text is still written.
+            let memo = e1_memo.take();
+            let (input_text, admitted) = match memo {
+                Some((admission, fence)) => match fence.check(&admission) {
+                    Ok(()) => (
+                        format!("{}\n\n{}", admission.text, text),
+                        Some((admission, fence)),
+                    ),
+                    Err(reason) => {
+                        let _ = tx.send(Event::Notice(format!(
+                            "Память: памятка не подана, отправлен обычный текст ({reason})"
+                        )));
+                        fence.observe(
+                            "memo-dropped",
+                            json!({
+                                "attempt_id": attempt_id.clone(),
+                                "reason": reason,
+                                "packet_id": admission.packet_id,
+                                "revision_key": admission.revision_key,
+                            }),
+                        );
+                        (text, None)
+                    }
+                },
+                None => (text, None),
+            };
+            let input_bytes = input_text.len() as u64;
+            let input_sha256 = e1_digest(&input_text);
             let params = json!({
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": text, "text_elements": []}],
+                "threadId": thread_id.clone(),
+                "input": [{"type": "text", "text": input_text, "text_elements": []}],
                 "model": model,
                 "effort": effort
             });
             let sent_at = Instant::now();
-            if let Err(e) = send_codex_request(c, "turn/start", params, Pending::CodexTurn) {
+            let sent = send_codex_request(c, "turn/start", params, Pending::CodexTurn);
+            if let Some((admission, fence)) = &admitted {
+                let stage = if sent.is_ok() { "written" } else { "possibly-submitted" };
+                fence.observe(
+                    stage,
+                    json!({
+                        "attempt_id": admission.attempt_id.clone(),
+                        "thread_id": thread_id,
+                        "input_bytes": input_bytes,
+                        "input_sha256": input_sha256,
+                        "packet_id": admission.packet_id.clone(),
+                        "revision_key": admission.revision_key.clone(),
+                        "origin_id": admission.origin_id.clone(),
+                        "owner_epoch": admission.owner_epoch,
+                        "client_generation": admission.client_generation,
+                        "context_generation": admission.context_generation,
+                        "memory_epoch": admission.memory_epoch,
+                        "error": sent.as_ref().err().map(|error| error.to_string()),
+                    }),
+                );
+            }
+            if let Err(e) = sent {
                 c.current_attempt = None;
                 emit_write_failed(tx, diag, "codex", c.proc.epoch, DiagStage::Turn,
                     Some(attempt_id.clone()));

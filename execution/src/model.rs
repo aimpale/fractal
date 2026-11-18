@@ -162,6 +162,11 @@ pub struct Session {
     /// Direct-user trust for this logical session only. New sessions start false.
     #[serde(default)]
     pub session_trust: bool,
+    /// E1 context generation. It changes when the native binding or the
+    /// restored compatible context changes, so an old admission cannot be
+    /// continued under a different context.
+    #[serde(default)]
+    pub context_generation: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -174,6 +179,10 @@ pub struct ChatMessage {
     pub status: String,
     pub meta: String,
     pub updated_at: u64,
+    /// E1 origin assigned once to this accepted direct reply (or addressed
+    /// operation). Empty for legacy records and non-user rows.
+    #[serde(default)]
+    pub origin_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -423,6 +432,7 @@ impl Session {
             continuation_attempt: String::new(),
             continuation_linked: String::new(),
             session_trust: false,
+            context_generation: 0,
         }
     }
 
@@ -478,6 +488,7 @@ impl ChatMessage {
             status: "done".into(),
             meta: String::new(),
             updated_at: now_ms(),
+            origin_id: String::new(),
         }
     }
 }

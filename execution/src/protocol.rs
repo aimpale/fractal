@@ -32,6 +32,9 @@ pub const OP_ACTIVITY_PAGE: &str = "activity.page";
 pub const OP_DRAFT_SET: &str = "draft.set";
 pub const OP_CHAT_SEND: &str = "chat.send";
 pub const OP_CHAT_NATIVE: &str = "chat.native_command";
+/// Explicit, typed E1 rule operation (confirm/correct/withdraw). Ordinary text
+/// never reaches this path: the payload carries a canonical `E1RuleChange`.
+pub const OP_MEMORY_RULE: &str = "memory.rule";
 pub const OP_ATTACHMENT_PREPARE: &str = "attachment.prepare";
 pub const OP_ATTACHMENT_REMOVE: &str = "attachment.remove";
 pub const OP_CHAT_STOP: &str = "chat.stop";
@@ -59,6 +62,10 @@ pub struct ServerHello {
     pub kind: String,
     pub home: String,
     pub host_epoch: u64,
+    /// Host-issued generation of this confirmed IPC client connection. It is
+    /// separate from the native connection epoch.
+    #[serde(default)]
+    pub client_generation: u64,
     pub seq: u64,
     pub ok: bool,
     pub error: String,
@@ -234,6 +241,7 @@ pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
                             while !message.body.is_char_boundary(end) { end -= 1; }
                             let excerpt = ChatMessage { id: message.id.clone(), role: message.role.clone(),
                                 author: message.author.clone(), status: message.status.clone(), updated_at: message.updated_at,
+                                origin_id: message.origin_id.clone(),
                                 meta: format!("{} · projection_fragment", message.meta),
                                 body: format!("{}\n\n[Показан фрагмент длинного сообщения.]", &message.body[..end]) };
                             let Ok(size) = encoded_len(&excerpt, message_limit) else { truncated = true; break; };
