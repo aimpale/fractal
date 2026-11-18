@@ -16,8 +16,8 @@ use fractal_execution::model::{
 use fractal_execution::protocol::{
     CommandEnvelope, PermissionView, Snapshot,
     OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_MEMORY_RULE,
-    OP_MEMORY_STATE, OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT,
-    OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
+    OP_MEMORY_STATE, OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_INSPECT,
+    OP_SESSION_SELECT, OP_TERMINAL_LEASE, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 slint::include_modules!();
+
+mod terminal;
 
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 const MAX_PROMPT_CHARS: usize = 120_000;
@@ -273,6 +275,12 @@ struct Ui {
     /// operation is emitted only after that exact request is accepted and its
     /// origin/attempt are known.
     pending_corrections: HashMap<String, (String, String, fractal_execution::handoff::E1Revision)>,
+    terminal: Option<terminal::TerminalSession>,
+    terminal_open: bool,
+    terminal_status: String,
+    terminal_endpoint: String,
+    terminal_thread: String,
+    pending_terminal: Option<String>,
     suggested_page: Option<i32>,
     force_help: bool,
     force_scroll: bool,
@@ -366,6 +374,12 @@ impl Ui {
             last_feed_sig: 0,
     last_rule: HashMap::new(),
     pending_corrections: HashMap::new(),
+    terminal: None,
+    terminal_open: false,
+    terminal_status: String::new(),
+    terminal_endpoint: String::new(),
+    terminal_thread: String::new(),
+    pending_terminal: None,
             suggested_page: None,
             force_help: false,
             force_scroll: false,
@@ -833,6 +847,10 @@ impl Ui {
                 if self.inspect_inflight.get(session).is_some_and(|id| id == &command.request_id) { self.inspect_inflight.remove(session); }
                 if matches!(self.desk.observe_inspect(session, &host), Ok(true)) {
                     if let Ok(view) = serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()) {
+                        if self.pending_terminal.as_deref() == Some(session) {
+                            self.pending_terminal = None;
+                            self.start_terminal(&view);
+                        }
                         if view.summary.id == session {
                             self.session_projects.insert(session.to_string(), view.summary.project_id.clone());
                             let native_id = self.state.session(session).or_else(|| self.inspected_sessions.get(session)).and_then(|item| item.native_session_id.clone());
@@ -1369,6 +1387,7 @@ impl Ui {
             "/correct" => self.memory_correct(&rest),
             "/forget" => self.memory_forget(),
             "/memory" => self.memory_view(),
+            "/tui" => self.open_terminal(),
             _ => self.status = format!("Команда {command} не из списка Fractal и не подтверждена native-каталогом; ввод сохранён"),
         }
     }
@@ -1479,6 +1498,96 @@ impl Ui {
             Ok(_) => self.status = format!("Отзыв r{} отправлен; новые допуски закрываются", target.revision),
             Err(error) => self.status = format!("Отзыв не отправлен: {}", short_chars(&error, 300)),
         }
+    }
+
+    fn open_terminal(&mut self) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте сессию".into();
+            return;
+        };
+        if self.terminal.is_some() {
+            self.terminal_open = true;
+            return;
+        }
+        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), serde_json::json!({})) {
+            Ok(_) => {
+                self.pending_terminal = Some(session_id);
+                self.terminal_status = "Запрашиваю приватный native endpoint…".into();
+                self.terminal_open = true;
+            }
+            Err(error) => self.status = format!("Native TUI недоступен: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn start_terminal(&mut self, view: &fractal_execution::presentation::SessionView) {
+        let terminal = &view.terminal;
+        if !terminal.available {
+            self.terminal_open = false;
+            self.status = format!("Native TUI недоступен: {}", if terminal.reason.is_empty() { "socket backend is not active" } else { &terminal.reason });
+            return;
+        }
+        let thread = if terminal.history { Some(terminal.thread_id.as_str()) } else { None };
+        let profile = std::env::var("FRACTAL_CODEX_HOME").ok();
+        if self.state.session(&view.summary.id).is_some_and(|session| session.in_flight.is_some()) {
+            self.terminal_open = false;
+            self.status = "Native TUI ждёт завершения текущего хода".into();
+            return;
+        }
+        // Take the lease before the native TUI can start a new thread.
+        let _ = self.command(
+            OP_TERMINAL_LEASE,
+            serde_json::json!({"session_id": view.summary.id}),
+            serde_json::json!({"owner":"terminal","endpoint":terminal.endpoint,"thread_id":terminal.thread_id}),
+        );
+        match terminal::TerminalSession::start_codex(&terminal.endpoint, thread, &terminal.cwd, profile.as_deref(), 120, 30) {
+            Ok(session) => {
+                self.terminal = Some(session);
+                self.terminal_endpoint = terminal.endpoint.clone();
+                self.terminal_thread = terminal.thread_id.clone();
+                self.terminal_open = true;
+                self.terminal_status = format!(
+                    "Native TUI · {} · {}{}",
+                    if terminal.history { "resume" } else { "new thread" },
+                    terminal.endpoint,
+                    if terminal.lease == "terminal" { " · lease terminal" } else { "" }
+                );
+            }
+            Err(error) => {
+                self.terminal_open = false;
+                self.status = format!("Native TUI не запущен: {}", short_chars(&error, 300));
+            }
+        }
+    }
+
+    fn terminal_send(&mut self, text: &str) {
+        if let Some(session) = self.terminal.as_ref() {
+            if let Err(error) = session.send_text(text) {
+                self.terminal_status = format!("TUI input: {error}");
+            }
+        }
+    }
+
+    fn terminal_enter(&mut self) {
+        if let Some(session) = self.terminal.as_ref() {
+            if let Err(error) = session.send_enter() {
+                self.terminal_status = format!("TUI enter: {error}");
+            }
+        }
+    }
+
+    fn terminal_close(&mut self) {
+        if let Some(mut session) = self.terminal.take() {
+            session.stop();
+        }
+        self.terminal_open = false;
+        if !self.terminal_endpoint.is_empty() {
+            let _ = self.command(
+                OP_TERMINAL_LEASE,
+                serde_json::json!({"session_id": self.state.active_session.clone().unwrap_or_default()}),
+                serde_json::json!({"owner":"gui","endpoint":self.terminal_endpoint}),
+            );
+        }
+        self.status = "Ввод возвращён GUI; native thread остаётся в истории".into();
     }
 
     fn memory_view(&mut self) {
@@ -2186,6 +2295,11 @@ impl Ui {
     }
 
     fn sync(&mut self, ui: &AppWindow) {
+        if let Some(session) = self.terminal.as_ref() {
+            ui.set_terminal_text(session.snapshot().into());
+        }
+        ui.set_terminal_open(self.terminal_open);
+        ui.set_terminal_status(self.terminal_status.clone().into());
         let nav_rows = self.navigation_rows(ui.get_search_query().as_str());
         let current = ui.get_navigation_entries();
         if current.row_count() != nav_rows.len() || current.iter().zip(nav_rows.iter()).any(|(a,b)| a != *b) {
@@ -2729,6 +2843,42 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         ui.on_draft_changed(move |text| { state.borrow_mut().draft_changed(text.to_string()); });
     }
     {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_terminal_send(move |text| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_send(&text);
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_terminal_raw(move |text| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_send(&text);
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_terminal_enter(move || { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_enter();
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_terminal_close(move || { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_close();
+            st.sync(&ui);
+        }});
+    }
+    {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_stop(move || { if let Some(ui) = weak.upgrade() { state.borrow_mut().stop(); state.borrow_mut().sync(&ui); }});
     }
@@ -3018,6 +3168,16 @@ fn main() -> Result<(), slint::PlatformError> {
             st.smoke_tick(&ui);
             if had { st.sync(&ui); }
             st.finish_close(&ui);
+        }
+    });
+
+    let terminal_timer = slint::Timer::default();
+    let weak_terminal = ui.as_weak();
+    let state_terminal = state.clone();
+    terminal_timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+        if let Some(ui) = weak_terminal.upgrade() {
+            let mut st = state_terminal.borrow_mut();
+            if st.terminal.is_some() { st.sync(&ui); }
         }
     });
 

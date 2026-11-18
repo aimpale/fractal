@@ -1011,6 +1011,36 @@ fn e1_input_owner_leave_before_write_drops_only_the_memo() {
     assert!(state.lock().unwrap().admits.is_empty(), "the stale memo reached memory admission");
 }
 
+#[test]
+fn terminal_lease_blocks_gui_input_until_returned() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let endpoint = "unix://C:/fixture/s.sock";
+    f.host.live.get_mut(&session).unwrap().socket_endpoint = endpoint.into();
+    let lease = f.host.handle_command(f.command(
+        "tui-lease",
+        OP_TERMINAL_LEASE,
+        serde_json::json!({"session_id": session}),
+        serde_json::json!({"owner":"terminal","endpoint":endpoint,"thread_id":"thread-a"}),
+    ));
+    assert_eq!(lease.receipt.outcome, "accepted", "{}", lease.receipt.message);
+    let blocked = f.host.handle_command(f.command(
+        "gui-blocked", OP_CHAT_SEND, serde_json::json!({"session_id": session}), send_payload("gui must wait"),
+    ));
+    assert_eq!(blocked.receipt.code, "lease_held");
+    assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
+    let back = f.host.handle_command(f.command(
+        "gui-lease", OP_TERMINAL_LEASE, serde_json::json!({"session_id": session}),
+        serde_json::json!({"owner":"gui","endpoint":endpoint}),
+    ));
+    assert_eq!(back.receipt.outcome, "accepted", "{}", back.receipt.message);
+    let allowed = f.host.handle_command(f.command(
+        "gui-ok", OP_CHAT_SEND, serde_json::json!({"session_id": session}), send_payload("gui resumes"),
+    ));
+    assert_eq!(allowed.receipt.outcome, "accepted", "{}", allowed.receipt.message);
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.host.server.stop();

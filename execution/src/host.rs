@@ -28,7 +28,8 @@ use crate::protocol::{
     OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
     OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE,
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
-    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_VIEWER_SAVE, OP_WORK_INSPECT,
+    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
+    OP_VIEWER_SAVE, OP_WORK_INSPECT,
     OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
 use crate::store;
@@ -162,6 +163,9 @@ struct LiveSession {
     /// Private app-server endpoint reported by the socket transport; the next
     /// native-TUI pass uses it to attach `codex resume --remote`.
     socket_endpoint: String,
+    /// "gui" or "terminal": only the current lease owner may submit ordinary
+    /// input.
+    input_lease: String,
     scope_kind: ScopeKind,
     scope_confirmed: bool,
     scope_reason: String,
@@ -244,6 +248,7 @@ impl LiveSession {
             binding_profile: String::new(),
             binding_native: String::new(),
             socket_endpoint: String::new(),
+            input_lease: "gui".into(),
             scope_kind: ScopeKind::Unbounded,
             scope_confirmed: false,
             scope_reason: String::new(),
@@ -911,6 +916,7 @@ impl Host {
             OP_CHAT_NATIVE => self.command_native(&command),
             OP_MEMORY_RULE => self.command_memory_rule(&command),
             OP_MEMORY_STATE => self.command_memory_state(&command),
+            OP_TERMINAL_LEASE => self.command_terminal_lease(&command),
             OP_ATTACHMENT_PREPARE => self.command_attachment_prepare(&command),
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
@@ -1690,6 +1696,8 @@ impl Host {
             live.scope_kind=ScopeKind::Unbounded;live.scope_confirmed=false;live.scope_expanded=false;
             live.scope_reason.clear();
             live.binding_executable.clear();live.binding_profile.clear();live.binding_native.clear();
+            live.socket_endpoint.clear();
+            live.input_lease = "gui".into();
 
             live.memory = AutomaticMemory::new(&self.home);
             live.phase = "detached".into();
@@ -1996,6 +2004,18 @@ impl Host {
             config: self.config_view(id), runtime, permissions: permissions.clone(), commands_status, commands,
             attachment_capabilities: vec![presentation::text_attachment_capability(), presentation::binary_attachment_capability()],
             recovery, instructions,
+            terminal: presentation::TerminalView {
+                endpoint: self.live.get(id).map(|live| live.socket_endpoint.clone()).unwrap_or_default(),
+                thread_id: session.native_session_id.clone().unwrap_or_default(),
+                cwd: self.state.project_of_session(id).map(|project| project.path.clone())
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| session.scratch_path.clone()),
+                available: self.live.get(id).is_some_and(|live| !live.socket_endpoint.is_empty()),
+                lease: self.live.get(id).map(|live| live.input_lease.clone()).unwrap_or_default(),
+                history: !session.messages.is_empty(),
+                reason: self.live.get(id).filter(|live| live.socket_endpoint.is_empty())
+                    .map(|_| "socket backend is not active".to_string()).unwrap_or_default(),
+            },
         };
         if presentation::encoded_len(&view, crate::protocol::MAX_FRAME_BYTES.saturating_sub(4096)).is_err() {
             let mut receipt = self.reject(command, "too_large", "session inspect does not fit a frame; permissions are still returned");
@@ -2298,6 +2318,44 @@ impl Host {
         reply
     }
 
+    fn command_terminal_lease(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(session_id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(session) = self.state.session(&session_id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        let owner = command.payload.get("owner").and_then(|value| value.as_str()).unwrap_or("");
+        if !matches!(owner, "gui" | "terminal") {
+            return self.reject(command, "invalid_argument", "owner must be gui or terminal");
+        }
+        let Some(live) = self.live.get_mut(&session_id) else {
+            return self.reject(command, "native_unavailable", "live session not found");
+        };
+        if owner == "terminal" {
+            if session.in_flight.is_some() {
+                return self.reject(command, "busy", "native turn is in flight; the TUI lease waits for a terminal");
+            }
+            let endpoint = command.payload.get("endpoint").and_then(|value| value.as_str()).unwrap_or("");
+            if endpoint.is_empty() || endpoint != live.socket_endpoint {
+                return self.reject(command, "stale_revision", "terminal endpoint does not match the live binding");
+            }
+            let requested_thread = command.payload.get("thread_id").and_then(|value| value.as_str()).unwrap_or("");
+            if !requested_thread.is_empty() && session.native_session_id.as_deref() != Some(requested_thread) {
+                return self.reject(command, "stale_revision", "terminal thread does not match the confirmed native binding");
+            }
+        }
+        live.input_lease = owner.to_string();
+        let mut reply = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "input lease updated");
+        reply.result = serde_json::json!({
+            "owner": live.input_lease,
+            "endpoint": live.socket_endpoint,
+            "thread_id": session.native_session_id,
+            "history": !session.messages.is_empty(),
+        });
+        reply
+    }
+
     /// Read-only current rule address for this logical session. A tab that
     /// received the rule from another source history can address its
     /// correction without owning the original commit row.
@@ -2371,6 +2429,9 @@ impl Host {
         };
         if session.is_work() {
             return self.reject(command, "unsupported", "coordinated work session does not accept ordinary chat input; start a new work");
+        }
+        if self.live.get(&session_id).is_some_and(|live| live.input_lease != "gui") {
+            return self.reject(command, "lease_held", "native TUI owns input; return the lease to GUI first");
         }
         if session.in_flight.is_some() || self.live.get(&session_id).is_some_and(LiveSession::busy) {
             return self.reject(command, "busy", "native turn is in flight; input/draft preserved");

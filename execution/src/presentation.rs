@@ -243,6 +243,17 @@ pub struct PermissionView {
     pub request: PermissionRequest,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalView {
+    pub endpoint: String,
+    pub thread_id: String,
+    pub cwd: String,
+    pub available: bool,
+    pub lease: String,
+    pub history: bool,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionView {
     pub summary: SessionSummary,
@@ -257,6 +268,8 @@ pub struct SessionView {
     pub attachment_capabilities: Vec<CapabilityView>,
     pub recovery: RecoveryView,
     pub instructions: Vec<InstructionDelivery>,
+    #[serde(default)]
+    pub terminal: TerminalView,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

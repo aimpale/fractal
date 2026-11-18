@@ -163,7 +163,9 @@ fn make_private(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn socket_url(path: &Path) -> String {
-    format!("unix://{}", path.display())
+    // Codex 0.169.1's unix:// endpoint is a URL: the probe used forward
+    // slashes. The filesystem connect still uses the native path.
+    format!("unix://{}", path.to_string_lossy().replace('\\', "/"))
 }
 
 /// Connect the GUI as a second WebSocket client of the same app-server. The
