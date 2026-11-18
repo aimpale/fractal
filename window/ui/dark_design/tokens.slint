@@ -1,0 +1,95 @@
+// Fractal E1 dark window tokens, matching the approved r4 dark phase.
+// Dark-only: the light appearance and its switch are intentionally absent.
+export global DarkPalette {
+    out property <color> bg: #121618;
+    out property <color> surface: #191D1F;
+    out property <color> recess: #202426;
+    out property <color> chrome: #151514;
+    out property <color> bubble: #25292A;
+    out property <color> rail-left: #151614;
+    out property <color> rail-right: #111617;
+    out property <color> fg: #E6F1F0;
+    out property <color> secondary: #93ADB1;
+    out property <color> tertiary: #7F9CA0;
+    out property <color> line: #4D626C59;
+    out property <color> term-line: #4D626CB3;
+    out property <color> strong-line: #4D626CD9;
+    out property <color> quiet: #9FE3D30A;
+    out property <color> hover: #9FE3D312;
+    out property <color> pressed: #9FE3D322;
+    out property <color> accent: #9FE3D3;
+    out property <color> ok: #5FD3A8;
+    out property <color> edge: #9FE3D338;
+    out property <color> glow: #9FE3D378;
+    out property <color> glow-soft: #9FE3D32A;
+    out property <color> primary: #9FE3D3;
+    out property <color> on-primary: #121618;
+    out property <color> meter: #7DEAED;
+    out property <color> focus-ring: fg.transparentize(0.35);
+    out property <color> close-hover: #C42B1C;
+    out property <color> scrim: #0A0F18CC;
+    out property <color> scroll-thumb: #93ADB140;
+    out property <duration> hover-time: 140ms;
+    out property <duration> press-time: 90ms;
+}
+
+// The approved dark window uses one shared non-repeating opalescent field
+// behind chrome, rails and conversation. Reuse the r4 resource unchanged.
+export component DarkOpal inherits Rectangle {
+    background: DarkPalette.bg;
+    Image {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../../assets/dark_design/opal.png");
+        image-fit: cover;
+    }
+}
+
+// A rail owns this state independently. The parent stores one value per rail.
+export enum DarkRailMode {
+    expanded,
+    compact,
+    hidden,
+}
+
+export component DarkText inherits Text {
+    font-weight: 450;
+    color: DarkPalette.fg;
+    font-family: "Inter";
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component DarkCaption inherits DarkText {
+    color: DarkPalette.secondary;
+    font-size: 12px;
+}
+
+export component DarkLabel inherits DarkText {
+    color: DarkPalette.tertiary;
+    font-size: 10.5px;
+    letter-spacing: 0.9px;
+    font-weight: 550;
+}
+
+export component DarkMono inherits DarkText {
+    font-family: "JetBrains Mono";
+    font-size: 12px;
+}
+
+export component DarkHairline inherits Rectangle {
+    in property <bool> vertical: false;
+    background: transparent;
+    min-height: 1px;
+    min-width: 1px;
+    Rectangle {
+        x: root.vertical ? (parent.width - 1px) / 2 : 0px;
+        y: root.vertical ? 0px : (parent.height - 1px) / 2;
+        width: root.vertical ? 1px : parent.width;
+        height: root.vertical ? parent.height : 1px;
+        background: DarkPalette.line;
+    }
+}
