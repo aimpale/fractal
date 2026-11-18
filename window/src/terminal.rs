@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn conpty_renders_a_simple_command() {
-        let mut session = TerminalSession::start_shell(
+        let session = TerminalSession::start_shell(
             "cmd.exe",
             vec!["/c".into(), "echo ALACRITTY_TUI_OK".into()],
             ".",
@@ -161,6 +161,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("PTY screen did not contain the command output: {}", session.snapshot());
+    }
+
+    #[test]
+    fn conpty_reports_finished_after_the_owned_child_exits() {
+        let mut session = TerminalSession::start_shell(
+            "cmd.exe",
+            vec!["/c".into(), "exit".into()],
+            ".",
+            vec![],
+            80,
+            24,
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if session.is_finished() { return; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("PTY did not report the owned child exit");
     }
 }
 

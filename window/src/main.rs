@@ -303,6 +303,61 @@ struct Smoke {
     deadline: Instant,
 }
 
+/// Exact native binding a lease was issued for. The host validates the
+/// endpoint/thread on the terminal-owner request; the window re-checks the
+/// accepted receipt and the following SessionView before it starts a PTY or
+/// returns input to the composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalBinding {
+    endpoint: String,
+    thread_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalStep {
+    Inspect,
+    Lease,
+    Confirm,
+}
+
+#[derive(Clone, Debug)]
+struct TerminalLaunch {
+    endpoint: String,
+    thread_id: String,
+    cwd: String,
+    history: bool,
+}
+
+impl TerminalLaunch {
+    fn binding(&self) -> TerminalBinding {
+        TerminalBinding { endpoint: self.endpoint.clone(), thread_id: self.thread_id.clone() }
+    }
+}
+
+struct TerminalOpen {
+    session_id: String,
+    step: TerminalStep,
+    request_id: String,
+    host_epoch: u64,
+    launch: Option<TerminalLaunch>,
+    /// The typed `/` is held here until the accepted lease and the confirmed
+    /// SessionView allow the PTY to start. It is sent at most once.
+    initial_input: Option<String>,
+    draft_before: String,
+    lease_token: String,
+}
+
+struct TerminalReturn {
+    session_id: String,
+    step: TerminalStep,
+    request_id: String,
+    host_epoch: u64,
+    binding: TerminalBinding,
+    /// Set when the PTY could not start. The overlay stays open until the
+    /// host acknowledges the gui lease, then reports this reason.
+    open_failure: Option<String>,
+}
+
 struct Ui {
     home: PathBuf,
     client: Viewer,
@@ -372,7 +427,10 @@ struct Ui {
     terminal_status: String,
     terminal_endpoint: String,
     terminal_thread: String,
-    pending_terminal: Option<String>,
+    terminal_session: String,
+    terminal_lease_token: String,
+    pending_terminal_open: Option<TerminalOpen>,
+    pending_terminal_return: Option<TerminalReturn>,
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
     pending_emergency: Option<String>,
     emergency: Option<std::process::Child>,
@@ -395,6 +453,111 @@ struct ChoiceEntryModel {
     id: String,
     label: String,
     detail: String,
+}
+
+fn normalized_terminal_thread(value: Option<&str>) -> &str {
+    value.unwrap_or("")
+}
+
+/// The accepted lease receipt must name the same owner and binding the window
+/// requested. A generic `accepted` is not enough: a stale reply for another
+/// endpoint/thread must never start a PTY or release the composer.
+fn terminal_lease_matches(host: &desk::HostReply, owner: &str, binding: &TerminalBinding) -> bool {
+    host.outcome == "accepted"
+        && host.result.get("owner").and_then(Value::as_str) == Some(owner)
+        && host.result.get("endpoint").and_then(Value::as_str) == Some(binding.endpoint.as_str())
+        && normalized_terminal_thread(host.result.get("thread_id").and_then(Value::as_str))
+            == normalized_terminal_thread(Some(binding.thread_id.as_str()))
+}
+
+/// A confirmed SessionView must show the lease already owned by the caller and
+/// the same endpoint/thread. This is the second half of the exact check; the
+/// lease receipt alone is not treated as a native binding.
+fn terminal_view_lease_matches(
+    view: &fractal_execution::presentation::TerminalView,
+    owner: &str,
+    binding: &TerminalBinding,
+) -> bool {
+    view.lease == owner
+        && view.endpoint == binding.endpoint
+        && normalized_terminal_thread(Some(view.thread_id.as_str()))
+            == normalized_terminal_thread(Some(binding.thread_id.as_str()))
+}
+
+fn terminal_lease_payload(owner: &str, binding: &TerminalBinding, lease_token: &str) -> Value {
+    let mut payload = serde_json::json!({
+        "owner": owner,
+        "endpoint": binding.endpoint,
+        "thread_id": binding.thread_id,
+    });
+    if !lease_token.is_empty() {
+        payload["lease_token"] = Value::String(lease_token.to_string());
+    }
+    payload
+}
+
+#[cfg(test)]
+mod terminal_state_tests {
+    use super::*;
+
+    fn binding() -> TerminalBinding {
+        TerminalBinding { endpoint: "unix://owned.sock".into(), thread_id: "thread-a".into() }
+    }
+
+    fn lease_reply(owner: &str, endpoint: &str, thread: &str) -> desk::HostReply {
+        desk::HostReply {
+            request_id: "lease-request".into(),
+            op: OP_TERMINAL_LEASE.into(),
+            outcome: "accepted".into(),
+            code: "ok".into(),
+            message: String::new(),
+            result: serde_json::json!({
+                "owner": owner,
+                "endpoint": endpoint,
+                "thread_id": thread,
+            }),
+        }
+    }
+
+    #[test]
+    fn accepted_lease_requires_the_exact_owner_endpoint_and_thread() {
+        let binding = binding();
+        assert!(terminal_lease_matches(&lease_reply("terminal", &binding.endpoint, &binding.thread_id), "terminal", &binding));
+        assert!(!terminal_lease_matches(&lease_reply("gui", &binding.endpoint, &binding.thread_id), "terminal", &binding));
+        assert!(!terminal_lease_matches(&lease_reply("terminal", "unix://other.sock", &binding.thread_id), "terminal", &binding));
+        assert!(!terminal_lease_matches(&lease_reply("terminal", &binding.endpoint, "thread-b"), "terminal", &binding));
+    }
+
+    #[test]
+    fn confirmed_view_requires_lease_and_binding_before_pty_start() {
+        let binding = binding();
+        let mut view = fractal_execution::presentation::TerminalView {
+            endpoint: binding.endpoint.clone(),
+            thread_id: binding.thread_id.clone(),
+            cwd: "C:\\synthetic".into(),
+            available: true,
+            lease: "terminal".into(),
+            history: false,
+            reason: String::new(),
+        };
+        assert!(terminal_view_lease_matches(&view, "terminal", &binding));
+        view.lease = "gui".into();
+        assert!(!terminal_view_lease_matches(&view, "terminal", &binding));
+        view.lease = "terminal".into();
+        view.endpoint = "unix://other.sock".into();
+        assert!(!terminal_view_lease_matches(&view, "terminal", &binding));
+        view.endpoint = binding.endpoint.clone();
+        view.thread_id = "thread-b".into();
+        assert!(!terminal_view_lease_matches(&view, "terminal", &binding));
+    }
+
+    #[test]
+    fn lease_token_is_forwarded_only_when_the_host_issues_it() {
+        let binding = binding();
+        assert!(terminal_lease_payload("terminal", &binding, "").get("lease_token").is_none());
+        let payload = terminal_lease_payload("terminal", &binding, "issued-token");
+        assert_eq!(payload["lease_token"], "issued-token");
+    }
 }
 
 impl Ui {
@@ -483,7 +646,10 @@ impl Ui {
     terminal_status: String::new(),
     terminal_endpoint: String::new(),
     terminal_thread: String::new(),
-    pending_terminal: None,
+    terminal_session: String::new(),
+    terminal_lease_token: String::new(),
+    pending_terminal_open: None,
+    pending_terminal_return: None,
     pending_emergency: None,
     emergency: None,
     emergency_endpoint: String::new(),
@@ -952,12 +1118,10 @@ impl Ui {
             desk::OP_ATTACHMENT_REMOVE => self.desk.observe_remove(&host),
             desk::OP_SESSION_INSPECT => {
                 if self.inspect_inflight.get(session).is_some_and(|id| id == &command.request_id) { self.inspect_inflight.remove(session); }
-                if matches!(self.desk.observe_inspect(session, &host), Ok(true)) {
+                let inspected = matches!(self.desk.observe_inspect(session, &host), Ok(true));
+                self.on_terminal_inspect(session, &command.request_id, &host);
+                if inspected {
                     if let Ok(view) = serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()) {
-                        if self.pending_terminal.as_deref() == Some(session) {
-                            self.pending_terminal = None;
-                            self.start_terminal(&view);
-                        }
                         if self.pending_emergency.as_deref() == Some(session) {
                             self.pending_emergency = None;
                             self.start_emergency(&view);
@@ -988,6 +1152,7 @@ impl Ui {
                     }
                 }
             }
+            OP_TERMINAL_LEASE => self.on_terminal_lease(command, &host),
             desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
             OP_CHAT_SEND => {
@@ -1257,6 +1422,14 @@ impl Ui {
             // A slash command is a fresh explicit action, never a correction
             // reply; `/correct` remains compatible below.
             self.correction_mode = None;
+        }
+        // A bare slash is the standard entry to the native TUI. The typed
+        // slash is held by the terminal open state and sent once, only after
+        // accepted terminal.lease and the confirmed SessionView. `/fractal`
+        // commands keep their existing adapter path below.
+        if text == "/" {
+            self.open_terminal_with_input(Some("/".into()));
+            return;
         }
         // Ordinary correction text continues through the normal draft capture,
         // config fence and Send path. send_captured() attaches the typed rule
@@ -1696,63 +1869,520 @@ impl Ui {
         }
     }
 
+    fn current_terminal_draft(&self) -> String {
+        self.active_id()
+            .and_then(|id| self.desk.composer(&id).map(str::to_string))
+            .or_else(|| self.active().map(|session| session.draft.clone()))
+            .unwrap_or_default()
+    }
+
     fn open_terminal(&mut self) {
+        self.open_terminal_with_input(None);
+    }
+
+    fn open_terminal_with_input(&mut self, initial_input: Option<String>) {
+        if self.pending_terminal_return.is_some() {
+            self.terminal_open = true;
+            self.terminal_status = "Ожидаю accepted terminal.lease owner gui; ввод удерживается".into();
+            return;
+        }
+        if self.terminal.is_some() {
+            self.terminal_open = true;
+            if let Some(input) = initial_input {
+                let _ = self.terminal_send_input(&input);
+            }
+            return;
+        }
+        if self.pending_terminal_open.is_some() {
+            self.terminal_open = true;
+            self.terminal_status = "Открытие native TUI уже ожидает подтверждения host".into();
+            return;
+        }
         let Some(session_id) = self.state.active_session.clone() else {
             self.status = "Сначала откройте сессию".into();
             return;
         };
-        if self.terminal.is_some() {
-            self.terminal_open = true;
-            return;
-        }
-        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), serde_json::json!({})) {
-            Ok(_) => {
-                self.pending_terminal = Some(session_id);
-                self.terminal_status = "Запрашиваю приватный native endpoint…".into();
-                self.terminal_open = true;
-            }
-            Err(error) => self.status = format!("Native TUI недоступен: {}", short_chars(&error, 300)),
-        }
-    }
-
-    fn start_terminal(&mut self, view: &fractal_execution::presentation::SessionView) {
-        let terminal = &view.terminal;
-        if !terminal.available {
-            self.terminal_open = false;
-            self.status = format!("Native TUI недоступен: {}", if terminal.reason.is_empty() { "socket backend is not active" } else { &terminal.reason });
-            return;
-        }
-        let thread = if terminal.history { Some(terminal.thread_id.as_str()) } else { None };
-        let profile = std::env::var("FRACTAL_CODEX_HOME").ok();
-        if self.state.session(&view.summary.id).is_some_and(|session| session.in_flight.is_some()) {
-            self.terminal_open = false;
+        if self.state.session(&session_id).is_some_and(|session| session.in_flight.is_some()) {
             self.status = "Native TUI ждёт завершения текущего хода".into();
             return;
         }
-        // Take the lease before the native TUI can start a new thread.
-        let _ = self.command(
-            OP_TERMINAL_LEASE,
-            serde_json::json!({"session_id": view.summary.id}),
-            serde_json::json!({"owner":"terminal","endpoint":terminal.endpoint,"thread_id":terminal.thread_id}),
-        );
-        match terminal::TerminalSession::start_codex(&terminal.endpoint, thread, &terminal.cwd, profile.as_deref(), 120, 30) {
-            Ok(session) => {
-                self.terminal = Some(session);
-                self.terminal_endpoint = terminal.endpoint.clone();
-                self.terminal_thread = terminal.thread_id.clone();
-                self.terminal_open = true;
-                self.terminal_status = format!(
-                    "Native TUI · {} · {}{}",
-                    if terminal.history { "resume" } else { "new thread" },
-                    terminal.endpoint,
-                    if terminal.lease == "terminal" { " · lease terminal" } else { "" }
-                );
-            }
+        let draft_before = self.current_terminal_draft();
+        let request_id = match self.command(
+            OP_SESSION_INSPECT,
+            serde_json::json!({"session_id": session_id.clone()}),
+            serde_json::json!({}),
+        ) {
+            Ok(id) => id,
             Err(error) => {
-                self.terminal_open = false;
-                self.status = format!("Native TUI не запущен: {}", short_chars(&error, 300));
+                self.status = format!("Native TUI недоступен: {}", short_chars(&error, 300));
+                return;
+            }
+        };
+        self.inspect_inflight.insert(session_id.clone(), request_id.clone());
+        self.last_inspect_at.insert(session_id.clone(), Instant::now());
+        self.pending_terminal_open = Some(TerminalOpen {
+            session_id,
+            step: TerminalStep::Inspect,
+            request_id,
+            host_epoch: self.client.host_epoch,
+            launch: None,
+            initial_input,
+            draft_before,
+            lease_token: String::new(),
+        });
+        self.terminal_open = true;
+        self.terminal_status = "Запрашиваю приватный native endpoint; PTY ещё не запущен".into();
+        self.status = "Открываю native TUI только после accepted terminal.lease".into();
+    }
+
+    fn cancel_terminal_open(&mut self, reason: &str) {
+        let Some(pending) = self.pending_terminal_open.take() else { return; };
+        if pending.step != TerminalStep::Inspect {
+            if let Some(launch) = pending.launch {
+                self.begin_terminal_release(
+                    &pending.session_id,
+                    &launch.binding(),
+                    &pending.lease_token,
+                    Some(reason.to_string()),
+                );
+                return;
             }
         }
+        self.terminal_open = false;
+        self.terminal_status.clear();
+        self.status = reason.into();
+    }
+
+    fn on_terminal_inspect(&mut self, session: &str, request_id: &str, host: &desk::HostReply) {
+        let open = self.pending_terminal_open.as_ref()
+            .is_some_and(|pending| pending.session_id == session && pending.request_id == request_id);
+        let returning = self.pending_terminal_return.as_ref()
+            .is_some_and(|pending| pending.session_id == session && pending.request_id == request_id);
+        if !open && !returning { return; }
+        let view = if host.outcome == "accepted" {
+            serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()).ok()
+        } else { None };
+        if open {
+            match self.pending_terminal_open.as_ref().map(|pending| pending.step) {
+                Some(TerminalStep::Inspect) => self.handle_open_inspect(session, host, view),
+                Some(TerminalStep::Confirm) => self.handle_open_confirm(session, host, view),
+                _ => {}
+            }
+        } else if returning {
+            if self.pending_terminal_return.as_ref().is_some_and(|pending| pending.step == TerminalStep::Confirm) {
+                self.handle_return_confirm(session, host, view);
+            }
+        }
+    }
+
+    fn handle_open_inspect(
+        &mut self,
+        session: &str,
+        host: &desk::HostReply,
+        view: Option<fractal_execution::presentation::SessionView>,
+    ) {
+        if host.outcome != "accepted" {
+            self.fail_terminal_open(format!("Host не подтвердил native endpoint ({}): {}", host.code, host.message));
+            return;
+        }
+        let Some(view) = view else {
+            self.fail_terminal_open("SessionView не разобран; PTY не запущен".into());
+            return;
+        };
+        if view.summary.id != session || self.state.active_session.as_deref() != Some(session) {
+            self.cancel_terminal_open("Вкладка изменилась; открытие native TUI отменено, draft сохранён");
+            return;
+        }
+        if !view.terminal.available {
+            let reason = if view.terminal.reason.is_empty() { "socket backend is not active" } else { view.terminal.reason.as_str() };
+            self.fail_terminal_open(format!("Native TUI недоступен: {reason}"));
+            return;
+        }
+        if view.terminal.endpoint.is_empty() {
+            self.fail_terminal_open("Native TUI недоступен: host вернул пустой endpoint".into());
+            return;
+        }
+        if view.runtime.busy || self.state.session(session).is_some_and(|item| item.in_flight.is_some()) {
+            self.fail_terminal_open("Native TUI ждёт завершения текущего хода".into());
+            return;
+        }
+        if self.terminal.is_some() {
+            self.fail_terminal_open("Native TUI уже запущен; второй PTY не создаётся".into());
+            return;
+        }
+        let launch = TerminalLaunch {
+            endpoint: view.terminal.endpoint.clone(),
+            thread_id: view.terminal.thread_id.clone(),
+            cwd: view.terminal.cwd.clone(),
+            history: view.terminal.history,
+        };
+        let token = host.result.get("terminal")
+            .and_then(|terminal| terminal.get("lease_token"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(pending) = self.pending_terminal_open.as_mut() {
+            pending.launch = Some(launch);
+            pending.lease_token = token;
+        }
+        self.send_terminal_lease_open();
+    }
+
+    fn send_terminal_lease_open(&mut self) {
+        let Some(pending) = self.pending_terminal_open.as_ref() else { return; };
+        let Some(launch) = pending.launch.as_ref() else { return; };
+        let binding = launch.binding();
+        let session = pending.session_id.clone();
+        let token = pending.lease_token.clone();
+        let payload = terminal_lease_payload("terminal", &binding, &token);
+        let epoch = self.client.host_epoch;
+        match self.command(OP_TERMINAL_LEASE, serde_json::json!({"session_id": session}), payload) {
+            Ok(request_id) => {
+                if let Some(pending) = self.pending_terminal_open.as_mut() {
+                    pending.step = TerminalStep::Lease;
+                    pending.request_id = request_id;
+                    pending.host_epoch = epoch;
+                }
+                self.terminal_status = "Lease terminal запрошен; PTY ещё не запущен".into();
+            }
+            Err(error) => self.fail_terminal_open(format!("Lease не отправлен: {}", short_chars(&error, 300))),
+        }
+    }
+
+    fn request_terminal_confirm_open(&mut self) {
+        let Some(pending) = self.pending_terminal_open.as_ref() else { return; };
+        if pending.step != TerminalStep::Confirm { return; }
+        let session = pending.session_id.clone();
+        let epoch = self.client.host_epoch;
+        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session}), serde_json::json!({})) {
+            Ok(request_id) => {
+                if let Some(pending) = self.pending_terminal_open.as_mut() {
+                    pending.request_id = request_id;
+                    pending.host_epoch = epoch;
+                }
+                self.terminal_status = "Lease принят; подтверждаю SessionView перед запуском PTY".into();
+            }
+            Err(error) => self.fail_terminal_open(format!("SessionView не запрошен: {}", short_chars(&error, 300))),
+        }
+    }
+
+    fn handle_open_confirm(
+        &mut self,
+        session: &str,
+        host: &desk::HostReply,
+        view: Option<fractal_execution::presentation::SessionView>,
+    ) {
+        if host.outcome != "accepted" {
+            self.fail_terminal_open(format!("Host не подтвердил SessionView ({}): {}", host.code, host.message));
+            return;
+        }
+        let Some(view) = view else {
+            self.fail_terminal_open("SessionView после lease не разобран; PTY не запущен".into());
+            return;
+        };
+        let Some(binding) = self.pending_terminal_open.as_ref()
+            .and_then(|pending| pending.launch.as_ref())
+            .map(TerminalLaunch::binding)
+        else {
+            self.fail_terminal_open("Lease принят без точной native привязки".into());
+            return;
+        };
+        if view.summary.id != session || self.state.active_session.as_deref() != Some(session) {
+            self.cancel_terminal_open("Вкладка изменилась; открытие native TUI отменено, draft сохранён");
+            return;
+        }
+        if !terminal_view_lease_matches(&view.terminal, "terminal", &binding) {
+            self.fail_terminal_open("SessionView не подтверждает accepted lease terminal для этой привязки".into());
+            return;
+        }
+        if view.runtime.busy || self.state.session(session).is_some_and(|item| item.in_flight.is_some()) {
+            self.fail_terminal_open("Native TUI ждёт завершения текущего хода".into());
+            return;
+        }
+        if self.terminal.is_some() {
+            self.fail_terminal_open("Native TUI уже запущен; второй PTY не создаётся".into());
+            return;
+        }
+        // The confirmed view is the latest word on cwd/history as well as the
+        // binding. Start from that exact view, not from the earlier inspect.
+        if let Some(pending) = self.pending_terminal_open.as_mut() {
+            pending.launch = Some(TerminalLaunch {
+                endpoint: view.terminal.endpoint.clone(),
+                thread_id: view.terminal.thread_id.clone(),
+                cwd: view.terminal.cwd.clone(),
+                history: view.terminal.history,
+            });
+        }
+        self.start_terminal_confirmed();
+    }
+
+    fn start_terminal_confirmed(&mut self) {
+        let Some(pending) = self.pending_terminal_open.take() else { return; };
+        let Some(launch) = pending.launch.clone() else {
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            self.status = "Native TUI не запущен: нет точной native привязки".into();
+            return;
+        };
+        let thread = if launch.history { Some(launch.thread_id.as_str()) } else { None };
+        let profile = std::env::var("FRACTAL_CODEX_HOME").ok();
+        match terminal::TerminalSession::start_codex(&launch.endpoint, thread, &launch.cwd, profile.as_deref(), 120, 30) {
+            Ok(session) => {
+                self.terminal = Some(session);
+                self.terminal_open = true;
+                self.terminal_session = pending.session_id.clone();
+                self.terminal_endpoint = launch.endpoint.clone();
+                self.terminal_thread = launch.thread_id.clone();
+                self.terminal_lease_token = pending.lease_token.clone();
+                self.terminal_status = format!(
+                    "Native TUI · {} · {}{}",
+                    if launch.history { "resume" } else { "new thread" },
+                    launch.endpoint,
+                    if pending.lease_token.is_empty() { "" } else { " · lease token" }
+                );
+                self.status = "Native TUI открыт после accepted lease; ввод идёт в родной TUI".into();
+                if let Some(input) = pending.initial_input {
+                    let sent = self.terminal_send_input(&input);
+                    if sent && pending.draft_before == input
+                        && self.state.active_session.as_deref() == Some(pending.session_id.as_str())
+                    {
+                        self.clear_local_draft();
+                    }
+                }
+            }
+            Err(error) => {
+                self.begin_terminal_release(
+                    &pending.session_id,
+                    &launch.binding(),
+                    &pending.lease_token,
+                    Some(format!("Native TUI не запущен: {}", short_chars(&error, 300))),
+                );
+            }
+        }
+    }
+
+    fn fail_terminal_open(&mut self, reason: String) {
+        let Some(pending) = self.pending_terminal_open.take() else { return; };
+        if pending.step != TerminalStep::Inspect {
+            if let Some(launch) = pending.launch {
+                self.begin_terminal_release(
+                    &pending.session_id,
+                    &launch.binding(),
+                    &pending.lease_token,
+                    Some(reason),
+                );
+                return;
+            }
+        }
+        self.terminal_open = false;
+        self.terminal_status.clear();
+        self.status = reason;
+    }
+
+    fn begin_terminal_release(
+        &mut self,
+        session_id: &str,
+        binding: &TerminalBinding,
+        lease_token: &str,
+        open_failure: Option<String>,
+    ) {
+        if self.pending_terminal_return.is_some() { return; }
+        let payload = terminal_lease_payload("gui", binding, lease_token);
+        let epoch = self.client.host_epoch;
+        let failure_status = open_failure.clone();
+        match self.command(OP_TERMINAL_LEASE, serde_json::json!({"session_id": session_id}), payload) {
+            Ok(request_id) => {
+                self.pending_terminal_return = Some(TerminalReturn {
+                    session_id: session_id.to_string(),
+                    step: TerminalStep::Lease,
+                    request_id,
+                    host_epoch: epoch,
+                    binding: binding.clone(),
+                    open_failure,
+                });
+                self.terminal_open = true;
+                self.terminal_status = if failure_status.is_some() {
+                    "Возвращаю lease после сбоя запуска; жду accepted terminal.lease owner gui".into()
+                } else {
+                    "Возвращаю ввод GUI: жду accepted terminal.lease owner gui и SessionView".into()
+                };
+            }
+            Err(error) => {
+                let reason = failure_status.unwrap_or_else(|| "Возврат ввода не подтверждён".into());
+                self.status = format!("{reason}; terminal.lease owner gui не отправлен: {}", short_chars(&error, 300));
+                if self.terminal.is_none() {
+                    self.terminal_open = false;
+                    self.terminal_status.clear();
+                } else {
+                    self.terminal_open = true;
+                    self.terminal_status = format!("Возврат не отправлен: {}", short_chars(&error, 300));
+                }
+            }
+        }
+    }
+
+    fn on_terminal_lease(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let open = self.pending_terminal_open.as_ref()
+            .is_some_and(|pending| pending.step == TerminalStep::Lease && pending.request_id == command.request_id);
+        if open {
+            let Some((binding, epoch)) = self.pending_terminal_open.as_ref()
+                .and_then(|pending| pending.launch.as_ref().map(|launch| (launch.binding(), pending.host_epoch)))
+            else {
+                self.fail_terminal_open("Lease terminal не имеет точной native привязки".into());
+                return;
+            };
+            if host.outcome != "accepted" {
+                self.fail_terminal_open(format!("Lease terminal отклонён ({}): {}", host.code, host.message));
+                return;
+            }
+            if self.client.host_epoch != epoch {
+                self.fail_terminal_open("Host epoch изменился между запросом lease и ответом; PTY не запущен".into());
+                return;
+            }
+            if !terminal_lease_matches(host, "terminal", &binding) {
+                self.fail_terminal_open("Accepted lease terminal не совпадает с endpoint/thread запроса".into());
+                return;
+            }
+            let token = host.result.get("lease_token").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(pending) = self.pending_terminal_open.as_mut() {
+                pending.step = TerminalStep::Confirm;
+                pending.lease_token = token;
+            }
+            self.request_terminal_confirm_open();
+            return;
+        }
+        let returning = self.pending_terminal_return.as_ref()
+            .is_some_and(|pending| pending.step == TerminalStep::Lease && pending.request_id == command.request_id);
+        if !returning { return; }
+        let Some((binding, epoch)) = self.pending_terminal_return.as_ref()
+            .map(|pending| (pending.binding.clone(), pending.host_epoch))
+        else { return; };
+        if host.outcome != "accepted" {
+            self.fail_terminal_return(format!("Host отклонил возврат ввода ({}): {}", host.code, host.message));
+            return;
+        }
+        if self.client.host_epoch != epoch {
+            self.fail_terminal_return("Host epoch изменился между запросом возврата и ответом".into());
+            return;
+        }
+        // A new native thread may have been created inside the TUI after the
+        // terminal lease. The host's accepted reply is the current actual
+        // thread; reusing the pre-TUI empty thread would make a legitimate
+        // return unconfirmable. Endpoint and owner stay exact.
+        let actual_thread = host.result.get("thread_id").and_then(Value::as_str).unwrap_or("").to_string();
+        if host.result.get("owner").and_then(Value::as_str) != Some("gui")
+            || host.result.get("endpoint").and_then(Value::as_str) != Some(binding.endpoint.as_str())
+        {
+            self.fail_terminal_return("Accepted lease gui не совпадает с текущим endpoint/owner".into());
+            return;
+        }
+        let actual_binding = TerminalBinding { endpoint: binding.endpoint.clone(), thread_id: actual_thread };
+        self.terminal_thread = actual_binding.thread_id.clone();
+        let token = host.result.get("lease_token").and_then(Value::as_str).unwrap_or("").to_string();
+        if !token.is_empty() {
+            self.terminal_lease_token = token.clone();
+        }
+        if let Some(pending) = self.pending_terminal_return.as_mut() {
+            pending.step = TerminalStep::Confirm;
+            pending.binding = actual_binding;
+        }
+        self.request_terminal_confirm_return();
+    }
+
+    fn request_terminal_confirm_return(&mut self) {
+        let Some(pending) = self.pending_terminal_return.as_ref() else { return; };
+        if pending.step != TerminalStep::Confirm { return; }
+        let session = pending.session_id.clone();
+        let epoch = self.client.host_epoch;
+        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session}), serde_json::json!({})) {
+            Ok(request_id) => {
+                if let Some(pending) = self.pending_terminal_return.as_mut() {
+                    pending.request_id = request_id;
+                    pending.host_epoch = epoch;
+                }
+                self.terminal_status = "Lease gui принят; подтверждаю SessionView перед возвратом ввода".into();
+            }
+            Err(error) => self.fail_terminal_return(format!("SessionView возврата не запрошен: {}", short_chars(&error, 300))),
+        }
+    }
+
+    fn handle_return_confirm(
+        &mut self,
+        session: &str,
+        host: &desk::HostReply,
+        view: Option<fractal_execution::presentation::SessionView>,
+    ) {
+        if host.outcome != "accepted" {
+            self.fail_terminal_return(format!("Host не подтвердил SessionView возврата ({}): {}", host.code, host.message));
+            return;
+        }
+        let Some(view) = view else {
+            self.fail_terminal_return("SessionView возврата не разобран".into());
+            return;
+        };
+        let Some(binding) = self.pending_terminal_return.as_ref().map(|pending| pending.binding.clone()) else { return; };
+        if view.summary.id != session || !terminal_view_lease_matches(&view.terminal, "gui", &binding) {
+            self.fail_terminal_return("SessionView не подтверждает lease gui для этой привязки".into());
+            return;
+        }
+        self.finish_terminal_return();
+    }
+
+    fn fail_terminal_return(&mut self, reason: String) {
+        self.pending_terminal_return = None;
+        self.terminal_open = true;
+        let suffix = if self.terminal.is_some() {
+            "TUI остаётся открыт, ввод удерживается"
+        } else {
+            "PTY не запущен; lease не подтверждён"
+        };
+        self.terminal_status = format!("{reason}; {suffix}");
+        self.status = reason;
+    }
+
+    fn finish_terminal_return(&mut self) {
+        let Some(pending) = self.pending_terminal_return.take() else { return; };
+        if let Some(mut session) = self.terminal.take() {
+            session.stop();
+        }
+        self.terminal_open = false;
+        self.terminal_status.clear();
+        self.terminal_session.clear();
+        self.terminal_endpoint.clear();
+        self.terminal_thread.clear();
+        self.terminal_lease_token.clear();
+        self.status = pending.open_failure.unwrap_or_else(|| {
+            "Ввод возвращён GUI; native thread остаётся в истории".into()
+        });
+    }
+
+    fn terminal_send_input(&mut self, text: &str) -> bool {
+        if self.pending_terminal_return.is_some() { return false; }
+        let result = match self.terminal.as_ref() {
+            Some(session) => session.send_text(text),
+            None => return false,
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.terminal_status = format!("TUI input: {error}");
+                false
+            }
+        }
+    }
+
+    fn poll_terminal(&mut self) {
+        if self.pending_terminal_return.is_some() { return; }
+        let finished = self.terminal.as_mut().is_some_and(|session| session.is_finished());
+        if !finished { return; }
+        let session_id = self.terminal_session.clone();
+        let binding = TerminalBinding {
+            endpoint: self.terminal_endpoint.clone(),
+            thread_id: self.terminal_thread.clone(),
+        };
+        let token = self.terminal_lease_token.clone();
+        self.terminal_status = "TUI завершился; возвращаю lease тем же идемпотентным путём".into();
+        self.begin_terminal_release(&session_id, &binding, &token, None);
     }
 
     // grokbot: emergency path only. The standard E1 terminal view (native
@@ -1765,7 +2395,10 @@ impl Ui {
             return;
         };
         if self.emergency.is_some() { self.status = "Аварийный терминал уже открыт".into(); return; }
-        if self.terminal.is_some() { self.status = "Сначала верните управление из терминала".into(); return; }
+        if self.terminal.is_some() || self.pending_terminal_open.is_some() || self.pending_terminal_return.is_some() {
+            self.status = "Сначала завершите переход native TUI".into();
+            return;
+        }
         match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), serde_json::json!({})) {
             Ok(_) => {
                 self.pending_emergency = Some(session_id);
@@ -1835,7 +2468,7 @@ impl Ui {
             self.emergency_endpoint.clear();
         }
         r4::set_external_terminal(false);
-        self.status = "Ввод возвращён Fractal; родная история продолжается".into();
+        self.status = "Аварийный CLI завершён; запрошен возврат ввода Fractal".into();
     }
 
     fn terminal_reclaim(&mut self) {
@@ -1844,34 +2477,70 @@ impl Ui {
     }
 
     fn terminal_send(&mut self, text: &str) {
-        if let Some(session) = self.terminal.as_ref() {
-            if let Err(error) = session.send_text(text) {
-                self.terminal_status = format!("TUI input: {error}");
-            }
+        if self.pending_terminal_return.is_some() {
+            self.terminal_status = "Ввод удерживается до accepted terminal.lease owner gui".into();
+            return;
+        }
+        if self.terminal.is_none() {
+            self.terminal_status = "Ввод удерживается: PTY ещё не запущен после lease и SessionView".into();
+            return;
+        }
+        if !self.terminal_send_input(text) {
+            self.terminal_status = "TUI input не принят; ввод не отправлен".into();
         }
     }
 
     fn terminal_enter(&mut self) {
-        if let Some(session) = self.terminal.as_ref() {
-            if let Err(error) = session.send_enter() {
-                self.terminal_status = format!("TUI enter: {error}");
+        if self.pending_terminal_return.is_some() {
+            self.terminal_status = "Ввод удерживается до accepted terminal.lease owner gui".into();
+            return;
+        }
+        let result = match self.terminal.as_ref() {
+            Some(session) => session.send_enter(),
+            None => {
+                self.terminal_status = "Enter удерживается: PTY ещё не запущен после lease и SessionView".into();
+                return;
             }
+        };
+        if let Err(error) = result {
+            self.terminal_status = format!("TUI enter: {error}");
         }
     }
 
     fn terminal_close(&mut self) {
-        if let Some(mut session) = self.terminal.take() {
-            session.stop();
+        if self.pending_terminal_return.is_some() {
+            self.terminal_status = "Ожидаю accepted terminal.lease owner gui; ввод удерживается".into();
+            return;
         }
-        self.terminal_open = false;
-        if !self.terminal_endpoint.is_empty() {
-            let _ = self.command(
-                OP_TERMINAL_LEASE,
-                serde_json::json!({"session_id": self.state.active_session.clone().unwrap_or_default()}),
-                serde_json::json!({"owner":"gui","endpoint":self.terminal_endpoint}),
-            );
+        if let Some(pending) = self.pending_terminal_open.take() {
+            if pending.step != TerminalStep::Inspect {
+                if let Some(launch) = pending.launch {
+                    self.begin_terminal_release(
+                        &pending.session_id,
+                        &launch.binding(),
+                        &pending.lease_token,
+                        Some("Открытие native TUI отменено; draft сохранён".into()),
+                    );
+                    return;
+                }
+            }
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            self.status = "Открытие native TUI отменено; draft сохранён".into();
+            return;
         }
-        self.status = "Ввод возвращён GUI; native thread остаётся в истории".into();
+        if self.terminal.is_none() {
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            return;
+        }
+        let session_id = self.terminal_session.clone();
+        let binding = TerminalBinding {
+            endpoint: self.terminal_endpoint.clone(),
+            thread_id: self.terminal_thread.clone(),
+        };
+        let token = self.terminal_lease_token.clone();
+        self.begin_terminal_release(&session_id, &binding, &token, None);
     }
 
     fn memory_view(&mut self) {
@@ -1892,6 +2561,9 @@ impl Ui {
     }
 
     fn start_unbound(&mut self) {
+        if self.pending_terminal_open.is_some() {
+            self.cancel_terminal_open("Создание нового разговора отменило открытие native TUI; draft сохранён");
+        }
         let intent = desk::Desk::unbound_session_intent(&self.provider());
         if let Err(error) = self.dispatch_intent(intent) {
             self.status = error;
@@ -2044,6 +2716,9 @@ impl Ui {
     }
 
     fn select_session(&mut self, id: &str) {
+        if self.pending_terminal_open.as_ref().is_some_and(|pending| pending.session_id != id) {
+            self.cancel_terminal_open("Вкладка изменилась; открытие native TUI отменено, draft сохранён");
+        }
         if self.correction_mode.is_some() && !correction_mode_matches(self.correction_mode.as_ref(), Some(id)) {
             self.correction_mode = None;
         }
@@ -2101,6 +2776,9 @@ impl Ui {
     }
 
     fn close_local_view(&mut self, id: &str) {
+        if self.pending_terminal_open.as_ref().is_some_and(|pending| pending.session_id == id) {
+            self.cancel_terminal_open("Вкладка закрыта; открытие native TUI отменено, draft сохранён");
+        }
         if self.correction_mode.as_ref().is_some_and(|(session, _)| session == id) {
             self.correction_mode = None;
         }
@@ -2641,6 +3319,7 @@ impl Ui {
     }
 
     fn sync(&mut self, ui: &AppWindow) {
+        self.poll_terminal();
         self.poll_emergency();
         self.sync_bridge(ui);
         r4::project(ui);
@@ -2649,6 +3328,8 @@ impl Ui {
     fn sync_bridge(&mut self, ui: &AppWindow) {
         if let Some(session) = self.terminal.as_ref() {
             ui.set_terminal_text(session.snapshot().into());
+        } else {
+            ui.set_terminal_text("".into());
         }
         ui.set_terminal_open(self.terminal_open);
         ui.set_terminal_status(self.terminal_status.clone().into());
