@@ -50,7 +50,29 @@ pub const OP_WORK_STATUS: &str = "work.status";
 pub const OP_WORK_INSPECT: &str = "work.inspect";
 pub const OP_WORK_REVOKE: &str = "work.revoke";
 pub const OP_WORK_STOP: &str = "work.stop";
+pub const OP_PROVIDER_STATUS: &str = "provider.status";
 pub const OP_SHUTDOWN: &str = "host.shutdown";
+
+/// Read-only provider availability/auth projection. `auth` is only
+/// `ok|login_required|unknown`; capabilities and model catalogues stay in their
+/// existing separate snapshot fields. The executable/profile are observation
+/// context, never credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub label: String,
+    pub installed: Option<bool>,
+    pub auth: String,
+    pub reason: Option<String>,
+    pub source: String,
+    pub observed_at: Option<u64>,
+    /// True only when the auth observation belongs to the current live native
+    /// connection. A cached auth fact is still distinguishable when false.
+    pub live: bool,
+    pub executable: Option<String>,
+    pub profile: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientHello {

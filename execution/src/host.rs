@@ -23,10 +23,10 @@ use crate::model::{
 };
 use crate::presentation::{self, AttachmentRef, ChatSendResult, ConfigView, DraftAck, NativeCommand as SlashCommand, RuntimeView, SafeCause, TimingView};
 use crate::protocol::{
-    bounded_snapshot_state, CatalogView, CommandEnvelope, PermissionView, Snapshot,
+    bounded_snapshot_state, CatalogView, CommandEnvelope, PermissionView, ProviderStatus, Snapshot,
     WireReply, OP_ACTIVITY_PAGE, OP_ATTACHMENT_PREPARE, OP_ATTACHMENT_REMOVE, OP_CHAT_CONFIG,
     OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
-    OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE,
+    OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_PROVIDER_STATUS, OP_SESSION_CLOSE,
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
     OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
     OP_VIEWER_SAVE, OP_WORK_INSPECT,
@@ -213,6 +213,9 @@ struct LiveSession {
     binding_executable: String,
     binding_profile: String,
     binding_native: String,
+    /// Auth observation from this exact session/actor instance. Cleared when
+    /// the backend is dropped; a global last-known cache is separate.
+    provider_auth: Option<ProviderAuthObservation>,
     /// Private app-server endpoint reported by the socket transport; the next
     /// native-TUI pass uses it to attach `codex resume --remote`.
     socket_endpoint: String,
@@ -372,6 +375,7 @@ impl LiveSession {
             binding_executable: String::new(),
             binding_profile: String::new(),
             binding_native: String::new(),
+            provider_auth: None,
             socket_endpoint: String::new(),
             input_lease: "gui".into(),
             scope_kind: ScopeKind::Unbounded,
@@ -451,6 +455,17 @@ struct PreparedActor {
     capabilities: serde_json::Value,
 }
 
+#[derive(Clone)]
+struct ProviderAuthObservation {
+    auth: String,
+    reason: Option<String>,
+    source: String,
+    observed_at: u64,
+    connection_epoch: u64,
+    executable: String,
+    profile: String,
+}
+
 pub struct Host {
     backend_factory: Arc<dyn Fn(PathBuf, crate::queue::Sender<NativeEvent>)->Backend + Send + Sync>,
     home: PathBuf,
@@ -484,6 +499,9 @@ pub struct Host {
     /// Serializes rule commit + epoch publication with the actor's final
     /// admission check + bounded write. Released before any native RPC wait.
     e1_gate: Arc<Mutex<()>>,
+    /// Last read-only native account observation per provider. It never holds
+    /// account IDs, email, tokens or profile contents.
+    provider_auth: HashMap<String, ProviderAuthObservation>,
     /// Confirmed IPC connections by client_id, used to invalidate a queued
     /// admission when its input owner leaves before the native write.
     attached_clients: HashMap<String, u64>,
@@ -564,6 +582,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         client: None,
         e1_memory_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         e1_gate: Arc::new(Mutex::new(())),
+        provider_auth: HashMap::new(),
         attached_clients: HashMap::new(),
     };
     host.notice("Host epoch запущен; fresh state version3; focus does not prepare a native actor");
@@ -600,7 +619,7 @@ impl Host {
                             command,
                             Some(ClientContext { client_id, generation: client_generation }),
                         );
-                        if !matches!(op.as_str(), OP_SNAPSHOT | OP_HISTORY | OP_WORK_STATUS | OP_WORK_INSPECT) {
+                        if !matches!(op.as_str(), OP_SNAPSHOT | OP_HISTORY | OP_WORK_STATUS | OP_WORK_INSPECT | OP_PROVIDER_STATUS) {
                             self.seq = self.seq.saturating_add(1);
                         }
                         response.snapshot_seq = self.seq;
@@ -1007,7 +1026,7 @@ impl Host {
             }
         }
 
-        let read_only = matches!(op.as_str(), OP_WORK_STATUS | OP_WORK_INSPECT | OP_MEMORY_STATE);
+        let read_only = matches!(op.as_str(), OP_WORK_STATUS | OP_WORK_INSPECT | OP_MEMORY_STATE | OP_PROVIDER_STATUS);
         if request_id.is_empty() || request_id.len() > 160 {
             return self.reply(self.reject(&command, "invalid_request_id", "request ID must be 1..160 bytes"), None);
         }
@@ -1050,6 +1069,7 @@ impl Host {
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
             OP_WORK_STATUS | OP_WORK_INSPECT => self.command_work_view(&command),
+            OP_PROVIDER_STATUS => self.command_provider_status(&command),
             OP_WORK_REVOKE => self.command_work_revoke(&command),
             OP_WORK_STOP => self.command_work_stop(&command),
             OP_SHUTDOWN => self.command_shutdown(&command),
@@ -1825,6 +1845,7 @@ impl Host {
             live.scope_kind=ScopeKind::Unbounded;live.scope_confirmed=false;live.scope_expanded=false;
             live.scope_reason.clear();
             live.binding_executable.clear();live.binding_profile.clear();live.binding_native.clear();
+            live.provider_auth = None;
             live.socket_endpoint.clear();
             live.input_lease = "gui".into();
 
@@ -3349,6 +3370,14 @@ fn provider_display(provider: &str) -> &'static str {
     }
 }
 
+fn provider_label(provider: &str) -> &'static str {
+    match provider {
+        "grok" => "Grok",
+        "dsh" => "DSH",
+        _ => "Codex",
+    }
+}
+
 /// The short local admission boundary for an already prepared memo. It fails
 /// closed on any generation change or missing confirmed native thread, so a
 /// stale packet can never ride into a different client/context/turn.
@@ -4006,6 +4035,86 @@ impl Host {
         receipt
     }
 
+    fn command_provider_status(&self, command: &CommandEnvelope) -> CommandReceipt {
+        let now = now_ms();
+        let mut statuses = Vec::new();
+        for provider in crate::model::PROVIDERS {
+            let (executable, profile) = crate::backend::provider_status_identity(provider);
+            let installed = if executable.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(&executable).is_file())
+            };
+            let mut status = ProviderStatus {
+                id: provider.to_string(),
+                label: provider_label(provider).to_string(),
+                installed,
+                auth: "unknown".into(),
+                reason: None,
+                source: "unavailable".into(),
+                observed_at: Some(now),
+                live: false,
+                executable: (!executable.is_empty()).then_some(executable.clone()),
+                profile: (!profile.is_empty()).then_some(profile.clone()),
+            };
+            match installed {
+                None => {
+                    status.reason = Some("no provider executable identity".into());
+                }
+                Some(false) => {
+                    status.source = "not-installed".into();
+                    status.reason = Some("executable missing".into());
+                }
+                Some(true) => {
+                    let live_observation = self.live.iter().find_map(|(id, live)| {
+                        if !live.connected
+                            || live.binding_executable != executable
+                            || live.binding_profile != profile
+                        {
+                            return None;
+                        }
+                        let session = self.state.session(id)?;
+                        if session.provider != provider {
+                            return None;
+                        }
+                        let observation = live.provider_auth.as_ref()?;
+                        (observation.connection_epoch == live.native_epoch
+                            && observation.executable == executable
+                            && observation.profile == profile)
+                            .then_some(observation)
+                    });
+                    if let Some(observation) = live_observation {
+                        status.auth = observation.auth.clone();
+                        status.reason = observation.reason.clone();
+                        status.observed_at = Some(observation.observed_at);
+                        status.live = true;
+                        status.source = observation.source.clone();
+                    } else if let Some(cached) = self.provider_auth.get(provider)
+                        .filter(|cached| cached.executable == executable && cached.profile == profile)
+                    {
+                        status.auth = cached.auth.clone();
+                        status.reason = cached.reason.clone();
+                        status.observed_at = Some(cached.observed_at);
+                        status.live = false;
+                        status.source = "native-account-cache".into();
+                    } else {
+                        status.source = "executable-only".into();
+                        status.reason = Some("executable found; native auth not observed".into());
+                    }
+                }
+            }
+            statuses.push(status);
+        }
+        let mut receipt = CommandReceipt::accepted(
+            &command.request_id,
+            &command.op,
+            self.seq.saturating_add(1),
+            "read-only provider status",
+        );
+        receipt.result = serde_json::to_value(statuses).unwrap_or(serde_json::Value::Null);
+        receipt
+    }
+
     fn command_work_revoke(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         let work_id = command
             .target
@@ -4562,6 +4671,32 @@ impl Host {
         let provider = session.provider.clone();
         let author = provider_display(&provider);
         match event {
+            NativeEvent::ProviderAccount {
+                provider,
+                auth,
+                reason,
+                source,
+                observed_at,
+                connection_epoch,
+            } => {
+                let (executable, profile) = crate::backend::provider_status_identity(&provider);
+                let observation = ProviderAuthObservation {
+                    auth,
+                    reason,
+                    source,
+                    observed_at,
+                    connection_epoch,
+                    executable,
+                    profile,
+                };
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if live.backend.is_some() && live.native_epoch == connection_epoch {
+                        live.provider_auth = Some(observation.clone());
+                    }
+                }
+                self.provider_auth.insert(provider, observation);
+                true
+            }
             NativeEvent::ConnectionEpoch(epoch) => {
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.native_epoch = epoch;

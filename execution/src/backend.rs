@@ -212,6 +212,16 @@ pub enum Event {
     Disconnected(String),
     Retired { attempt_id: String, confirmed: bool },
     NativeTerminal { attempt_id: String, status: String, native_turn_id: Option<String> },
+    /// Read-only native account observation for provider.status. No account ID,
+    /// email, token or profile contents are carried.
+    ProviderAccount {
+        provider: String,
+        auth: String,
+        reason: Option<String>,
+        source: String,
+        observed_at: u64,
+        connection_epoch: u64,
+    },
     OwnedActivity { baseline: Option<u32>, active: Option<u32> },
     ToolActivity { id: Option<String>, pending: bool },
 }
@@ -758,6 +768,7 @@ impl DiagEmitter {
 
 enum Pending {
     CodexInit,
+    CodexAccount,
     CodexModels,
     CodexThread,
     CodexTurn,
@@ -1392,29 +1403,62 @@ fn parse_launch_arg(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-// Select the native profile only for the Codex child. Never inspect or copy
-// profile/auth contents and never change the parent or other providers' env.
+fn codex_profile_from(
+    args: &[String],
+    fractal_home: Option<&str>,
+    inherited_home: Option<&str>,
+) -> String {
+    parse_launch_arg(args, "--codex-home")
+        .filter(|value| !value.is_empty())
+        .or_else(|| fractal_home.filter(|value| !value.is_empty()).map(str::to_string))
+        .or_else(|| inherited_home.filter(|value| !value.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "default".into())
+}
+
+fn codex_profile(args: &[String]) -> String {
+    let fractal = std::env::var("FRACTAL_CODEX_HOME").ok();
+    let inherited = std::env::var("CODEX_HOME").ok();
+    codex_profile_from(args, fractal.as_deref(), inherited.as_deref())
+}
+
+fn codex_executable() -> String {
+    let executable = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
+        r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
+    });
+    if Path::new(&executable).is_file() {
+        return executable;
+    }
+    let fallback = std::env::var("FRACTAL_CODEX_CMD")
+        .unwrap_or_else(|_| r"C:\Users\admin\AppData\Roaming\npm\codex.cmd".into());
+    if Path::new(&fallback).is_file() {
+        fallback
+    } else {
+        executable
+    }
+}
+
+// Select the native profile only for the Codex child. The child gets an
+// explicit profile only for argv/FRACTAL_CODEX_HOME; inherited CODEX_HOME is
+// left untouched. Mutating the parent env or other providers is forbidden.
 fn configure_codex_home(
     cmd: &mut ProcessCommand, provider: &str, args: &[String], configured: Option<OsString>,
 ) {
     if provider != "codex" { return; }
-    let home = parse_launch_arg(args, "--codex-home").map(OsString::from).or(configured);
-    if let Some(home) = home.filter(|home| !home.is_empty()) {
+    let home = parse_launch_arg(args, "--codex-home")
+        .filter(|value| !value.is_empty())
+        .map(OsString::from)
+        .or_else(|| configured.filter(|value| !value.is_empty()));
+    if let Some(home) = home {
         cmd.env("CODEX_HOME", home);
     }
 }
 
-/// Executable path and profile selector for this host lifetime. The profile
-/// value is the selector string, never profile or auth contents.
-pub fn provider_identity(provider: &str) -> (String, String) {
+/// One launch identity selector for spawn, binding and provider.status. The
+/// profile order is argv `--codex-home` > `FRACTAL_CODEX_HOME` > inherited
+/// `CODEX_HOME` > `default`; Codex executable fallback is shared too.
+pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, String) {
     match provider {
-        "codex" => {
-            let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
-            });
-            let profile = std::env::var("FRACTAL_CODEX_HOME").unwrap_or_else(|_| "default".into());
-            (exe, profile)
-        }
+        "codex" => (codex_executable(), codex_profile(args)),
         "grok" => {
             let exe = std::env::var("FRACTAL_GROK_EXE").unwrap_or_else(|_| r"C:\Users\admin\.grok\bin\grok.exe".into());
             (exe, "none".into())
@@ -1427,6 +1471,17 @@ pub fn provider_identity(provider: &str) -> (String, String) {
         }
         _ => (String::new(), String::new()),
     }
+}
+
+/// Executable path and profile selector for this host lifetime. The profile
+/// value is the selector string, never profile or auth contents.
+pub fn provider_identity(provider: &str) -> (String, String) {
+    provider_identity_with_args(provider, &std::env::args().collect::<Vec<_>>())
+}
+
+/// Actual executable/profile a read-only provider.status observation refers to.
+pub fn provider_status_identity(provider: &str) -> (String, String) {
+    provider_identity(provider)
 }
 
 /// Prepare-only fact for a provider that has no independent warm stage.
@@ -1456,25 +1511,14 @@ fn spawn_proc(
         .unwrap_or(false);
     let mut cmd = match provider {
         "codex" => {
-            let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
-            });
-            if Path::new(&exe).is_file() {
-                let mut c = ProcessCommand::new(exe);
-                if socket_mode { c.arg("app-server"); }
-                else { c.args(["app-server", "--listen", "stdio://"]); }
-                c
-            } else {
-                let fallback = std::env::var("FRACTAL_CODEX_CMD")
-                    .unwrap_or_else(|_| r"C:\Users\admin\AppData\Roaming\npm\codex.cmd".into());
-                if !Path::new(&fallback).is_file() {
-                    return Err(format!("Codex CLI не найден: {exe} / {fallback}"));
-                }
-                let mut c = ProcessCommand::new(fallback);
-                if socket_mode { c.arg("app-server"); }
-                else { c.args(["app-server", "--listen", "stdio://"]); }
-                c
+            let exe = codex_executable();
+            if !Path::new(&exe).is_file() {
+                return Err(format!("Codex CLI не найден: {exe}"));
             }
+            let mut c = ProcessCommand::new(exe);
+            if socket_mode { c.arg("app-server"); }
+            else { c.args(["app-server", "--listen", "stdio://"]); }
+            c
         }
         "grok" => {
             let exe = std::env::var("FRACTAL_GROK_EXE")
@@ -2273,7 +2317,8 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             // RPC response is awaited.
             let gate_guard = e1_gate.as_ref().map(|gate| gate.lock().unwrap());
             let expected_thread = e1_expected_thread.take();
-            let thread_matches = expected_thread.as_deref() == c.thread_id.as_deref();
+            let thread_matches = expected_thread.as_deref()
+                .is_none_or(|expected| Some(expected) == c.thread_id.as_deref());
             if !thread_matches {
                 let packet_id = e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone());
                 let mark_event_id = e1_mark.as_ref().map(|mark| mark.event_id.clone());
@@ -2786,6 +2831,7 @@ fn handle_json(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &
 fn pending_label(p: &Pending) -> String {
     match p {
         Pending::CodexInit => "initialize",
+        Pending::CodexAccount => "account/read",
         Pending::CodexModels => "model/list",
         Pending::CodexThread => "thread/start|resume",
         Pending::CodexTurn => "turn/start",
@@ -2802,13 +2848,53 @@ fn pending_label(p: &Pending) -> String {
 
 fn pending_stage(p: &Pending) -> DiagStage {
     match p {
-        Pending::CodexInit | Pending::AcpInit => DiagStage::Handshake,
+        Pending::CodexInit | Pending::CodexAccount | Pending::AcpInit => DiagStage::Handshake,
         Pending::CodexModels => DiagStage::Catalog,
         Pending::CodexThread | Pending::AcpNew | Pending::AcpResume | Pending::AcpSetMode => DiagStage::Session,
         Pending::CodexTurn | Pending::CodexInterrupt | Pending::AcpPrompt | Pending::AcpSetConfig => {
             DiagStage::Turn
         }
     }
+}
+
+/// A bounded account/read classification. Account identifiers, email, plan,
+/// token and profile contents are deliberately not read or emitted.
+fn classify_account_read(result: &Value) -> (String, Option<String>) {
+    let account = result.get("account");
+    if account.is_some_and(|account| !account.is_null()) {
+        return ("ok".into(), None);
+    }
+    match result.get("requiresOpenaiAuth").and_then(Value::as_bool) {
+        Some(true) => (
+            "login_required".into(),
+            Some("native account read: OpenAI login required".into()),
+        ),
+        Some(false) => (
+            "ok".into(),
+            Some("native account read: no OpenAI auth required".into()),
+        ),
+        None => (
+            "unknown".into(),
+            Some("native account read returned no account".into()),
+        ),
+    }
+}
+
+/// Only a bounded enum or HTTP-style auth code is treated as an auth error.
+/// Arbitrary provider messages are not used.
+fn is_auth_error(err: &Value, code: Option<i32>) -> bool {
+    if code == Some(401) {
+        return true;
+    }
+    let data = err.get("data");
+    if data.and_then(Value::as_str) == Some("unauthorized") {
+        return true;
+    }
+    let kind = data
+        .and_then(|data| data.get("codexErrorInfo"))
+        .or_else(|| data.and_then(|data| data.get("kind")))
+        .and_then(Value::as_str);
+    matches!(kind, Some("unauthorized"))
 }
 
 /// Only a bounded integer is taken from a protocol error. The arbitrary
@@ -2927,6 +3013,25 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 let _ = tx.send(Event::Disconnected("инициализация не удалась".into()));
                 l.kill();
             }
+            Pending::CodexAccount => {
+                if let Live::Codex(c) = l {
+                    let auth_error = is_auth_error(err, code);
+                    let _ = tx.send(Event::ProviderAccount {
+                        provider: "codex".into(),
+                        auth: if auth_error { "login_required".into() } else { "unknown".into() },
+                        reason: Some(if auth_error {
+                            "native account read: unauthorized".into()
+                        } else if let Some(code) = code {
+                            format!("native account read failed (code {code})")
+                        } else {
+                            "native account read failed".into()
+                        }),
+                        source: "native-account-read".into(),
+                        observed_at: crate::model::now_ms(),
+                        connection_epoch: c.proc.epoch,
+                    });
+                }
+            }
             Pending::CodexTurn => {
                 if let Live::Codex(c) = l {
                     let attempt = c.current_attempt.take().unwrap_or_default();
@@ -3003,6 +3108,19 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             c.timing.init_at = Some(Instant::now());
             diag.stage(tx, "codex", c.proc.epoch, DiagStage::Handshake, handshake, None, true);
             let _ = send_codex_notification(c, "initialized", None);
+            // Read-only native account fact on the already initialized
+            // connection. Never request a token refresh and never expose
+            // account identifiers or secrets.
+            if let Err(error) = send_codex_request(c, "account/read", json!({}), Pending::CodexAccount) {
+                let _ = tx.send(Event::ProviderAccount {
+                    provider: "codex".into(),
+                    auth: "unknown".into(),
+                    reason: Some(format!("account/read not written: {}", error.chars().take(160).collect::<String>())),
+                    source: "native-account-read".into(),
+                    observed_at: crate::model::now_ms(),
+                    connection_epoch: c.proc.epoch,
+                });
+            }
             let _ = tx.send(Event::Capabilities {
                 provider: "codex".into(),
                 capabilities: json!({
@@ -3028,6 +3146,17 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             if let Err(e) = send_codex_request(c, "model/list", params, Pending::CodexModels) {
                 let _ = tx.send(Event::Error(e));
             }
+        }
+        (Live::Codex(c), Pending::CodexAccount) => {
+            let (auth, reason) = classify_account_read(&result);
+            let _ = tx.send(Event::ProviderAccount {
+                provider: "codex".into(),
+                auth: auth.into(),
+                reason,
+                source: "native-account-read".into(),
+                observed_at: crate::model::now_ms(),
+                connection_epoch: c.proc.epoch,
+            });
         }
         (Live::Codex(c), Pending::CodexModels) => {
             parse_codex_models_page(c, &result);
@@ -4785,6 +4914,35 @@ mod tests {
     }
 
     #[test]
+    fn account_read_classification_stays_bounded_and_secret_free() {
+        assert_eq!(classify_account_read(&json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true})).0, "ok");
+        assert_eq!(classify_account_read(&json!({"account":null,"requiresOpenaiAuth":true})).0, "login_required");
+        assert_eq!(classify_account_read(&json!({"account":null,"requiresOpenaiAuth":false})).0, "ok");
+        assert_eq!(classify_account_read(&json!({})).0, "unknown");
+        assert!(is_auth_error(&json!({"code":401}), Some(401)));
+        assert!(is_auth_error(&json!({"data":{"codexErrorInfo":"unauthorized"}}), None));
+        assert!(is_auth_error(&json!({"data":"unauthorized"}), None));
+        assert!(!is_auth_error(&json!({"data":{"message":"unauthorized"}}), Some(-32603)));
+    }
+
+    #[test]
+    fn plain_prompt_without_e1_blocks_does_not_emit_thread_omission() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.thread_id = Some("thread-1".into());
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::Prompt {
+            attempt_id: "attempt-1".into(),
+            text: "ordinary".into(),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        assert!(!rx.try_iter().any(|event| matches!(event, Event::E1Omission { .. })));
+    }
+
+    #[test]
     fn turn_input_composes_memo_and_mark_independently() {
         assert_eq!(
             compose_turn_input(Some("memo"), Some("mark"), "user"),
@@ -4798,6 +4956,48 @@ mod tests {
             compose_turn_input(Some("memo"), None, "user"),
             "memo\n\nuser"
         );
+    }
+
+    #[test]
+    fn matched_account_read_emits_bounded_provider_observation() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.pending.insert(1, PendingRequest::capture(Pending::CodexAccount, c.proc.epoch, None));
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_response(
+            &mut live,
+            1,
+            json!({"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}),
+            &tx,
+            &mut diag,
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        let account = events.iter().find_map(|event| match event {
+            Event::ProviderAccount { auth, source, .. } => Some((auth.clone(), source.clone())),
+            _ => None,
+        }).expect("account observation");
+        assert_eq!(account, ("ok".into(), "native-account-read".into()));
+    }
+
+    #[test]
+    fn account_read_auth_error_is_login_required_not_unknown() {
+        for (error, expected) in [
+            (json!({"id":1,"error":{"code":401}}), "login_required"),
+            (json!({"id":1,"error":{"code":-32603}}), "unknown"),
+        ] {
+            let (tx, rx) = event_channel();
+            let mut c = test_support::test_codex(unreachable_proc());
+            c.pending.insert(1, PendingRequest::capture(Pending::CodexAccount, c.proc.epoch, None));
+            let mut live = Live::Codex(c);
+            let mut diag = DiagEmitter::new();
+            handle_response(&mut live, 1, error, &tx, &mut diag);
+            let auth = rx.try_iter().find_map(|event| match event {
+                Event::ProviderAccount { auth, .. } => Some(auth),
+                _ => None,
+            }).expect("account observation");
+            assert_eq!(auth, expected);
+        }
     }
 
     #[test]
@@ -4860,6 +5060,15 @@ mod tests {
         respond_codex_permission(&mut c, "p", "accept", &tx);
         assert!(c.permissions.contains_key("p"));
         assert!(!rx.try_iter().any(|e| matches!(e, Event::PermissionResolved { .. })));
+    }
+
+    #[test]
+    fn codex_launch_profile_order_is_argv_then_fractal_then_inherited() {
+        let argv = vec!["fractal".into(), "--codex-home".into(), "argv-profile".into()];
+        assert_eq!(codex_profile_from(&argv, Some("fractal-profile"), Some("inherited-profile")), "argv-profile");
+        assert_eq!(codex_profile_from(&[], Some("fractal-profile"), Some("inherited-profile")), "fractal-profile");
+        assert_eq!(codex_profile_from(&[], None, Some("inherited-profile")), "inherited-profile");
+        assert_eq!(codex_profile_from(&[], None, None), "default");
     }
 
     #[test]
@@ -5568,15 +5777,16 @@ print(json.dumps({'id':r['id'],'result':{'configOptions':[{'id':'opaque.mode','c
             let Live::Codex(c) = &mut live else { unreachable!() };
             c.timing.init_at = Some(Instant::now() - Duration::from_millis(30));
         }
-        handle_response(&mut live, 2, json!({"id":2,"result":{"data":[]}}), &tx, &mut diag);
+        handle_response(&mut live, 2, json!({"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}), &tx, &mut diag);
+        handle_response(&mut live, 3, json!({"id":3,"result":{"data":[]}}), &tx, &mut diag);
         {
             let Live::Codex(c) = &mut live else { unreachable!() };
             c.timing.catalog_at = Some(Instant::now() - Duration::from_millis(20));
         }
         handle_response(
             &mut live,
-            3,
-            json!({"id":3,"result":{"thread":{"id":"t"}}}),
+            4,
+            json!({"id":4,"result":{"thread":{"id":"t"}}}),
             &tx,
             &mut diag,
         );

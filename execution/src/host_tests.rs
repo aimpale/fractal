@@ -90,6 +90,7 @@ impl Fixture {
                 client: None,
                 e1_memory_epoch,
                 e1_gate,
+                provider_auth: HashMap::new(),
                 attached_clients: HashMap::new(),
             },
             native,
@@ -999,6 +1000,113 @@ fn e1_ack_without_actual_mark_releases_the_staged_mark() {
     assert_eq!(guard.marks_released.len(), 1, "definite omission releases the staged mark");
     assert!(guard.marks_confirmed.is_empty());
     assert!(f.host.live.get(&session).unwrap().e1_mark.is_none());
+}
+
+#[test]
+fn provider_status_is_read_only_and_distinguishes_live_from_cached_auth() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let (identity_exe, identity_profile) = crate::backend::provider_status_identity("codex");
+    let live = f.host.live.get_mut(&session).unwrap();
+    live.native_epoch = 11;
+    live.binding_executable = identity_exe;
+    live.binding_profile = identity_profile;
+    f.host.apply_native(&session, NativeEvent::ProviderAccount {
+        provider: "codex".into(),
+        auth: "ok".into(),
+        reason: None,
+        source: "native-account-read".into(),
+        observed_at: 1234,
+        connection_epoch: 11,
+    });
+    let reply = f.host.handle_command(f.command(
+        "provider-live",
+        OP_PROVIDER_STATUS,
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+    ));
+    assert_eq!(reply.receipt.outcome, "accepted");
+    f.no_effect();
+    let statuses: Vec<ProviderStatus> = serde_json::from_value(reply.receipt.result.clone()).unwrap();
+    assert_eq!(statuses.len(), 3);
+    let codex = statuses.iter().find(|status| status.id == "codex").unwrap();
+    assert_eq!(codex.label, "Codex");
+    assert_eq!(codex.auth, "ok");
+    assert!(codex.live);
+    assert_eq!(codex.source, "native-account-read");
+    assert_eq!(codex.observed_at, Some(1234));
+    assert!(codex.executable.as_deref().is_some_and(|path| !path.is_empty()));
+    assert!(statuses.iter().all(|status| matches!(status.auth.as_str(), "ok" | "login_required" | "unknown")));
+    let wire = reply.receipt.result.to_string();
+    assert!(!wire.contains("email") && !wire.contains("accessToken") && !wire.contains("secret"));
+
+    f.host.live.get_mut(&session).unwrap().native_epoch = 12;
+    let cached = f.host.handle_command(f.command(
+        "provider-cached",
+        OP_PROVIDER_STATUS,
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+    ));
+    let statuses: Vec<ProviderStatus> = serde_json::from_value(cached.receipt.result).unwrap();
+    let codex = statuses.iter().find(|status| status.id == "codex").unwrap();
+    assert_eq!(codex.auth, "ok");
+    assert!(!codex.live);
+    assert_eq!(codex.source, "native-account-cache");
+
+    // A re-created actor starts its local epoch at 1 again. That must not make
+    // an observation from the previous actor live before its own account/read.
+    f.host.live.get_mut(&session).unwrap().native_epoch = 1;
+    f.host.apply_native(&session, NativeEvent::ProviderAccount {
+        provider: "codex".into(),
+        auth: "ok".into(),
+        reason: None,
+        source: "native-account-read".into(),
+        observed_at: 2000,
+        connection_epoch: 1,
+    });
+    f.host.drop_backend(&session);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.connected = true;
+        live.native_epoch = 1;
+        live.binding_executable = crate::backend::provider_status_identity("codex").0;
+        live.binding_profile = crate::backend::provider_status_identity("codex").1;
+        let (backend, _commands) = Backend::test_channel();
+        live.backend = Some(backend);
+    }
+    let before = f.host.handle_command(f.command(
+        "provider-recreated-before-account",
+        OP_PROVIDER_STATUS,
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+    ));
+    let statuses: Vec<ProviderStatus> = serde_json::from_value(before.receipt.result).unwrap();
+    let codex = statuses.iter().find(|status| status.id == "codex").unwrap();
+    assert_eq!(codex.auth, "ok", "last-known cache remains readable");
+    assert!(!codex.live, "old epoch 1 must not become live in a re-created actor");
+    assert_eq!(codex.source, "native-account-cache");
+
+    f.host.apply_native(&session, NativeEvent::ProviderAccount {
+        provider: "codex".into(),
+        auth: "login_required".into(),
+        reason: Some("native account read: OpenAI login required".into()),
+        source: "native-account-read".into(),
+        observed_at: 3000,
+        connection_epoch: 1,
+    });
+    let after = f.host.handle_command(f.command(
+        "provider-recreated-after-account",
+        OP_PROVIDER_STATUS,
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+    ));
+    let statuses: Vec<ProviderStatus> = serde_json::from_value(after.receipt.result).unwrap();
+    let codex = statuses.iter().find(|status| status.id == "codex").unwrap();
+    assert_eq!(codex.auth, "login_required");
+    assert!(codex.live, "exact account/read of the new actor is live");
+    assert_eq!(codex.source, "native-account-read");
+    assert_eq!(codex.observed_at, Some(3000));
 }
 
 #[test]
