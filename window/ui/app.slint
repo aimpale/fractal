@@ -211,6 +211,7 @@ export component AppWindow inherits Window {
     private property <bool> permission-details-open: false;
     in property <[ChoiceEntry]> available-models;
     in property <[ChoiceEntry]> available-efforts;
+    in property <[ChoiceEntry]> model-settings;
     in property <[ChoiceEntry]> available-projects;
     in property <[ChoiceEntry]> available-sessions;
     in property <[ChoiceEntry]> open-sessions;
@@ -223,6 +224,7 @@ export component AppWindow inherits Window {
     in-out property <string> catalogue-note: "";
     in-out property <string> recovery-note: "";
     in-out property <bool> recovery-can-continue: false;
+    in-out property <bool> correction-available: false;
     in-out property <string> effective-line: "";
     in-out property <string> sent-line: "";
     in-out property <string> commands-note: "";
@@ -266,6 +268,7 @@ export component AppWindow inherits Window {
     callback work-disclosure-changed(key: string, expanded: bool);
     callback provider-picked(string); callback new-session(); callback session-close(string);
     callback model-cycle(); callback effort-cycle(); callback model-picked(string); callback effort-picked(string);
+    callback model-setting-toggled(string); callback correct-rule();
     callback project-open(string); callback session-picked(string);
     callback attach-submit(string); callback attach-remove(string);
     callback project-create(string, string); callback no-project();
@@ -685,6 +688,12 @@ export component AppWindow inherits Window {
                     Caption { text: root.config-summary; wrap: word-wrap; }
                     if root.available-models.length == 0: Caption { text: root.model-choice-reason; wrap: word-wrap; }
                     if root.available-efforts.length == 0: Caption { text: root.effort-choice-reason; wrap: word-wrap; }
+                    if root.model-settings.length > 0: Copy { text: "Модели для композера"; font-weight: 530; }
+                    if root.model-settings.length > 0: Caption { text: "Включение хранится для этого подключения. Скрытые native-модели сюда не входят."; wrap: word-wrap; }
+                    for model in root.model-settings: TextButton {
+                        label: model.title; multiline: true;
+                        activated => { root.model-setting-toggled(model.id); }
+                    }
                     if root.available-modes.length > 0: TextButton { label: "Режим и права CLI"; available: !root.session-busy && !root.config-request-pending; activated => { root.menu = "modes"; } }
                     TextButton { label: "Команды CLI"; activated => { root.menu = "commands"; } }
                     Rectangle { height: 8px; }
@@ -696,6 +705,7 @@ export component AppWindow inherits Window {
                     for option in root.permission-options: TextButton { label: option.title; multiline: true; activated => { root.permission-option(option.id); } }
                     if root.recovery-note != "": Caption { text: root.recovery-note; wrap: word-wrap; }
                     if root.recovery-can-continue: TextButton { label: root.recovery-action; activated => { root.continue-session(); } }
+                    if root.correction-available: TextButton { label: "Поправить правило"; activated => { root.correct-rule(); } }
                     if root.pinned-stop-available: TextButton { label: "Остановить CLI"; activated => { root.stop(); } }
                     if root.bootstrap-note != "": Caption { text: root.bootstrap-note; wrap: word-wrap; }
                     if root.status != "": Caption { text: root.status; wrap: word-wrap; }

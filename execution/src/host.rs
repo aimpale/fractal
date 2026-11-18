@@ -1375,9 +1375,9 @@ impl Host {
             model = value.to_string();
         }
         if let Some(wanted)=request.effort.as_deref() {
-            let efforts = catalog.models.iter().find(|m| m.id == model)
-                .map(|m| if m.efforts.is_empty() { catalog.efforts.clone() } else { m.efforts.clone() })
-                .unwrap_or_else(|| catalog.efforts.clone());
+            // Effort options belong to the selected model. An empty list is
+            // unknown/unsupported for that model, never the provider aggregate.
+            let efforts = catalog.models.iter().find(|m| m.id == model).map(|m| m.efforts.clone()).unwrap_or_default();
             let default_effort = catalog.models.iter().find(|m| m.id == model).map(|m| m.default_effort.as_str()).unwrap_or("");
             match presentation::confirmed_effort(&efforts, default_effort, wanted) {
                 Some(value) => effort = value,
@@ -2767,10 +2767,11 @@ impl Host {
             .models
             .iter()
             .find(|m| m.id == model)
-            .map(|m| if m.efforts.is_empty() { catalog.efforts.clone() } else { m.efforts.clone() })
+            .map(|m| m.efforts.clone())
             .unwrap_or_default();
         let effort = if !queued.requested_effort.is_empty() {
-            if !efforts.is_empty() && !efforts.iter().any(|e| e.id == queued.requested_effort) {
+            // With no model-local list there is no confirmed value to send.
+            if efforts.is_empty() || !efforts.iter().any(|e| e.id == queued.requested_effort) {
                 let message = format!(
                     "requested effort {:?} is not offered for model {:?}; no native send",
                     queued.requested_effort, model

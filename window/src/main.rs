@@ -202,8 +202,41 @@ fn configuration_summary(config: Option<&desk::ConfigFace>) -> String {
     }
 }
 
+fn enabled_models(all: &[ModelChoice], disabled: Option<&HashSet<String>>) -> Vec<ModelChoice> {
+    all.iter()
+        .filter(|model| disabled.is_none_or(|set| !set.contains(&model.id)))
+        .cloned()
+        .collect()
+}
+
+fn model_setting_rows(all: &[ModelChoice], disabled: Option<&HashSet<String>>) -> Vec<ChoiceEntry> {
+    all.iter().map(|model| {
+        let enabled = disabled.is_none_or(|set| !set.contains(&model.id));
+        ChoiceEntry {
+            id: model.id.clone().into(),
+            title: format!("{} · {}", model.label, if enabled { "включена" } else { "выключена" }).into(),
+            detail: if enabled { "Выключить для выбора в композере".into() } else { "Включить для выбора в композере".into() },
+        }
+    }).collect()
+}
+
+fn single_rule_revision(revisions: &[fractal_execution::handoff::E1Revision]) -> Option<fractal_execution::handoff::E1Revision> {
+    (revisions.len() == 1).then(|| revisions[0].clone())
+}
+
+fn efforts_for_model(all: &[ModelChoice], model: &str) -> Vec<ChoiceEntryModel> {
+    all.iter().find(|choice| choice.id == model).map(|choice| {
+        choice.efforts.iter().map(|effort| ChoiceEntryModel {
+            id: effort.id.clone(), label: effort.label.clone(), detail: effort.detail.clone(),
+        }).collect()
+    }).unwrap_or_default()
+}
+
 fn clean_tab_payload(state: &AppState) -> Option<Value> {
-    if state.active_session.is_some() || state.iter_sessions().next().is_some() {
+    // Only a genuinely empty no-project home gets the automatic composer tab.
+    // A project launch keeps the existing explicit project/new-session flow.
+    if state.active_session.is_some() || state.active_project.is_some()
+        || !state.projects.is_empty() || state.iter_sessions().next().is_some() {
         return None;
     }
     let provider = if matches!(state.last_provider.as_str(), "codex" | "grok" | "dsh") {
@@ -211,7 +244,7 @@ fn clean_tab_payload(state: &AppState) -> Option<Value> {
     } else {
         "codex".into()
     };
-    Some(serde_json::json!({"provider": provider, "project_id": state.active_project}))
+    Some(serde_json::json!({"provider": provider, "project_id": null}))
 }
 
 fn sent_summary(sent: Option<&SentTurn>) -> String {
@@ -228,8 +261,14 @@ fn sent_summary(sent: Option<&SentTurn>) -> String {
         else { &sent.native_thread_id };
     let turn = if sent.native_turn_id.is_empty() { "turn ещё не подтверждён" }
         else { &sent.native_turn_id };
+    let verb = match sent.stage.as_str() {
+        "queued" => "подготовлено",
+        "written" | "accepted" | "terminal" => "передано",
+        "not-sent" => "не передано",
+        _ => "состояние",
+    };
     format!(
-        "{stage} · передано {} / {} · cwd {} · соединение {} · thread {} · turn {}",
+        "{stage} · {verb} {} / {} · cwd {} · соединение {} · thread {} · turn {}",
         empty_dash(&sent.model), empty_dash(&sent.effort), empty_dash(&sent.cwd),
         empty_dash(&sent.connection_id), thread, turn
     )
@@ -260,7 +299,12 @@ struct Ui {
     client: Viewer,
     snapshot: Snapshot,
     state: AppState,
+    /// Public models advertised by the current native connection.
+    all_models: Vec<ModelChoice>,
+    /// User-enabled subset used by the composer picker. Disabled IDs are kept
+    /// per logical session so a catalog refresh cannot silently re-enable them.
     models: Vec<ModelChoice>,
+    disabled_models: HashMap<String, HashSet<String>>,
     efforts: Vec<ChoiceEntryModel>,
     connected: bool,
     busy: bool,
@@ -368,7 +412,9 @@ impl Ui {
             client,
             snapshot,
             state,
+            all_models: Vec::new(),
             models: Vec::new(),
+            disabled_models: HashMap::new(),
             efforts: Vec::new(),
             connected: false,
             busy: false,
@@ -527,19 +573,14 @@ impl Ui {
         if self.desk.view_is_ready() { self.state.active_session = self.desk.selected.clone(); }
         if self.active_id().is_none() { self.state.active_project = self.desk.selected_project.clone(); }
         let active = self.active_id();
-        self.models = active
+        self.all_models = active
             .as_ref()
             .and_then(|id| self.snapshot.catalogs.get(id))
             .map(|c| c.models.clone())
             .unwrap_or_default();
-        self.efforts = active.as_ref().and_then(|id| self.snapshot.catalogs.get(id)).map(|catalog| {
-            let model = active.as_deref().and_then(|id| self.state.session(id)).map(|session| session.model.as_str()).unwrap_or("");
-            let specific = self.models.iter().find(|choice| choice.id == model).filter(|choice| !choice.efforts.is_empty());
-            let efforts = specific.map(|choice| choice.efforts.as_slice()).unwrap_or(catalog.efforts.as_slice());
-            efforts.iter().map(|effort| ChoiceEntryModel {
-                id: effort.id.clone(), label: effort.label.clone(), detail: effort.detail.clone(),
-            }).collect()
-        }).unwrap_or_default();
+        self.models = self.active_models_for(active.as_deref());
+        let selected_model = active.as_deref().and_then(|id| self.state.session(id)).map(|session| session.model.as_str()).unwrap_or("");
+        self.efforts = efforts_for_model(&self.all_models, selected_model);
         let ctx = active.as_ref().and_then(|id| self.snapshot.contexts.get(id)).cloned().unwrap_or_default();
         self.context_used = ctx.used;
         self.context_size = ctx.size;
@@ -954,22 +995,39 @@ impl Ui {
                 }
                 // A tab that received the rule from another source history
                 // learns the exact address from the host, not from a guessed row.
-                if host.outcome == "accepted" && !correction_dispatched && !session.is_empty()
-                    && !self.last_rule.contains_key(session) {
+                if host.outcome == "accepted" && !correction_dispatched && !session.is_empty() {
+                    // Refresh the rule address after each accepted ordinary
+                    // reply. The correction transition must address a rule this
+                    // history actually received, not a guessed prior row.
                     let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
                 }
             }
             OP_MEMORY_STATE => {
                 if host.outcome == "accepted" {
                     if host.result.get("kind").and_then(Value::as_str) == Some("rule") {
-                        if let Some(revision) = host.result.get("revisions").and_then(Value::as_array).and_then(|items| items.first()) {
-                            if let Ok(revision) = serde_json::from_value::<fractal_execution::handoff::E1Revision>(revision.clone()) {
-                                self.status = format!(
-                                    "Правило доступно: r{} · {}/{}",
-                                    revision.revision, revision.memory_id, revision.source_id
-                                );
-                                self.last_rule.insert(session.to_string(), revision);
-                            }
+                        let revisions: Vec<fractal_execution::handoff::E1Revision> = host.result
+                            .get("revisions").and_then(Value::as_array).map(|items| {
+                                items.iter().filter_map(|item| serde_json::from_value(item.clone()).ok()).collect()
+                            }).unwrap_or_default();
+                        self.last_rule.remove(session);
+                        if let Some(revision) = single_rule_revision(&revisions) {
+                            self.status = format!(
+                                "Правило доступно: r{} · {}/{}",
+                                revision.revision, revision.memory_id, revision.source_id
+                            );
+                            self.last_rule.insert(session.to_string(), revision);
+                        } else if revisions.is_empty() {
+                            self.status = "Правило в памяти не найдено; /remember <инструкция> | <условие> | <исключения>".into();
+                        } else {
+                            // The current memory seam returns one combined
+                            // packet and exact revisions, not per-rule text.
+                            // Do not silently pick revisions[0] when several
+                            // rules are active; content selection needs the
+                            // explicit memory API from Grok via Sol.
+                            self.status = format!(
+                                "В этой истории несколько действующих правил ({}). Нужен явный выбор по содержанию; API памяти для текста редакций ожидает стык Sol/Grok.",
+                                revisions.len()
+                            );
                         }
                     } else {
                         self.status = "Правило в памяти не найдено; /remember <инструкция> | <условие> | <исключения>".into();
@@ -989,6 +1047,9 @@ impl Ui {
                         } else {
                             self.last_rule.insert(session.to_string(), receipt.revision);
                         }
+                        // Refresh exact count/content state. A later correction
+                        // must not silently reuse one of several active rules.
+                        let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
                     }
                 }
             }
@@ -1474,6 +1535,23 @@ impl Ui {
         }
     }
 
+    fn begin_correction(&mut self) {
+        let Some(session_id) = self.state.active_session.clone() else {
+            self.status = "Сначала откройте разговор".into();
+            return;
+        };
+        if !self.last_rule.contains_key(&session_id) {
+            self.status = "Правило этой истории ещё не подтверждено; доступной поправки нет".into();
+            return;
+        }
+        if self.session_is_busy(&session_id) {
+            self.status = "Текущий ход ещё идёт; поправку можно отправить после его завершения".into();
+            return;
+        }
+        self.draft_changed("/correct ".into());
+        self.status = "Опишите поправку после /correct. Enter отправит обычную реплику и привяжет к ней правило только после принятого Send.".into();
+    }
+
     fn memory_correct(&mut self, rest: &str) {
         let Some(session_id) = self.state.active_session.clone() else {
             self.status = "Сначала откройте сессию".into();
@@ -1872,6 +1950,38 @@ impl Ui {
             .or_else(|| self.active().map(|session| session.effort.clone())).unwrap_or_default()
     }
 
+    fn active_models_for(&self, session: Option<&str>) -> Vec<ModelChoice> {
+        enabled_models(&self.all_models, session.and_then(|id| self.disabled_models.get(id)))
+    }
+
+    fn model_is_active(&self, session: &str, model: &str) -> bool {
+        !self.disabled_models.get(session).is_some_and(|set| set.contains(model))
+    }
+
+    fn toggle_model_activation(&mut self, model: String) {
+        let Some(session) = self.active_id() else {
+            self.status = "Сначала откройте разговор".into();
+            return;
+        };
+        if !self.all_models.iter().any(|choice| choice.id == model) {
+            self.status = "Модель больше не предложена проверенным каталогом".into();
+            return;
+        }
+        let active = self.model_is_active(&session, &model);
+        if active && self.requested_model() == model {
+            self.status = "Сначала выберите другую модель; действующую модель нельзя выключить из-под текущего Send".into();
+            return;
+        }
+        let disabled = self.disabled_models.entry(session.clone()).or_default();
+        if active { disabled.insert(model.clone()); } else { disabled.remove(&model); }
+        self.models = self.active_models_for(Some(&session));
+        self.status = if active {
+            format!("Модель {model} выключена в параметрах разговора")
+        } else {
+            format!("Модель {model} включена в параметрах разговора")
+        };
+    }
+
     fn switch_provider(&mut self, provider: String) {
         if !["codex", "grok", "dsh"].contains(&provider.as_str()) {
             self.status = "Неизвестный CLI".into();
@@ -1914,8 +2024,10 @@ impl Ui {
 
     fn set_model_selected(&mut self, model: String) {
         let mut effort = self.requested_effort();
-        if let Some(choice) = self.models.iter().find(|choice| choice.id == model) {
-            if !choice.efforts.is_empty() && !choice.efforts.iter().any(|offered| offered.id == effort) {
+        if let Some(choice) = self.all_models.iter().find(|choice| choice.id == model) {
+            if choice.efforts.is_empty() {
+                effort.clear();
+            } else if !choice.efforts.iter().any(|offered| offered.id == effort) {
                 effort = if choice.efforts.iter().any(|offered| offered.id == choice.default_effort) {
                     choice.default_effort.clone()
                 } else { String::new() };
@@ -2386,33 +2498,46 @@ impl Ui {
         let context = selected.as_ref().and_then(|id| self.snapshot.contexts.get(id)).cloned().unwrap_or_default();
         self.context_used = context.used; self.context_size = context.size;
         self.permissions = self.snapshot.permissions.iter().filter(|permission| Some(&permission.session_id) == selected.as_ref()).cloned().collect();
-        self.models = selected.as_ref().and_then(|id| self.desk.model_catalogs.get(id).cloned()
+        self.all_models = selected.as_ref().and_then(|id| self.desk.model_catalogs.get(id).cloned()
             .or_else(|| self.snapshot.catalogs.get(id).map(|catalog| catalog.models.clone()))).unwrap_or_default();
+        self.models = self.active_models_for(selected.as_deref());
         let requested_model = selected.as_ref().and_then(|id| self.desk.config.get(id)).map(|face| face.requested_model.as_str()).unwrap_or("");
         let effort_model = if requested_model.is_empty() {
             selected.as_ref().and_then(|id| self.desk.config.get(id)).map(|face| face.effective_model.as_str()).unwrap_or("")
         } else { requested_model };
-        self.efforts = self.models.iter().find(|model| model.id == effort_model && !model.efforts.is_empty()).map(|model| {
-            model.efforts.iter().map(|effort| ChoiceEntryModel { id:effort.id.clone(),label:effort.label.clone(),detail:effort.detail.clone() }).collect()
-        }).unwrap_or_else(|| selected.as_ref().and_then(|id|self.snapshot.catalogs.get(id))
-            .map(|catalog|catalog.efforts.iter().map(|effort|ChoiceEntryModel{id:effort.id.clone(),label:effort.label.clone(),detail:effort.detail.clone()}).collect()).unwrap_or_default());
+        self.efforts = efforts_for_model(&self.all_models, effort_model);
         ui.set_available_models(ui_choices(ui.get_available_models(), self.models.iter().map(|m| ChoiceEntry {
             id: m.id.clone().into(), title: m.label.clone().into(), detail: m.detail.clone().into(),
         }).collect()));
         ui.set_available_efforts(ui_choices(ui.get_available_efforts(), self.efforts.iter().map(|e| ChoiceEntry {
             id: e.id.clone().into(), title: e.label.clone().into(), detail: e.detail.clone().into(),
         }).collect()));
+        let selected_setting = selected.as_deref().unwrap_or("");
+        ui.set_model_settings(ui_choices(ui.get_model_settings(),
+            model_setting_rows(&self.all_models, self.disabled_models.get(selected_setting))));
         let catalogue_known = selected.as_ref().is_some_and(|id|self.desk.model_catalogs.contains_key(id)
             || self.snapshot.catalogs.contains_key(id) || self.desk.config.get(id).is_some_and(|face|face.known));
         let catalogue_cause = selected.as_ref().and_then(|id|self.desk.runtime_face(id,self.client.host_epoch))
             .and_then(|runtime|runtime.cause.as_ref()).map(|cause|cause.message.as_str()).filter(|message|!message.is_empty());
-        ui.set_model_choice_state(if !self.models.is_empty(){"ready"}else if catalogue_known || catalogue_cause.is_some(){"unavailable"}else{"loading"}.into());
-        ui.set_effort_choice_state(if !self.efforts.is_empty(){"ready"}else if catalogue_known || catalogue_cause.is_some(){"unavailable"}else{"loading"}.into());
-        ui.set_model_choice_reason(if !self.models.is_empty(){""}else if catalogue_known{"CLI не предложил варианты выбора модели"}else{catalogue_cause.unwrap_or("Каталог моделей ещё не получен от CLI")}.into());
-        ui.set_effort_choice_reason(if !self.efforts.is_empty(){""}else if !catalogue_known{"Каталог усилий ещё не получен от CLI"}
+        let all_models_disabled = !self.all_models.is_empty() && self.models.is_empty();
+        let selected_efforts_known_empty = !effort_model.is_empty()
+            && self.all_models.iter().any(|model| model.id == effort_model && model.efforts.is_empty());
+        ui.set_model_choice_state(if !self.models.is_empty(){"ready"}else if all_models_disabled || catalogue_known || catalogue_cause.is_some(){"unavailable"}else{"loading"}.into());
+        ui.set_effort_choice_state(if !self.efforts.is_empty(){"ready"}else if selected_efforts_known_empty || all_models_disabled || catalogue_known || catalogue_cause.is_some(){"unavailable"}else{"loading"}.into());
+        ui.set_model_choice_reason(if !self.models.is_empty(){""}
+            else if all_models_disabled{"Все доступные модели выключены в параметрах разговора"}
+            else if catalogue_known{"CLI не предложил варианты выбора модели"}
+            else{catalogue_cause.unwrap_or("Каталог моделей ещё не получен от CLI")}.into());
+        ui.set_effort_choice_reason(if !self.efforts.is_empty(){""}
+            else if all_models_disabled{"Все модели выключены в параметрах разговора"}
+            else if !catalogue_known{"Каталог усилий ещё не получен от CLI"}
             else if self.models.is_empty(){"CLI не предложил варианты выбора усилия"}
             else if effort_model.is_empty(){"Выберите модель, чтобы получить доступные усилия"}
+            else if selected_efforts_known_empty{"Для выбранной модели CLI не предложил усилие; фактическое значение неизвестно"}
             else{"Для этой модели CLI не предложил выбор усилия"}.into());
+        if selected_efforts_known_empty {
+            ui.set_selected_effort("".into());
+        }
         if self.efforts.is_empty() && !catalogue_known {
             if let Some(reason)=catalogue_cause {ui.set_effort_choice_reason(reason.into());}
         }
@@ -2586,6 +2711,8 @@ impl Ui {
         }
         ui.set_selected_model("".into());
         ui.set_selected_effort("".into());
+        ui.set_model_settings(ui_choices(ui.get_model_settings(), Vec::new()));
+        ui.set_correction_available(false);
         ui.set_model_choice_state("no-session".into()); ui.set_effort_choice_state("no-session".into());
         ui.set_model_choice_reason("Откройте или создайте разговор для выбора модели".into());
         ui.set_effort_choice_reason("Откройте или создайте разговор для выбора усилия".into());
@@ -2640,6 +2767,8 @@ impl Ui {
     }
 
     fn paint_contract(&mut self, ui: &AppWindow, session: &fractal_execution::Session) {
+        ui.set_correction_available(self.last_rule.contains_key(&session.id)
+            && !self.session_is_busy(&session.id));
         ui.set_pinned_stop_available(!self.session_is_busy(&session.id)
             && !self.desk.stop_pending(&session.id) && self.held_stop_attempt(&session.id).is_some());
         ui.set_catalogue_note(self.catalogue_note().into());
@@ -2845,6 +2974,20 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
                 st.active_id().as_ref().and_then(|sid| st.desk.config.get(sid)).map(|face| face.effective_model.clone()).unwrap_or_default()
             } else { model };
             st.set_config(model, id.to_string()); st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_model_setting_toggled(move |id| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.toggle_model_activation(id.to_string()); st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_correct_rule(move || { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.begin_correction(); st.sync(&ui); ui.invoke_focus_composer();
         }});
     }
     {

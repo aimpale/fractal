@@ -2862,7 +2862,12 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                     }
                 }),
             });
-            let params = json!({"includeHidden": true, "limit": 100});
+            // The ordinary picker is public-only. Hidden catalog rows are
+            // native implementation detail (for example automatic review) and
+            // are never offered as a user model.
+            c.models.clear();
+            c.model_efforts.clear();
+            let params = json!({"includeHidden": false, "limit": 100});
             if let Err(e) = send_codex_request(c, "model/list", params, Pending::CodexModels) {
                 let _ = tx.send(Event::Error(e));
             }
@@ -2871,7 +2876,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             parse_codex_models_page(c, &result);
             let cursor = result.get("nextCursor").and_then(|v| v.as_str());
             if let Some(cursor) = cursor {
-                let params = json!({"includeHidden": true, "limit": 100, "cursor": cursor});
+                let params = json!({"includeHidden": false, "limit": 100, "cursor": cursor});
                 if let Err(e) = send_codex_request(c, "model/list", params, Pending::CodexModels) {
                     let _ = tx.send(Event::Error(e));
                 }
@@ -3106,6 +3111,14 @@ fn parse_codex_models_page(c: &mut Codex, result: &Value) {
         if id.is_empty() {
             continue;
         }
+        let hidden = m.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+        if hidden {
+            // A refresh may move a previously public row to hidden. Remove it
+            // from the ordinary catalog rather than retaining a stale entry.
+            c.models.retain(|existing| existing.id != id);
+            c.model_efforts.remove(id);
+            continue;
+        }
         let mut efforts = Vec::new();
         if let Some(list) = m.get("supportedReasoningEfforts").and_then(|v| v.as_array()) {
             for e in list {
@@ -3129,12 +3142,7 @@ fn parse_codex_models_page(c: &mut Codex, result: &Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let hidden = m.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
-        let label = format!(
-            "{}{}",
-            m.get("displayName").and_then(|v| v.as_str()).unwrap_or(id),
-            if hidden { " · hidden" } else { "" }
-        );
+        let label = m.get("displayName").and_then(|v| v.as_str()).unwrap_or(id).to_string();
         let model = ModelChoice {
             id: id.to_string(),
             label,
@@ -4738,11 +4746,22 @@ mod tests {
         };
         parse_codex_models_page(
             &mut c,
-            &json!({"data":[{"id":"m1","displayName":"Model 1","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}]}),
+            &json!({"data":[
+                {"id":"m1","displayName":"Model 1","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]},
+                {"id":"auto-review","displayName":"Auto Review","hidden":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}
+            ]}),
         );
+        assert_eq!(c.models.len(), 1, "hidden native rows never enter the ordinary picker");
         let m = &c.models[0];
+        assert_eq!(m.id, "m1");
+        assert_eq!(m.label, "Model 1", "hidden marker is not part of a public label");
         assert_eq!(m.efforts.len(), 2);
         assert_eq!(m.default_effort, "low");
+        parse_codex_models_page(
+            &mut c,
+            &json!({"data":[{"id":"m1","displayName":"Model 1","hidden":true,"defaultReasoningEffort":"low","supportedReasoningEfforts":[]}]}),
+        );
+        assert!(c.models.is_empty(), "a row that becomes hidden is removed from the public catalog");
     }
 
     #[test]

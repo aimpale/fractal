@@ -335,8 +335,10 @@ impl Fixture {
                 id: "fixture-model".into(),
                 label: "Fixture".into(),
                 detail: String::new(),
-                efforts: vec![],
-                default_effort: String::new(),
+                efforts: vec![crate::model::Choice {
+                    id: "low".into(), label: "low".into(), detail: String::new(),
+                }],
+                default_effort: "low".into(),
             });
         }
         live.effective_model = "fixture-model".into();
@@ -450,6 +452,38 @@ fn e1_last_sent_keeps_exact_send_facts_separate_from_selection_and_effective() {
         native_turn_id: Some(native_turn),
     });
     assert_eq!(f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap().stage, "terminal");
+}
+
+#[test]
+fn e1_empty_model_efforts_are_not_filled_from_the_provider_aggregate() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.catalog.efforts = vec![
+            crate::model::Choice { id:"low".into(), label:"low".into(), detail:String::new() },
+            crate::model::Choice { id:"high".into(), label:"high".into(), detail:String::new() },
+        ];
+        live.catalog.models.push(crate::model::ModelChoice {
+            id:"no-effort".into(), label:"No effort".into(), detail:String::new(),
+            efforts:Vec::new(), default_effort:String::new(),
+        });
+    }
+    {
+        let target = f.host.state.session_mut(&session).unwrap();
+        target.model = "no-effort".into();
+        target.effort = "high".into();
+    }
+    let reply = f.host.handle_command(f.command(
+        "no-effort-send",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("синтетический ход"),
+    ));
+    assert_eq!(reply.receipt.outcome, "rejected", "{}", reply.receipt.message);
+    assert!(reply.receipt.message.contains("not offered"), "{}", reply.receipt.message);
+    assert!(f.native.try_recv().is_err(), "no provider aggregate effort reached native");
 }
 
 #[test]
@@ -964,7 +998,10 @@ impl Fixture {
         live.scope_kind = ScopeKind::ReadOnly { root: PathBuf::from(&project.path) };
         live.catalog.models.push(crate::model::ModelChoice {
             id: "fixture-model".into(), label: "Fixture".into(), detail: String::new(),
-            efforts: vec![], default_effort: String::new(),
+            efforts: vec![crate::model::Choice {
+                id: "low".into(), label: "low".into(), detail: String::new(),
+            }],
+            default_effort: "low".into(),
         });
         live.e1_fixture = Some(Box::new(E1FixtureMemory { state }));
         self.host.live.insert(session.clone(), live);

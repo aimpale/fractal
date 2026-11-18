@@ -12,13 +12,54 @@ fn fresh_home_requests_one_clean_no_project_conversation() {
     assert!(payload["project_id"].is_null(), "launch tab has no project");
 
     let mut project = AppState::fresh();
-    let project_id = project.ensure_project(std::path::Path::new("C:\\synthetic-project"));
-    let payload = clean_tab_payload(&project).expect("empty project opens one tab");
-    assert_eq!(payload["project_id"], project_id);
+    project.ensure_project(std::path::Path::new("C:\\synthetic-project"));
+    assert!(clean_tab_payload(&project).is_none(), "explicit project launch keeps its existing flow");
 
     let mut existing = AppState::fresh();
     existing.new_unbound_session("codex");
     assert!(clean_tab_payload(&existing).is_none(), "existing history keeps its own selection");
+}
+
+#[test]
+fn model_activation_filters_the_public_catalog_without_losing_its_rows() {
+    let models = vec![
+        ModelChoice { id:"public-a".into(), label:"A".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },
+        ModelChoice { id:"public-b".into(), label:"B".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },
+    ];
+    assert_eq!(enabled_models(&models, None).len(), 2, "initial activation covers available public models");
+    let disabled = HashSet::from(["public-b".to_string()]);
+    let active = enabled_models(&models, Some(&disabled));
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, "public-a");
+    let settings = model_setting_rows(&models, Some(&disabled));
+    assert_eq!(settings.len(), 2, "the settings catalogue retains the disabled public row");
+    assert!(settings.iter().any(|row| row.id == "public-b" && row.title.contains("выключена")));
+    assert!(settings.iter().any(|row| row.id == "public-a" && row.title.contains("включена")));
+}
+
+#[test]
+fn multiple_memory_rules_never_silently_use_the_first_revision() {
+    let rule = |id: &str, revision: i64| fractal_execution::handoff::E1Revision {
+        source_id:"source".into(), memory_id:id.into(), revision,
+    };
+    assert!(single_rule_revision(&[]).is_none());
+    let one = [rule("one", 1)];
+    assert_eq!(single_rule_revision(&one).unwrap().memory_id, "one");
+    let several = [rule("one", 1), rule("two", 1)];
+    assert!(single_rule_revision(&several).is_none(), "a correction target is never guessed from revisions[0]");
+}
+
+#[test]
+fn effort_choices_are_local_to_the_selected_model_and_never_a_provider_aggregate() {
+    let models = vec![
+        ModelChoice { id:"empty-effort".into(), label:"No effort".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },
+        ModelChoice { id:"with-effort".into(), label:"With effort".into(), detail:String::new(),
+            efforts:vec![fractal_execution::model::Choice{id:"high".into(),label:"high".into(),detail:String::new()}],
+            default_effort:"high".into() },
+    ];
+    assert!(efforts_for_model(&models, "empty-effort").is_empty(), "an empty model list is not replaced by another model's options");
+    assert_eq!(efforts_for_model(&models, "with-effort").len(), 1);
+    assert!(efforts_for_model(&models, "missing").is_empty());
 }
 
 #[test]
@@ -28,7 +69,9 @@ fn sent_summary_separates_written_accepted_and_not_sent_stages() {
         cwd:"C:\\synthetic".into(),connection_id:"session/3".into(),native_thread_id:"thread-a".into(),
         native_turn_id:String::new(),observed_at:1,
     };
-    assert!(sent_summary(Some(&sent)).contains("ожидает записи"));
+    let queued = sent_summary(Some(&sent));
+    assert!(queued.contains("ожидает записи") && queued.contains("подготовлено"), "{queued}");
+    assert!(!queued.contains("передано"), "queued must not claim the wire already carried parameters: {queued}");
     sent.stage="written".into();
     assert!(sent_summary(Some(&sent)).contains("ещё не подтверждён"));
     sent.stage="accepted".into(); sent.native_turn_id="turn-a".into();
