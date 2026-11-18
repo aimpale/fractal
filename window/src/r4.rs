@@ -357,10 +357,10 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); sh.on_new_tab(move |kind| { if let Some(ui) = w.upgrade() {
         if kind.as_str() == "chat" { ui.invoke_new_session(); } else { toast(&ui, "Вкладки браузера и медиа не подключены к backend в этой сдаче"); }
     } }); }
-    { let w = ui.as_weak(); sh.on_nav_open(move |id| { if let Some(ui) = w.upgrade() { if !id.is_empty() { ui.invoke_navigation_picked(id, ss("session")); } } }); }
+    { let w = ui.as_weak(); sh.on_nav_open(move |id| { if let Some(ui) = w.upgrade() { if !id.is_empty() { ui.invoke_navigation_picked(ss("session"), id); } } }); }
     { let w = ui.as_weak(); sh.on_journal_action(move |id, act| { if let Some(ui) = w.upgrade() {
         match act.as_str() {
-            "open" => { ui.global::<Shell>().set_overlay(ss("")); ui.invoke_navigation_picked(id, ss("session")); }
+            "open" => { ui.global::<Shell>().set_overlay(ss("")); ui.invoke_navigation_picked(ss("session"), id); }
             _ => toast(&ui, "Удаление беседы недоступно: в backend нет операции session.delete (запрос у Sol)"),
         }
     } }); }
