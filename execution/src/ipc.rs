@@ -1049,6 +1049,10 @@ mod tests {
             expected_seq: None, expected_epoch: Some(41) };
         let mut io = client.io.lock().unwrap();
         write_json(&io.0, &command).unwrap();
+        // A confirmed attach now publishes Connected before any addressed
+        // command. Consume that exact handshake, then wait for this command.
+        let connected = server.incoming.recv_timeout(Duration::from_secs(2)).unwrap();
+        let ServerIncoming::Connected { .. } = connected else { panic!("missing confirmed handshake"); };
         let ServerIncoming::Command { reply, .. } = server.incoming.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("missing command"); };
         reply.send(WireReply { protocol: PROTOCOL, kind: "reply".into(),
             receipt: crate::model::CommandReceipt::accepted("shutdown-one", crate::protocol::OP_SHUTDOWN, 1, "admitted"),

@@ -18,6 +18,9 @@ fractal-execution = { path = "../execution" }
 [build-dependencies]
 slint-build = "=1.18.1"
 
+[target.'cfg(windows)'.dependencies]
+alacritty_terminal = "=0.26.0"
+
 [profile.release]
 opt-level = 2
 lto = "thin"
