@@ -406,6 +406,21 @@ fn confirm_rule(instruction: &str) -> serde_json::Value {
     })
 }
 
+static OBSERVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ObserveEnvGuard(Option<std::ffi::OsString>);
+
+impl Drop for ObserveEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match self.0.take() {
+                Some(value) => std::env::set_var(crate::handoff::E1_OBSERVE_ENV, value),
+                None => std::env::remove_var(crate::handoff::E1_OBSERVE_ENV),
+            }
+        }
+    }
+}
+
 const R1: &str = "Сначала строка «Итог», затем короткие пункты.";
 const R2: &str = "Сначала строка «Риски», затем короткие пункты.";
 
@@ -972,6 +987,49 @@ fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
         "the correction is bound to the same origin: {}",
         commit.meta
     );
+    let memory_source = state
+        .lock()
+        .unwrap()
+        .rules
+        .iter()
+        .rev()
+        .find(|rule| matches!(rule.change, E1RuleChange::Correct { .. }))
+        .expect("correction reached memory")
+        .user_text
+        .clone();
+    assert_eq!(memory_source, correction, "SQLite-facing source is the exact accepted reply text");
+}
+
+#[test]
+fn e1_codex_preparation_observes_current_native_context_unknown() {
+    let _guard = OBSERVE_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let saved = std::env::var_os(crate::handoff::E1_OBSERVE_ENV);
+    unsafe { std::env::set_var(crate::handoff::E1_OBSERVE_ENV, "1"); }
+    let _restore = ObserveEnvGuard(saved);
+
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let _state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-observe-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    let reply = f.host.handle_command(f.command(
+        "e1-observe-send",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("наблюдаемая подготовка"),
+    ));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    let prompt = f.next_prompt();
+    assert!(prompt.contains("Условие: во внутрикомандной сводке"), "unknown context must not skip the memo: {prompt}");
+    let log = std::fs::read_to_string(f.host.home.join("e1-observe.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let prepared = records.iter().find(|record| record["stage"] == "prepared").expect("prepared event");
+    assert_eq!(prepared["reason"], "current-native-context-unknown");
+    let admitted = records.iter().find(|record| record["stage"] == "admitted").expect("admitted event");
+    assert_eq!(admitted["reason"], "current-native-context-unknown");
 }
 
 impl Fixture {

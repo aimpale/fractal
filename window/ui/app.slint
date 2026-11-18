@@ -225,6 +225,7 @@ export component AppWindow inherits Window {
     in-out property <string> recovery-note: "";
     in-out property <bool> recovery-can-continue: false;
     in-out property <bool> correction-available: false;
+    in-out property <bool> correction-mode: false;
     in-out property <string> effective-line: "";
     in-out property <string> sent-line: "";
     in-out property <string> commands-note: "";
@@ -268,7 +269,7 @@ export component AppWindow inherits Window {
     callback work-disclosure-changed(key: string, expanded: bool);
     callback provider-picked(string); callback new-session(); callback session-close(string);
     callback model-cycle(); callback effort-cycle(); callback model-picked(string); callback effort-picked(string);
-    callback model-setting-toggled(string); callback correct-rule();
+    callback model-setting-toggled(string); callback correct-rule(); callback cancel-correction();
     callback project-open(string); callback session-picked(string);
     callback attach-submit(string); callback attach-remove(string);
     callback project-create(string, string); callback no-project();
@@ -535,7 +536,7 @@ export component AppWindow inherits Window {
             }
             if root.context-known: Mono { x: parent.width - 94px; y: 104px; width: 90px; text: round(root.context) + " %"; horizontal-alignment: right; color: Palette.secondary; font-size: 11px; }
         }
-        Caption { x: root.center-x + 44px; y: root.height - 32px; text: "Enter — отправить    Shift+Enter — новая строка"; font-size: 10px; color: Palette.tertiary; }
+        Caption { x: root.center-x + 44px; y: root.height - 32px; text: root.correction-mode ? "Поправка правила: введите текст без /correct — Enter отправит обычную реплику" : "Enter — отправить    Shift+Enter — новая строка"; font-size: 10px; color: root.correction-mode ? Palette.fg : Palette.tertiary; }
 
         // Session header belongs to the conversation, above its content.
         Rectangle {
@@ -705,7 +706,8 @@ export component AppWindow inherits Window {
                     for option in root.permission-options: TextButton { label: option.title; multiline: true; activated => { root.permission-option(option.id); } }
                     if root.recovery-note != "": Caption { text: root.recovery-note; wrap: word-wrap; }
                     if root.recovery-can-continue: TextButton { label: root.recovery-action; activated => { root.continue-session(); } }
-                    if root.correction-available: TextButton { label: "Поправить правило"; activated => { root.correct-rule(); } }
+                    if root.correction-available && !root.correction-mode: TextButton { label: "Поправить правило"; activated => { root.correct-rule(); } }
+                    if root.correction-mode: TextButton { label: "Отменить поправку"; activated => { root.cancel-correction(); } }
                     if root.pinned-stop-available: TextButton { label: "Остановить CLI"; activated => { root.stop(); } }
                     if root.bootstrap-note != "": Caption { text: root.bootstrap-note; wrap: word-wrap; }
                     if root.status != "": Caption { text: root.status; wrap: word-wrap; }

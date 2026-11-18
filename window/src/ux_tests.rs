@@ -50,6 +50,18 @@ fn multiple_memory_rules_never_silently_use_the_first_revision() {
 }
 
 #[test]
+fn correction_mode_is_bound_to_the_exact_session() {
+    let target = fractal_execution::handoff::E1Revision {
+        source_id:"source".into(), memory_id:"rule".into(), revision:1,
+    };
+    let mode = ("session-a".to_string(), target);
+    assert!(correction_mode_matches(Some(&mode), Some("session-a")));
+    assert!(!correction_mode_matches(Some(&mode), Some("session-b")));
+    assert!(!correction_mode_matches(Some(&mode), None));
+    assert!(!correction_mode_matches(None, Some("session-a")));
+}
+
+#[test]
 fn effort_choices_are_local_to_the_selected_model_and_never_a_provider_aggregate() {
     let models = vec![
         ModelChoice { id:"empty-effort".into(), label:"No effort".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },

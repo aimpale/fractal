@@ -220,6 +220,13 @@ fn model_setting_rows(all: &[ModelChoice], disabled: Option<&HashSet<String>>) -
     }).collect()
 }
 
+fn correction_mode_matches(
+    mode: Option<&(String, fractal_execution::handoff::E1Revision)>,
+    active: Option<&str>,
+) -> bool {
+    mode.is_some_and(|(session, _)| Some(session.as_str()) == active)
+}
+
 fn single_rule_revision(revisions: &[fractal_execution::handoff::E1Revision]) -> Option<fractal_execution::handoff::E1Revision> {
     (revisions.len() == 1).then(|| revisions[0].clone())
 }
@@ -325,6 +332,9 @@ struct Ui {
     activity_inflight: bool,
     pending_inputs: HashSet<String>,
     queued_submits: HashMap<String, desk::SendCapture>,
+    /// Correction target captured with a queued ordinary Send. It survives a
+    /// session switch but is consumed only by the matching captured text.
+    queued_corrections: HashMap<String, (String, fractal_execution::handoff::E1Revision)>,
     last_inspect_at: HashMap<String, Instant>,
     last_activity_at: Instant,
     catalogue_pinned: bool,
@@ -352,6 +362,9 @@ struct Ui {
     /// operation is emitted only after that exact request is accepted and its
     /// origin/attempt are known.
     pending_corrections: HashMap<String, (String, String, fractal_execution::handoff::E1Revision)>,
+    /// Explicit correction mode: the next ordinary text in this exact session
+    /// is the correction reply. It never carries a `/correct` prefix.
+    correction_mode: Option<(String, fractal_execution::handoff::E1Revision)>,
     terminal: Option<terminal::TerminalSession>,
     terminal_open: bool,
     terminal_status: String,
@@ -435,6 +448,7 @@ impl Ui {
             activity_inflight: false,
             pending_inputs: HashSet::new(),
             queued_submits: HashMap::new(),
+            queued_corrections: HashMap::new(),
             last_inspect_at: HashMap::new(),
             last_activity_at: Instant::now(),
             catalogue_pinned: false,
@@ -457,6 +471,7 @@ impl Ui {
             last_feed_sig: 0,
     last_rule: HashMap::new(),
     pending_corrections: HashMap::new(),
+    correction_mode: None,
     terminal: None,
     terminal_open: false,
     terminal_status: String::new(),
@@ -1042,13 +1057,10 @@ impl Ui {
                             receipt.status, receipt.revision.revision,
                             receipt.revision.memory_id, receipt.revision.source_id
                         );
-                        if receipt.status == "withdrawn" {
-                            self.last_rule.remove(session);
-                        } else {
-                            self.last_rule.insert(session.to_string(), receipt.revision);
-                        }
-                        // Refresh exact count/content state. A later correction
-                        // must not silently reuse one of several active rules.
+                        // The receipt names the changed revision, not how many
+                        // other active rules exist. Re-read the exact packet
+                        // state before enabling a correction target.
+                        self.last_rule.remove(session);
                         let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
                     }
                 }
@@ -1224,6 +1236,18 @@ impl Ui {
         if text.trim().is_empty() {
             return;
         }
+        if self.correction_mode.is_some()
+            && !correction_mode_matches(self.correction_mode.as_ref(), self.active_id().as_deref()) {
+            self.correction_mode = None;
+        }
+        if text.starts_with('/') {
+            // A slash command is a fresh explicit action, never a correction
+            // reply; `/correct` remains compatible below.
+            self.correction_mode = None;
+        }
+        // Ordinary correction text continues through the normal draft capture,
+        // config fence and Send path. send_captured() attaches the typed rule
+        // only when that exact request is accepted.
         if text == "/fractal" { self.fractal_submit("/help"); return; }
         if let Some(command) = text.strip_prefix("/fractal ") {
             self.fractal_submit(&format!("/{}", command.trim_start()));
@@ -1285,8 +1309,15 @@ impl Ui {
         };
         let waiting = self.desk.config.get(&session.id).is_some_and(|face| face.request_inflight)
             || self.queued_config_changes.contains_key(&session.id);
+        let correction_target = if self.correction_mode.as_ref().is_some_and(|(sid, _)| sid == &session.id) {
+            self.correction_mode.take().map(|(_, target)| target)
+        } else { None };
+        let queued_text = capture.text.clone();
         self.submit_config_basis.insert(session.id.clone(), (self.requested_model(), self.requested_effort(), waiting));
         self.queued_submits.insert(session.id.clone(), capture);
+        if let Some(target) = correction_target {
+            self.queued_corrections.insert(session.id.clone(), (queued_text, target));
+        }
         self.flush_queued_submits();
         self.busy = true;
         self.status = "Сохраняю точный черновик перед отправкой; Stop может отменить ещё не отправленный ввод".into();
@@ -1299,6 +1330,7 @@ impl Ui {
                 let Some(face) = self.desk.config.get(&capture.session_id) else { continue; };
                 if (!model.is_empty() && face.requested_model != model) || (!effort.is_empty() && face.requested_effort != effort) {
                     self.queued_submits.remove(&capture.session_id); self.submit_config_basis.remove(&capture.session_id);
+                    self.queued_corrections.remove(&capture.session_id);
                     self.status = "Параметры изменились после Send. Ввод сохранён; отправка с другим basis не выполнена.".into();
                     continue;
                 }
@@ -1306,6 +1338,7 @@ impl Ui {
                 if waiting {
                     if face.accepted_generation != Some(face.generation) {
                         self.queued_submits.remove(&capture.session_id); self.submit_config_basis.remove(&capture.session_id);
+                        self.queued_corrections.remove(&capture.session_id);
                         self.status = "Параметры не подтверждены. Ввод сохранён, модель не вызвана.".into();
                         continue;
                     }
@@ -1340,8 +1373,16 @@ impl Ui {
         let request=fractal_execution::presentation::ChatSendRequest{text:capture.text.clone(),expected_draft_revision:capture.draft_revision,
             expected_config_revision:capture.config_revision,client_edit_id:capture.edit_id.to_string(),attachment_refs:refs};
         let payload=match serde_json::to_value(request){Ok(value)=>value,Err(error)=>{self.status=error.to_string();return;}};
-        match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id}), payload) {
+        let correction = self.queued_corrections.remove(&session_id)
+            .filter(|(queued_text, _)| queued_text == &capture.text);
+        match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id.clone()}), payload) {
             Ok(request_id) => {
+                if let Some((_, target)) = correction {
+                    self.pending_corrections.insert(
+                        request_id.clone(),
+                        (session_id.clone(), capture.text.clone(), target),
+                    );
+                }
                 self.desk.remember_send(request_id, capture);
                 self.status = "Ожидаю подтверждение host; ввод сохранён".into();
                 if self.active_id().as_deref() == Some(session_id.as_str()) {
@@ -1350,6 +1391,9 @@ impl Ui {
                 }
             }
             Err(e) => {
+                if let Some((_, target)) = correction {
+                    self.correction_mode = Some((session_id.clone(), target));
+                }
                 eprintln!("fractal-window submit: {e}");
                 self.status = format!("Ввод не принят: {}", short_chars(&e, 300));
             }
@@ -1540,16 +1584,26 @@ impl Ui {
             self.status = "Сначала откройте разговор".into();
             return;
         };
-        if !self.last_rule.contains_key(&session_id) {
+        let Some(target) = self.last_rule.get(&session_id).cloned() else {
             self.status = "Правило этой истории ещё не подтверждено; доступной поправки нет".into();
             return;
-        }
+        };
         if self.session_is_busy(&session_id) {
             self.status = "Текущий ход ещё идёт; поправку можно отправить после его завершения".into();
             return;
         }
-        self.draft_changed("/correct ".into());
-        self.status = "Опишите поправку после /correct. Enter отправит обычную реплику и привяжет к ней правило только после принятого Send.".into();
+        self.correction_mode = Some((session_id, target.clone()));
+        self.clear_local_draft();
+        self.status = format!(
+            "Поправка к r{}: введите текст обычной репликой. Enter отправит его и привяжет к правилу только после принятого Send.",
+            target.revision
+        );
+    }
+
+    fn cancel_correction(&mut self) {
+        self.correction_mode = None;
+        self.clear_local_draft();
+        self.status = "Поправка отменена; ввод не привязан к правилу".into();
     }
 
     fn memory_correct(&mut self, rest: &str) {
@@ -1565,17 +1619,25 @@ impl Ui {
             self.status = "Использование: /correct <новая формулировка инструкции>".into();
             return;
         }
+        self.send_correction_reply(session_id, rest.to_string(), target);
+    }
+
+    fn send_correction_reply(&mut self, session_id: String, text: String, target: fractal_execution::handoff::E1Revision) {
         let Some(session) = self.state.session(&session_id).cloned() else {
             self.status = "Сессия не найдена".into();
             return;
         };
+        if self.session_is_busy(&session_id) {
+            self.status = "Текущий ход ещё идёт; текст сохранён, поправка не привязана".into();
+            return;
+        }
         let edit_id = if session.draft_edit_id.len() <= 160 && !session.draft_edit_id.is_empty() {
             session.draft_edit_id.clone()
         } else {
             new_id("mem-edit")
         };
         let request = fractal_execution::presentation::ChatSendRequest {
-            text: rest.to_string(),
+            text: text.clone(),
             expected_draft_revision: session.draft_revision,
             expected_config_revision: session.config_revision,
             client_edit_id: edit_id,
@@ -1595,7 +1657,7 @@ impl Ui {
                 return;
             }
         };
-        self.pending_corrections.insert(request_id, (session_id, rest.to_string(), target.clone()));
+        self.pending_corrections.insert(request_id, (session_id, text, target.clone()));
         self.status = format!(
             "Отправляю поправку обычной репликой; commit r{} — только после подтверждения принятого Send",
             target.revision
@@ -1868,6 +1930,7 @@ impl Ui {
     }
 
     fn new_session(&mut self) {
+        self.correction_mode = None;
         if self.selected_project_id().is_none() {
             self.start_unbound();
             return;
@@ -1880,6 +1943,9 @@ impl Ui {
     }
 
     fn select_session(&mut self, id: &str) {
+        if self.correction_mode.is_some() && !correction_mode_matches(self.correction_mode.as_ref(), Some(id)) {
+            self.correction_mode = None;
+        }
         if let Some(previous) = self.active_id() {
             if previous != id {
                 self.force_scroll = false;
@@ -1934,6 +2000,9 @@ impl Ui {
     }
 
     fn close_local_view(&mut self, id: &str) {
+        if self.correction_mode.as_ref().is_some_and(|(session, _)| session == id) {
+            self.correction_mode = None;
+        }
         self.desk.close_local(id);
         if self.desk.side_session.as_deref() != Some(id) && self.body_reader.session_id() != Some(id) {
             self.inspected_sessions.remove(id); self.session_projects.remove(id);
@@ -1983,6 +2052,7 @@ impl Ui {
     }
 
     fn switch_provider(&mut self, provider: String) {
+        self.correction_mode = None;
         if !["codex", "grok", "dsh"].contains(&provider.as_str()) {
             self.status = "Неизвестный CLI".into();
             return;
@@ -2093,6 +2163,7 @@ impl Ui {
         let Some(session) = self.active().cloned() else { return; };
         if self.queued_submits.remove(&session.id).is_some() {
             self.submit_config_basis.remove(&session.id);
+            self.queued_corrections.remove(&session.id);
             self.status = "Ввод отменён до отправки модели. Черновик сохраняется.".into();
             self.busy = self.session_is_busy(&session.id);
             return;
@@ -2713,6 +2784,7 @@ impl Ui {
         ui.set_selected_effort("".into());
         ui.set_model_settings(ui_choices(ui.get_model_settings(), Vec::new()));
         ui.set_correction_available(false);
+        ui.set_correction_mode(false);
         ui.set_model_choice_state("no-session".into()); ui.set_effort_choice_state("no-session".into());
         ui.set_model_choice_reason("Откройте или создайте разговор для выбора модели".into());
         ui.set_effort_choice_reason("Откройте или создайте разговор для выбора усилия".into());
@@ -2767,7 +2839,9 @@ impl Ui {
     }
 
     fn paint_contract(&mut self, ui: &AppWindow, session: &fractal_execution::Session) {
-        ui.set_correction_available(self.last_rule.contains_key(&session.id)
+        let correction_mode = self.correction_mode.as_ref().is_some_and(|(id, _)| id == &session.id);
+        ui.set_correction_mode(correction_mode);
+        ui.set_correction_available(!correction_mode && self.last_rule.contains_key(&session.id)
             && !self.session_is_busy(&session.id));
         ui.set_pinned_stop_available(!self.session_is_busy(&session.id)
             && !self.desk.stop_pending(&session.id) && self.held_stop_attempt(&session.id).is_some());
@@ -2988,6 +3062,13 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         ui.on_correct_rule(move || { if let Some(ui) = weak.upgrade() {
             let mut st = state.borrow_mut();
             st.begin_correction(); st.sync(&ui); ui.invoke_focus_composer();
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_cancel_correction(move || { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.cancel_correction(); st.sync(&ui); ui.invoke_focus_composer();
         }});
     }
     {

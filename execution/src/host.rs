@@ -2191,7 +2191,31 @@ impl Host {
                 return self.reject(command, "not_found", "origin не принадлежит принятой реплике этой сессии");
             }
         }
-        let origin_id = requested_origin.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut user_text = command
+            .payload
+            .get("user_text")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        // `/correct` keeps the accepted reply in chat and sends the typed
+        // correction with an empty user_text. The SQLite source must be exactly
+        // that direct_user row, never a second synthetic row or empty text.
+        let mut user_text_from_reply = false;
+        if binds_reply && user_text.trim().is_empty() {
+            if let Some(origin) = requested_origin.as_deref() {
+                if let Some(message) = session.messages.iter().rev().find(|message| {
+                    message.meta == "direct_user"
+                        && message.origin_id == origin
+                        && requested_attempt.as_deref().is_none_or(|attempt| {
+                            message.id == format!("user-{attempt}")
+                        })
+                }) {
+                    user_text = message.body.clone();
+                    user_text_from_reply = true;
+                }
+            }
+        }
+        let origin_id = requested_origin.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let identity = E1TurnIdentity {
             session_id: session_id.clone(),
             attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -2210,12 +2234,6 @@ impl Host {
             .filter(|value| !value.is_empty() && value.len() <= 320)
             .map(str::to_string)
             .unwrap_or_else(|| context.event_id(change.kind()));
-        let user_text = command
-            .payload
-            .get("user_text")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .to_string();
         let rule_command = E1RuleCommand { event_id: event_id.clone(), context, user_text, change };
         // An explicit rule operation does not need a native turn; make the
         // logical session's memory seam available even before the first send.
@@ -2280,9 +2298,10 @@ impl Host {
             .session(&session_id)
             .is_some_and(|session| session.messages.iter().any(|message| message.id == message_id));
         if !already {
-            if !rule_command.user_text.trim().is_empty() {
+            if !rule_command.user_text.trim().is_empty() && !user_text_from_reply {
                 // The explicit correction/confirmation is part of the same
-                // visible history; the commit below is a separate row.
+                // visible history; the commit below is a separate row. A text
+                // copied from the accepted reply must not create a duplicate.
                 let mut user = ChatMessage::new(
                     "you",
                     &format!("ВЫ · {}", provider_display(&session.provider)),
@@ -2535,6 +2554,7 @@ impl Host {
                     "owner_epoch": self.epoch,
                     "client_generation": client_generation,
                     "context_generation": session.context_generation,
+                    "reason": if session.provider == "codex" { "current-native-context-unknown" } else { "" },
                 }),
             );
         }
@@ -2912,6 +2932,7 @@ impl Host {
                             "context_generation": admission.context_generation,
                             "memory_epoch": admission.memory_epoch,
                             "thread_id": live.binding_native,
+                            "reason": if queued.ctx.provider == "codex" { "current-native-context-unknown" } else { "" },
                         }),
                     );
                 }
