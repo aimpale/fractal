@@ -295,3 +295,84 @@ fn staged_mark_survives_restart_and_a_second_attempt_conflicts() {
     assert!(reopened.e1_withdrawal_mark(&next, None).unwrap().is_none());
     assert_eq!(reopened.e1_submission_state(&stage_id).unwrap(), fractal_mem::E1_NATIVE_ACCEPTED);
 }
+
+#[test]
+fn second_withdrawal_in_the_same_history_stages_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(dir.path().join("store.db")).unwrap();
+    let first = context(dir.path(), "session-1", "first-origin", "thread-1", None);
+    let left = memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "first-origin/confirm".into(),
+            context: first.clone(),
+            user_text: "Подтверждаю заголовок сводки.".into(),
+            change: E1RuleChange::Confirm {
+                rule: rule("Сначала строка «Итог».", "внутрикомандная сводка"),
+            },
+        })
+        .unwrap();
+    let second = context(dir.path(), "session-1", "second-origin", "thread-1", None);
+    let right = memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "second-origin/confirm".into(),
+            context: second.clone(),
+            user_text: "Подтверждаю тон письма.".into(),
+            change: E1RuleChange::Confirm {
+                rule: rule("В письме сохраняй обращение.", "письмо клиенту"),
+            },
+        })
+        .unwrap();
+    for (ctx, turn) in [(&first, "turn-left"), (&second, "turn-right")] {
+        let packet = memory.e1_prepare(ctx).unwrap().unwrap();
+        memory.e1_admit(ctx, &packet).unwrap();
+        let mut accepted = ctx.clone();
+        accepted.native.as_mut().unwrap().turn_id = Some(turn.into());
+        memory
+            .e1_confirm_delivery(
+                &accepted,
+                &E1DeliveryConfirm {
+                    turn_id: turn.into(),
+                    packet_id: packet.packet_id,
+                    revisions: packet.revisions,
+                },
+            )
+            .unwrap();
+    }
+    let left_withdraw = memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "left-origin/withdraw".into(),
+            context: context(dir.path(), "session-1", "left-origin", "thread-1", None),
+            user_text: "Отзываю заголовок сводки.".into(),
+            change: E1RuleChange::Withdraw { target: left.revision },
+        })
+        .unwrap();
+    let next = context(dir.path(), "session-1", "next-origin", "thread-1", Some("turn-left-mark"));
+    let first_mark = memory.e1_withdrawal_mark(&next, None).unwrap().unwrap();
+    assert_eq!(first_mark.event_id, left_withdraw.event_id);
+    memory.e1_stage_mark(&next, &first_mark).unwrap();
+    memory.e1_confirm_mark(&next, &first_mark).unwrap();
+    assert!(memory.e1_withdrawal_mark(&next, None).unwrap().is_none());
+
+    let right_withdraw = memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "right-origin/withdraw".into(),
+            context: context(dir.path(), "session-1", "right-origin", "thread-1", None),
+            user_text: "Отзываю тон письма.".into(),
+            change: E1RuleChange::Withdraw { target: right.revision.clone() },
+        })
+        .unwrap();
+    let mut later = next.clone();
+    later.turn.attempt_id = "attempt-right-mark".into();
+    later.turn.origin_id = "right-mark-origin".into();
+    later.native.as_mut().unwrap().turn_id = Some("turn-right-mark".into());
+    let second_mark = memory.e1_withdrawal_mark(&later, None).unwrap().unwrap();
+    assert_eq!(second_mark.event_id, right_withdraw.event_id);
+    assert_eq!(second_mark.retired, right.revision);
+    assert_ne!(second_mark.retired, first_mark.retired);
+    memory.e1_stage_mark(&later, &second_mark).unwrap();
+    memory.e1_stage_mark(&later, &second_mark).unwrap();
+    memory.e1_confirm_mark(&later, &second_mark).unwrap();
+    memory.e1_confirm_mark(&later, &second_mark).unwrap();
+    assert!(memory.e1_withdrawal_mark(&later, None).unwrap().is_none());
+    assert_eq!(count(&memory, "e1_mark_deliveries"), 2);
+}

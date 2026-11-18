@@ -1409,7 +1409,7 @@ impl super::Memory {
         let session_id = require_token(&context.turn.session_id, "session_id")?;
         let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
         let (visibility, project_id) = scope_db(&context.scope)?;
-        let due = due_withdrawal_mark(&self.conn, context)?;
+        let due = delivered_mark_by_event(&self.conn, context, &mark.event_id)?;
         if due.as_ref() != Some(mark) {
             return Err(MemError::Invalid("withdrawal mark is not due for this recipient".into()));
         }
@@ -1542,7 +1542,7 @@ impl super::Memory {
         let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
         let event_id = require_token(&mark.event_id, "event_id")?;
         let (visibility, project_id) = scope_db(&context.scope)?;
-        let expected = due_withdrawal_mark(&self.conn, context)?;
+        let expected = delivered_mark_by_event(&self.conn, context, &event_id)?;
         if expected.as_ref() != Some(mark) {
             return Err(MemError::Invalid(
                 "withdrawal mark does not match the delivered revision".into(),
@@ -1644,7 +1644,14 @@ impl super::Memory {
     }
 }
 
-fn due_withdrawal_mark(conn: &Connection, context: &E1Context) -> Result<Option<E1WithdrawalMark>> {
+/// The named withdrawal, only when its retired revision was native-delivered
+/// to this owner, scope, session and thread. Other withdrawals stay out of
+/// this check so a later mark is not rejected as multiple.
+fn delivered_mark_by_event(
+    conn: &Connection,
+    context: &E1Context,
+    event_id: &str,
+) -> Result<Option<E1WithdrawalMark>> {
     let native = require_native(context)?;
     let thread_id = native.thread_id.trim();
     if thread_id.is_empty() {
@@ -1652,68 +1659,55 @@ fn due_withdrawal_mark(conn: &Connection, context: &E1Context) -> Result<Option<
     }
     let owner_id = require_token(&context.owner_id, "owner_id")?;
     let session_id = require_token(&context.turn.session_id, "session_id")?;
+    let event_id = require_token(event_id, "event_id")?;
     let (visibility, project_id) = scope_db(&context.scope)?;
-    let mut delivered = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT revisions_json FROM e1_native_deliveries \
-             WHERE owner_id=?1 AND visibility=?2 AND session_id=?3 AND thread_id=?4 AND project_id IS ?5",
-        )?;
-        let rows = stmt.query_map(
-            params![owner_id, visibility, session_id, thread_id, project_id],
-            |row| row.get::<_, String>(0),
-        )?;
-        for row in rows {
-            let mut revisions: Vec<E1Revision> = serde_json::from_str(&row?)?;
-            delivered.append(&mut revisions);
+    let row: Option<(String, i64, String, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT memory_id, revision, source_id, condition, previous_revision \
+             FROM e1_rule_revisions \
+             WHERE event_id=?1 AND owner_id=?2 AND visibility=?3 AND status='withdrawn' AND project_id IS ?4",
+            params![event_id, owner_id, visibility, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((memory_id, revision, source_id, condition, previous_revision)) = row else {
+        return Ok(None);
+    };
+    let Some(previous_revision) = previous_revision else {
+        return Ok(None);
+    };
+    let previous = load_rule(conn, &memory_id, previous_revision)?;
+    let retired = E1Revision {
+        source_id: previous.source_id,
+        memory_id: previous.memory_id,
+        revision: previous.revision,
+    };
+    let mut stmt = conn.prepare(
+        "SELECT revisions_json FROM e1_native_deliveries \
+         WHERE owner_id=?1 AND visibility=?2 AND session_id=?3 AND thread_id=?4 AND project_id IS ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![owner_id, visibility, session_id, thread_id, project_id],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut delivered = false;
+    for row in rows {
+        let revisions: Vec<E1Revision> = serde_json::from_str(&row?)?;
+        if revisions.iter().any(|item| item == &retired) {
+            delivered = true;
+            break;
         }
     }
-    if delivered.is_empty() {
+    if !delivered {
         return Ok(None);
     }
-    let mut stmt = conn.prepare(
-        "SELECT memory_id, revision, source_id, condition, previous_revision, event_id \
-         FROM e1_rule_revisions \
-         WHERE owner_id=?1 AND visibility=?2 AND status='withdrawn' AND project_id IS ?3",
-    )?;
-    let rows = stmt.query_map(params![owner_id, visibility, project_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-            row.get::<_, String>(5)?,
-        ))
-    })?;
-    let mut found = Vec::new();
-    for row in rows {
-        let (memory_id, revision, source_id, condition, previous_revision, event_id) = row?;
-        let Some(previous_revision) = previous_revision else {
-            continue;
-        };
-        let previous = load_rule(conn, &memory_id, previous_revision)?;
-        let retired = E1Revision {
-            source_id: previous.source_id,
-            memory_id: previous.memory_id,
-            revision: previous.revision,
-        };
-        if !delivered.iter().any(|item| item == &retired) {
-            continue;
-        }
-        found.push(E1WithdrawalMark {
-            event_id,
-            retired,
-            withdrawn: E1Revision { source_id, memory_id, revision },
-            condition,
-            text: E1_WITHDRAWAL_MARK_TEXT.to_string(),
-        });
-    }
-    match found.len() {
-        0 => Ok(None),
-        1 => Ok(found.pop()),
-        _ => Err(MemError::Invalid("more than one delivered withdrawal".into())),
-    }
+    Ok(Some(E1WithdrawalMark {
+        event_id,
+        retired,
+        withdrawn: E1Revision { source_id, memory_id, revision },
+        condition,
+        text: E1_WITHDRAWAL_MARK_TEXT.to_string(),
+    }))
 }
 
 fn mark_stage_event_id(event_id: &str, owner_id: &str, session_id: &str, thread_id: &str) -> String {
