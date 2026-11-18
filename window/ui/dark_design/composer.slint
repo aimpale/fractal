@@ -1,0 +1,220 @@
+import { DarkPalette, DarkText, DarkCaption, DarkMono } from "tokens.slint";
+import { DarkIconButton, DarkPicker } from "controls.slint";
+
+// Accepted frameless composer, dark-only. The parent owns the session, draft,
+// catalogues, popups and all native effects; this component only projects them.
+export component DarkComposer inherits Rectangle {
+    in-out property <string> draft;
+    in property <bool> has-session: true;
+    in property <bool> busy: false;
+    in property <bool> stopping: false;
+    in property <bool> locked: false;
+    in property <bool> can-send: true;
+    in property <string> placeholder: "Напишите задачу";
+    in property <string> provider-label: "";
+    in property <string> model-label: "";
+    in property <string> effort-label: "";
+    in property <string> model-reason: "";
+    in property <string> effort-reason: "";
+    in property <bool> provider-available: true;
+    in property <bool> model-available: true;
+    in property <bool> effort-available: true;
+    in property <bool> provider-open: false;
+    in property <bool> model-open: false;
+    in property <bool> effort-open: false;
+    in property <float> context: 0;
+    in property <bool> context-known: false;
+    in property <int> attachments: 0;
+    callback submit(string);
+    callback stop();
+    callback attach();
+    callback provider-activated();
+    callback model-activated();
+    callback effort-activated();
+    callback context-activated();
+    callback draft-changed(string);
+    public function focus-editor() { editor.focus(); }
+
+    height: 145px;
+    background: transparent;
+    private property <bool> send-ready: root.can-send && root.has-session && !root.busy && !root.locked && root.draft != "";
+    private property <string> shown-provider: root.provider-label == "" ? "CLI" : root.provider-label;
+
+    // Accepted 32 x 36 side controls and 19 px working line.
+    DarkIconButton {
+        x: 0px;
+        y: 37px;
+        width: 32px;
+        height: 36px;
+        icon: "paperclip";
+        label: root.attachments > 0 ? "Прикрепить файл, вложений: " + root.attachments : "Прикрепить файл";
+        available: root.has-session;
+        activated => { root.attach(); }
+    }
+    input-shelter := Rectangle {
+        x: 44px;
+        y: 32px;
+        width: parent.width - 88px;
+        height: 48px;
+        background: transparent;
+        border-radius: 5px;
+        if editor.text == "": DarkText {
+            x: 4px;
+            width: parent.width - 8px;
+            height: parent.height;
+            text: root.placeholder;
+            font-size: 19px;
+            color: DarkPalette.secondary;
+        }
+        editor := TextInput {
+            enabled: root.has-session && !root.locked;
+            x: 4px;
+            y: 3px;
+            width: parent.width - 8px;
+            height: parent.height - 6px;
+            text <=> root.draft;
+            font-family: "Inter";
+            font-size: 19px;
+            color: DarkPalette.fg;
+            selection-background-color: DarkPalette.fg;
+            selection-foreground-color: DarkPalette.bg;
+            vertical-alignment: center;
+            single-line: false;
+            wrap: word-wrap;
+            accessible-role: text-input;
+            accessible-label: root.placeholder;
+            edited => { root.draft-changed(self.text); }
+            key-pressed(e) => {
+                if e.text == Key.Return && !e.modifiers.shift {
+                    if root.send-ready { root.submit(root.draft); }
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        Rectangle {
+            y: parent.height + 2px;
+            width: parent.width;
+            height: 1px;
+            background: @linear-gradient(90deg, transparent, DarkPalette.fg.transparentize(editor.has-focus ? 0.45 : 0.75) 7%, DarkPalette.line 65%, transparent);
+        }
+        if editor.has-focus: Rectangle {
+            x: 0px;
+            y: parent.height + 3px;
+            width: 36px;
+            height: 1px;
+            background: DarkPalette.fg;
+        }
+    }
+
+    DarkIconButton {
+        x: parent.width - 36px;
+        y: 37px;
+        width: 32px;
+        height: 36px;
+        icon: root.busy ? "stop" : "arrow-up";
+        label: root.busy ? (root.stopping ? "Останавливается" : "Остановить текущий ход") : "Отправить";
+        available: root.busy ? !root.stopping : root.send-ready;
+        selected: root.busy;
+        activated => {
+            if root.busy {
+                root.stop();
+            } else {
+                root.submit(root.draft);
+                root.focus-editor();
+            }
+        }
+    }
+
+    // The pickers expose real requested values; a disabled label keeps the
+    // unknown / unavailable state readable instead of inventing a selection.
+    picker-row := HorizontalLayout {
+        x: 42px;
+        y: 98px;
+        width: parent.width - 148px;
+        height: 32px;
+        spacing: 0px;
+        DarkPicker {
+            label: root.shown-provider;
+            hint: "Выбрать CLI";
+            available: root.provider-available && root.has-session;
+            open: root.provider-open;
+            emphasis: true;
+            activated => { root.provider-activated(); }
+        }
+        DarkCaption {
+            width: 12px;
+            text: "/";
+            horizontal-alignment: center;
+            color: DarkPalette.tertiary;
+        }
+        DarkPicker {
+            label: root.model-label == "" ? "Модель" : root.model-label;
+            hint: root.model-reason == "" ? "Выбрать модель CLI" : root.model-reason;
+            available: root.model-available && root.has-session && !root.busy && !root.locked;
+            open: root.model-open;
+            activated => { root.model-activated(); }
+        }
+        DarkCaption {
+            width: 12px;
+            text: "/";
+            horizontal-alignment: center;
+            color: DarkPalette.tertiary;
+        }
+        DarkPicker {
+            label: root.effort-label == "" ? "Усилие" : root.effort-label;
+            hint: root.effort-reason == "" ? "Выбрать усилие CLI" : root.effort-reason;
+            available: root.effort-available && root.has-session && !root.busy && !root.locked;
+            open: root.effort-open;
+            activated => { root.effort-activated(); }
+        }
+    }
+
+    if root.context-known: Rectangle {
+        x: parent.width - 104px;
+        y: 104px;
+        width: 96px;
+        height: 20px;
+        context-row := HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 5px;
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 4px;
+                border-radius: 2px;
+                background: DarkPalette.recess;
+                Rectangle {
+                    width: parent.width * root.context / 100;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: DarkPalette.meter;
+                }
+            }
+            DarkMono {
+                width: 34px;
+                horizontal-stretch: 0;
+                text: round(root.context) + " %";
+                font-size: 11px;
+                color: DarkPalette.secondary;
+                horizontal-alignment: right;
+            }
+        }
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: pointer;
+            clicked => { root.context-activated(); }
+        }
+    }
+
+    DarkCaption {
+        x: 44px;
+        y: parent.height - 18px;
+        width: parent.width - 88px;
+        height: 16px;
+        text: "Enter — отправить    Shift+Enter — новая строка";
+        font-size: 10px;
+        color: DarkPalette.tertiary;
+    }
+}
