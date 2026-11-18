@@ -1534,6 +1534,54 @@ fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
 }
 
 #[test]
+fn independent_rails_hide_and_restore_from_the_visible_chrome() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    Headless::install();
+    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900, 1000));
+    let ui = AppWindow::new().unwrap();
+    ui.set_has_session(true);
+    ui.set_provider("codex".into());
+    qa_picker_catalogue(&ui);
+    ui.show().unwrap();
+    let click = |x: f32, y: f32| {
+        let position = slint::LogicalPosition::new(x, y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    };
+    click(28.0, 876.0);
+    assert!(ui.get_left_hidden(), "compact left close hides the whole left rail");
+    assert!(!ui.get_sidebar_expanded());
+    click(64.0, 24.0);
+    assert!(!ui.get_left_hidden(), "top chrome always restores the left rail");
+    click(734.0, 24.0);
+    assert!(ui.get_right_hidden(), "top chrome hides the whole right rail");
+    click(734.0, 24.0);
+    assert!(!ui.get_right_hidden(), "top chrome always restores the right rail");
+    ui.hide().unwrap();
+}
+
+#[test]
+fn dark_composer_enter_submits_the_real_draft() {
+    use slint::platform::{Key, WindowEvent};
+    Headless::install();
+    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900, 1000));
+    let ui = AppWindow::new().unwrap();
+    ui.set_has_session(true);
+    ui.set_draft("normal synthetic task".into());
+    ui.show().unwrap();
+    let sent = Rc::new(RefCell::new(String::new()));
+    let captured = sent.clone();
+    ui.on_submit(move |text| *captured.borrow_mut() = text.to_string());
+    ui.invoke_focus_composer();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+    assert_eq!(sent.borrow().as_str(), "normal synthetic task");
+    ui.hide().unwrap();
+}
+
+#[test]
 fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_ids() {
     Headless::install();
     let ui=AppWindow::new().unwrap();let mut fixture=ViewerFixture::new();

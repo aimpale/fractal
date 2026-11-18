@@ -34,6 +34,16 @@ export component DarkComposer inherits Rectangle {
     callback context-activated();
     callback draft-changed(string);
     public function focus-editor() { editor.focus(); }
+    out property <bool> provider-picker-enabled: provider-choice.available;
+    out property <bool> model-picker-enabled: model-choice.available;
+    out property <bool> effort-picker-enabled: effort-choice.available;
+    out property <float> provider-picker-x: (picker-row.x + provider-choice.x + provider-choice.width / 2) / 1px;
+    out property <float> model-picker-x: (picker-row.x + model-choice.x + model-choice.width / 2) / 1px;
+    out property <float> effort-picker-x: (picker-row.x + effort-choice.x + effort-choice.width / 2) / 1px;
+    out property <float> picker-y: (picker-row.y + 16px) / 1px;
+    out property <float> provider-picker-width: provider-choice.width / 1px;
+    out property <float> model-picker-width: model-choice.width / 1px;
+    out property <float> effort-picker-width: effort-choice.width / 1px;
 
     height: 145px;
     background: transparent;
@@ -134,7 +144,7 @@ export component DarkComposer inherits Rectangle {
         width: parent.width - 148px;
         height: 32px;
         spacing: 0px;
-        DarkPicker {
+        provider-choice := DarkPicker {
             label: root.shown-provider;
             hint: "Выбрать CLI";
             available: root.provider-available && root.has-session;
@@ -148,7 +158,7 @@ export component DarkComposer inherits Rectangle {
             horizontal-alignment: center;
             color: DarkPalette.tertiary;
         }
-        DarkPicker {
+        model-choice := DarkPicker {
             label: root.model-label == "" ? "Модель" : root.model-label;
             hint: root.model-reason == "" ? "Выбрать модель CLI" : root.model-reason;
             available: root.model-available && root.has-session && !root.busy && !root.locked;
@@ -161,7 +171,7 @@ export component DarkComposer inherits Rectangle {
             horizontal-alignment: center;
             color: DarkPalette.tertiary;
         }
-        DarkPicker {
+        effort-choice := DarkPicker {
             label: root.effort-label == "" ? "Усилие" : root.effort-label;
             hint: root.effort-reason == "" ? "Выбрать усилие CLI" : root.effort-reason;
             available: root.effort-available && root.has-session && !root.busy && !root.locked;

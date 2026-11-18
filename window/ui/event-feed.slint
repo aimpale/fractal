@@ -7,9 +7,9 @@ export global EventState {
 }
 
 global EventInk {
-    out property <color> success: #3F7052.mix(#A3C7AE, 1 - Palette.phase);
-    out property <color> attention: #856334.mix(#C8AD83, 1 - Palette.phase);
-    out property <color> error: #A34747.mix(#E1A0A0, 1 - Palette.phase);
+    out property <color> success: #A3C7AE;
+    out property <color> attention: #C8AD83;
+    out property <color> error: #E1A0A0;
     // Approved diff paint stays fixed across themes.
     out property <color> removed: #C04545;
     out property <color> removed-fill: #C0454517;
@@ -327,7 +327,7 @@ component PermissionView inherits Rectangle {
     private property <bool> expanded: false;
     preferred-width: max(operation.preferred-width, decision.preferred-width);
     height: operation.preferred-height + decision.preferred-height + (root.expanded ? raw-details.preferred-height : 0px);
-    background: #EEF1F6.mix(#263041, 1 - Palette.phase);
+    background: #263041;
     border-radius: 11px; clip: true;
     operation := VerticalLayout {
         x: 0px; y: 0px; width: root.width; height: self.preferred-height; spacing: 0px;

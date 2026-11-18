@@ -479,10 +479,7 @@ export component DarkRightRail inherits Rectangle {
             icon: "activity";
             label: root.activity-label;
             selected: true;
-            activated => {
-                root.activity-requested();
-                root.mode-requested(DarkRailMode.expanded);
-            }
+            activated => { root.activity-requested(); }
         }
         DarkIconButton {
             x: 2px;

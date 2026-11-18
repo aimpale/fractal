@@ -1,19 +1,27 @@
-// Approved palette and chrome primitives moved verbatim; appearance unchanged.
+import { DarkPalette } from "dark_design/tokens.slint";
+
+// Approved dark-only palette. `phase` remains only as a compatibility
+// projection for older callers; it no longer changes the appearance.
 export global Palette {
-    in-out property <float> phase: 0;
-    out property <color> bg: #E6EAF0.mix(#141A24, 1 - phase);
-    out property <color> surface: #F2F4F7.mix(#202938, 1 - phase);
-    out property <color> recess: #D8DEE8.mix(#2C3748, 1 - phase);
-    out property <color> bubble: #DDE2EA.mix(#253043, 1 - phase);
-    out property <color> fg: #1A2030.mix(#E6EAF0, 1 - phase);
-    out property <color> secondary: #636E81.mix(#7F8898, 1 - phase);
-    out property <color> tertiary: #5A6578.mix(#7F8898, 1 - phase);
-    out property <color> line: #1A203022.mix(#E6EAF025, 1 - phase);
-    out property <color> focus-ring: fg.transparentize(0.35);
-    out property <duration> hover-time: 150ms;
-    out property <duration> press-time: 100ms;
-    out property <color> hover: #E5E7EB.mix(#354153, 1 - phase);
-    out property <color> pressed: #DCDFE3.mix(#414E62, 1 - phase);
+    in-out property <float> phase: 1;
+    out property <color> bg: DarkPalette.bg;
+    out property <color> surface: DarkPalette.surface;
+    out property <color> recess: DarkPalette.recess;
+    out property <color> chrome: DarkPalette.chrome;
+    out property <color> bubble: DarkPalette.bubble;
+    out property <color> fg: DarkPalette.fg;
+    out property <color> secondary: DarkPalette.secondary;
+    out property <color> tertiary: DarkPalette.tertiary;
+    out property <color> line: DarkPalette.line;
+    out property <color> strong-line: DarkPalette.strong-line;
+    out property <color> quiet: DarkPalette.quiet;
+    out property <color> glow: DarkPalette.glow;
+    out property <color> edge: DarkPalette.edge;
+    out property <color> focus-ring: DarkPalette.focus-ring;
+    out property <duration> hover-time: DarkPalette.hover-time;
+    out property <duration> press-time: DarkPalette.press-time;
+    out property <color> hover: DarkPalette.hover;
+    out property <color> pressed: DarkPalette.pressed;
 }
 
 export component Copy inherits Text {
@@ -38,7 +46,7 @@ export component QuietButton inherits Rectangle {
     accessible-label: root.label;
     height: 32px; width: 100px;
     border-radius: tab ? 9px : 7px;
-    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : selected ? Palette.surface : transparent;
+    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : selected ? Palette.hover : transparent;
     opacity: root.available ? 1 : 0.45;
     animate background { duration: touch.pressed ? Palette.press-time : Palette.hover-time; }
     forward-focus: focus;
@@ -55,7 +63,6 @@ export component QuietButton inherits Rectangle {
         border-color: Palette.focus-ring; background: transparent;
         opacity: focus.has-focus ? 1 : 0;
         animate opacity { duration: 150ms; }
-
     }
     Copy { x: 6px; width: parent.width - 12px; height: parent.height; text: root.label; horizontal-alignment: center; color: root.selected || root.strong ? Palette.fg : Palette.secondary; font-weight: root.strong ? 600 : 450; }
     if root.selected && root.tab: Rectangle { x: 12px; y: parent.height - 2px; width: parent.width - 24px; height: 2px; background: Palette.fg; }
@@ -81,7 +88,7 @@ export component TextButton inherits Rectangle {
     border-radius: 8px;
     border-width: root.filled && !root.selected ? 1px : 0px;
     border-color: Palette.line;
-    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : root.selected ? Palette.recess : root.filled ? #EEF1F6.mix(#263041, 1 - Palette.phase) : transparent;
+    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : root.selected ? Palette.hover : root.filled ? Palette.quiet : transparent;
     opacity: root.available ? 1 : 0.45;
     accessible-role: button;
     accessible-label: root.label;
@@ -92,7 +99,7 @@ export component TextButton inherits Rectangle {
         enabled: root.available;
         changed has-focus => { if self.has-focus { root.focus-entered(); } }
         key-pressed(e) => {
-            if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
+            if (e.text == " " || e.text == "\n" || e.text == Key.Return) { root.activated(); return accept; }
             return reject;
         }
     }
@@ -114,4 +121,3 @@ export component TextButton inherits Rectangle {
     }
     touch := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { keyboard.focus(); root.activated(); } }
 }
-
