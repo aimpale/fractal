@@ -575,3 +575,70 @@ fn bounded_admit_returns_when_the_writer_is_busy() {
     assert!(err.contains("busy"), "{err}");
     drop(holder);
 }
+
+#[test]
+fn bounded_admit_on_an_independent_store_proceeds_while_another_writer_is_held() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (db_a, mut memory_a) = open(first.path());
+    let (db_b, mut memory_b) = open(second.path());
+    let ctx_a = context(first.path(), "owner-a", E1Scope::NoProject, "held-origin", 1);
+    let ctx_b = context(second.path(), "owner-a", E1Scope::NoProject, "free-origin", 1);
+    let rule_text = E1RuleChange::Confirm {
+        rule: rule("Короткая инструкция.", "обычный ответ", &["исключение"]),
+    };
+    memory_a
+        .e1_rule(&command(&ctx_a, "confirm", "Подтверждаю правило в первом хранилище.", rule_text.clone()))
+        .unwrap();
+    memory_b
+        .e1_rule(&command(&ctx_b, "confirm", "Подтверждаю правило во втором хранилище.", rule_text))
+        .unwrap();
+    let packet_a = memory_a.e1_prepare(&ctx_a).unwrap().unwrap();
+    let packet_b = memory_b.e1_prepare(&ctx_b).unwrap().unwrap();
+    let holder = rusqlite::Connection::open(&db_a).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let mut ready_b = fractal_mem::Memory::open_ready(&db_b).unwrap();
+    ready_b.e1_admit_bounded(&ctx_b, &packet_b).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(800),
+        "independent admit waited {:?}",
+        started.elapsed()
+    );
+    let mut ready_a = fractal_mem::Memory::open_ready(&db_a).unwrap();
+    let err = ready_a.e1_admit_bounded(&ctx_a, &packet_a).unwrap_err().to_string();
+    assert!(err.contains("busy"), "{err}");
+    assert_eq!(count(&ready_b, "e1_delivery_admits"), 1);
+    assert_eq!(count(&memory_a, "e1_delivery_admits"), 0);
+    drop(holder);
+}
+
+#[test]
+fn open_ready_does_not_create_a_missing_store_or_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.db");
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let missing = missing.clone();
+        threads.push(std::thread::spawn(move || {
+            for _ in 0..30 {
+                let err = fractal_mem::Memory::open_ready(&missing).unwrap_err().to_string();
+                assert!(err.contains("not ready"), "{err}");
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(!missing.exists());
+    assert!(!dir.path().join("guard.db").exists());
+
+    let (db, memory) = open(dir.path().join("ready").as_path());
+    let guard = memory.guard_path().to_path_buf();
+    drop(memory);
+    std::fs::remove_file(&guard).unwrap();
+    let err = fractal_mem::Memory::open_ready(&db).unwrap_err().to_string();
+    assert!(err.contains("not ready"), "{err}");
+    assert!(db.is_file());
+    assert!(!guard.exists());
+}

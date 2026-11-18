@@ -18,9 +18,9 @@ pub use model::*;
 pub use procedure::{observed_terminal, ObservedTerminal};
 pub use snapshot::SnapshotInfo;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, TryLockError};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 static PROCESS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -29,12 +29,27 @@ fn process_write_lock() -> &'static Mutex<()> {
     PROCESS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn try_process_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
-    match process_write_lock().try_lock() {
-        Ok(guard) => Ok(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => Err(MemError::Busy("memory authority is busy".into())),
+/// URI that opens an existing file and does not create it when the path is missing.
+fn sqlite_existing_uri(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let text = absolute.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::from("file:///");
+    for byte in text.trim_start_matches('/').bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'.' | b'_' | b'-' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
     }
+    encoded.push_str("?mode=rw");
+    encoded
 }
 
 const EVENT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -287,11 +302,13 @@ impl Memory {
         if !guard_path.is_file() {
             return Err(MemError::Invalid("memory guard is not ready".into()));
         }
-        let conn = Connection::open(&db_path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(sqlite_existing_uri(&db_path), flags).map_err(|_| {
+            MemError::Invalid("memory store is not ready".into())
+        })?;
         conn.busy_timeout(Duration::from_millis(50))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;\
-             PRAGMA synchronous=FULL;\
+            "PRAGMA synchronous=FULL;\
              PRAGMA foreign_keys=ON;\
              PRAGMA secure_delete=1;",
         )?;
@@ -307,7 +324,14 @@ impl Memory {
         if ledger != 1 {
             return Err(MemError::Invalid("memory store is not ready".into()));
         }
-        schema::attach_guard(&conn, &guard_path)?;
+        if !guard_path.is_file() {
+            return Err(MemError::Invalid("memory guard is not ready".into()));
+        }
+        conn.execute("ATTACH DATABASE ?1 AS guard", [sqlite_existing_uri(&guard_path)])
+            .map_err(|_| MemError::Invalid("memory guard is not ready".into()))?;
+        if !db_path.is_file() || !guard_path.is_file() {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
         schema::check_engine(&conn)?;
         Ok(Self {
             conn,
@@ -318,16 +342,16 @@ impl Memory {
         })
     }
 
-    /// One immediate write. A busy authority returns without the retry budget
-    /// used by explicit commit.
+    /// One immediate write on this store. SQLite's writer lock is the busy
+    /// boundary, so another database in this process is not blocked. Explicit
+    /// commit keeps its own retrying transaction.
     pub(crate) fn write_tx_bounded<T, F>(&mut self, mut f: F) -> Result<T>
     where
         F: FnMut(&Transaction<'_>) -> Result<T>,
     {
         if self.failpoint.as_deref() == Some("e1_bounded_busy") {
-            return Err(MemError::Busy("memory authority is busy".into()));
+            return Err(MemError::Busy("authoritative store is busy".into()));
         }
-        let _guard = try_process_lock()?;
         self.conn.busy_timeout(Duration::from_millis(50))?;
         let tx = match self
             .conn
