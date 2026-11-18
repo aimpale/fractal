@@ -699,6 +699,36 @@ pub const E1_SERVICE_OUTBOX_ACK: &str = "service-outbox";
 /// the recipient and is not itself a native ACK.
 pub const E1_LOCAL_ADMIT_GROUND: &str = "local-admit-before-native-write";
 
+/// Native acceptance of one written attempt. This is the delivery fact.
+pub const E1_NATIVE_ACCEPTED: &str = "native-accepted";
+
+/// Approved wording for the one withdrawal mark in the E1 brief. Selection
+/// does not search this sentence or the rule condition.
+pub const E1_WITHDRAWAL_MARK_TEXT: &str = "Прежнее требование к заголовку внутрикомандных сводок отозвано. Форму ответа определяй по текущей задаче.";
+
+/// The only repeat basis. A relaunch, an empty search, or a new GUI instance
+/// is not this basis.
+pub const E1_MARK_CONTEXT_LOST: &str = "context-lost";
+
+/// Native acceptance of an attempt that already has a local admit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1DeliveryConfirm {
+    pub turn_id: String,
+    pub packet_id: String,
+    pub revisions: Vec<E1Revision>,
+}
+
+/// Cancellation of one delivered revision. `retired` was delivered; `withdrawn`
+/// is the withdrawal receipt's revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1WithdrawalMark {
+    pub event_id: String,
+    pub retired: E1Revision,
+    pub withdrawn: E1Revision,
+    pub condition: String,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct E1LateAck {
     pub event_id: String,

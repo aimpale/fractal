@@ -1163,6 +1163,328 @@ impl super::Memory {
             basis_event_uids,
         })
     }
+
+    /// Record native acceptance of an attempt that was already admitted.
+    /// The admit row stays a local admit. The same attempt and payload replay.
+    pub fn e1_confirm_delivery(&mut self, context: &E1Context, confirm: &E1DeliveryConfirm) -> Result<()> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim().to_string();
+        let connection_id = native.connection_id.trim().to_string();
+        let turn_id = require_token(&confirm.turn_id, "turn_id")?;
+        if native.turn_id.as_deref() != Some(turn_id.as_str()) {
+            return Err(MemError::Invalid("native turn is required".into()));
+        }
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        if confirm.revisions.is_empty() {
+            return Err(MemError::Invalid("native delivery has no revisions".into()));
+        }
+        let packet_id = require_token(&confirm.packet_id, "packet_id")?;
+        for revision in &confirm.revisions {
+            let row = load_rule(&self.conn, &revision.memory_id, revision.revision)?;
+            if row.source_id != revision.source_id || row.owner_id != owner_id {
+                return Err(MemError::Invalid(
+                    "native delivery revision belongs to another rule".into(),
+                ));
+            }
+            if scope_from(&row.visibility, row.project_id.clone())? != context.scope {
+                return Err(MemError::Invalid(
+                    "native delivery revision belongs to another visibility".into(),
+                ));
+            }
+        }
+        let revisions_json = serde_json::to_string(&confirm.revisions)?;
+        let now = now_ms();
+        self.write_tx(move |tx| {
+            if !withdrawals_known(tx)? {
+                return Err(unknown_authority());
+            }
+            let admit: Option<(String, String, String, String, String)> = tx
+                .query_row(
+                    "SELECT owner_id, thread_id, connection_id, revisions_json, packet_id \
+                     FROM e1_delivery_admits WHERE attempt_id=?1",
+                    [&attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()?;
+            let Some(admit) = admit else {
+                return Err(MemError::Invalid(
+                    "admit is not native delivery".into(),
+                ));
+            };
+            if admit.0 != owner_id || admit.1 != thread_id || admit.2 != connection_id || admit.4 != packet_id
+                || !revisions_match(&admit.3, &confirm.revisions)?
+            {
+                return Err(MemError::Invalid(
+                    "native delivery does not match the admitted attempt".into(),
+                ));
+            }
+            let existing: Option<(String, String, String, String, String, String)> = tx
+                .query_row(
+                    "SELECT owner_id, visibility, session_id, thread_id, turn_id, revisions_json \
+                     FROM e1_native_deliveries WHERE attempt_id=?1",
+                    [&attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                let same = existing.0 == owner_id
+                    && existing.1 == visibility
+                    && existing.2 == session_id
+                    && existing.3 == thread_id
+                    && existing.4 == turn_id
+                    && revisions_match(&existing.5, &confirm.revisions)?;
+                if same {
+                    return Ok(());
+                }
+                return Err(MemError::Invalid(format!(
+                    "conflict: attempt {attempt_id} already has another native delivery"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO e1_native_deliveries(attempt_id, owner_id, visibility, project_id, session_id, \
+                 thread_id, turn_id, connection_id, revisions_json, packet_id, ground, created_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    attempt_id,
+                    owner_id,
+                    visibility,
+                    project_id,
+                    session_id,
+                    thread_id,
+                    turn_id,
+                    connection_id,
+                    revisions_json,
+                    packet_id,
+                    E1_NATIVE_ACCEPTED,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// One cancellation for a revision that was native-delivered to this
+    /// session and thread. An admit or a late outbox ACK does not qualify.
+    /// After the mark is confirmed, only [`E1_MARK_CONTEXT_LOST`] returns it again.
+    pub fn e1_withdrawal_mark(
+        &mut self,
+        context: &E1Context,
+        repeat_basis: Option<&str>,
+    ) -> Result<Option<E1WithdrawalMark>> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let basis = classify_mark_basis(repeat_basis)?;
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(MemError::Invalid("native thread is required".into()));
+        }
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        let mut delivered = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT revisions_json FROM e1_native_deliveries \
+                 WHERE owner_id=?1 AND visibility=?2 AND session_id=?3 AND thread_id=?4 AND project_id IS ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![owner_id, visibility, session_id, thread_id, project_id],
+                |row| row.get::<_, String>(0),
+            )?;
+            for row in rows {
+                let mut revisions: Vec<E1Revision> = serde_json::from_str(&row?)?;
+                delivered.append(&mut revisions);
+            }
+        }
+        if delivered.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT memory_id, revision, source_id, condition, previous_revision, event_id \
+             FROM e1_rule_revisions \
+             WHERE owner_id=?1 AND visibility=?2 AND status='withdrawn' AND project_id IS ?3",
+        )?;
+        let rows = stmt.query_map(params![owner_id, visibility, project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (memory_id, revision, source_id, condition, previous_revision, event_id) = row?;
+            let Some(previous_revision) = previous_revision else {
+                continue;
+            };
+            let previous = load_rule(&self.conn, &memory_id, previous_revision)?;
+            let retired = E1Revision {
+                source_id: previous.source_id,
+                memory_id: previous.memory_id,
+                revision: previous.revision,
+            };
+            if !delivered.iter().any(|item| item == &retired) {
+                continue;
+            }
+            let issued: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM e1_mark_deliveries \
+                     WHERE event_id=?1 AND owner_id=?2 AND visibility=?3 AND session_id=?4 AND thread_id=?5 \
+                       AND project_id IS ?6",
+                    params![event_id, owner_id, visibility, session_id, thread_id, project_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if issued.is_some() && basis != MarkBasis::ContextLost {
+                continue;
+            }
+            found.push(E1WithdrawalMark {
+                event_id,
+                retired,
+                withdrawn: E1Revision { source_id, memory_id, revision },
+                condition,
+                text: E1_WITHDRAWAL_MARK_TEXT.to_string(),
+            });
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => Err(MemError::Invalid(
+                "more than one delivered withdrawal".into(),
+            )),
+        }
+    }
+
+    /// Bind the mark to this attempt's native turn. The same mark replays.
+    pub fn e1_confirm_mark(&mut self, context: &E1Context, mark: &E1WithdrawalMark) -> Result<()> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim().to_string();
+        let turn_id = native
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| MemError::Invalid("native turn is required".into()))?
+            .to_string();
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let event_id = require_token(&mark.event_id, "event_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        let expected = self.e1_withdrawal_mark(context, Some(E1_MARK_CONTEXT_LOST))?;
+        let Some(expected) = expected else {
+            return Err(MemError::Invalid("withdrawal mark is not due for this recipient".into()));
+        };
+        if &expected != mark {
+            return Err(MemError::Invalid(
+                "withdrawal mark does not match the delivered revision".into(),
+            ));
+        }
+        let retired_json = serde_json::to_string(&mark.retired)?;
+        let withdrawn_json = serde_json::to_string(&mark.withdrawn)?;
+        let condition = mark.condition.clone();
+        let text = mark.text.clone();
+        let now = now_ms();
+        self.write_tx(move |tx| {
+            if !withdrawals_known(tx)? {
+                return Err(unknown_authority());
+            }
+            let existing: Option<(String, String, String, String, String, String, String)> = tx
+                .query_row(
+                    "SELECT owner_id, visibility, session_id, thread_id, retired_json, withdrawn_json, text \
+                     FROM e1_mark_deliveries WHERE event_id=?1",
+                    [&event_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                let same = existing.0 == owner_id
+                    && existing.1 == visibility
+                    && existing.2 == session_id
+                    && existing.3 == thread_id
+                    && existing.4 == retired_json
+                    && existing.5 == withdrawn_json
+                    && existing.6 == text;
+                if same {
+                    return Ok(());
+                }
+                return Err(MemError::Invalid(
+                    "conflict: withdrawal mark already recorded with another payload".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO e1_mark_deliveries(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+                 attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    event_id,
+                    owner_id,
+                    visibility,
+                    project_id,
+                    session_id,
+                    thread_id,
+                    attempt_id,
+                    turn_id,
+                    retired_json,
+                    withdrawn_json,
+                    condition,
+                    text,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn revisions_match(stored: &str, given: &[E1Revision]) -> Result<bool> {
+    let mut parsed: Vec<E1Revision> = serde_json::from_str(stored)?;
+    let mut given = given.to_vec();
+    let sort = |items: &mut [E1Revision]| {
+        items.sort_by(|left, right| {
+            left.memory_id
+                .cmp(&right.memory_id)
+                .then(left.revision.cmp(&right.revision))
+                .then(left.source_id.cmp(&right.source_id))
+        });
+    };
+    sort(&mut parsed);
+    sort(&mut given);
+    Ok(parsed == given)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkBasis {
+    None,
+    ContextLost,
+}
+
+fn classify_mark_basis(basis: Option<&str>) -> Result<MarkBasis> {
+    match basis.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(MarkBasis::None),
+        Some(E1_MARK_CONTEXT_LOST) => Ok(MarkBasis::ContextLost),
+        Some(denied @ ("launch" | "empty-search" | "gui-instance")) => Err(MemError::Invalid(format!(
+            "{denied} does not repeat a withdrawal mark"
+        ))),
+        Some(_) => Err(MemError::Invalid(
+            "repeat basis is not an observed loss of the current mark".into(),
+        )),
+    }
 }
 
 pub(crate) fn replay_into(current: &Connection, staged: &Transaction<'_>) -> Result<u64> {
@@ -1180,11 +1502,15 @@ pub(crate) fn replay_into(current: &Connection, staged: &Transaction<'_>) -> Res
     let outbox = query_outbox(current)?;
     let fences = query_fences(current)?;
     let admits = query_admits(current)?;
+    let deliveries = query_native_deliveries(current)?;
+    let marks = query_mark_deliveries(current)?;
     for table in [
         "e1_bases",
         "e1_outbox",
         "e1_receipts",
         "e1_delivery_admits",
+        "e1_native_deliveries",
+        "e1_mark_deliveries",
         "e1_fences",
         "e1_rule_revisions",
         "e1_sources",
@@ -1254,7 +1580,62 @@ pub(crate) fn replay_into(current: &Connection, staged: &Transaction<'_>) -> Res
             params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12],
         )?;
     }
+    for row in &deliveries {
+        staged.execute(
+            "INSERT INTO e1_native_deliveries(attempt_id, owner_id, visibility, project_id, session_id, \
+             thread_id, turn_id, connection_id, revisions_json, packet_id, ground, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                row.attempt_id, row.owner_id, row.visibility, row.project_id, row.session_id,
+                row.thread_id, row.turn_id, row.connection_id, row.revisions_json, row.packet_id,
+                row.ground, row.created_at
+            ],
+        )?;
+    }
+    for row in &marks {
+        staged.execute(
+            "INSERT INTO e1_mark_deliveries(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+             attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                row.event_id, row.owner_id, row.visibility, row.project_id, row.session_id, row.thread_id,
+                row.attempt_id, row.turn_id, row.retired_json, row.withdrawn_json, row.condition, row.text,
+                row.created_at
+            ],
+        )?;
+    }
     Ok(rules.len() as u64)
+}
+
+struct ReplayNativeDelivery {
+    attempt_id: String,
+    owner_id: String,
+    visibility: String,
+    project_id: Option<String>,
+    session_id: String,
+    thread_id: String,
+    turn_id: String,
+    connection_id: String,
+    revisions_json: String,
+    packet_id: String,
+    ground: String,
+    created_at: i64,
+}
+
+struct ReplayMarkDelivery {
+    event_id: String,
+    owner_id: String,
+    visibility: String,
+    project_id: Option<String>,
+    session_id: String,
+    thread_id: String,
+    attempt_id: String,
+    turn_id: String,
+    retired_json: String,
+    withdrawn_json: String,
+    condition: String,
+    text: String,
+    created_at: i64,
 }
 
 struct ReplayRule {
@@ -1367,6 +1748,55 @@ fn query_admits(
             row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
             row.get(12)?,
         ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_native_deliveries(conn: &Connection) -> Result<Vec<ReplayNativeDelivery>> {
+    let mut stmt = conn.prepare(
+        "SELECT attempt_id, owner_id, visibility, project_id, session_id, thread_id, turn_id, \
+         connection_id, revisions_json, packet_id, ground, created_at FROM e1_native_deliveries",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ReplayNativeDelivery {
+            attempt_id: row.get(0)?,
+            owner_id: row.get(1)?,
+            visibility: row.get(2)?,
+            project_id: row.get(3)?,
+            session_id: row.get(4)?,
+            thread_id: row.get(5)?,
+            turn_id: row.get(6)?,
+            connection_id: row.get(7)?,
+            revisions_json: row.get(8)?,
+            packet_id: row.get(9)?,
+            ground: row.get(10)?,
+            created_at: row.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_mark_deliveries(conn: &Connection) -> Result<Vec<ReplayMarkDelivery>> {
+    let mut stmt = conn.prepare(
+        "SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, attempt_id, turn_id, \
+         retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ReplayMarkDelivery {
+            event_id: row.get(0)?,
+            owner_id: row.get(1)?,
+            visibility: row.get(2)?,
+            project_id: row.get(3)?,
+            session_id: row.get(4)?,
+            thread_id: row.get(5)?,
+            attempt_id: row.get(6)?,
+            turn_id: row.get(7)?,
+            retired_json: row.get(8)?,
+            withdrawn_json: row.get(9)?,
+            condition: row.get(10)?,
+            text: row.get(11)?,
+            created_at: row.get(12)?,
+        })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

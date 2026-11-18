@@ -340,6 +340,40 @@ CREATE TABLE IF NOT EXISTS e1_delivery_admits (
     ground TEXT NOT NULL DEFAULT 'local-admit-before-native-write',
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS e1_native_deliveries (
+    attempt_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    visibility TEXT NOT NULL,
+    project_id TEXT,
+    session_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    revisions_json TEXT NOT NULL,
+    packet_id TEXT NOT NULL,
+    ground TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    CHECK (ground = 'native-accepted')
+);
+CREATE INDEX IF NOT EXISTS idx_e1_native_deliveries_recipient
+    ON e1_native_deliveries(owner_id, visibility, session_id, thread_id);
+
+CREATE TABLE IF NOT EXISTS e1_mark_deliveries (
+    event_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    visibility TEXT NOT NULL,
+    project_id TEXT,
+    session_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    retired_json TEXT NOT NULL,
+    withdrawn_json TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 "#;
 
 pub(crate) fn ensure_e1(conn: &mut Connection) -> Result<()> {

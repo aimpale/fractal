@@ -182,6 +182,48 @@ impl AutomaticMemory {
             .map_err(|error| self.e1_result("e1_admit", error))
     }
 
+    /// Native acceptance of an already admitted attempt. Not part of `E1Memory`.
+    /// A local admit is not a delivery. The host calls this from `native-accepted`.
+    pub fn e1_confirm_delivery(
+        &mut self,
+        context: &handoff::E1Context,
+        confirm: &fractal_mem::E1DeliveryConfirm,
+    ) -> Result<(), String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let mut memory = self.open_explicit()?;
+        memory
+            .e1_confirm_delivery(&context, confirm)
+            .map_err(|error| self.e1_result("e1_confirm_delivery", error))
+    }
+
+    /// Withdrawal mark for a revision native-delivered to this session and thread.
+    /// `None` means no mark. An error must not be turned into a mark.
+    /// `repeat_basis` is `Some(fractal_mem::E1_MARK_CONTEXT_LOST)` only to repeat.
+    pub fn e1_withdrawal_mark(
+        &mut self,
+        context: &handoff::E1Context,
+        repeat_basis: Option<&str>,
+    ) -> Result<Option<fractal_mem::E1WithdrawalMark>, String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let mut memory = self.open_explicit()?;
+        memory
+            .e1_withdrawal_mark(&context, repeat_basis)
+            .map_err(|error| self.e1_result("e1_withdrawal_mark", error))
+    }
+
+    /// Bind the mark to this attempt's native turn. The same mark replays.
+    pub fn e1_confirm_mark(
+        &mut self,
+        context: &handoff::E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let mut memory = self.open_explicit()?;
+        memory
+            .e1_confirm_mark(&context, mark)
+            .map_err(|error| self.e1_result("e1_confirm_mark", error))
+    }
+
     fn e1_result(&mut self, phase: &str, error: MemError) -> String {
         let text = error.to_string();
         if matches!(
@@ -437,5 +479,82 @@ mod e1_adapter {
         }).unwrap_err();
         assert!(err.contains("not ready"), "{err}");
         assert!(!home.path().join("mem").join("store.db").exists());
+    }
+
+    #[test]
+    fn native_acceptance_is_required_before_a_withdrawal_mark() {
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let ctx = context(home.path());
+        automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "adapter-origin/confirm".into(),
+                context: ctx.clone(),
+                user_text: "Подтверждаю форму ответа.".into(),
+                change: E1RuleChange::Confirm {
+                    rule: E1RuleText {
+                        instruction: "Сначала строка «Итог».".into(),
+                        condition: "внутрикомандная сводка".into(),
+                        exceptions: vec!["Для учебного разбора оставляй шаги".into()],
+                    },
+                },
+            })
+            .unwrap();
+        let packet = automatic.e1_prepare(&ctx).unwrap();
+        automatic.e1_admit(&ctx, &packet).unwrap();
+        assert!(automatic.e1_withdrawal_mark(&ctx, None).unwrap().is_none());
+        let mut accepted = ctx.clone();
+        accepted.native.as_mut().unwrap().turn_id = Some("turn-1".into());
+        let revisions = packet
+            .revisions
+            .iter()
+            .map(|revision| fractal_mem::E1Revision {
+                source_id: revision.source_id.clone(),
+                memory_id: revision.memory_id.clone(),
+                revision: revision.revision,
+            })
+            .collect();
+        automatic
+            .e1_confirm_delivery(
+                &accepted,
+                &fractal_mem::E1DeliveryConfirm {
+                    turn_id: "turn-1".into(),
+                    packet_id: packet.packet_id.clone(),
+                    revisions,
+                },
+            )
+            .unwrap();
+        let target = fractal_mem::E1Revision {
+            source_id: packet.revisions[0].source_id.clone(),
+            memory_id: packet.revisions[0].memory_id.clone(),
+            revision: packet.revisions[0].revision,
+        };
+        let mut withdraw = ctx.clone();
+        withdraw.turn.origin_id = "withdraw-origin".into();
+        withdraw.turn.attempt_id = "attempt-withdraw".into();
+        automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "withdraw-origin/withdraw".into(),
+                context: withdraw,
+                user_text: "Отзываю требование.".into(),
+                change: E1RuleChange::Withdraw {
+                    target: crate::handoff::E1Revision {
+                        source_id: target.source_id.clone(),
+                        memory_id: target.memory_id.clone(),
+                        revision: target.revision,
+                    },
+                },
+            })
+            .unwrap();
+        let mut next = ctx.clone();
+        next.turn.origin_id = "next-origin".into();
+        next.turn.attempt_id = "attempt-next".into();
+        next.native.as_mut().unwrap().turn_id = Some("turn-next".into());
+        let mark = automatic.e1_withdrawal_mark(&next, None).unwrap().unwrap();
+        assert_eq!(mark.text, fractal_mem::E1_WITHDRAWAL_MARK_TEXT);
+        assert_eq!(mark.retired.revision, 1);
+        assert_eq!(mark.withdrawn.revision, 2);
+        automatic.e1_confirm_mark(&next, &mark).unwrap();
+        assert!(automatic.e1_withdrawal_mark(&next, None).unwrap().is_none());
     }
 }
