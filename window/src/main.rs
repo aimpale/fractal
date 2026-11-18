@@ -16,8 +16,8 @@ use fractal_execution::model::{
 use fractal_execution::protocol::{
     CommandEnvelope, PermissionView, Snapshot,
     OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_MEMORY_RULE,
-    OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT, OP_WORK_REVOKE,
-    OP_WORK_START, PROTOCOL,
+    OP_MEMORY_STATE, OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_SELECT,
+    OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -269,6 +269,10 @@ struct Ui {
     /// Last committed E1 rule revision per logical session. It addresses the
     /// next explicit correction/withdraw from the same history.
     last_rule: HashMap<String, fractal_execution::handoff::E1Revision>,
+    /// A correction whose ordinary Send is not yet confirmed. The typed rule
+    /// operation is emitted only after that exact request is accepted and its
+    /// origin/attempt are known.
+    pending_corrections: HashMap<String, (String, String, fractal_execution::handoff::E1Revision)>,
     suggested_page: Option<i32>,
     force_help: bool,
     force_scroll: bool,
@@ -361,6 +365,7 @@ impl Ui {
             last_history_refresh: Instant::now(),
             last_feed_sig: 0,
     last_rule: HashMap::new(),
+    pending_corrections: HashMap::new(),
             suggested_page: None,
             force_help: false,
             force_scroll: false,
@@ -855,7 +860,61 @@ impl Ui {
             }
             desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
-            OP_CHAT_SEND => { let _ = self.desk.observe_send(&host); }
+            OP_CHAT_SEND => {
+                let _ = self.desk.observe_send(&host);
+                let pending = self.pending_corrections.remove(&command.request_id);
+                let mut correction_dispatched = false;
+                if let Some((session_id, instruction, target)) = pending {
+                    if host.outcome == "accepted" {
+                        let origin = host.result.get("origin_id").and_then(Value::as_str).unwrap_or("");
+                        let attempt = host.result.get("attempt_id").and_then(Value::as_str).unwrap_or("");
+                        if origin.is_empty() || attempt.is_empty() {
+                            self.status = "Поправка не отправлена: host не вернул accepted origin/attempt".into();
+                        } else {
+                            let _ = self.command(
+                                OP_MEMORY_RULE,
+                                serde_json::json!({"session_id": session_id}),
+                                serde_json::json!({
+                                    "user_text": "",
+                                    "origin_id": origin,
+                                    "expected_attempt_id": attempt,
+                                    "change": {"kind": "correct", "target": target, "instruction": instruction},
+                                }),
+                            );
+                            correction_dispatched = true;
+                            self.status = format!(
+                                "Поправка привязана к принятой реплике; commit r{} ожидается в этой истории",
+                                target.revision
+                            );
+                        }
+                    } else {
+                        self.status = "Поправка не применена: Send отклонён; правило не изменено, прежняя реплика не привязана".into();
+                    }
+                }
+                // A tab that received the rule from another source history
+                // learns the exact address from the host, not from a guessed row.
+                if host.outcome == "accepted" && !correction_dispatched && !session.is_empty()
+                    && !self.last_rule.contains_key(session) {
+                    let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
+                }
+            }
+            OP_MEMORY_STATE => {
+                if host.outcome == "accepted" {
+                    if host.result.get("kind").and_then(Value::as_str) == Some("rule") {
+                        if let Some(revision) = host.result.get("revisions").and_then(Value::as_array).and_then(|items| items.first()) {
+                            if let Ok(revision) = serde_json::from_value::<fractal_execution::handoff::E1Revision>(revision.clone()) {
+                                self.status = format!(
+                                    "Правило доступно: r{} · {}/{}",
+                                    revision.revision, revision.memory_id, revision.source_id
+                                );
+                                self.last_rule.insert(session.to_string(), revision);
+                            }
+                        }
+                    } else {
+                        self.status = "Правило в памяти не найдено; /remember <инструкция> | <условие> | <исключения>".into();
+                    }
+                }
+            }
             OP_MEMORY_RULE => {
                 if host.outcome == "accepted" {
                     if let Ok(receipt) = serde_json::from_value::<fractal_execution::handoff::E1RuleReceipt>(host.result.clone()) {
@@ -1386,28 +1445,21 @@ impl Ui {
             Ok(value) => value,
             Err(error) => { self.status = error.to_string(); return; }
         };
-        // The correction is an ordinary reply in the same native thread; the
-        // typed commit is bound to that exact accepted input afterwards.
-        let send = self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id}), payload);
-        let rule = self.command(
-            OP_MEMORY_RULE,
-            serde_json::json!({"session_id": session_id}),
-            serde_json::json!({
-                "user_text": "",
-                "bind_last_user": true,
-                "change": {"kind": "correct", "target": target, "instruction": rest},
-            }),
-        );
-        match (send, rule) {
-            (Ok(_), Ok(_)) => {
-                self.status = format!(
-                    "Поправка отправлена обычной репликой; commit r{} будет в этой же истории",
-                    target.revision
-                )
+        // The correction is an ordinary reply in the same native thread. The
+        // typed commit is emitted only after this exact request is accepted,
+        // bound to the origin/attempt the host returns for it.
+        let request_id = match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id.clone()}), payload) {
+            Ok(id) => id,
+            Err(error) => {
+                self.status = format!("Реплика не отправлена: {}", short_chars(&error, 300));
+                return;
             }
-            (Err(error), _) => self.status = format!("Реплика не отправлена: {}", short_chars(&error, 300)),
-            (_, Err(error)) => self.status = format!("Реплика отправлена, commit не отправлен: {}", short_chars(&error, 300)),
-        }
+        };
+        self.pending_corrections.insert(request_id, (session_id, rest.to_string(), target.clone()));
+        self.status = format!(
+            "Отправляю поправку обычной репликой; commit r{} — только после подтверждения принятого Send",
+            target.revision
+        );
     }
 
     fn memory_forget(&mut self) {
@@ -1434,13 +1486,16 @@ impl Ui {
             self.status = "Сначала откройте сессию".into();
             return;
         };
-        match self.last_rule.get(&session_id) {
-            Some(revision) => self.status = format!(
-                "Правило: r{} · {}/{}; /correct <текст>, /forget",
+        // Ask the host for the actual current address; a verification tab may
+        // have received the rule from a different source history.
+        let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session_id.clone()}), Value::Null);
+        self.status = match self.last_rule.get(&session_id) {
+            Some(revision) => format!(
+                "Запрашиваю актуальный адрес; известно r{} · {}/{}",
                 revision.revision, revision.memory_id, revision.source_id
             ),
-            None => self.status = "Правило не подтверждено. /remember <инструкция> | <условие> | <исключения через ;>".into(),
-        }
+            None => "Запрашиваю адрес правила у host…".into(),
+        };
     }
 
     fn start_unbound(&mut self) {

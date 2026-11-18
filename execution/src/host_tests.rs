@@ -38,8 +38,9 @@ impl Fixture {
         let server = ipc::start_server(&home, 7).unwrap();
         let observer = work::Observer::start(&home).unwrap();
         let diagnostics = crate::health::Health::new(&home);
+        let e1_memory_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (backend, native) = Backend::test_channel();
-        let mut live = LiveSession::new(&home);
+        let mut live = LiveSession::new(&home, e1_memory_epoch.clone());
         live.backend = Some(backend);
         live.backend_started = true;
         live.connected = true;
@@ -86,6 +87,8 @@ impl Fixture {
                 shutdown: false,
                 no_clients_since: None,
                 client: None,
+                e1_memory_epoch,
+                attached_clients: HashMap::new(),
             },
             native,
             spawned,
@@ -825,6 +828,7 @@ fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
         f.host.handle_command(f.command("e1-correction-turn", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload(correction))).receipt.outcome,
         "accepted"
     );
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().expect("accepted attempt");
     let origin = f
         .host
         .state
@@ -838,12 +842,40 @@ fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
         .origin_id
         .clone();
     let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+
+    // A rule operation that names another (or no longer current) attempt must
+    // not attach to a previous accepted reply.
+    let stale = f.host.handle_command(f.rule_request(
+        "e1-correct-stale",
+        &session,
+        serde_json::json!({
+            "user_text": "",
+            "origin_id": origin.clone(),
+            "expected_attempt_id": "turn-not-current",
+            "change": { "kind": "correct", "target": target, "instruction": R2 },
+        }),
+    ));
+    assert_eq!(stale.receipt.code, "stale_revision");
+    let wrong_origin = f.host.handle_command(f.rule_request(
+        "e1-correct-wrong-origin",
+        &session,
+        serde_json::json!({
+            "user_text": "",
+            "origin_id": "01234567-0000-4000-8000-000000000000",
+            "expected_attempt_id": attempt,
+            "change": { "kind": "correct", "target": target, "instruction": R2 },
+        }),
+    ));
+    assert_eq!(wrong_origin.receipt.code, "conflict");
+    assert_eq!(state.lock().unwrap().current.as_ref().unwrap().0.revision, 1, "rejected corrections must not change memory");
+
     let corrected = f.host.handle_command(f.rule_request(
         "e1-correct-bind",
         &session,
         serde_json::json!({
             "user_text": "",
-            "bind_last_user": true,
+            "origin_id": origin.clone(),
+            "expected_attempt_id": attempt,
             "change": { "kind": "correct", "target": target, "instruction": R2 },
         }),
     ));
@@ -861,6 +893,122 @@ fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
         "the correction is bound to the same origin: {}",
         commit.meta
     );
+}
+
+impl Fixture {
+    fn new_fixture_session(
+        &mut self,
+        state: Arc<std::sync::Mutex<E1FixtureState>>,
+        thread: &str,
+    ) -> (String, Receiver<NativeCommand>) {
+        let session = self.host.state.new_session("codex").unwrap();
+        let project = self.host.state.project_of_session(&session).unwrap().clone();
+        let (backend, native) = Backend::test_channel();
+        let mut live = LiveSession::new(&self.host.home, self.host.e1_memory_epoch.clone());
+        live.backend = Some(backend);
+        live.backend_started = true;
+        live.connected = true;
+        live.connection_epoch = 11;
+        live.binding_provider = "codex".into();
+        live.binding_policy = "unspecified".into();
+        live.binding_native = thread.into();
+        live.binding_cwd = project.path.clone();
+        live.effective_model = "fixture-model".into();
+        live.effective_effort = "low".into();
+        live.scope_confirmed = true;
+        live.scope_kind = ScopeKind::ReadOnly { root: PathBuf::from(&project.path) };
+        live.catalog.models.push(crate::model::ModelChoice {
+            id: "fixture-model".into(), label: "Fixture".into(), detail: String::new(),
+            efforts: vec![], default_effort: String::new(),
+        });
+        live.e1_fixture = Some(Box::new(E1FixtureMemory { state }));
+        self.host.live.insert(session.clone(), live);
+        let target = self.host.state.session_mut(&session).unwrap();
+        target.native_session_id = Some(thread.into());
+        target.model = "fixture-model".into();
+        target.effort = "low".into();
+        (session, native)
+    }
+}
+
+#[test]
+fn e1_memory_state_exposes_the_rule_address_to_another_tab() {
+    let mut f = Fixture::new();
+    let source = f.attached_primary();
+    f.ready_codex(&source);
+    let state = f.install_e1_memory(&source);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm-source", &source, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    let (verification, _native) = f.new_fixture_session(state.clone(), "thread-verification");
+    let reply = f.host.handle_command(f.command(
+        "e1-state-verification",
+        OP_MEMORY_STATE,
+        serde_json::json!({ "session_id": verification }),
+        serde_json::Value::Null,
+    ));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    assert_eq!(reply.receipt.result["kind"], "rule");
+    assert_eq!(reply.receipt.result["revisions"][0]["memory_id"], "mem-1");
+    assert_eq!(reply.receipt.result["revisions"][0]["revision"], 1);
+}
+
+#[test]
+fn e1_withdraw_in_another_tab_fences_a_queued_memo() {
+    let mut f = Fixture::new();
+    let source = f.attached_primary();
+    f.ready_codex(&source);
+    let state = f.install_e1_memory(&source);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &source, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let (verification, mut native) = f.new_fixture_session(state.clone(), "thread-b");
+    assert_eq!(
+        f.host.handle_command(f.command("e1-memo-b", OP_CHAT_SEND, serde_json::json!({ "session_id": verification }), send_payload("сводка в другой вкладке"))).receipt.outcome,
+        "accepted"
+    );
+    let (memo, fence) = match native.try_recv().expect("memo prompt") {
+        NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
+        other => panic!("expected a memo prompt, got {other:?}"),
+    };
+    assert!(fence.check(&memo).is_ok());
+    let withdrawn = f.host.handle_command(f.rule_request(
+        "e1-withdraw-other-tab",
+        &source,
+        serde_json::json!({ "user_text": "Отзываю", "change": { "kind": "withdraw", "target": target } }),
+    ));
+    assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
+    assert!(fence.check(&memo).is_err(), "a withdrawal in another tab must invalidate the queued memo");
+}
+
+#[test]
+fn e1_input_owner_leave_before_write_drops_only_the_memo() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    f.host.live.get_mut(&session).unwrap().connected = false;
+    let reply = f.host.handle_command_with_client(
+        f.command("e1-owner-queued", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("сводка после ухода владельца")),
+        Some(ClientContext { client_id: "client-owner".into(), generation: 9 }),
+    );
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    assert!(f.host.live.get(&session).unwrap().queued.is_some());
+    f.host.attached_clients.insert("client-owner".into(), 9);
+    f.host.note_client_gone("client-owner");
+    f.ready_codex(&session);
+    f.host.try_send_queued(&session).expect("ordinary send continues");
+    let prompt = f.next_prompt();
+    assert!(prompt.ends_with("сводка после ухода владельца"), "{prompt}");
+    assert!(!prompt.contains("Условие:"), "the memo must drop, the ordinary turn stays: {prompt}");
+    assert!(state.lock().unwrap().admits.is_empty(), "the stale memo reached memory admission");
 }
 
 impl Drop for Fixture {
@@ -1305,7 +1453,7 @@ fn unknown_scopes_do_not_both_queue_and_confirmed_roots_can() {
     f.host.state.ensure_project(&std::fs::canonicalize(&other).unwrap());
     let second = f.host.state.new_session("grok").unwrap();
     let (backend, native_b) = Backend::test_channel();
-    let mut live = super::LiveSession::new(&f.host.home);
+    let mut live = super::LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone());
     live.backend = Some(backend);
     live.backend_started = true;
     live.connected = false;

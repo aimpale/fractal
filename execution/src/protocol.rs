@@ -35,6 +35,9 @@ pub const OP_CHAT_NATIVE: &str = "chat.native_command";
 /// Explicit, typed E1 rule operation (confirm/correct/withdraw). Ordinary text
 /// never reaches this path: the payload carries a canonical `E1RuleChange`.
 pub const OP_MEMORY_RULE: &str = "memory.rule";
+/// Read-only current-rule address for a tab that received the rule from
+/// another logical history. Never commits or withdraws.
+pub const OP_MEMORY_STATE: &str = "memory.state";
 pub const OP_ATTACHMENT_PREPARE: &str = "attachment.prepare";
 pub const OP_ATTACHMENT_REMOVE: &str = "attachment.remove";
 pub const OP_CHAT_STOP: &str = "chat.stop";

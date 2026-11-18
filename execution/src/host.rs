@@ -26,7 +26,7 @@ use crate::protocol::{
     bounded_snapshot_state, CatalogView, CommandEnvelope, PermissionView, Snapshot,
     WireReply, OP_ACTIVITY_PAGE, OP_ATTACHMENT_PREPARE, OP_ATTACHMENT_REMOVE, OP_CHAT_CONFIG,
     OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
-    OP_MEMORY_RULE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE,
+    OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_SESSION_CLOSE,
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
     OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_VIEWER_SAVE, OP_WORK_INSPECT,
     OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
@@ -201,7 +201,7 @@ impl LiveSession {
         }
     }
 
-    fn new(home: &Path) -> Self {
+    fn new(home: &Path, memory_epoch: Arc<std::sync::atomic::AtomicU64>) -> Self {
         Self {
             backend: None,
             native_user_started: false,
@@ -232,7 +232,7 @@ impl LiveSession {
             diagnostics_lost: 0,
             memory: AutomaticMemory::new(home),
             e1_fixture: None,
-            e1_fence: crate::backend::E1Fence::new(Some(home.to_path_buf())),
+            e1_fence: crate::backend::E1Fence::with_epoch(Some(home.to_path_buf()), memory_epoch),
             e1_client_generation: 0,
             binding_cwd: String::new(),
             binding_policy: String::new(),
@@ -345,6 +345,11 @@ pub struct Host {
     shutdown: bool,
     no_clients_since: Option<Instant>,
     client: Option<ClientContext>,
+    /// One memory epoch for the whole authority; all tabs share it.
+    e1_memory_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Confirmed IPC connections by client_id, used to invalidate a queued
+    /// admission when its input owner leaves before the native write.
+    attached_clients: HashMap<String, u64>,
 }
 
 pub fn run(options: HostOptions) -> Result<(), String> {
@@ -420,6 +425,8 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         shutdown: false,
         no_clients_since: None,
         client: None,
+        e1_memory_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        attached_clients: HashMap::new(),
     };
     host.notice("Host epoch запущен; fresh state version3; focus does not prepare a native actor");
     host.run_loop()
@@ -443,9 +450,7 @@ impl Host {
             for _ in 0..32 {
                 match self.server.incoming.try_recv() {
                     Ok(ServerIncoming::Connected { client_id, client_generation }) => {
-                        // The handshake itself establishes the client
-                        // generation; the first command carries it explicitly.
-                        let _ = (client_id, client_generation);
+                        self.attached_clients.insert(client_id, client_generation);
                         self.no_clients_since = None;
                     }
                     Ok(ServerIncoming::Command { client_id, client_generation, command, reply }) => {
@@ -479,8 +484,7 @@ impl Host {
                         }
                     }
                     Ok(ServerIncoming::Disconnected { client_id }) => {
-                        let _ = client_id;
-                        self.no_clients_since = Some(Instant::now());
+                        self.note_client_gone(&client_id);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -769,6 +773,21 @@ fn payload_hash(command: &CommandEnvelope) -> String {
 }
 
 impl Host {
+    fn note_client_gone(&mut self, client_id: &str) {
+        if let Some(generation) = self.attached_clients.remove(client_id) {
+            for live in self.live.values_mut() {
+                if live.e1_client_generation == generation {
+                    // The accepted ordinary input keeps its durable attempt, but
+                    // its optional memo can no longer be admitted under a gone
+                    // client incarnation.
+                    live.e1_client_generation = 0;
+                    live.e1_fence.invalidate_client();
+                }
+            }
+        }
+        self.no_clients_since = Some(Instant::now());
+    }
+
     fn handle_command_with_client(&mut self, command: CommandEnvelope, client: Option<ClientContext>) -> WireReply {
         let previous = std::mem::replace(&mut self.client, client);
         let reply = self.handle_command(command);
@@ -850,7 +869,7 @@ impl Host {
             }
         }
 
-        let read_only = matches!(op.as_str(), OP_WORK_STATUS | OP_WORK_INSPECT);
+        let read_only = matches!(op.as_str(), OP_WORK_STATUS | OP_WORK_INSPECT | OP_MEMORY_STATE);
         if request_id.is_empty() || request_id.len() > 160 {
             return self.reply(self.reject(&command, "invalid_request_id", "request ID must be 1..160 bytes"), None);
         }
@@ -887,6 +906,7 @@ impl Host {
             OP_CHAT_CONFIG => self.command_config(&command),
             OP_CHAT_NATIVE => self.command_native(&command),
             OP_MEMORY_RULE => self.command_memory_rule(&command),
+            OP_MEMORY_STATE => self.command_memory_state(&command),
             OP_ATTACHMENT_PREPARE => self.command_attachment_prepare(&command),
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
@@ -1567,7 +1587,7 @@ impl Host {
             return Ok(());
         }
         if !self.live.contains_key(session_id) {
-            self.live.insert(session_id.to_string(), LiveSession::new(&self.home));
+            self.live.insert(session_id.to_string(), LiveSession::new(&self.home, self.e1_memory_epoch.clone()));
         }
         let cwd = self.session_cwd(session_id)?;
         let policy = if session.requested_mode.is_empty() { "unspecified".to_string() } else { session.requested_mode.clone() };
@@ -2103,42 +2123,50 @@ impl Host {
             }
             E1RuleChange::Withdraw { .. } => {}
         }
-        let bind_last_user = command
-            .payload
-            .get("bind_last_user")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        let bound_origin = if bind_last_user {
-            session.in_flight.as_ref().and_then(|attempt| {
-                session
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|message| {
-                        message.id == format!("user-{attempt}")
-                            && message.meta == "direct_user"
-                            && !message.origin_id.is_empty()
-                    })
-                    .map(|message| message.origin_id.clone())
-            })
-        } else {
-            None
-        };
-        if bind_last_user && bound_origin.is_none() {
-            return self.reject(
-                command,
-                "not_found",
-                "нет принятой реплики для привязки поправки; сначала отправьте обычную реплику",
-            );
-        }
-        let origin_id = command
+        let requested_origin = command
             .payload
             .get("origin_id")
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty() && value.len() <= 160)
-            .map(str::to_string)
-            .or(bound_origin)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .map(str::to_string);
+        let requested_attempt = command
+            .payload
+            .get("expected_attempt_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty() && value.len() <= 160)
+            .map(str::to_string);
+        let binds_reply = matches!(&change, E1RuleChange::Correct { .. });
+        if binds_reply && (requested_origin.is_some() || requested_attempt.is_some()) {
+            let Some(origin) = requested_origin.as_deref() else {
+                return self.reject(command, "invalid_argument", "origin_id is required with expected_attempt_id");
+            };
+            if let Some(attempt) = requested_attempt.as_deref() {
+                if session.in_flight.as_deref() != Some(attempt) {
+                    return self.reject(
+                        command,
+                        "stale_revision",
+                        "поправка относится не к текущей принятой реплике; связь с прежним origin отклонена",
+                    );
+                }
+                let Some(message) = session
+                    .messages
+                    .iter()
+                    .find(|message| message.id == format!("user-{attempt}") && message.meta == "direct_user")
+                else {
+                    return self.reject(command, "not_found", "принятая реплика для поправки не найдена");
+                };
+                if message.origin_id != origin {
+                    return self.reject(command, "conflict", "origin не совпадает с принятой репликой");
+                }
+            } else if !session
+                .messages
+                .iter()
+                .any(|message| message.role == "you" && message.meta == "direct_user" && message.origin_id == origin)
+            {
+                return self.reject(command, "not_found", "origin не принадлежит принятой реплике этой сессии");
+            }
+        }
+        let origin_id = requested_origin.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let identity = E1TurnIdentity {
             session_id: session_id.clone(),
             attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -2167,7 +2195,7 @@ impl Host {
         // An explicit rule operation does not need a native turn; make the
         // logical session's memory seam available even before the first send.
         if !self.live.contains_key(&session_id) {
-            self.live.insert(session_id.clone(), LiveSession::new(&self.home));
+            self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone()));
         }
         let result = match self.live.get_mut(&session_id) {
             Some(live) => live.e1_rule(&rule_command),
@@ -2188,10 +2216,9 @@ impl Host {
             return self.reject(command, "memory_rejected", "memory returned a receipt for another event or an invalid revision");
         }
         // Any committed rule operation invalidates memos that were prepared
-        // before it, including one already sitting in the native actor queue.
-        for live in self.live.values_mut() {
-            live.e1_fence.bump_memory_epoch();
-        }
+        // before it, in every tab of this owner, including one already sitting
+        // in a native actor queue.
+        self.e1_memory_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         crate::handoff::e1_observe(
             &self.home,
             "rule-committed",
@@ -2264,6 +2291,53 @@ impl Host {
             reply.code = "history_not_durable".into();
             reply.message = format!("memory commit exists but the visible history was not saved; no retry: {error}");
         }
+        reply
+    }
+
+    /// Read-only current rule address for this logical session. A tab that
+    /// received the rule from another source history can address its
+    /// correction without owning the original commit row.
+    fn command_memory_state(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(session_id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(session) = self.state.session(&session_id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.is_work() {
+            return self.reject(command, "unsupported", "coordinated work session has no ordinary rule address");
+        }
+        let identity = E1TurnIdentity {
+            session_id: session_id.clone(),
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            origin_id: uuid::Uuid::new_v4().to_string(),
+            owner_epoch: self.epoch,
+            client_generation: self.e1_client_generation(&session_id),
+            context_generation: session.context_generation,
+        };
+        let Some(context) = self.e1_context(&session_id, identity) else {
+            return self.reject(command, "not_found", "session has no cwd/scope for a memory state read");
+        };
+        if !self.live.contains_key(&session_id) {
+            self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone()));
+        }
+        let packet = self.live.get_mut(&session_id).and_then(|live| live.e1_prepare(&context));
+        let mut reply = CommandReceipt::accepted(
+            &command.request_id,
+            &command.op,
+            self.seq.saturating_add(1),
+            "read-only memory state",
+        );
+        reply.result = match packet {
+            Some(packet) => serde_json::json!({
+                "kind": "rule",
+                "packet_id": packet.packet_id,
+                "visibility": packet.visibility,
+                "revisions": packet.revisions,
+                "text_sha256": sha256(&packet.text),
+            }),
+            None => serde_json::json!({"kind": "none"}),
+        };
         reply
     }
 
@@ -2448,7 +2522,7 @@ impl Host {
         message.id = format!("user-{attempt_id}");
         message.status = "pending".into();
         message.meta = if native_command {"native_command"} else {"direct_user"}.into();
-        message.origin_id = origin_id;
+        message.origin_id = origin_id.clone();
         target.messages.push(message);
         target.in_flight = Some(attempt_id.clone());
         target.recovery_state="idle".into();
@@ -2536,11 +2610,17 @@ impl Host {
             self.seq.saturating_add(1),
             "input accepted and durably recorded",
         );
-        receipt.result = serde_json::to_value(ChatSendResult {
+        let mut result = serde_json::to_value(ChatSendResult {
             attempt_id,
             config_revision: expected_config,
             draft_ack: DraftAck { session_id, draft_revision, client_edit_id: edit_id, cleared },
         }).unwrap_or(serde_json::Value::Null);
+        if let Some(object) = result.as_object_mut() {
+            // The exact E1 origin is part of the accepted-send evidence; a
+            // correction names it instead of guessing "the last reply".
+            object.insert("origin_id".into(), serde_json::Value::String(origin_id));
+        }
+        receipt.result = result;
         receipt
     }
 
@@ -3357,15 +3437,21 @@ impl Host {
             if self.poll_native() | self.poll_work() { self.seq = self.seq.saturating_add(1); }
             for _ in 0..4 {
                 let Ok(incoming) = self.server.incoming.try_recv() else { break };
-                if let ServerIncoming::Command { client_id, client_generation, command, reply } = incoming {
-                    let mut response = self.handle_command_with_client(
-                        command,
-                        Some(ClientContext { client_id, generation: client_generation }),
-                    );
-                    self.seq = self.seq.saturating_add(1);
-                    response.snapshot_seq = self.seq;
-                    response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
-                    let _ = reply.try_send(response);
+                match incoming {
+                    ServerIncoming::Command { client_id, client_generation, command, reply } => {
+                        let mut response = self.handle_command_with_client(
+                            command,
+                            Some(ClientContext { client_id, generation: client_generation }),
+                        );
+                        self.seq = self.seq.saturating_add(1);
+                        response.snapshot_seq = self.seq;
+                        response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
+                        let _ = reply.try_send(response);
+                    }
+                    ServerIncoming::Connected { client_id, client_generation } => {
+                        self.attached_clients.insert(client_id, client_generation);
+                    }
+                    ServerIncoming::Disconnected { client_id } => self.note_client_gone(&client_id),
                 }
             }
             std::thread::sleep(Duration::from_millis(3));

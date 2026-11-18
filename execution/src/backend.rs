@@ -266,7 +266,6 @@ pub fn event_channel() -> (crate::queue::Sender<Event>, crate::queue::Receiver<E
 
 #[derive(Debug, Default)]
 struct E1FenceState {
-    memory_epoch: AtomicU64,
     owner_epoch: AtomicU64,
     client_generation: AtomicU64,
     context_generation: AtomicU64,
@@ -279,12 +278,19 @@ struct E1FenceState {
 #[derive(Clone, Debug)]
 pub struct E1Fence {
     state: Arc<E1FenceState>,
+    /// Owner-wide memory epoch. Every tab of the same authority shares this
+    /// value, so a withdrawal in one tab invalidates a memo queued in another.
+    memory_epoch: Arc<AtomicU64>,
     home: Option<PathBuf>,
 }
 
 impl E1Fence {
     pub fn new(home: Option<PathBuf>) -> Self {
-        Self { state: Arc::new(E1FenceState::default()), home }
+        Self::with_epoch(home, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_epoch(home: Option<PathBuf>, memory_epoch: Arc<AtomicU64>) -> Self {
+        Self { state: Arc::new(E1FenceState::default()), memory_epoch, home }
     }
 
     pub fn set_identity(&self, owner_epoch: u64, client_generation: u64, context_generation: u64) {
@@ -297,12 +303,27 @@ impl E1Fence {
         self.state.context_generation.store(context_generation, Ordering::SeqCst);
     }
 
+    /// The client that owned the accepted ordinary input has gone before the
+    /// actor wrote the turn. A queued memo must no longer be admitted; the
+    /// ordinary turn itself may still be written.
+    pub fn invalidate_client(&self) {
+        self.state.client_generation.store(0, Ordering::SeqCst);
+    }
+
+    pub fn client_generation(&self) -> u64 {
+        self.state.client_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn context_generation(&self) -> u64 {
+        self.state.context_generation.load(Ordering::SeqCst)
+    }
+
     pub fn bump_memory_epoch(&self) -> u64 {
-        self.state.memory_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+        self.memory_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
 
     pub fn memory_epoch(&self) -> u64 {
-        self.state.memory_epoch.load(Ordering::SeqCst)
+        self.memory_epoch.load(Ordering::SeqCst)
     }
 
     /// Fail closed unless the exact admitted identity is still current at the
@@ -317,7 +338,7 @@ impl E1Fence {
         if self.state.context_generation.load(Ordering::SeqCst) != admission.context_generation {
             return Err("context generation changed after admission".into());
         }
-        if self.state.memory_epoch.load(Ordering::SeqCst) != admission.memory_epoch {
+        if self.memory_epoch.load(Ordering::SeqCst) != admission.memory_epoch {
             return Err("memory revision changed or rule withdrawn after admission".into());
         }
         Ok(())
