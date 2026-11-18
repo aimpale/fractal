@@ -7,7 +7,7 @@
 //! pump path.
 
 use crate::admission::{self, ScopeKind, WriteScope};
-use crate::backend::{Backend, Command as NativeCommand, Event as NativeEvent, PermissionRequest};
+use crate::backend::{Backend, Command as NativeCommand, Event as NativeEvent, PermissionRequest, TurnComponents};
 use crate::diagnostics::DiagBatch;
 use crate::handoff::{
     E1Admission, E1Context, E1Memory, E1NativeBinding, E1Packet, E1RuleChange, E1RuleCommand,
@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PROMPT_LIMIT_CHARS: usize = 120_000;
@@ -80,6 +80,49 @@ struct E1Envelope {
     identity: E1TurnIdentity,
     context: E1Context,
     packet: Option<E1Packet>,
+}
+
+#[derive(Clone)]
+struct E1Delivery {
+    attempt_id: String,
+    context: E1Context,
+    packet: E1Packet,
+}
+
+#[derive(Clone)]
+struct E1Mark {
+    attempt_id: String,
+    context: E1Context,
+    mark: fractal_mem::E1WithdrawalMark,
+}
+
+#[cfg(test)]
+pub(crate) trait E1WithdrawalHooks {
+    fn e1_confirm_delivery(
+        &mut self,
+        context: &E1Context,
+        confirm: &fractal_mem::E1DeliveryConfirm,
+    ) -> Result<(), String>;
+    fn e1_withdrawal_mark(
+        &mut self,
+        context: &E1Context,
+        repeat_basis: Option<&str>,
+    ) -> Result<Option<fractal_mem::E1WithdrawalMark>, String>;
+    fn e1_stage_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String>;
+    fn e1_release_unwritten_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String>;
+    fn e1_confirm_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String>;
 }
 
 struct TurnState {
@@ -148,6 +191,16 @@ struct LiveSession {
     /// Test-only E1 seam override. Production uses the host's real
     /// `AutomaticMemory` (memory.rs) through the same trait.
     e1_fixture: Option<Box<dyn E1Memory>>,
+    /// Exact admitted packet awaiting the successful turn/start response.
+    e1_delivery: Option<E1Delivery>,
+    /// Exact withdrawal mark written with the current attempt, awaiting the
+    /// successful turn/start response. Kept while the outcome is unknown so a
+    /// later ordinary send cannot duplicate the same mark.
+    e1_mark: Option<E1Mark>,
+    /// Test-only hooks for the concrete AutomaticMemory methods that are not
+    /// part of the published E1Memory trait.
+    #[cfg(test)]
+    e1_withdrawal_fixture: Option<Box<dyn E1WithdrawalHooks>>,
     /// Shared with the native actor: the final admission is re-checked there at
     /// the actual `turn/start` serialization.
     e1_fence: crate::backend::E1Fence,
@@ -208,7 +261,71 @@ impl LiveSession {
         }
     }
 
-    fn new(home: &Path, memory_epoch: Arc<std::sync::atomic::AtomicU64>) -> Self {
+    fn e1_confirm_delivery(
+        &mut self,
+        context: &E1Context,
+        confirm: &fractal_mem::E1DeliveryConfirm,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(fixture) = self.e1_withdrawal_fixture.as_mut() {
+            return fixture.e1_confirm_delivery(context, confirm);
+        }
+        self.memory.e1_confirm_delivery(context, confirm)
+    }
+
+    fn e1_withdrawal_mark(
+        &mut self,
+        context: &E1Context,
+        repeat_basis: Option<&str>,
+    ) -> Result<Option<fractal_mem::E1WithdrawalMark>, String> {
+        #[cfg(test)]
+        if let Some(fixture) = self.e1_withdrawal_fixture.as_mut() {
+            return fixture.e1_withdrawal_mark(context, repeat_basis);
+        }
+        self.memory.e1_withdrawal_mark(context, repeat_basis)
+    }
+
+    fn e1_stage_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(fixture) = self.e1_withdrawal_fixture.as_mut() {
+            return fixture.e1_stage_mark(context, mark);
+        }
+        self.memory.e1_stage_mark(context, mark)
+    }
+
+    fn e1_release_unwritten_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(fixture) = self.e1_withdrawal_fixture.as_mut() {
+            return fixture.e1_release_unwritten_mark(context, mark);
+        }
+        self.memory.e1_release_unwritten_mark(context, mark)
+    }
+
+    fn e1_confirm_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(fixture) = self.e1_withdrawal_fixture.as_mut() {
+            return fixture.e1_confirm_mark(context, mark);
+        }
+        self.memory.e1_confirm_mark(context, mark)
+    }
+
+    fn new(
+        home: &Path,
+        memory_epoch: Arc<std::sync::atomic::AtomicU64>,
+        e1_gate: Arc<Mutex<()>>,
+    ) -> Self {
         Self {
             backend: None,
             native_user_started: false,
@@ -239,7 +356,15 @@ impl LiveSession {
             diagnostics_lost: 0,
             memory: AutomaticMemory::new(home),
             e1_fixture: None,
-            e1_fence: crate::backend::E1Fence::with_epoch(Some(home.to_path_buf()), memory_epoch),
+            e1_delivery: None,
+            e1_mark: None,
+            #[cfg(test)]
+            e1_withdrawal_fixture: None,
+            e1_fence: crate::backend::E1Fence::with_epoch_gate(
+                Some(home.to_path_buf()),
+                memory_epoch,
+                e1_gate,
+            ),
             e1_client_generation: 0,
             binding_cwd: String::new(),
             binding_policy: String::new(),
@@ -356,6 +481,9 @@ pub struct Host {
     client: Option<ClientContext>,
     /// One memory epoch for the whole authority; all tabs share it.
     e1_memory_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Serializes rule commit + epoch publication with the actor's final
+    /// admission check + bounded write. Released before any native RPC wait.
+    e1_gate: Arc<Mutex<()>>,
     /// Confirmed IPC connections by client_id, used to invalidate a queued
     /// admission when its input owner leaves before the native write.
     attached_clients: HashMap<String, u64>,
@@ -435,6 +563,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         no_clients_since: None,
         client: None,
         e1_memory_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        e1_gate: Arc::new(Mutex::new(())),
         attached_clients: HashMap::new(),
     };
     host.notice("Host epoch запущен; fresh state version3; focus does not prepare a native actor");
@@ -1597,7 +1726,7 @@ impl Host {
             return Ok(());
         }
         if !self.live.contains_key(session_id) {
-            self.live.insert(session_id.to_string(), LiveSession::new(&self.home, self.e1_memory_epoch.clone()));
+            self.live.insert(session_id.to_string(), LiveSession::new(&self.home, self.e1_memory_epoch.clone(), self.e1_gate.clone()));
         }
         let cwd = self.session_cwd(session_id)?;
         let policy = if session.requested_mode.is_empty() { "unspecified".to_string() } else { session.requested_mode.clone() };
@@ -2238,8 +2367,13 @@ impl Host {
         // An explicit rule operation does not need a native turn; make the
         // logical session's memory seam available even before the first send.
         if !self.live.contains_key(&session_id) {
-            self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone()));
+            self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone(), self.e1_gate.clone()));
         }
+        // Keep the SQLite commit and epoch publication indivisible with respect
+        // to the actor's final fence check + bounded write. The actor releases
+        // the gate before it waits for the native RPC response.
+        let commit_gate = self.e1_gate.clone();
+        let _commit_guard = commit_gate.lock().unwrap();
         let result = match self.live.get_mut(&session_id) {
             Some(live) => live.e1_rule(&rule_command),
             None => return self.reject(command, "native_unavailable", "live session not found"),
@@ -2401,7 +2535,7 @@ impl Host {
             return self.reject(command, "not_found", "session has no cwd/scope for a memory state read");
         };
         if !self.live.contains_key(&session_id) {
-            self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone()));
+            self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone(), self.e1_gate.clone()));
         }
         let packet = self.live.get_mut(&session_id).and_then(|live| live.e1_prepare(&context));
         let mut reply = CommandReceipt::accepted(
@@ -2845,6 +2979,13 @@ impl Host {
             }
         }
         let e1_envelope = queued.e1.clone();
+        let mark_context = e1_envelope.as_ref().and_then(|envelope| {
+            self.e1_context(&session_id, envelope.identity.clone())
+        }).filter(|context| {
+            context.native.as_ref().is_some_and(|native| {
+                !native.thread_id.is_empty() && native.adapter == "codex"
+            })
+        });
         let owner_epoch = self.epoch;
         let e1_home = self.home.clone();
         let context_generation = self
@@ -2854,6 +2995,8 @@ impl Host {
             .unwrap_or(0);
         let mut e1_admit_error: Option<String> = None;
         let mut e1_admission: Option<E1Admission> = None;
+        let mut admitted_delivery: Option<E1Delivery> = None;
+        let mut mark_pending: Option<E1Mark> = None;
         let mut ctx = queued.ctx.clone();
         let (sent_text, notices, send_ok) = {
             let Some(live) = self.live.get_mut(session_id) else {
@@ -2862,7 +3005,8 @@ impl Host {
             // The direct-user memory seam runs only for trusted direct input.
             // Reference/delegated/system never reaches this method.
             let prefix = if queued.native_command {None} else {live.memory.before_send(&ctx)};
-            let notices = live.memory.take_notices();
+            let mut notices = live.memory.take_notices();
+            live.e1_delivery = None;
             // Host-side memory admission: checks the exact prepared revision,
             // visibility and confirmed thread. The actor re-checks the sealed
             // admission at the actual turn/start serialization below.
@@ -2905,7 +3049,12 @@ impl Host {
                 sent_text.push_str(&prefix);
                 sent_text.push_str("\n\n");
             }
-            if let Some((packet, _admitted_context)) = &admitted_packet {
+            if let Some((packet, admitted_context)) = &admitted_packet {
+                admitted_delivery = Some(E1Delivery {
+                    attempt_id: queued.attempt_id.clone(),
+                    context: admitted_context.clone(),
+                    packet: packet.clone(),
+                });
                 let origin_id = e1_envelope
                     .as_ref()
                     .map(|envelope| envelope.identity.origin_id.clone())
@@ -2937,6 +3086,48 @@ impl Host {
                     );
                 }
             }
+            if !queued.native_command {
+                if let Some(context) = mark_context.as_ref() {
+                    if live.e1_mark.is_some() {
+                        notices.push("Отметка отзыва уже отправлена в неизвестном ходе; повтор не создаётся.".into());
+                    } else {
+                        match live.e1_withdrawal_mark(context, None) {
+                            Ok(Some(mark)) => match live.e1_stage_mark(context, &mark) {
+                                Ok(()) => {
+                                    crate::handoff::e1_observe(
+                                        &e1_home,
+                                        "mark-staged",
+                                        serde_json::json!({
+                                            "attempt_id": queued.attempt_id.clone(),
+                                            "event_id": mark.event_id.clone(),
+                                            "retired": mark.retired.clone(),
+                                            "withdrawn": mark.withdrawn.clone(),
+                                            "mark_sha256": sha256(&mark.text),
+                                            "thread_id": context.native.as_ref().map(|native| native.thread_id.clone()),
+                                        }),
+                                    );
+                                    mark_pending = Some(E1Mark {
+                                        attempt_id: queued.attempt_id.clone(),
+                                        context: context.clone(),
+                                        mark,
+                                    });
+                                }
+                                Err(error) => {
+                                    notices.push(format!(
+                                        "Память: отметка отзыва не подготовлена, обычная отправка продолжена: {error}"
+                                    ));
+                                }
+                            },
+                            Ok(None) => {}
+                            Err(error) => {
+                                notices.push(format!(
+                                    "Память: отметка отзыва не подана, обычная отправка продолжена: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             let reference=sent_text.clone();
             if queued.native_command { sent_text=format!("{}\n\n{}",queued.original,reference); }
             else { sent_text.push_str(&queued.original); }
@@ -2948,6 +3139,11 @@ impl Host {
             };
             live.turn.ctx = Some(ctx.clone());
             live.status = "Отправка…".into();
+            let expected_thread_id = admitted_delivery.as_ref()
+                .and_then(|delivery| delivery.context.native.as_ref().map(|native| native.thread_id.clone()))
+                .or_else(|| mark_pending.as_ref().and_then(|mark| mark.context.native.as_ref().map(|native| native.thread_id.clone())))
+                .unwrap_or_default();
+            let e1_gate = live.e1_fence.gate();
             let send_ok = live.backend.as_ref().map(|backend| {
                 if queued.native_command {
                     backend.send(NativeCommand::SlashPrompt{attempt_id:queued.attempt_id.clone(),text:queued.original.clone(),reference,model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone()})
@@ -2957,6 +3153,20 @@ impl Host {
                         text: sent_text.clone(),
                         memo: admission.clone(),
                         fence: live.e1_fence.clone(),
+                        mark: mark_pending.as_ref().map(|pending| pending.mark.clone()),
+                        expected_thread_id: expected_thread_id.clone(),
+                        gate: e1_gate.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        expected_mode: queued.requested_mode.clone(),
+                    })
+                } else if let Some(mark) = mark_pending.as_ref() {
+                    backend.send(NativeCommand::PromptWithMark {
+                        attempt_id: queued.attempt_id.clone(),
+                        text: sent_text.clone(),
+                        mark: mark.mark.clone(),
+                        expected_thread_id: expected_thread_id.clone(),
+                        gate: e1_gate.clone(),
                         model: model.clone(),
                         effort: effort.clone(),
                         expected_mode: queued.requested_mode.clone(),
@@ -2965,6 +3175,25 @@ impl Host {
                     backend.send(NativeCommand::Prompt { attempt_id:queued.attempt_id.clone(),text:sent_text.clone(),model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone() })
                 }
             }).unwrap_or(false);
+            if send_ok {
+                live.e1_delivery = admitted_delivery.clone().filter(|delivery| {
+                    delivery.context.native.as_ref().is_some_and(|native| native.adapter == "codex")
+                });
+                if let Some(mark) = mark_pending.clone() { live.e1_mark = Some(mark); }
+            } else if let Some(mark) = mark_pending.clone() {
+                match live.e1_release_unwritten_mark(&mark.context, &mark.mark) {
+                    Ok(()) => {
+                        crate::handoff::e1_observe(&e1_home, "mark-unwritten", serde_json::json!({
+                            "attempt_id": mark.attempt_id.clone(),
+                            "event_id": mark.mark.event_id.clone(),
+                            "reason": "actor queue rejected before write",
+                        }));
+                    }
+                    Err(error) => notices.push(format!(
+                        "Память: не удалось снять неотправленную отметку: {error}"
+                    )),
+                }
+            }
             (sent_text, notices, send_ok)
         };
         if let Some(admission) = &e1_admission {
@@ -3148,6 +3377,14 @@ fn actor_pinned(session_id: &str, work_session: Option<&str>, session_is_work: b
     session_is_work || live.scope_retained() || work_session == Some(session_id)
 }
 
+
+fn to_mem_revision(revision: &crate::handoff::E1Revision) -> fractal_mem::E1Revision {
+    fractal_mem::E1Revision {
+        source_id: revision.source_id.clone(),
+        memory_id: revision.memory_id.clone(),
+        revision: revision.revision,
+    }
+}
 
 fn prompt_stage_rank(stage: &str) -> u8 {
     match stage {
@@ -4122,6 +4359,195 @@ impl Host {
         self.dirty = true;
     }
 
+    /// The successful response to the pending `turn/start` is the native
+    /// acceptance boundary. It confirms the exact admitted packet and the exact
+    /// withdrawal mark selected for this attempt; a generic event or local admit
+    /// alone never reaches this path.
+    fn confirm_e1_native_acceptance(
+        &mut self,
+        session_id: &str,
+        attempt_id: &str,
+        turn_id: &str,
+        components: Option<&TurnComponents>,
+    ) {
+        let (delivery, mark) = self.live.get(session_id)
+            .map(|live| (live.e1_delivery.clone(), live.e1_mark.clone()))
+            .unwrap_or((None, None));
+        let delivery = delivery.filter(|delivery| delivery.attempt_id == attempt_id);
+        let mark = mark.filter(|mark| mark.attempt_id == attempt_id);
+        // None means the exact ACK did not report its composition. It is not
+        // evidence that the mark was omitted; keep the staged attempt pending.
+        let Some(components) = components else {
+            crate::handoff::e1_observe(&self.home, "e1-ack-components-unknown", serde_json::json!({
+                "attempt_id": attempt_id,
+                "turn_id": turn_id,
+                "packet_id": delivery.as_ref().map(|delivery| delivery.packet.packet_id.clone()),
+                "mark_event_id": mark.as_ref().map(|mark| mark.mark.event_id.clone()),
+            }));
+            return;
+        };
+        if let Some(delivery) = delivery {
+            let mut context = delivery.context.clone();
+            if let Some(native) = context.native.as_mut() {
+                native.turn_id = Some(turn_id.to_string());
+            }
+            let expected_thread = delivery.context.native.as_ref().map(|native| native.thread_id.clone()).unwrap_or_default();
+            if expected_thread != components.thread_id {
+                crate::handoff::e1_observe(&self.home, "delivery-omitted", serde_json::json!({
+                    "attempt_id": attempt_id,
+                    "turn_id": turn_id,
+                    "packet_id": delivery.packet.packet_id,
+                    "reason": "actual native thread differs from admitted context",
+                    "expected_thread_id": expected_thread,
+                    "actual_thread_id": components.thread_id,
+                }));
+            } else {
+            match components.memo.as_ref() {
+                Some(memo) => {
+                    let same = memo.packet_id == delivery.packet.packet_id
+                        && memo.revisions == delivery.packet.revisions;
+                    if !same {
+                        crate::handoff::e1_observe(&self.home, "delivery-confirm-failed", serde_json::json!({
+                            "attempt_id": attempt_id,
+                            "turn_id": turn_id,
+                            "packet_id": memo.packet_id,
+                            "reason": "actual components differ from admitted packet",
+                        }));
+                    } else {
+                        let confirm = fractal_mem::E1DeliveryConfirm {
+                            turn_id: turn_id.to_string(),
+                            packet_id: memo.packet_id.clone(),
+                            revisions: memo.revisions.iter().map(to_mem_revision).collect(),
+                        };
+                        let result = self.live.get_mut(session_id)
+                            .map(|live| live.e1_confirm_delivery(&context, &confirm))
+                            .unwrap_or_else(|| Err("live session missing".into()));
+                        match result {
+                            Ok(()) => {
+                                crate::handoff::e1_observe(&self.home, "delivery-confirmed", serde_json::json!({
+                                    "attempt_id": attempt_id,
+                                    "turn_id": turn_id,
+                                    "packet_id": memo.packet_id,
+                                    "revision_key": memo.revision_key,
+                                    "revisions": memo.revisions,
+                                    "thread_id": context.native.as_ref().map(|native| native.thread_id.clone()),
+                                    "input_sha256": components.input_sha256.clone(),
+                                    "input_bytes": components.input_bytes,
+                                    "source": "matched_turn_start_response",
+                                }));
+                            }
+                            Err(error) => {
+                                crate::handoff::e1_observe(&self.home, "delivery-confirm-failed", serde_json::json!({
+                                    "attempt_id": attempt_id,
+                                    "turn_id": turn_id,
+                                    "packet_id": memo.packet_id,
+                                    "reason": short_chars(&error, 300),
+                                }));
+                                self.notice(format!("Память: native delivery не подтверждена: {}", short_chars(&error, 300)));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    crate::handoff::e1_observe(&self.home, "delivery-omitted", serde_json::json!({
+                        "attempt_id": attempt_id,
+                        "turn_id": turn_id,
+                        "packet_id": delivery.packet.packet_id,
+                        "reason": "actual turn/start components contain no admitted memo",
+                    }));
+                }
+            }
+            }
+            if let Some(live) = self.live.get_mut(session_id) { live.e1_delivery = None; }
+        }
+        if let Some(mark) = mark {
+            let actual_mark = components.mark.as_ref();
+            let expected_thread = mark.context.native.as_ref().map(|native| native.thread_id.clone()).unwrap_or_default();
+            let thread_matches = expected_thread == components.thread_id;
+            let mut context = mark.context.clone();
+            if let Some(native) = context.native.as_mut() {
+                native.turn_id = Some(turn_id.to_string());
+            }
+            match actual_mark {
+                Some(_) if !thread_matches => {
+                    crate::handoff::e1_observe(&self.home, "mark-confirm-failed", serde_json::json!({
+                        "attempt_id": attempt_id,
+                        "event_id": mark.mark.event_id,
+                        "turn_id": turn_id,
+                        "reason": "actual mark belongs to another native thread",
+                        "expected_thread_id": expected_thread,
+                        "actual_thread_id": components.thread_id,
+                    }));
+                }
+                Some(actual) if actual == &mark.mark => {
+                    let result = self.live.get_mut(session_id)
+                        .map(|live| live.e1_confirm_mark(&context, &mark.mark))
+                        .unwrap_or_else(|| Err("live session missing".into()));
+                    match result {
+                        Ok(()) => {
+                            crate::handoff::e1_observe(&self.home, "mark-confirmed", serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "event_id": mark.mark.event_id,
+                                "retired": mark.mark.retired,
+                                "withdrawn": mark.mark.withdrawn,
+                                "mark_sha256": sha256(&mark.mark.text),
+                                "turn_id": turn_id,
+                                "thread_id": context.native.as_ref().map(|native| native.thread_id.clone()),
+                                "input_sha256": components.input_sha256.clone(),
+                            }));
+                            if let Some(live) = self.live.get_mut(session_id) { live.e1_mark = None; }
+                        }
+                        Err(error) => {
+                            crate::handoff::e1_observe(&self.home, "mark-confirm-failed", serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "event_id": mark.mark.event_id,
+                                "turn_id": turn_id,
+                                "reason": short_chars(&error, 300),
+                            }));
+                            self.notice(format!("Память: отметка отзыва не подтверждена: {}", short_chars(&error, 300)));
+                        }
+                    }
+                }
+                Some(_) => {
+                    crate::handoff::e1_observe(&self.home, "mark-confirm-failed", serde_json::json!({
+                        "attempt_id": attempt_id,
+                        "event_id": mark.mark.event_id,
+                        "turn_id": turn_id,
+                        "reason": "actual mark differs from staged mark",
+                    }));
+                }
+                None => {
+                    let result = self.live.get_mut(session_id)
+                        .map(|live| live.e1_release_unwritten_mark(&context, &mark.mark))
+                        .unwrap_or_else(|| Err("live session missing".into()));
+                    match result {
+                        Ok(()) => {
+                            crate::handoff::e1_observe(&self.home, "mark-unwritten", serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "event_id": mark.mark.event_id,
+                                "turn_id": turn_id,
+                                "reason": if thread_matches {
+                                    "actual turn/start components contain no mark"
+                                } else {
+                                    "actual native thread differs and contains no mark"
+                                },
+                            }));
+                            if let Some(live) = self.live.get_mut(session_id) { live.e1_mark = None; }
+                        }
+                        Err(error) => {
+                            crate::handoff::e1_observe(&self.home, "mark-confirm-failed", serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "event_id": mark.mark.event_id,
+                                "turn_id": turn_id,
+                                "reason": short_chars(&error, 300),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_native(&mut self,session_id:&str,event:NativeEvent)->bool {
         let before=self.session_summary(session_id).and_then(|v|serde_json::to_value(v).ok());
         let changed=self.apply_native_inner(session_id,event);
@@ -4444,6 +4870,65 @@ impl Host {
                     || text.starts_with("параметры")
                 {
                     self.push_system(session_id, "notice", &text);
+                }
+                true
+            }
+            NativeEvent::TurnUnwritten { attempt_id, reason, memo_packet_id, mark_event_id } => {
+                let (delivery, mark) = self.live.get(session_id)
+                    .map(|live| (live.e1_delivery.clone(), live.e1_mark.clone()))
+                    .unwrap_or((None, None));
+                if let Some(delivery) = delivery.filter(|delivery| delivery.attempt_id == attempt_id) {
+                    crate::handoff::e1_observe(&self.home, "delivery-unwritten", serde_json::json!({
+                        "attempt_id": attempt_id,
+                        "packet_id": delivery.packet.packet_id,
+                        "reason": reason,
+                    }));
+                    if let Some(live) = self.live.get_mut(session_id) { live.e1_delivery = None; }
+                }
+                if let Some(mark) = mark.filter(|mark| mark.attempt_id == attempt_id) {
+                    let result = self.live.get_mut(session_id)
+                        .map(|live| live.e1_release_unwritten_mark(&mark.context, &mark.mark))
+                        .unwrap_or_else(|| Err("live session missing".into()));
+                    match result {
+                        Ok(()) => {
+                            crate::handoff::e1_observe(&self.home, "mark-unwritten", serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "event_id": mark.mark.event_id,
+                                "reason": reason,
+                            }));
+                            if let Some(live) = self.live.get_mut(session_id) { live.e1_mark = None; }
+                        }
+                        Err(error) => {
+                            crate::handoff::e1_observe(&self.home, "mark-confirm-failed", serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "event_id": mark.mark.event_id,
+                                "reason": short_chars(&error, 300),
+                            }));
+                        }
+                    }
+                }
+                let _ = (memo_packet_id, mark_event_id);
+                true
+            }
+            NativeEvent::E1Omission { attempt_id, reason, expected_thread_id, actual_thread_id, packet_id, mark_event_id } => {
+                crate::handoff::e1_observe(&self.home, "e1-omitted", serde_json::json!({
+                    "attempt_id": attempt_id,
+                    "reason": reason,
+                    "expected_thread_id": expected_thread_id,
+                    "actual_thread_id": actual_thread_id,
+                    "packet_id": packet_id,
+                    "mark_event_id": mark_event_id,
+                }));
+                true
+            }
+            NativeEvent::TurnAccepted { turn_id, attempt_id, components } => {
+                if !turn_id.is_empty() {
+                    self.confirm_e1_native_acceptance(
+                        session_id,
+                        &attempt_id,
+                        &turn_id,
+                        components.as_ref(),
+                    );
                 }
                 true
             }

@@ -156,6 +156,32 @@ pub enum Event {
         turn_id: String,
         attempt_id: String,
     },
+    /// Exact response to the pending `turn/start`, carrying the components that
+    /// survived the final fence and were actually serialized to native.
+    TurnAccepted {
+        turn_id: String,
+        attempt_id: String,
+        components: Option<TurnComponents>,
+    },
+    /// The ordinary input was definitely not written (for example, no native
+    /// thread was available before serialization). This is not an unknown
+    /// outcome and may release a staged mark.
+    TurnUnwritten {
+        attempt_id: String,
+        reason: String,
+        memo_packet_id: Option<String>,
+        mark_event_id: Option<String>,
+    },
+    /// An E1 block was deliberately omitted before the write, for example
+    /// because the native thread changed. The ordinary text continues.
+    E1Omission {
+        attempt_id: String,
+        reason: String,
+        expected_thread_id: Option<String>,
+        actual_thread_id: Option<String>,
+        packet_id: Option<String>,
+        mark_event_id: Option<String>,
+    },
     TurnDone {
         attempt_id: String,
         status: String,
@@ -223,6 +249,21 @@ pub enum Command {
         text: String,
         memo: crate::handoff::E1Admission,
         fence: E1Fence,
+        mark: Option<fractal_mem::E1WithdrawalMark>,
+        expected_thread_id: String,
+        gate: Arc<Mutex<()>>,
+        model: String,
+        effort: String,
+        expected_mode: String,
+    },
+    /// A withdrawal mark without an admitted memo. The mark is metadata for the
+    /// exact ACK; its text is composed by the actor.
+    PromptWithMark {
+        attempt_id: String,
+        text: String,
+        mark: fractal_mem::E1WithdrawalMark,
+        expected_thread_id: String,
+        gate: Arc<Mutex<()>>,
         model: String,
         effort: String,
         expected_mode: String,
@@ -285,16 +326,35 @@ pub struct E1Fence {
     /// Owner-wide memory epoch. Every tab of the same authority shares this
     /// value, so a withdrawal in one tab invalidates a memo queued in another.
     memory_epoch: Arc<AtomicU64>,
+    /// Serializes a rule commit + epoch publication with the actor's final
+    /// fence check + input serialization + bounded transport write.
+    gate: Arc<Mutex<()>>,
     home: Option<PathBuf>,
 }
 
 impl E1Fence {
     pub fn new(home: Option<PathBuf>) -> Self {
-        Self::with_epoch(home, Arc::new(AtomicU64::new(0)))
+        Self::with_epoch_gate(
+            home,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(())),
+        )
     }
 
     pub fn with_epoch(home: Option<PathBuf>, memory_epoch: Arc<AtomicU64>) -> Self {
-        Self { state: Arc::new(E1FenceState::default()), memory_epoch, home }
+        Self::with_epoch_gate(home, memory_epoch, Arc::new(Mutex::new(())))
+    }
+
+    pub fn with_epoch_gate(
+        home: Option<PathBuf>,
+        memory_epoch: Arc<AtomicU64>,
+        gate: Arc<Mutex<()>>,
+    ) -> Self {
+        Self { state: Arc::new(E1FenceState::default()), memory_epoch, gate, home }
+    }
+
+    pub fn gate(&self) -> Arc<Mutex<()>> {
+        self.gate.clone()
     }
 
     pub fn set_identity(&self, owner_epoch: u64, client_generation: u64, context_generation: u64) {
@@ -717,16 +777,40 @@ struct PendingRequest {
     kind: Pending,
     epoch: u64,
     attempt: Option<String>,
+    /// Actual components of the `turn/start` request that was serialized.
+    /// This is empty for non-turn RPCs and is the only source for exact ACK.
+    components: Option<TurnComponents>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TurnComponents {
+    /// Memo that survived the final fence at the actual write.
+    pub memo: Option<crate::handoff::E1Admission>,
+    /// Withdrawal mark included in the actual input text.
+    pub mark: Option<fractal_mem::E1WithdrawalMark>,
+    /// Actual native thread that received the serialized request.
+    pub thread_id: String,
+    pub input_sha256: String,
+    pub input_bytes: u64,
 }
 
 impl PendingRequest {
     fn capture(kind: Pending, epoch: u64, current_attempt: Option<String>) -> Self {
+        Self::capture_with_components(kind, epoch, current_attempt, None)
+    }
+
+    fn capture_with_components(
+        kind: Pending,
+        epoch: u64,
+        current_attempt: Option<String>,
+        components: Option<TurnComponents>,
+    ) -> Self {
         let attempt = if pending_stage(&kind) == DiagStage::Turn {
             current_attempt.filter(|attempt| !attempt.is_empty())
         } else {
             None
         };
-        Self { kind, epoch, attempt }
+        Self { kind, epoch, attempt, components }
     }
 }
 
@@ -764,6 +848,8 @@ struct Codex {
     model_efforts: HashMap<String, Vec<Choice>>,
     permissions: HashMap<String, PermissionEntry>,
     timing: Timing,
+    /// Captured by the next `turn/start` request and moved into its pending RPC.
+    turn_components: Option<TurnComponents>,
 }
 
 struct Acp {
@@ -1224,6 +1310,7 @@ fn start_live(
                 model_efforts: HashMap::new(),
                 permissions: HashMap::new(),
                 timing: Timing::default(),
+                turn_components: None,
             };
             let params = json!({
                 "clientInfo": {
@@ -1996,7 +2083,13 @@ fn send_codex_request(
 ) -> Result<(), String> {
     let id = c.next_id;
     c.next_id += 1;
-    c.pending.insert(id, PendingRequest::capture(pending, c.proc.epoch, c.current_attempt.clone()));
+    let components = c.turn_components.take();
+    c.pending.insert(id, PendingRequest::capture_with_components(
+        pending,
+        c.proc.epoch,
+        c.current_attempt.clone(),
+        components,
+    ));
     c.proc
         .write(&codex_message(json!({"id": id, "method": method, "params": params})))
 }
@@ -2025,6 +2118,22 @@ fn send_acp_request(
 fn send_acp_notification(a: &mut Acp, method: &str, params: Value) -> Result<(), String> {
     a.proc
         .write(&acp_message(json!({"method": method, "params": params})))
+}
+
+/// Compose independently optional E1 blocks with the ordinary request text.
+/// A skipped memo or mark leaves the other block and the user text intact.
+fn compose_turn_input(memo: Option<&str>, mark: Option<&str>, text: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(memo) = memo.filter(|value| !value.is_empty()) {
+        parts.push(memo);
+    }
+    if let Some(mark) = mark.filter(|value| !value.is_empty()) {
+        parts.push(mark);
+    }
+    if !text.is_empty() {
+        parts.push(text);
+    }
+    parts.join("\n\n")
 }
 
 fn e1_digest(text: &str) -> String {
@@ -2065,9 +2174,21 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
     // The sealed memo is extracted before the ordinary router so every existing
     // command arm keeps its shape. Only the Codex prompt arm uses it.
     let mut e1_memo: Option<(crate::handoff::E1Admission, E1Fence)> = None;
+    let mut e1_mark: Option<fractal_mem::E1WithdrawalMark> = None;
+    let mut e1_expected_thread: Option<String> = None;
+    let mut e1_gate: Option<Arc<Mutex<()>>> = None;
     let cmd = match cmd {
-        Command::PromptWithMemo { attempt_id, text, memo, fence, model, effort, expected_mode } => {
+        Command::PromptWithMemo { attempt_id, text, memo, fence, mark, expected_thread_id, gate, model, effort, expected_mode } => {
             e1_memo = Some((memo, fence));
+            e1_mark = mark;
+            e1_expected_thread = Some(expected_thread_id);
+            e1_gate = Some(gate);
+            Command::Prompt { attempt_id, text, model, effort, expected_mode }
+        }
+        Command::PromptWithMark { attempt_id, text, mark, expected_thread_id, gate, model, effort, expected_mode } => {
+            e1_mark = Some(mark);
+            e1_expected_thread = Some(expected_thread_id);
+            e1_gate = Some(gate);
             Command::Prompt { attempt_id, text, model, effort, expected_mode }
         }
         other => other,
@@ -2119,6 +2240,12 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 return;
             }
             let Some(thread_id) = c.thread_id.clone() else {
+                let _ = tx.send(Event::TurnUnwritten {
+                    attempt_id: attempt_id.clone(),
+                    reason: "no native thread before turn/start".into(),
+                    memo_packet_id: e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone()),
+                    mark_event_id: e1_mark.as_ref().map(|mark| mark.event_id.clone()),
+                });
                 turn_failed(tx, &attempt_id, "сессия Codex не готова");
                 return;
             };
@@ -2139,17 +2266,36 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             if model_unconfirmed||effort_unconfirmed {
                 let _=tx.send(Event::ConfigUnconfirmed{model:model_unconfirmed,effort:effort_unconfirmed});
             }
-            // Final local admission boundary: the sealed memo is checked here,
-            // at the serialization of the actual turn/start, not when it was
-            // queued. A withdrawal or generation change in between drops only
-            // the optional memo; the ordinary user text is still written.
+            // The actor owns the final block composition. Memo and mark are
+            // independent optional blocks, so a stale memo does not drop a
+            // valid mark and vice versa. The gate covers the final fence check,
+            // serialization and bounded stdin write. It is released before any
+            // RPC response is awaited.
+            let gate_guard = e1_gate.as_ref().map(|gate| gate.lock().unwrap());
+            let expected_thread = e1_expected_thread.take();
+            let thread_matches = expected_thread.as_deref() == c.thread_id.as_deref();
+            if !thread_matches {
+                let packet_id = e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone());
+                let mark_event_id = e1_mark.as_ref().map(|mark| mark.event_id.clone());
+                let _ = tx.send(Event::E1Omission {
+                    attempt_id: attempt_id.clone(),
+                    reason: "native thread changed before turn/start".into(),
+                    expected_thread_id: expected_thread.clone(),
+                    actual_thread_id: c.thread_id.clone(),
+                    packet_id: packet_id.clone(),
+                    mark_event_id: mark_event_id.clone(),
+                });
+                e1_memo = None;
+                e1_mark = None;
+            }
             let memo = e1_memo.take();
-            let (input_text, admitted) = match memo {
-                Some((admission, fence)) => match fence.check(&admission) {
-                    Ok(()) => (
-                        format!("{}\n\n{}", admission.text, text),
-                        Some((admission, fence)),
-                    ),
+            let written_mark = e1_mark.take();
+            let mut admitted = None;
+            if let Some((admission, fence)) = memo {
+                match fence.check(&admission) {
+                    Ok(()) => {
+                        admitted = Some((admission, fence));
+                    }
                     Err(reason) => {
                         let _ = tx.send(Event::Notice(format!(
                             "Память: памятка не подана, отправлен обычный текст ({reason})"
@@ -2163,11 +2309,14 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                                 "revision_key": admission.revision_key,
                             }),
                         );
-                        (text, None)
                     }
-                },
-                None => (text, None),
-            };
+                }
+            }
+            let input_text = compose_turn_input(
+                admitted.as_ref().map(|(admission, _)| admission.text.as_str()),
+                written_mark.as_ref().map(|mark| mark.text.as_str()),
+                &text,
+            );
             let input_bytes = input_text.len() as u64;
             let input_sha256 = e1_digest(&input_text);
             let params = json!({
@@ -2176,8 +2325,16 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 "model": model,
                 "effort": effort
             });
+            c.turn_components = Some(TurnComponents {
+                memo: admitted.as_ref().map(|(admission, _)| admission.clone()),
+                mark: written_mark,
+                thread_id: thread_id.clone(),
+                input_sha256: input_sha256.clone(),
+                input_bytes,
+            });
             let sent_at = Instant::now();
             let sent = send_codex_request(c, "turn/start", params, Pending::CodexTurn);
+            drop(gate_guard);
             if let Some((admission, fence)) = &admitted {
                 let stage = if sent.is_ok() { "written" } else { "possibly-submitted" };
                 fence.observe(
@@ -2720,7 +2877,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
         Live::Codex(c) => c.pending.remove(&id),
         Live::Acp(a) => a.pending.remove(&id),
     };
-    let Some(PendingRequest { kind: pending, epoch, attempt }) = pending else {
+    let Some(PendingRequest { kind: pending, epoch, attempt, components }) = pending else {
         return;
     };
     if matches!(pending,Pending::AcpSetMode) {
@@ -2936,7 +3093,12 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             let attempt_id = c.current_attempt.clone().unwrap_or_default();
             let _ = tx.send(Event::TurnStarted {
                 turn_id: id.to_string(),
+                attempt_id: attempt_id.clone(),
+            });
+            let _ = tx.send(Event::TurnAccepted {
+                turn_id: id.to_string(),
                 attempt_id,
+                components,
             });
             if c.cancel_pending {
                 c.cancel_pending = false;
@@ -4432,6 +4594,7 @@ pub(crate) mod test_support {
             model_efforts: HashMap::new(),
             permissions: HashMap::new(),
             timing: Timing::default(),
+            turn_components: None,
         }
     }
 
@@ -4622,6 +4785,61 @@ mod tests {
     }
 
     #[test]
+    fn turn_input_composes_memo_and_mark_independently() {
+        assert_eq!(
+            compose_turn_input(Some("memo"), Some("mark"), "user"),
+            "memo\n\nmark\n\nuser"
+        );
+        assert_eq!(
+            compose_turn_input(None, Some("mark"), "user"),
+            "mark\n\nuser"
+        );
+        assert_eq!(
+            compose_turn_input(Some("memo"), None, "user"),
+            "memo\n\nuser"
+        );
+    }
+
+    #[test]
+    fn matched_turn_response_exposes_actual_pending_components() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.current_attempt = Some("attempt-1".into());
+        let components = TurnComponents {
+            memo: None,
+            mark: None,
+            thread_id: "thread-1".into(),
+            input_sha256: "actual-input-sha".into(),
+            input_bytes: 17,
+        };
+        c.pending.insert(1, PendingRequest::capture_with_components(
+            Pending::CodexTurn,
+            c.proc.epoch,
+            Some("attempt-1".into()),
+            Some(components),
+        ));
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_response(
+            &mut live,
+            1,
+            json!({"id":1,"result":{"turn":{"id":"turn-1"}}}),
+            &tx,
+            &mut diag,
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnStarted { turn_id, .. } if turn_id == "turn-1")));
+        let accepted = events.iter().find_map(|event| match event {
+            Event::TurnAccepted { components: Some(components), .. } => Some(components),
+            _ => None,
+        }).expect("exact ACK with pending components");
+        assert_eq!(accepted.input_sha256, "actual-input-sha");
+        assert_eq!(accepted.input_bytes, 17);
+        assert_eq!(accepted.thread_id, "thread-1");
+        assert!(accepted.memo.is_none() && accepted.mark.is_none());
+    }
+
+    #[test]
     fn missing_or_unknown_native_terminal_is_unknown_and_permission_failure_stays_pending() {
         let (tx, rx) = event_channel();
         let mut c = test_support::test_codex(unreachable_proc());
@@ -4743,6 +4961,7 @@ mod tests {
             model_efforts: HashMap::new(),
             permissions: HashMap::new(),
             timing: Timing::default(),
+            turn_components: None,
         };
         parse_codex_models_page(
             &mut c,

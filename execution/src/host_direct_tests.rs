@@ -60,7 +60,7 @@ fn direct_link_is_an_actual_record_and_only_a_later_send_delivers_its_reference(
     assert_eq!(record.linked_context.as_ref().unwrap().origin,"linked_history");
     let disk:AppState=serde_json::from_slice(&std::fs::read(store::state_path(&f.host.home)).unwrap()).unwrap();
     assert!(disk.session(&linked).is_some());
-    let (backend,commands)=Backend::test_channel();let mut live=LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone());
+    let (backend,commands)=Backend::test_channel();let mut live=LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone());
     live.backend=Some(backend);live.backend_started=true;f.host.live.insert(linked.clone(),live);
     direct_ready(&mut f,&linked);
     let sent=f.host.handle_command(f.command("linked-explicit-send",OP_CHAT_SEND,serde_json::json!({"session_id":linked}),send_payload("new explicit user text")));
@@ -213,7 +213,7 @@ fn direct_header_change_invalidates_cursor_but_token_delta_does_not() {
 #[test]
 fn direct_activity_filter_is_exact_and_does_not_write_authority() {
     let mut f=Fixture::new();let a=f.session();let b=f.host.state.new_session("grok").unwrap();
-    f.host.live.insert(b.clone(),LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone()));
+    f.host.live.insert(b.clone(),LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone()));
     let before=std::fs::read(store::state_path(&f.host.home)).unwrap();
     let reply=f.host.handle_command(f.command("activity-b",OP_ACTIVITY_PAGE,serde_json::Value::Null,serde_json::json!({"session_id":b})));
     assert_eq!(reply.receipt.outcome,"accepted");
@@ -225,7 +225,7 @@ fn direct_activity_filter_is_exact_and_does_not_write_authority() {
 #[test]
 fn direct_native_permission_escalation_conflicts_before_allow_and_reject_stays_available() {
     let mut f=Fixture::new();let a=f.session();let b=f.host.state.new_session("codex").unwrap();
-    let mut other=LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone());other.turn.attempt_id=Some("other".into());f.host.live.insert(b,other);
+    let mut other=LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone());other.turn.attempt_id=Some("other".into());f.host.live.insert(b,other);
     let request=PermissionRequest{id:"permission".into(),title:"native request".into(),detail:String::new(),options:vec![
         crate::backend::PermissionOption{id:"allow".into(),label:"Allow".into(),kind:"allow_once".into()},
         crate::backend::PermissionOption{id:"deny".into(),label:"Deny".into(),kind:"reject_once".into()}]};

@@ -39,8 +39,9 @@ impl Fixture {
         let observer = work::Observer::start(&home).unwrap();
         let diagnostics = crate::health::Health::new(&home);
         let e1_memory_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let e1_gate = Arc::new(std::sync::Mutex::new(()));
         let (backend, native) = Backend::test_channel();
-        let mut live = LiveSession::new(&home, e1_memory_epoch.clone());
+        let mut live = LiveSession::new(&home, e1_memory_epoch.clone(), e1_gate.clone());
         live.backend = Some(backend);
         live.backend_started = true;
         live.connected = true;
@@ -88,6 +89,7 @@ impl Fixture {
                 no_clients_since: None,
                 client: None,
                 e1_memory_epoch,
+                e1_gate,
                 attached_clients: HashMap::new(),
             },
             native,
@@ -208,10 +210,26 @@ struct E1FixtureState {
     payloads: HashMap<String, String>,
     current: Option<(E1Revision, E1RuleText)>,
     memory_seq: u64,
+    deliveries: Vec<(E1Context, fractal_mem::E1DeliveryConfirm)>,
+    mark: Option<fractal_mem::E1WithdrawalMark>,
+    mark_calls: usize,
+    marks_selected: Vec<(E1Context, fractal_mem::E1WithdrawalMark)>,
+    marks_staged: Vec<(E1Context, fractal_mem::E1WithdrawalMark)>,
+    marks_released: Vec<(E1Context, fractal_mem::E1WithdrawalMark)>,
+    marks_confirmed: Vec<(E1Context, fractal_mem::E1WithdrawalMark)>,
+    fail_delivery: bool,
 }
 
 struct E1FixtureMemory {
     state: Arc<std::sync::Mutex<E1FixtureState>>,
+}
+
+fn memory_revision(revision: &E1Revision) -> fractal_mem::E1Revision {
+    fractal_mem::E1Revision {
+        source_id: revision.source_id.clone(),
+        memory_id: revision.memory_id.clone(),
+        revision: revision.revision,
+    }
 }
 
 impl E1Memory for E1FixtureMemory {
@@ -267,6 +285,14 @@ impl E1Memory for E1FixtureMemory {
                 if current.memory_id != target.memory_id || current.revision != target.revision {
                     return Err("conflict: withdrawn revision is not current".into());
                 }
+                let condition = state.current.as_ref().map(|(_, rule)| rule.condition.clone()).unwrap_or_default();
+                state.mark = Some(fractal_mem::E1WithdrawalMark {
+                    event_id: command.event_id.clone(),
+                    retired: memory_revision(target),
+                    withdrawn: memory_revision(target),
+                    condition,
+                    text: "Прежнее требование к заголовку внутрикомандных сводок отозвано. Форму ответа определяй по текущей задаче.".into(),
+                });
                 state.current = None;
                 E1RuleReceipt {
                     event_id: command.event_id.clone(),
@@ -319,11 +345,89 @@ impl E1Memory for E1FixtureMemory {
     }
 }
 
+impl E1WithdrawalHooks for E1FixtureMemory {
+    fn e1_confirm_delivery(
+        &mut self,
+        context: &E1Context,
+        confirm: &fractal_mem::E1DeliveryConfirm,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.fail_delivery {
+            state.fail_delivery = false;
+            return Err("test delivery confirmation failure".into());
+        }
+        state.deliveries.push((context.clone(), confirm.clone()));
+        Ok(())
+    }
+
+    fn e1_withdrawal_mark(
+        &mut self,
+        context: &E1Context,
+        repeat_basis: Option<&str>,
+    ) -> Result<Option<fractal_mem::E1WithdrawalMark>, String> {
+        let mut state = self.state.lock().unwrap();
+        state.mark_calls += 1;
+        let Some(mark) = state.mark.clone() else { return Ok(None); };
+        if !state.deliveries.iter().any(|(_, confirm)| confirm.revisions.contains(&mark.retired)) {
+            return Ok(None);
+        }
+        if repeat_basis.is_some() && state.marks_confirmed.iter().any(|(_, confirmed)| confirmed == &mark) {
+            return Ok(Some(mark));
+        }
+        if repeat_basis.is_none() && state.marks_confirmed.iter().any(|(_, confirmed)| confirmed == &mark) {
+            return Ok(None);
+        }
+        state.marks_selected.push((context.clone(), mark.clone()));
+        Ok(Some(mark))
+    }
+
+    fn e1_stage_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.mark.as_ref() != Some(mark) {
+            return Err("withdrawal mark is not due".into());
+        }
+        state.marks_staged.push((context.clone(), mark.clone()));
+        Ok(())
+    }
+
+    fn e1_release_unwritten_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        state.marks_released.push((context.clone(), mark.clone()));
+        Ok(())
+    }
+
+    fn e1_confirm_mark(
+        &mut self,
+        context: &E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.mark.as_ref() != Some(mark) {
+            return Err("withdrawal mark is not due".into());
+        }
+        if !state.marks_staged.iter().any(|(_, staged)| staged == mark) {
+            return Err("withdrawal mark was not staged".into());
+        }
+        state.marks_confirmed.push((context.clone(), mark.clone()));
+        state.mark = None;
+        Ok(())
+    }
+}
+
 impl Fixture {
     fn install_e1_memory(&mut self, session: &str) -> Arc<std::sync::Mutex<E1FixtureState>> {
         let state = Arc::new(std::sync::Mutex::new(E1FixtureState::default()));
-        self.host.live.get_mut(session).unwrap().e1_fixture =
-            Some(Box::new(E1FixtureMemory { state: state.clone() }));
+        let live = self.host.live.get_mut(session).unwrap();
+        live.e1_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
+        live.e1_withdrawal_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
         state
     }
 
@@ -374,7 +478,10 @@ impl Fixture {
     fn next_prompt(&mut self) -> String {
         match self.native.try_recv().expect("native prompt") {
             NativeCommand::Prompt { text, .. } => text,
-            NativeCommand::PromptWithMemo { text, memo, .. } => format!("{}\n\n{}", memo.text, text),
+            NativeCommand::PromptWithMemo { text, memo, mark: Some(mark), .. } =>
+                format!("{}\n\n{}\n\n{}", memo.text, mark.text, text),
+            NativeCommand::PromptWithMemo { text, memo, mark: None, .. } => format!("{}\n\n{}", memo.text, text),
+            NativeCommand::PromptWithMark { text, mark, .. } => format!("{}\n\n{}", mark.text, text),
             other => panic!("expected prompt, got {other:?}"),
         }
     }
@@ -467,6 +574,431 @@ fn e1_last_sent_keeps_exact_send_facts_separate_from_selection_and_effective() {
         native_turn_id: Some(native_turn),
     });
     assert_eq!(f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap().stage, "terminal");
+}
+
+#[test]
+fn e1_native_turn_response_confirms_delivery_then_one_withdrawal_mark() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-mark-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command(
+            "e1-mark-first-send",
+            OP_CHAT_SEND,
+            serde_json::json!({ "session_id": session }),
+            send_payload("первая задача"),
+        )).receipt.outcome,
+        "accepted"
+    );
+    let first_attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let first_prompt = f.next_prompt();
+    assert!(first_prompt.contains("Условие: во внутрикомандной сводке"), "{first_prompt}");
+    f.host.apply_native(&session, NativeEvent::TurnStarted {
+        turn_id: "native-first".into(),
+        attempt_id: first_attempt.clone(),
+    });
+    assert!(state.lock().unwrap().deliveries.is_empty(), "generic TurnStarted is not an exact ACK");
+    let delivery = f.host.live.get(&session).unwrap().e1_delivery.clone().expect("admitted delivery");
+    let memo = crate::handoff::E1Admission::from_packet(
+        &delivery.attempt_id,
+        "test-origin",
+        &delivery.packet,
+        7,
+        1,
+        1,
+        0,
+    );
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id: "native-first".into(),
+        attempt_id: first_attempt.clone(),
+        components: Some(crate::backend::TurnComponents {
+            memo: Some(memo),
+            mark: None,
+            thread_id: "thread-a".into(),
+            input_sha256: "test-input-sha".into(),
+            input_bytes: 42,
+        }),
+    });
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.deliveries.len(), 1, "matched turn/start response is the delivery fact");
+        assert_eq!(guard.deliveries[0].1.turn_id, "native-first");
+        assert_eq!(guard.deliveries[0].0.turn.session_id, session);
+        assert_eq!(guard.deliveries[0].0.turn.attempt_id, first_attempt);
+        assert_eq!(guard.deliveries[0].0.native.as_ref().unwrap().thread_id, "thread-a");
+        assert_eq!(guard.deliveries[0].0.native.as_ref().unwrap().turn_id.as_deref(), Some("native-first"));
+    }
+    f.host.apply_native(&session, NativeEvent::NativeTerminal {
+        attempt_id: first_attempt,
+        status: "completed".into(),
+        native_turn_id: Some("native-first".into()),
+    });
+
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let withdrawn = f.host.handle_command(f.rule_request(
+        "e1-mark-withdraw",
+        &session,
+        serde_json::json!({
+            "user_text": "Отзываю правило",
+            "change": {"kind": "withdraw", "target": target},
+        }),
+    ));
+    assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
+
+    let next = f.host.handle_command(f.command(
+        "e1-mark-next-send",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("следующая обычная задача"),
+    ));
+    assert_eq!(next.receipt.outcome, "accepted", "{}", next.receipt.message);
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let prompt = f.next_prompt();
+    assert!(prompt.contains("Прежнее требование к заголовку внутрикомандных сводок отозвано."), "{prompt}");
+    assert!(prompt.ends_with("следующая обычная задача"), "{prompt}");
+    assert_eq!(state.lock().unwrap().marks_staged.len(), 1, "mark is staged before the actor write");
+    let visible = f.host.state.session(&session).unwrap().messages.iter()
+        .find(|message| message.id == format!("user-{attempt}")).unwrap().body.clone();
+    assert_eq!(visible, "следующая обычная задача", "the visible user reply remains original");
+    f.host.apply_native(&session, NativeEvent::TurnStarted {
+        turn_id: "native-mark".into(),
+        attempt_id: attempt.clone(),
+    });
+    assert!(state.lock().unwrap().marks_confirmed.is_empty(), "generic TurnStarted does not confirm the mark");
+    let actual_mark = state.lock().unwrap().mark.clone().expect("staged mark");
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id: "native-mark".into(),
+        attempt_id: attempt,
+        components: Some(crate::backend::TurnComponents {
+            memo: None,
+            mark: Some(actual_mark),
+            thread_id: "thread-a".into(),
+            input_sha256: "test-input-sha".into(),
+            input_bytes: 42,
+        }),
+    });
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.marks_confirmed.len(), 1, "the matched turn/start response confirms the mark");
+    assert!(guard.mark.is_none(), "confirmed mark is not issued again");
+    assert_eq!(guard.marks_confirmed[0].1.retired, memory_revision(&target));
+}
+
+#[test]
+fn e1_ack_without_actual_memo_does_not_confirm_the_admitted_packet() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-fence-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-fence-send", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("задача с памяткой"))).receipt.outcome,
+        "accepted"
+    );
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let _ = f.next_prompt();
+    f.host.apply_native(&session, NativeEvent::TurnStarted { turn_id:"native-fence".into(), attempt_id:attempt.clone() });
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id:"native-fence".into(), attempt_id:attempt,
+        components: Some(crate::backend::TurnComponents {
+            memo: None, mark: None, thread_id:"thread-a".into(), input_sha256:"actual-without-memo".into(), input_bytes:10,
+        }),
+    });
+    assert!(state.lock().unwrap().deliveries.is_empty(), "absent actual memo is not delivery");
+    assert!(f.host.live.get(&session).unwrap().e1_delivery.is_none(), "pending delivery is cleared after exact ACK");
+}
+
+#[test]
+fn e1_unknown_mark_outcome_does_not_reissue_the_same_mark() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-unknown-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-unknown-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("первая задача"))).receipt.outcome,
+        "accepted"
+    );
+    let first = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let _ = f.next_prompt();
+    f.host.apply_native(&session, NativeEvent::TurnStarted { turn_id:"native-first".into(), attempt_id:first.clone() });
+    let delivery = f.host.live.get(&session).unwrap().e1_delivery.clone().expect("admitted delivery");
+    let memo = crate::handoff::E1Admission::from_packet(
+        &delivery.attempt_id, "test-origin", &delivery.packet, 7, 1, 1, 0,
+    );
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id:"native-first".into(), attempt_id:first.clone(),
+        components: Some(crate::backend::TurnComponents { memo:Some(memo), mark:None, thread_id:"thread-a".into(), input_sha256:"test-input-sha".into(), input_bytes:42 }),
+    });
+    f.host.apply_native(&session, NativeEvent::NativeTerminal { attempt_id:first, status:"completed".into(), native_turn_id:Some("native-first".into()) });
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let calls_before = state.lock().unwrap().mark_calls;
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-unknown-withdraw", &session, serde_json::json!({
+            "user_text":"Отзываю", "change":{"kind":"withdraw","target":target}
+        }))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-unknown-mark", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("задача с отметкой"))).receipt.outcome,
+        "accepted"
+    );
+    let marked_attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let marked_prompt = f.next_prompt();
+    assert!(marked_prompt.contains("Прежнее требование к заголовку внутрикомандных сводок отозвано."), "{marked_prompt}");
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id: "native-mark-unknown".into(), attempt_id: marked_attempt.clone(), components: None,
+    });
+    assert!(f.host.live.get(&session).unwrap().e1_mark.is_some(), "None components is unknown, not omission");
+    assert!(state.lock().unwrap().marks_released.is_empty(), "unknown ACK must not release the staged mark");
+    f.host.apply_native(&session, NativeEvent::NativeTerminal { attempt_id:marked_attempt, status:"unknown".into(), native_turn_id:None });
+    let calls = state.lock().unwrap().mark_calls;
+    assert_eq!(calls, calls_before + 1);
+    assert_eq!(
+        f.host.handle_command(f.command("e1-unknown-next", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("следующая задача"))).receipt.outcome,
+        "accepted"
+    );
+    let next_prompt = f.next_prompt();
+    assert!(!next_prompt.contains("Прежнее требование к заголовку внутрикомандных сводок отозвано."), "{next_prompt}");
+    assert_eq!(state.lock().unwrap().mark_calls, calls, "unknown outcome must not select the same mark again");
+    assert!(state.lock().unwrap().mark.is_some(), "unconfirmed mark remains a fact/boundary, not a reissue");
+}
+
+#[test]
+fn e1_mark_confirmation_survives_delivery_confirmation_error() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-independence-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-independence-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("первая задача"))).receipt.outcome,
+        "accepted"
+    );
+    let first = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let _ = f.next_prompt();
+    f.host.apply_native(&session, NativeEvent::TurnStarted { turn_id:"native-first".into(), attempt_id:first.clone() });
+    let delivery = f.host.live.get(&session).unwrap().e1_delivery.clone().expect("admitted delivery");
+    let memo = crate::handoff::E1Admission::from_packet(
+        &delivery.attempt_id, "test-origin", &delivery.packet, 7, 1, 1, 0,
+    );
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id:"native-first".into(), attempt_id:first.clone(),
+        components: Some(crate::backend::TurnComponents { memo:Some(memo), mark:None, thread_id:"thread-a".into(), input_sha256:"first".into(), input_bytes:10 }),
+    });
+    f.host.apply_native(&session, NativeEvent::NativeTerminal { attempt_id:first, status:"completed".into(), native_turn_id:Some("native-first".into()) });
+    let retired = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    let mark = fractal_mem::E1WithdrawalMark {
+        event_id: "independence/withdraw".into(),
+        retired: memory_revision(&retired),
+        withdrawn: memory_revision(&retired),
+        condition: "independent".into(),
+        text: "withdrawal mark".into(),
+    };
+    {
+        let mut guard = state.lock().unwrap();
+        guard.current = Some((
+            E1Revision { source_id: "local:test".into(), memory_id: "mem-2".into(), revision: 1 },
+            E1RuleText {
+                instruction: "independent rule".into(),
+                condition: "independent".into(),
+                exceptions: Vec::new(),
+            },
+        ));
+        guard.mark = Some(mark.clone());
+        guard.fail_delivery = true;
+    }
+    assert_eq!(
+        f.host.handle_command(f.command("e1-independence-next", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("следующая задача"))).receipt.outcome,
+        "accepted"
+    );
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let prompt = f.next_prompt();
+    assert!(prompt.contains("independent rule"), "{prompt}");
+    assert!(prompt.contains("withdrawal mark"), "{prompt}");
+    let delivery = f.host.live.get(&session).unwrap().e1_delivery.clone().expect("admitted delivery");
+    let memo = crate::handoff::E1Admission::from_packet(
+        &delivery.attempt_id, "test-origin", &delivery.packet, 7, 1, 1, 0,
+    );
+    f.host.apply_native(&session, NativeEvent::TurnStarted { turn_id:"native-next".into(), attempt_id:attempt.clone() });
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id:"native-next".into(), attempt_id:attempt,
+        components: Some(crate::backend::TurnComponents { memo:Some(memo), mark:Some(mark), thread_id:"thread-a".into(), input_sha256:"next".into(), input_bytes:20 }),
+    });
+    let guard = state.lock().unwrap();
+    assert!(guard.deliveries.iter().all(|(_, confirm)| confirm.turn_id != "native-next"), "delivery confirmation failed");
+    assert_eq!(guard.marks_confirmed.len(), 1, "independent confirmed mark survives memo failure");
+    drop(guard);
+    assert!(f.host.live.get(&session).unwrap().e1_mark.is_none(), "confirmed mark is cleared");
+}
+
+#[test]
+fn e1_actual_mark_from_another_thread_is_not_confirmed() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    let revision = fractal_mem::E1Revision {
+        source_id: "local:test".into(),
+        memory_id: "mem-1".into(),
+        revision: 1,
+    };
+    let mark = fractal_mem::E1WithdrawalMark {
+        event_id: "origin/withdraw".into(),
+        retired: revision.clone(),
+        withdrawn: revision,
+        condition: "condition".into(),
+        text: "mark text".into(),
+    };
+    let context = E1Context {
+        turn: E1TurnIdentity {
+            session_id: session.clone(),
+            attempt_id: "attempt-1".into(),
+            origin_id: "origin".into(),
+            owner_epoch: f.host.epoch,
+            client_generation: 1,
+            context_generation: 0,
+        },
+        owner_id: "local:test".into(),
+        cwd: f.host.home.clone(),
+        scope: E1Scope::NoProject,
+        native: Some(E1NativeBinding {
+            adapter: "codex".into(),
+            connection_id: "connection".into(),
+            thread_id: "thread-a".into(),
+            turn_id: None,
+        }),
+    };
+    f.host.live.get_mut(&session).unwrap().e1_mark = Some(E1Mark {
+        attempt_id: "attempt-1".into(),
+        context,
+        mark: mark.clone(),
+    });
+    let components = crate::backend::TurnComponents {
+        memo: None,
+        mark: Some(mark),
+        thread_id: "thread-b".into(),
+        input_sha256: "other-thread".into(),
+        input_bytes: 10,
+    };
+    f.host.confirm_e1_native_acceptance(&session, "attempt-1", "native-other", Some(&components));
+    assert!(f.host.live.get(&session).unwrap().e1_mark.is_some(), "wrong-thread mark remains pending");
+    assert!(state.lock().unwrap().marks_confirmed.is_empty(), "wrong-thread mark is not confirmed");
+}
+
+#[test]
+fn e1_missing_thread_unwritten_releases_the_staged_mark() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    let revision = fractal_mem::E1Revision {
+        source_id: "local:test".into(),
+        memory_id: "mem-1".into(),
+        revision: 1,
+    };
+    let mark = fractal_mem::E1WithdrawalMark {
+        event_id: "origin/withdraw".into(),
+        retired: revision.clone(),
+        withdrawn: revision,
+        condition: "condition".into(),
+        text: "mark text".into(),
+    };
+    let context = E1Context {
+        turn: E1TurnIdentity {
+            session_id: session.clone(),
+            attempt_id: "attempt-1".into(),
+            origin_id: "origin".into(),
+            owner_epoch: f.host.epoch,
+            client_generation: 1,
+            context_generation: 0,
+        },
+        owner_id: "local:test".into(),
+        cwd: f.host.home.clone(),
+        scope: E1Scope::NoProject,
+        native: Some(E1NativeBinding {
+            adapter: "codex".into(),
+            connection_id: "connection".into(),
+            thread_id: "thread-a".into(),
+            turn_id: None,
+        }),
+    };
+    f.host.live.get_mut(&session).unwrap().e1_mark = Some(E1Mark {
+        attempt_id: "attempt-1".into(),
+        context,
+        mark: mark.clone(),
+    });
+    f.host.apply_native(&session, NativeEvent::TurnUnwritten {
+        attempt_id: "attempt-1".into(),
+        reason: "no native thread before turn/start".into(),
+        memo_packet_id: None,
+        mark_event_id: Some(mark.event_id),
+    });
+    assert_eq!(state.lock().unwrap().marks_released.len(), 1);
+    assert!(f.host.live.get(&session).unwrap().e1_mark.is_none());
+}
+
+#[test]
+fn e1_ack_without_actual_mark_releases_the_staged_mark() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let state = f.install_e1_memory(&session);
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-release-confirm", &session, confirm_rule(R1))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-release-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("первая задача"))).receipt.outcome,
+        "accepted"
+    );
+    let first = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let _ = f.next_prompt();
+    f.host.apply_native(&session, NativeEvent::TurnStarted { turn_id:"native-first".into(), attempt_id:first.clone() });
+    let delivery = f.host.live.get(&session).unwrap().e1_delivery.clone().expect("admitted delivery");
+    let memo = crate::handoff::E1Admission::from_packet(
+        &delivery.attempt_id, "test-origin", &delivery.packet, 7, 1, 1, 0,
+    );
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id:"native-first".into(), attempt_id:first.clone(),
+        components: Some(crate::backend::TurnComponents { memo:Some(memo), mark:None, thread_id:"thread-a".into(), input_sha256:"first".into(), input_bytes:10 }),
+    });
+    f.host.apply_native(&session, NativeEvent::NativeTerminal { attempt_id:first, status:"completed".into(), native_turn_id:Some("native-first".into()) });
+    let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
+    assert_eq!(
+        f.host.handle_command(f.rule_request("e1-release-withdraw", &session, serde_json::json!({
+            "user_text":"Отзываю", "change":{"kind":"withdraw","target":target}
+        }))).receipt.outcome,
+        "accepted"
+    );
+    assert_eq!(
+        f.host.handle_command(f.command("e1-release-mark", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("задача с отметкой"))).receipt.outcome,
+        "accepted"
+    );
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let _ = f.next_prompt();
+    f.host.apply_native(&session, NativeEvent::TurnStarted { turn_id:"native-mark".into(), attempt_id:attempt.clone() });
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id:"native-mark".into(), attempt_id:attempt,
+        components: Some(crate::backend::TurnComponents { memo:None, mark:None, thread_id:"thread-a".into(), input_sha256:"without-mark".into(), input_bytes:12 }),
+    });
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.marks_released.len(), 1, "definite omission releases the staged mark");
+    assert!(guard.marks_confirmed.is_empty());
+    assert!(f.host.live.get(&session).unwrap().e1_mark.is_none());
 }
 
 #[test]
@@ -1041,7 +1573,7 @@ impl Fixture {
         let session = self.host.state.new_session("codex").unwrap();
         let project = self.host.state.project_of_session(&session).unwrap().clone();
         let (backend, native) = Backend::test_channel();
-        let mut live = LiveSession::new(&self.host.home, self.host.e1_memory_epoch.clone());
+        let mut live = LiveSession::new(&self.host.home, self.host.e1_memory_epoch.clone(), self.host.e1_gate.clone());
         live.backend = Some(backend);
         live.backend_started = true;
         live.connected = true;
@@ -1061,7 +1593,8 @@ impl Fixture {
             }],
             default_effort: "low".into(),
         });
-        live.e1_fixture = Some(Box::new(E1FixtureMemory { state }));
+        live.e1_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
+        live.e1_withdrawal_fixture = Some(Box::new(E1FixtureMemory { state }));
         self.host.live.insert(session.clone(), live);
         let target = self.host.state.session_mut(&session).unwrap();
         target.native_session_id = Some(thread.into());
@@ -1623,7 +2156,7 @@ fn unknown_scopes_do_not_both_queue_and_confirmed_roots_can() {
     f.host.state.ensure_project(&std::fs::canonicalize(&other).unwrap());
     let second = f.host.state.new_session("grok").unwrap();
     let (backend, native_b) = Backend::test_channel();
-    let mut live = super::LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone());
+    let mut live = super::LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone());
     live.backend = Some(backend);
     live.backend_started = true;
     live.connected = false;
