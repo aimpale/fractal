@@ -18,7 +18,7 @@ use crate::ipc::{self, ServerHandle, ServerIncoming};
 use crate::memory::AutomaticMemory;
 use crate::model::{
     new_id, now_ms, AppState, ChatMessage, CommandReceipt,
-    ReceiptRecord, Session, WorkFactRecord, WorkRecord, MODE_ADDRESSED_RETURN_V1, MODE_CODEX_DSH_PRIVATE_V1,
+    ReceiptRecord, SentTurn, Session, WorkFactRecord, WorkRecord, MODE_ADDRESSED_RETURN_V1, MODE_CODEX_DSH_PRIVATE_V1,
     STATE_VERSION,
 };
 use crate::presentation::{self, AttachmentRef, ChatSendResult, ConfigView, DraftAck, NativeCommand as SlashCommand, RuntimeView, SafeCause, TimingView};
@@ -2001,6 +2001,7 @@ impl Host {
         let view = presentation::SessionView {
             summary, draft: session.draft.clone(), draft_revision: session.draft_revision,
             attachment_refs: session.attachments.iter().map(crate::attachments::to_ref).collect(),
+            sent: session.last_sent.clone(),
             config: self.config_view(id), runtime, permissions: permissions.clone(), commands_status, commands,
             attachment_capabilities: vec![presentation::text_attachment_capability(), presentation::binary_attachment_capability()],
             recovery, instructions,
@@ -2972,6 +2973,7 @@ impl Host {
             self.fail_queued_before_send(session_id, &queued, "unknown", "adapter admission failed; no automatic retry");
             return Err("backend did not accept prompt; input remains unknown, no automatic retry".into());
         }
+        self.record_prompt_stage(session_id, "queued", None);
         if let Some(live) = self.live.get_mut(session_id) {
             live.instructions = crate::instructions::mark_submitted(&queued.instructions);
             live.instruction_attempt = Some(queued.attempt_id.clone());
@@ -3124,6 +3126,16 @@ fn actor_pinned(session_id: &str, work_session: Option<&str>, session_is_work: b
     session_is_work || live.scope_retained() || work_session == Some(session_id)
 }
 
+
+fn prompt_stage_rank(stage: &str) -> u8 {
+    match stage {
+        "queued" | "not-sent" => 0,
+        "written" => 1,
+        "accepted" => 2,
+        "terminal" => 3,
+        _ => 0,
+    }
+}
 
 fn normalized_terminal(status:&str)->&str {
     match status {"completed"|"done"|"end_turn"=>"completed","cancelled"|"interrupted"=>"cancelled","failed"|"error"=>"failed","refused"=>"refused","max_tokens"=>"max_tokens",_=>"unknown"}
@@ -4044,6 +4056,50 @@ impl Host {
         changed
     }
 
+    /// Persist the exact model/effort/cwd/native address used by the current
+    /// ordinary attempt. Stages only move forward: queued -> written ->
+    /// accepted -> terminal. `not-sent` may replace only a queued attempt.
+    fn record_prompt_stage(&mut self, session_id: &str, stage: &str, native_turn_id: Option<&str>) {
+        let Some((attempt_id, ctx, connection_id, native_thread_id)) = self.live.get(session_id).and_then(|live| {
+            let attempt_id = live.turn.attempt_id.clone()
+                .or_else(|| live.turn.pending_attempt.clone())
+                .or_else(|| live.queued.as_ref().map(|queued| queued.attempt_id.clone()))?;
+            // Coordinated-return prompts are not the session's ordinary input.
+            if attempt_id.starts_with("return-") { return None; }
+            let ctx = live.turn.ctx.clone()
+                .or_else(|| live.queued.as_ref().map(|queued| queued.ctx.clone()))?;
+            Some((
+                attempt_id,
+                ctx,
+                format!("{session_id}/{}", live.connection_epoch),
+                live.binding_native.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let Some(session) = self.state.session_mut(session_id) else { return; };
+        let existing = session.last_sent.as_ref()
+            .filter(|sent| sent.attempt_id == attempt_id)
+            .cloned();
+        if existing.as_ref().is_some_and(|sent| prompt_stage_rank(&sent.stage) > prompt_stage_rank(stage)) {
+            return;
+        }
+        let mut sent: SentTurn = existing.unwrap_or_default();
+        sent.attempt_id = attempt_id;
+        sent.stage = stage.to_string();
+        sent.model = ctx.model;
+        sent.effort = ctx.effort;
+        sent.cwd = ctx.project_path;
+        sent.connection_id = connection_id;
+        sent.native_thread_id = native_thread_id;
+        if let Some(turn_id) = native_turn_id.filter(|value| !value.is_empty()) {
+            sent.native_turn_id = turn_id.to_string();
+        }
+        sent.observed_at = now_ms();
+        session.last_sent = Some(sent);
+        self.dirty = true;
+    }
+
     fn apply_native(&mut self,session_id:&str,event:NativeEvent)->bool {
         let before=self.session_summary(session_id).and_then(|v|serde_json::to_value(v).ok());
         let changed=self.apply_native_inner(session_id,event);
@@ -4067,6 +4123,11 @@ impl Host {
                 true
             }
             NativeEvent::Status(text) => {
+                // The adapter emits this only after its prompt write. Keep that
+                // fact distinct from its later native TurnStarted confirmation.
+                if text == "Ход отправлен" {
+                    self.record_prompt_stage(session_id, "written", None);
+                }
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.status = text;
                 }
@@ -4376,6 +4437,7 @@ impl Host {
                 if !matches {
                     return false;
                 }
+                self.record_prompt_stage(session_id, "accepted", Some(turn_id.as_str()));
                 crate::handoff::e1_observe(
                     &self.home,
                     "native-accepted",
@@ -4426,6 +4488,9 @@ impl Host {
             NativeEvent::NativeTerminal{attempt_id,status,native_turn_id}=>{
                 let matches=self.live.get(session_id).is_some_and(|l|l.turn.attempt_id.as_deref()==Some(attempt_id.as_str())||l.turn.pending_attempt.as_deref()==Some(attempt_id.as_str()));
                 if !matches {return false;}
+                if !attempt_id.starts_with("return-") {
+                    self.record_prompt_stage(session_id, "terminal", native_turn_id.as_deref());
+                }
                 self.finish_direct_turn_observed(session_id,status,String::new(),crate::model::OutcomeSource::NativeTerminal,native_turn_id)
             }
             NativeEvent::TurnDone {

@@ -260,6 +260,9 @@ pub struct SessionView {
     pub draft: String,
     pub draft_revision: u64,
     pub attachment_refs: Vec<AttachmentRef>,
+    /// Exact facts of the most recent attempt handed to native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<crate::model::SentTurn>,
     pub config: ConfigView,
     pub runtime: RuntimeView,
     pub permissions: Vec<PermissionView>,

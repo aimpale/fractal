@@ -107,6 +107,23 @@ pub struct ObservedOutcome {
     pub cause: Option<crate::presentation::SafeCause>,
 }
 
+/// Last ordinary turn actually handed to a native adapter. `stage` is one of
+/// `queued`, `written`, `accepted`, `terminal`, or `not-sent`; the model,
+/// effort and cwd are the exact values used for that turn, not the later
+/// requested selection or the adapter-reported effective values.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SentTurn {
+    pub attempt_id: String,
+    pub stage: String,
+    pub model: String,
+    pub effort: String,
+    pub cwd: String,
+    pub connection_id: String,
+    pub native_thread_id: String,
+    pub native_turn_id: String,
+    pub observed_at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Project {
@@ -133,6 +150,11 @@ pub struct Session {
     pub draft_restore_guard: Option<DraftRestoreGuard>,
     pub linked_context: Option<LinkedContext>,
     pub last_outcome: Option<ObservedOutcome>,
+    /// Exact facts of the last ordinary input handed to native. Kept separate
+    /// from `model`/`effort` (the current selection) and from the adapter's
+    /// effective values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent: Option<SentTurn>,
     /// A native session-wide approval may outlive this process binding.
     pub permission_scope_expanded: bool,
     pub config_revision: u64,
@@ -416,6 +438,7 @@ impl Session {
             draft_restore_guard: None,
             linked_context: None,
             last_outcome: None,
+            last_sent: None,
             permission_scope_expanded: false,
             config_revision: 0,
             requested_mode: String::new(),

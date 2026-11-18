@@ -408,6 +408,51 @@ const R1: &str = "Сначала строка «Итог», затем коро�
 const R2: &str = "Сначала строка «Риски», затем короткие пункты.";
 
 #[test]
+fn e1_last_sent_keeps_exact_send_facts_separate_from_selection_and_effective() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let reply = f.host.handle_command(f.command(
+        "sent-facts",
+        OP_CHAT_SEND,
+        serde_json::json!({ "session_id": session }),
+        send_payload("синтетический ход"),
+    ));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
+    let _ = f.next_prompt();
+
+    let sent = f.host.state.session(&session).unwrap().last_sent.clone().expect("queued send facts");
+    assert_eq!(sent.attempt_id, attempt);
+    assert_eq!(sent.stage, "queued");
+    assert_eq!(sent.model, "fixture-model");
+    assert_eq!(sent.effort, "low");
+    assert_eq!(sent.native_thread_id, "thread-a");
+    assert_eq!(sent.connection_id, format!("{session}/11"));
+    assert!(PathBuf::from(&sent.cwd).is_absolute(), "exact cwd is persisted");
+    assert!(sent.native_turn_id.is_empty());
+
+    f.host.apply_native(&session, NativeEvent::Status("Ход отправлен".into()));
+    assert_eq!(f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap().stage, "written");
+
+    let native_turn = format!("native-{attempt}");
+    f.host.apply_native(&session, NativeEvent::TurnStarted {
+        turn_id: native_turn.clone(),
+        attempt_id: attempt.clone(),
+    });
+    let accepted = f.host.state.session(&session).unwrap().last_sent.clone().unwrap();
+    assert_eq!(accepted.stage, "accepted");
+    assert_eq!(accepted.native_turn_id, native_turn);
+
+    f.host.apply_native(&session, NativeEvent::NativeTerminal {
+        attempt_id: attempt,
+        status: "completed".into(),
+        native_turn_id: Some(native_turn),
+    });
+    assert_eq!(f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap().stage, "terminal");
+}
+
+#[test]
 fn e1_typed_rule_is_prepared_admitted_and_written_as_a_short_memo() {
     let mut f = Fixture::new();
     let session = f.attached_primary();

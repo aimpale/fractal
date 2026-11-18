@@ -5,6 +5,42 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[test]
+fn fresh_home_requests_one_clean_no_project_conversation() {
+    let fresh = AppState::fresh();
+    let payload = clean_tab_payload(&fresh).expect("fresh home opens one tab");
+    assert_eq!(payload["provider"], "codex");
+    assert!(payload["project_id"].is_null(), "launch tab has no project");
+
+    let mut project = AppState::fresh();
+    let project_id = project.ensure_project(std::path::Path::new("C:\\synthetic-project"));
+    let payload = clean_tab_payload(&project).expect("empty project opens one tab");
+    assert_eq!(payload["project_id"], project_id);
+
+    let mut existing = AppState::fresh();
+    existing.new_unbound_session("codex");
+    assert!(clean_tab_payload(&existing).is_none(), "existing history keeps its own selection");
+}
+
+#[test]
+fn sent_summary_separates_written_accepted_and_not_sent_stages() {
+    let mut sent = SentTurn {
+        attempt_id:"attempt".into(),stage:"queued".into(),model:"model-a".into(),effort:"high".into(),
+        cwd:"C:\\synthetic".into(),connection_id:"session/3".into(),native_thread_id:"thread-a".into(),
+        native_turn_id:String::new(),observed_at:1,
+    };
+    assert!(sent_summary(Some(&sent)).contains("ожидает записи"));
+    sent.stage="written".into();
+    assert!(sent_summary(Some(&sent)).contains("ещё не подтверждён"));
+    sent.stage="accepted".into(); sent.native_turn_id="turn-a".into();
+    let accepted = sent_summary(Some(&sent));
+    assert!(accepted.contains("принято native") && accepted.contains("turn-a"), "{accepted}");
+    assert!(accepted.contains("model-a") && accepted.contains("high") && accepted.contains("C:\\synthetic"));
+    sent.stage="not-sent".into();
+    assert!(sent_summary(Some(&sent)).contains("не состоялась"));
+    assert!(sent_summary(None).contains("ещё не наблюдалась"));
+}
+
+#[test]
 fn compact_configuration_keeps_requested_unknown_and_observed_distinct() {
     let mut face = desk::ConfigFace::default();
     face.requested_model = "requested-new".into();

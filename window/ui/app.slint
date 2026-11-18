@@ -224,6 +224,7 @@ export component AppWindow inherits Window {
     in-out property <string> recovery-note: "";
     in-out property <bool> recovery-can-continue: false;
     in-out property <string> effective-line: "";
+    in-out property <string> sent-line: "";
     in-out property <string> commands-note: "";
     in-out property <string> bootstrap-note: "";
     in-out property <string> attach-path: "";
@@ -702,6 +703,7 @@ export component AppWindow inherits Window {
                     Copy { text: "Сведения о разговоре"; font-weight: 530; }
                     if root.project-path != "": Caption { text: root.project-path; wrap: word-wrap; }
                     Caption { text: root.effective-line; wrap: word-wrap; }
+                    Caption { text: root.sent-line; wrap: word-wrap; }
                     if root.modes-line != "": Caption { text: root.modes-line; wrap: word-wrap; }
                     if root.capability-line != "": Caption { text: root.capability-line; wrap: word-wrap; }
                     if root.runtime-line != "": Caption { text: root.runtime-line; wrap: word-wrap; }

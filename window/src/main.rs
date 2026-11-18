@@ -11,7 +11,7 @@ use fractal_execution::backend::{PermissionOption, PermissionRequest};
 use fractal_execution::client::ensure_host;
 use fractal_execution::viewer::Viewer;
 use fractal_execution::model::{
-    new_id, now_ms, AppState, ChatMessage, ModelChoice, WorkRecord,
+    new_id, now_ms, AppState, ChatMessage, ModelChoice, SentTurn, WorkRecord,
 };
 use fractal_execution::protocol::{
     CommandEnvelope, PermissionView, Snapshot,
@@ -202,6 +202,39 @@ fn configuration_summary(config: Option<&desk::ConfigFace>) -> String {
     }
 }
 
+fn clean_tab_payload(state: &AppState) -> Option<Value> {
+    if state.active_session.is_some() || state.iter_sessions().next().is_some() {
+        return None;
+    }
+    let provider = if matches!(state.last_provider.as_str(), "codex" | "grok" | "dsh") {
+        state.last_provider.clone()
+    } else {
+        "codex".into()
+    };
+    Some(serde_json::json!({"provider": provider, "project_id": state.active_project}))
+}
+
+fn sent_summary(sent: Option<&SentTurn>) -> String {
+    let Some(sent) = sent else { return "Передача в native ещё не наблюдалась.".into(); };
+    let stage = match sent.stage.as_str() {
+        "queued" => "ожидает записи в native",
+        "written" => "записано в native; ход ещё не подтверждён",
+        "accepted" => "принято native",
+        "terminal" => "ход завершён native",
+        "not-sent" => "передача не состоялась",
+        _ => "стадия передачи неизвестна",
+    };
+    let thread = if sent.native_thread_id.is_empty() { "thread неизвестен" }
+        else { &sent.native_thread_id };
+    let turn = if sent.native_turn_id.is_empty() { "turn ещё не подтверждён" }
+        else { &sent.native_turn_id };
+    format!(
+        "{stage} · передано {} / {} · cwd {} · соединение {} · thread {} · turn {}",
+        empty_dash(&sent.model), empty_dash(&sent.effort), empty_dash(&sent.cwd),
+        empty_dash(&sent.connection_id), thread, turn
+    )
+}
+
 fn contract_reply(reply: &fractal_execution::protocol::WireReply) -> desk::HostReply {
     desk::HostReply {
         request_id: reply.receipt.request_id.clone(),
@@ -286,6 +319,10 @@ struct Ui {
     force_scroll: bool,
     read_history: bool,
     catalogue_asked: bool,
+    /// First-launch clean conversation request, kept distinct from a user's
+    /// later New session gesture until its snapshot arrives.
+    startup_session_request: Option<String>,
+    initial_focus_pending: bool,
     desk: desk::Desk,
     smoke: Option<Smoke>,
 }
@@ -385,6 +422,8 @@ impl Ui {
             force_scroll: false,
             read_history: false,
             catalogue_asked: false,
+            startup_session_request: None,
+            initial_focus_pending: true,
             desk: desk::Desk::new(),
             smoke,
         };
@@ -642,6 +681,9 @@ impl Ui {
                     self.status = format!("IPC исход неизвестен; автоматического повтора эффекта нет: {}", short_chars(&error, 260));
                 }
             }
+            if self.startup_session_request.as_deref() == Some(event.command.request_id.as_str()) {
+                self.startup_session_request = None;
+            }
             changed = true;
         }
         if let Some(snapshot) = self.client.snapshot() {
@@ -860,6 +902,7 @@ impl Ui {
                             item.model = view.config.requested_model; item.effort = view.config.requested_effort;
                             item.mode = view.summary.mode; item.draft = view.draft; item.draft_revision = view.draft_revision;
                             item.config_revision = view.config.revision;
+                            item.last_sent = view.sent;
                             item.work_id = view.summary.work_id;
                             item.native_session_id = native_id;
                             item.in_flight = if view.runtime.busy { view.runtime.attempt_id } else { None };
@@ -1727,6 +1770,25 @@ impl Ui {
         );
     }
 
+    /// A fresh E1 home opens on an ordinary composer without asking the user
+    /// to find the New-session control first. Projects and existing history
+    /// keep their own selection; only a truly empty home gets this one tab.
+    fn ensure_clean_tab(&mut self) {
+        if self.active_id().is_some() || self.startup_session_request.is_some() {
+            return;
+        }
+        let Some(payload) = clean_tab_payload(&self.state) else { return; };
+        match self.command(OP_SESSION_CREATE, Value::Null, payload) {
+            Ok(request_id) => {
+                self.startup_session_request = Some(request_id);
+                self.status = "Открываю чистый разговор в композере.".into();
+            }
+            Err(error) => {
+                self.status = format!("Чистый разговор не создан: {}", short_chars(&error, 300));
+            }
+        }
+    }
+
     fn new_session(&mut self) {
         if self.selected_project_id().is_none() {
             self.start_unbound();
@@ -2466,6 +2528,13 @@ impl Ui {
         if self.force_help { ui.set_help_open(true); self.force_help = false; }
         ui.set_event_demo(true);
         ui.set_live(true);
+        if self.initial_focus_pending {
+            self.initial_focus_pending = false;
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(0), move || {
+                if let Some(ui) = weak.upgrade() { ui.invoke_focus_composer(); }
+            });
+        }
         let composer = self.desk.composer(&session.id).unwrap_or(session.draft.as_str());
         if ui.get_draft().as_str() != composer {
             ui.set_draft(composer.into());
@@ -2524,6 +2593,7 @@ impl Ui {
         ui.set_recovery_note("".into());
         ui.set_recovery_can_continue(false);
         ui.set_effective_line("".into());
+        ui.set_sent_line("".into());
         ui.set_config_summary("".into());
         ui.set_modes_line("".into());
         ui.set_capability_line("".into());
@@ -2592,6 +2662,7 @@ impl Ui {
         };
         let effective=if let Some(face)=config {format!("{effective} · режим CLI {} → {}",empty_dash(&face.requested_mode),empty_dash(&face.effective_mode))}else{effective};
         ui.set_effective_line(effective.into());
+        ui.set_sent_line(sent_summary(session.last_sent.as_ref()).into());
         let modes = self.desk.config.get(&session.id).map(|face| {
             if face.modes.is_empty() { "Режимы ещё не получены.".into() }
             else {
@@ -3108,7 +3179,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let boot = Ui::attach(home.clone(), cwd, smoke);
     let ui = AppWindow::new()?;
     let mut bridge = match boot {
-        Ok(mut ready) => { ready.read_history = true; ready }
+        Ok(mut ready) => { ready.read_history = true; ready.ensure_clean_tab(); ready }
         Err(error) => {
             eprintln!("fractal-window: cannot attach to authority host: {error}");
             ui.set_live(false);
