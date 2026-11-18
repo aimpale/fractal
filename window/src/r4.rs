@@ -35,6 +35,7 @@ fn rows<T: Clone + 'static>(m: ModelRc<T>) -> Vec<T> { m.iter().collect() }
 pub fn provider_label(p: &str) -> &'static str {
     match p { "grok" => "Grok", "dsh" => "DeepSeek (dsh)", _ => "Codex" }
 }
+fn tab_label(p: &str) -> &'static str { match p { "grok" => "Grok", "dsh" => "DeepSeek", _ => "Codex" } }
 fn provider_short(p: &str) -> &'static str {
     match p { "grok" => "grok", "dsh" => "deepseek", _ => "codex" }
 }
@@ -78,7 +79,7 @@ pub fn project(ui: &AppWindow) {
         for e in ui.get_open_sessions().iter() {
             let id = e.id.to_string();
             tabs.push(TabInfo {
-                id: tabs.len() as i32, kind: ss("chat"), provider: ss(provider_short(e.detail.as_str())),
+                id: tabs.len() as i32, kind: ss("chat"), provider: ss(tab_label(e.detail.as_str())),
                 title: if e.title.is_empty() { ss("Новая беседа") } else { e.title.clone() },
                 note: ss(if id == selected && terminal { "терминал" } else { "" }),
             });
@@ -86,7 +87,7 @@ pub fn project(ui: &AppWindow) {
         }
         if ui.get_has_session() && !selected.is_empty() && !ids.contains(&selected) {
             let t = ui.get_session_title();
-            tabs.push(TabInfo { id: tabs.len() as i32, kind: ss("chat"), provider: ss(provider_short(&provider)),
+            tabs.push(TabInfo { id: tabs.len() as i32, kind: ss("chat"), provider: ss(tab_label(&provider)),
                 title: if t.is_empty() { ss("Новая беседа") } else { t }, note: ss("") });
             ids.push(selected.clone());
         }
@@ -266,15 +267,17 @@ fn build_feed(ui: &AppWindow, src: &ModelRc<EventExample>, opened: &HashSet<Stri
     let mut keys: Vec<String> = Vec::new();
     let push = |out: &mut Vec<FeedItem>, keys: &mut Vec<String>, it: FeedItem, key: String| { out.push(it); keys.push(key); };
     let mut need_head = true;
+    let cs = ui.global::<ChatState>();
+    let head_meta = format!("{} · {}", cs.get_model_label(), cs.get_effort_label());
     for (n, e) in src.iter().enumerate() {
         match e.kind.as_str() {
             "user" => { push(&mut out, &mut keys, item("user", "", &e.body, &e.title), String::new()); need_head = true; }
             "text" => {
-                if need_head { push(&mut out, &mut keys, item("turn-head", &e.title, "", ""), String::new()); need_head = false; }
+                if need_head { push(&mut out, &mut keys, item("turn-head", &e.title.to_uppercase(), "", &head_meta), String::new()); need_head = false; }
                 push(&mut out, &mut keys, item("answer", "", &e.body, ""), String::new());
             }
             "reasoning" => {
-                if need_head { push(&mut out, &mut keys, item("turn-head", provider_label(&ui.get_provider()), "", ""), String::new()); need_head = false; }
+                if need_head { push(&mut out, &mut keys, item("turn-head", &tab_label(&ui.get_provider()).to_uppercase(), "", &head_meta), String::new()); need_head = false; }
                 let key = format!("p{n}");
                 let mut it = item("process", &e.title, &e.body, ""); it.open = opened.contains(&key);
                 push(&mut out, &mut keys, it, key);

@@ -161,12 +161,12 @@ export component SettingsPage inherits Rectangle {
                         }
                         GroupCap { text: "ВХОД"; }
                         Card { height: lg.preferred-height; lg := HorizontalLayout { padding-left: 12px; padding-right: 8px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
-                            Copy { text: Shell.sub-state == "ok" ? "Вход выполнен в родном CLI" : "Нужно войти в родном CLI"; vertical-alignment: center; horizontal-stretch: 1; }
-                            Btn { min-width: self.preferred-width; horizontal-stretch: 0; label: Shell.sub-state == "ok" ? "Войти заново" : "Войти"; kind: Shell.sub-state == "ok" ? "soft" : "strong"; activated => { Shell.provider-act("login", ""); } }
+                            Copy { text: Shell.sub-state == "ok" ? "Вход выполнен в родном CLI" : Shell.sub-state == "login" ? "Нужно войти в родном CLI" : "Статус входа неизвестен: host его не сообщает"; vertical-alignment: center; horizontal-stretch: 1; }
+                            Btn { min-width: self.preferred-width; horizontal-stretch: 0; label: Shell.sub-state == "ok" ? "Войти заново" : "Войти"; kind: Shell.sub-state == "login" ? "strong" : "soft"; enabled: Shell.sub-state != ""; hint: Shell.sub-state == "" ? "Вход не подключён: в backend нет provider.status / login" : ""; activated => { Shell.provider-act("login", ""); } }
                         } }
                         GroupCap { text: "ПУТЬ К CLI"; }
                         Card { height: pt.preferred-height; pt := HorizontalLayout { padding-left: 12px; padding-right: 8px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
-                            Mono { text: Shell.sub-path + "   · из PATH (демо, не проверяется)"; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                            Mono { text: Shell.sub-path + "   · путь не проверяется (нет provider.status)"; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                             Btn { min-width: self.preferred-width; horizontal-stretch: 0; label: "Изменить…"; kind: "soft"; activated => { Shell.provider-act("path", ""); } }
                         } }
                         GroupCap { text: "ПРАВА ДЕЛЕГАТА"; hint: "из общего контракта Fractal"; }

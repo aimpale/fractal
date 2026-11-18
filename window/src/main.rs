@@ -1816,11 +1816,16 @@ impl Ui {
         if exited { self.reclaim_emergency(); }
     }
 
+    // Решение Юрия/Sol 18.11: штатный выход. Fractal never kills the
+    // emergency CLI; input returns only after the user exits it.
     fn reclaim_emergency(&mut self) {
-        if let Some(mut child) = self.emergency.take() {
-            if matches!(child.try_wait(), Ok(None)) { let _ = child.kill(); }
-            let _ = child.wait();
+        if let Some(child) = self.emergency.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                self.status = "Аварийный CLI ещё работает: выйдите из него в его окне (/exit или Ctrl+C) — ввод вернётся во вкладку сам".into();
+                return;
+            }
         }
+        if let Some(mut child) = self.emergency.take() { let _ = child.wait(); }
         if !self.emergency_endpoint.is_empty() {
             let _ = self.command(
                 OP_TERMINAL_LEASE,
