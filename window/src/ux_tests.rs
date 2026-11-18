@@ -1,4 +1,9 @@
 //! Renderer/projection regressions that do not start native processes.
+//!
+//! Pre-r4 screenshot geometry is preserved byte-for-byte at
+//! C:/Users/admin/Desktop/не удалять/Fractal-история/ui-tests-r4-20261118/
+//! ux_tests.ce514a9.original.rs (SHA256 in ARCHIVE-MAP.json). The delivered
+//! r4 AppWindow uses Shell/ChatState instead of the old workbench geometry API.
 
 use super::*;
 use std::cell::RefCell;
@@ -765,13 +770,16 @@ fn long_strings_are_unicode_safe() {
 
 #[test]
 fn slint_reading_stays_available_while_a_session_is_busy() {
-    let src = include_str!("../ui/app.slint");
-    assert!(src.contains("enabled: root.navigation-open"));
-    assert!(src.contains("root.session-busy"));
-    assert!(src.contains("menu == \"attach\"") || src.contains("menu = root.menu == \"attach\""));
-    assert!(!src.contains("enabled: !root.busy"));
-    let feed = include_str!("../ui/event-feed.slint");
-    assert!(feed.contains("following"));
+    Headless::install();
+    let ui = AppWindow::new().unwrap();
+    ui.set_has_session(true);
+    ui.set_session_busy(true);
+    ui.set_live_page1(ModelRc::new(VecModel::from(vec![card("text", "QA", "Already received answer", "")])));
+    r4::project(&ui);
+    assert_eq!(ui.global::<ChatState>().get_mode().as_str(), "running");
+    assert!(ui.global::<ChatState>().get_feed().iter().any(|row| row.body == "Already received answer"));
+    assert!(!ui.global::<ChatState>().get_provider_reason().is_empty());
+    assert!(ui.get_navigation_open(), "a busy conversation leaves history navigation available");
 }
 
 #[test]
@@ -1194,15 +1202,9 @@ fn real_product_host_history_reader_whole_case() {
             assert!(Instant::now()<deadline,"finite wholecase deadline {phase}: {}",ui.get_status());
             std::thread::sleep(Duration::from_millis(2));}
     };
-    let geometry=|| {
-        let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];ui.window().request_redraw();
-        adapter.draw_if_needed(|renderer|{renderer.render(&mut pixels,900);});
-        qa_picker_bounds(&ui,900,1000)
-    };
     settle("first actual index page",&||state.borrow().desk.session_catalogue_loaded());
     assert_eq!(state.borrow().desk.sessions.len(),128);
     assert!(!ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
-    let geometry_before=geometry();
     ui.invoke_catalogue_more();
     settle("public journal continuation discovers omitted target",&||ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
     assert_eq!(state.borrow().desk.sessions.len(),count);
@@ -1271,7 +1273,6 @@ fn real_product_host_history_reader_whole_case() {
     ui.invoke_reader_open_message("1".into());settle("other session actual body",&||!state.borrow().body_reader.inflight());
     assert_eq!(ui.get_reader_body().as_str(),"ANCHOR-ONLY-BODY");ui.invoke_reader_close();
     ui.invoke_session_picked(target.clone().into());settle("new target draft survives history and selection",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()==target_draft);
-    let geometry_after=geometry();
     let snapshot=client.snapshot().unwrap().snapshot.unwrap();assert_eq!(snapshot.host_epoch,epoch);
     assert!(snapshot.runtime.values().all(|runtime|!runtime.busy && runtime.attempt_id.is_none()));
     let final_inspect=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-final-inspect"),op:desk::OP_SESSION_INSPECT.into(),target:serde_json::json!({"session_id":target}),payload:Value::Null,expected_seq:None,expected_epoch:Some(epoch)},Duration::from_secs(5)).unwrap();
@@ -1285,7 +1286,7 @@ fn real_product_host_history_reader_whole_case() {
     std::fs::write(root.join("proof.json"),serde_json::to_vec_pretty(&serde_json::json!({"scope":"real product host IPC/history + actual AppWindow public callbacks; synthetic offline history, no model/tool/memory claim",
         "initial_exit":initial_exit,"final_exit":final_exit,"host_epoch":epoch,"anchor":anchor,"target":target,"session_count":count,"outside_initial_snapshot":true,"journal_pages":2,
         "reader_request_ids":reader_requests,"display_ranges":display_ranges,"actual_host_history_receipts":receipts,"final_inspect":final_inspect.receipt,
-        "geometry_before":geometry_before,"geometry_after":geometry_after,"body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
+        "body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
 }
 
 struct Headless {
@@ -1329,235 +1330,84 @@ fn qa_picker_catalogue(ui:&AppWindow) {
     ui.set_model_choice_reason("".into());ui.set_effort_choice_reason("".into());
 }
 
-fn qa_picker_bounds(ui: &AppWindow, width: u32, height: u32) -> Value {
-    assert_eq!(ui.get_viewport_width(), width as f32, "logical width matches the rendered buffer");
-    assert_eq!(ui.get_viewport_height(), height as f32, "logical height matches the rendered buffer");
-    let y = ui.get_picker_y();
-    assert_eq!(y, height as f32 - 81.0, "accepted baseline is 98px below composer top, centered in 32px");
-    let controls = [
-        ("provider", ui.get_provider_picker_x(), ui.get_provider_picker_width()),
-        ("model", ui.get_model_picker_x(), ui.get_model_picker_width()),
-        ("effort", ui.get_effort_picker_x(), ui.get_effort_picker_width()),
-    ];
-    for (name, x, control_width) in controls {
-        assert!(control_width > 32.0 && x - control_width / 2.0 >= 0.0 && x + control_width / 2.0 <= width as f32,
-            "{name} bounds must lie inside the actual frame: x={x}, width={control_width}, viewport={width}");
-        assert!(y - 16.0 >= 0.0 && y + 16.0 <= height as f32, "{name} vertical bounds must lie inside the actual frame");
-    }
-    serde_json::json!({"physical_size":[width,height],"logical_size":[ui.get_viewport_width(),ui.get_viewport_height()],
-        "picker_y":y,"controls":controls.map(|(name,x,w)|serde_json::json!({"name":name,"x":x-w/2.0,"y":y-16.0,"width":w,"height":32})),
-        "model_enabled":ui.get_model_picker_enabled(),"effort_enabled":ui.get_effort_picker_enabled()})
-}
-
 #[test]
-#[ignore = "finite design evidence, explicit output directory"]
-fn design_frames() {
-    use slint::Rgb8Pixel;
-    use std::io::Write;
+fn r4_projection_and_callbacks_keep_offered_ids_and_navigation() {
     Headless::install();
-    let out = std::env::var_os("FRACTAL_DESIGN_FRAMES").expect("owned evidence directory");
-    std::fs::create_dir_all(&out).unwrap();
     let ui = AppWindow::new().unwrap();
-    ui.set_live(true); ui.set_motion(false); ui.set_has_session(true);
-    ui.set_event_demo(false); ui.set_conversation_empty(false);
-    ui.set_session_title("QA · Схема памяти и перенос данных".into());
-    ui.set_selected_session("qa-conversation".into());
-    ui.set_project_name("Fractal".into()); ui.set_project_path("QA/Fractal".into());
-    ui.set_provider("codex".into());qa_picker_catalogue(&ui);
-    ui.set_config_summary("QA: синтетический исполнитель для композиции".into());
-    ui.set_process_label("Codex".into()); ui.set_process_text("Ответ получен".into());
-    ui.set_status("Синтетические QA-данные. Не рабочая сессия пользователя.".into());
-    ui.set_activity_note("Синтетические QA-данные".into());
-    let nav = vec![
-        NavigationEntry{id:"".into(),title:"Без проекта".into(),detail:"".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
-        NavigationEntry{id:"qa-note".into(),title:"Заметки на неделю".into(),detail:"Grok".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"QA/Fractal".into(),title:"Fractal".into(),detail:"QA/Fractal".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
-        NavigationEntry{id:"qa-conversation".into(),title:"Схема памяти и перенос данных".into(),detail:"Codex".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"qa-cache".into(),title:"Проверка кэша проекта".into(),detail:"Grok".into(),kind:"session".into(),depth:1,expanded:false,busy:true},
-        NavigationEntry{id:"qa-window".into(),title:"Рабочее окно".into(),detail:"dsh".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"QA/Notes".into(),title:"Личные заметки".into(),detail:"QA/Notes".into(),kind:"project".into(),depth:0,expanded:false,busy:false},
-    ];
-    ui.set_navigation_entries(ModelRc::new(VecModel::from(nav)));
-    ui.set_open_sessions(ModelRc::new(VecModel::from(vec![
-        ChoiceEntry{id:"qa-conversation".into(),title:"Схема памяти".into(),detail:"codex".into()},
-        ChoiceEntry{id:"qa-cache".into(),title:"Проверка кэша".into(),detail:"grok".into()},
-    ])));
-    ui.set_live_page1(ModelRc::new(VecModel::from(vec![
-        card("user", "вы", "Переведи схему памяти на новую версию. Проверку переноса на копии отдай dsh, а я пока посмотрю другой разговор.", ""),
-        card("text", "Codex", "Готовлю перенос. Проверку на копии поручил dsh — результат вернётся в этот разговор.", ""),
-        card("text", "Codex", "Проверка завершена. Индекс по времени добавлен, исходные записи сохранены.\n\nТеперь можно открыть прежний разговор из списка слева и продолжить с того же места. Черновик хранится отдельно в каждом разговоре.", ""),
-        card("user", "вы", "Покажи, как изменился поиск по времени.", ""),
-        card("text", "Codex", "Поиск принимает начало и конец периода. Если дата не задана, используются все доступные записи.\n\nДля примера выберите неделю — результаты сохранят свой порядок и ссылки на источник.", ""),
-    ])));
-    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
-    ui.show().unwrap();
-    for (name,width,height,dark,panel,drawer) in [
-        ("wide-light",1600,1000,false,"",false), ("wide-dark",1600,1000,true,"",false),
-        ("narrow-light",900,1000,false,"",false), ("narrow-dark",900,1000,true,"",false),
-        ("wide-observation",1600,1000,false,"observation",false),
-        ("narrow-navigation",900,1000,false,"",true),
-        ("narrow-conversation",900,1000,true,"conversation",false),
-        ("narrow-loading",900,1000,false,"loading",false),
-        ("narrow-unavailable",900,1000,false,"unavailable",false),
-        ("minimum-ready",900,740,false,"",false),
-        ("minimum-loading",900,740,false,"loading",false),
-        ("minimum-unavailable",900,740,true,"unavailable",false),
-    ] {
-        ui.set_dark(dark); ui.global::<Palette>().set_phase(if dark {1.0} else {0.0});
-        ui.set_menu("".into());qa_picker_catalogue(&ui);
-        ui.set_right_panel(if panel=="observation" {"observation"}else{""}.into()); ui.set_sidebar_expanded(drawer);
-        adapter.set_size(slint::PhysicalSize::new(width,height));
-        if panel=="loading" || panel=="unavailable" {
-            ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-            ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-            ui.set_selected_model("".into());ui.set_selected_effort("".into());
-            ui.set_model_choice_state(panel.into());ui.set_effort_choice_state(panel.into());
-            ui.set_model_choice_reason(if panel=="loading"{"Каталог моделей ещё не получен от CLI"}else{"CLI не предложил варианты выбора модели"}.into());
-            ui.set_effort_choice_reason(if panel=="loading"{"Каталог усилий ещё не получен от CLI"}else{"CLI не предложил выбор усилия"}.into());
-        }
-        if panel=="conversation" {ui.set_menu("conversation".into());}
-        slint::platform::update_timers_and_animations();
-        if panel!="conversation" {ui.invoke_focus_composer();}
-        ui.window().request_redraw();
-        let mut pixels=vec![Rgb8Pixel::default();width as usize*height as usize];
-        adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,width as usize); });
-        let bounds=qa_picker_bounds(&ui,width,height);
-        std::fs::write(std::path::Path::new(&out).join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
-        let file=std::path::Path::new(&out).join(format!("{name}.ppm"));
-        let mut file=std::fs::File::create(file).unwrap();
-        writeln!(file,"P6\n{width} {height}\n255").unwrap();
-        let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
-        file.write_all(&bytes).unwrap();
-    }
-    ui.hide().unwrap();
-}
-
-#[test]
-fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
-    Headless::install();
-    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
-    adapter.set_size(slint::PhysicalSize::new(900,1000));
-    let ui=AppWindow::new().unwrap();
-    ui.set_motion(false); ui.set_has_session(true); ui.set_provider("codex".into());
+    ui.set_has_session(true);
+    ui.set_selected_session("owned-session".into());
     qa_picker_catalogue(&ui);
-    ui.set_live(true); ui.set_event_demo(false); ui.show().unwrap();
-    let click=|x:f32,y:f32| {
-        let position=slint::LogicalPosition::new(x,y);
-        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
-        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
-    };
-    click(878.0,76.0);
-    assert_eq!(ui.get_right_panel().as_str(),"observation","right rail opens the implemented observation home");
-    click(878.0,76.0);
-    assert_eq!(ui.get_right_panel().as_str(),"");
-    click(ui.get_conversation_context_x(),76.0);
-    assert_eq!(ui.get_menu().as_str(),"conversation","current CLI inspector has its own conversation-header home");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
-    click(28.0,76.0);
-    assert!(ui.get_sidebar_expanded());
-    click(110.0,126.0);
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:"memory".into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:"memory".into()});
-    assert_eq!(ui.get_search_query().as_str(),"memory");
-    adapter.set_size(slint::PhysicalSize::new(1600,1000));
-    adapter.set_size(slint::PhysicalSize::new(900,1000));
-    assert_eq!(ui.get_search_query().as_str(),"memory","responsive transitions preserve search state");
-    click(420.0,320.0);
-    assert!(!ui.get_sidebar_expanded());
-    let picked=Rc::new(RefCell::new(String::new()));
-    let captured=picked.clone(); ui.on_provider_picked(move|id|*captured.borrow_mut()=id.to_string());
-    click(ui.get_provider_picker_x(),ui.get_picker_y());
-    assert_eq!(ui.get_menu().as_str(),"providers","accepted CLI picker has its native popup");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
-    assert_eq!(picked.borrow().as_str(),"grok","arrow/return chooses exact offered native id");
-    assert_eq!(ui.get_menu().as_str(),"");
-    let model=Rc::new(RefCell::new(String::new()));let captured=model.clone();
-    ui.on_model_picked(move|id|*captured.borrow_mut()=id.to_string());
-    let effort=Rc::new(RefCell::new(String::new()));let captured=effort.clone();
-    ui.on_effort_picked(move|id|*captured.borrow_mut()=id.to_string());
-    assert!(ui.get_model_picker_enabled() && ui.get_effort_picker_enabled());
-    for (x,menu) in [(ui.get_model_picker_x(),"models"),(ui.get_effort_picker_x(),"efforts")] {
-        click(x,ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),menu,"each accepted native picker opens through public input");
-        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
-        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
-        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
-        assert_eq!(ui.get_menu().as_str(),"");
-    }
-    assert_eq!(model.borrow().as_str(),"qa-detailed");assert_eq!(effort.borrow().as_str(),"high");
-    click(88.0,860.0);
-    assert_eq!(ui.get_menu().as_str(),"attach","composer + remains attachment-specific");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
-    assert_eq!(ui.get_menu().as_str(),"","Escape closes native popup");
-    click(ui.get_provider_picker_x(),ui.get_picker_y()); assert_eq!(ui.get_menu().as_str(),"providers");
-    click(420.0,500.0); assert_eq!(ui.get_menu().as_str(),"","native outside click closes popup");
-    let navigation=Rc::new(RefCell::new(String::new()));
-    let captured=navigation.clone();ui.on_navigation_picked(move|_,id|*captured.borrow_mut()=id.to_string());
-    let toggles=Rc::new(std::cell::Cell::new(0));
-    let captured=toggles.clone();ui.on_navigation_toggled(move |_|captured.set(captured.get()+1));
     ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
-        NavigationEntry{id:"group".into(),title:"Group".into(),detail:"".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
-        NavigationEntry{id:"first".into(),title:"First".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"last".into(),title:"Last".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
+        NavigationEntry { id:"".into(), title:"Без проекта".into(), detail:"".into(), kind:"project".into(), depth:0, expanded:true, busy:false },
+        NavigationEntry { id:"owned-session".into(), title:"Owned".into(), detail:"codex".into(), kind:"session".into(), depth:1, expanded:false, busy:false },
     ])));
-    click(28.0,76.0); click(100.0,222.0);
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::RightArrow.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::RightArrow.into()});
-    assert_eq!(toggles.get(),0,"Right on an expanded group leaves it expanded");
-    for _ in 0..2 {
-        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
-        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
-    }
-    ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
-        NavigationEntry{id:"filtered".into(),title:"Filtered".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-    ])));
-    slint::platform::update_timers_and_animations();
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
-    assert_eq!(navigation.borrow().as_str(),"filtered","filtered list clamps its old cursor before activation");
-    ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-    ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-    ui.set_model_choice_state("unavailable".into());ui.set_effort_choice_state("unavailable".into());
-    ui.set_model_choice_reason("CLI не предложил выбор модели".into());
-    ui.set_effort_choice_reason("CLI не предложил выбор усилия".into());
-    assert!(ui.get_model_picker_x()>ui.get_provider_picker_x() && ui.get_effort_picker_x()>ui.get_model_picker_x(),"all three controls remain laid out when catalogues are unavailable");
-    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
-    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
-    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
-    ui.hide().unwrap();
+    r4::bind(&ui);
+    r4::project(&ui);
+    let cs = ui.global::<ChatState>();
+    let shell = ui.global::<Shell>();
+    assert_eq!(cs.get_model_id().as_str(), "qa-balanced");
+    assert_eq!(cs.get_model_label().as_str(), "QA balanced");
+    assert_eq!(cs.get_models().row_count(), 2);
+    assert_eq!(cs.get_efforts().row_count(), 2);
+    assert!(cs.get_models().iter().all(|row| row.enabled));
+    assert!(shell.get_nav().iter().any(|row| row.id == "owned-session" && row.active));
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = events.clone();
+    ui.on_provider_picked(move |id| captured.borrow_mut().push(("provider", id.to_string())));
+    let captured = events.clone();
+    ui.on_model_picked(move |id| captured.borrow_mut().push(("model", id.to_string())));
+    let captured = events.clone();
+    ui.on_effort_picked(move |id| captured.borrow_mut().push(("effort", id.to_string())));
+    let captured = events.clone();
+    ui.on_navigation_picked(move |kind, id| { assert_eq!(kind.as_str(), "session"); captured.borrow_mut().push(("navigation", id.to_string())); });
+    cs.invoke_provider_picked("deepseek".into());
+    cs.invoke_model_picked(cs.get_models().row_data(1).unwrap().id);
+    cs.invoke_effort_picked(cs.get_efforts().row_data(1).unwrap().id);
+    shell.invoke_nav_open("owned-session".into());
+    assert_eq!(*events.borrow(), vec![("provider", "dsh".into()), ("model", "qa-detailed".into()), ("effort", "high".into()), ("navigation", "owned-session".into())]);
+
+    shell.set_overlay("journal".into());
+    shell.invoke_journal_action("owned-session".into(), "open".into());
+    assert_eq!(shell.get_overlay().as_str(), "");
+    assert_eq!(events.borrow().last().unwrap(), &("navigation", "owned-session".into()));
 }
 
 #[test]
-fn independent_rails_hide_and_restore_from_the_visible_chrome() {
-    use slint::platform::{PointerEventButton, WindowEvent};
+fn independent_r4_rails_hide_and_restore_with_public_keyboard_input() {
+    use slint::platform::{Key, WindowEvent};
     Headless::install();
     let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
     adapter.set_size(slint::PhysicalSize::new(900, 1000));
     let ui = AppWindow::new().unwrap();
-    ui.set_has_session(true);
-    ui.set_provider("codex".into());
-    qa_picker_catalogue(&ui);
+    r4::bind(&ui);
     ui.show().unwrap();
-    let click = |x: f32, y: f32| {
-        let position = slint::LogicalPosition::new(x, y);
-        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    let shell = ui.global::<Shell>();
+    let key = |key: slint::SharedString, pressed| {
+        ui.window().dispatch_event(if pressed { WindowEvent::KeyPressed { text:key } } else { WindowEvent::KeyReleased { text:key } });
     };
-    click(28.0, 876.0);
-    assert!(ui.get_left_hidden(), "compact left close hides the whole left rail");
-    assert!(!ui.get_sidebar_expanded());
-    click(64.0, 24.0);
-    assert!(!ui.get_left_hidden(), "top chrome always restores the left rail");
-    click(734.0, 24.0);
-    assert!(ui.get_right_hidden(), "top chrome hides the whole right rail");
-    click(734.0, 24.0);
-    assert!(!ui.get_right_hidden(), "top chrome always restores the right rail");
+    let toggle = |right| {
+        key(Key::Control.into(), true);
+        if right { key(Key::Shift.into(), true); }
+        key("b".into(), true); key("b".into(), false);
+        if right { key(Key::Shift.into(), false); }
+        key(Key::Control.into(), false);
+    };
+    shell.set_left_mode("compact".into());
+    shell.set_right_mode("expanded".into());
+    toggle(false);
+    assert_eq!(shell.get_left_mode().as_str(), "hidden");
+    assert_eq!(shell.get_right_mode().as_str(), "expanded");
+    toggle(false);
+    assert_eq!(shell.get_left_mode().as_str(), "expanded");
+    toggle(true);
+    assert_eq!(shell.get_right_mode().as_str(), "hidden");
+    assert_eq!(shell.get_left_mode().as_str(), "expanded");
+    toggle(true);
+    assert_eq!(shell.get_right_mode().as_str(), "expanded");
+    adapter.set_size(slint::PhysicalSize::new(1440, 900));
+    assert_eq!(shell.get_left_mode().as_str(), "expanded");
+    assert_eq!(shell.get_right_mode().as_str(), "expanded");
     ui.hide().unwrap();
 }
 
@@ -1570,6 +1420,8 @@ fn dark_composer_enter_submits_the_real_draft() {
     let ui = AppWindow::new().unwrap();
     ui.set_has_session(true);
     ui.set_draft("normal synthetic task".into());
+    r4::bind(&ui);
+    r4::project(&ui);
     ui.show().unwrap();
     let sent = Rc::new(RefCell::new(String::new()));
     let captured = sent.clone();
@@ -1590,7 +1442,8 @@ fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_i
     assert_eq!(ui.get_model_choice_state().as_str(),"loading");
     assert_eq!(ui.get_effort_choice_state().as_str(),"loading");
     assert!(!ui.get_model_choice_reason().is_empty() && !ui.get_effort_choice_reason().is_empty());
-    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    assert_eq!(ui.global::<ChatState>().get_models().row_count(), 0);
+    assert_eq!(ui.global::<ChatState>().get_efforts().row_count(), 0);
     let mut unsupported=inspect_value(&session,None)["runtime"].clone();
     unsupported["cause"]=serde_json::json!({"code":"unsupported","message":"CLI reports that model selection is unsupported","next_action":null});
     fixture.ui.desk.observe_runtime(&session,serde_json::from_value(unsupported).unwrap());fixture.ui.sync(&ui);
@@ -1602,7 +1455,8 @@ fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_i
     assert_eq!(ui.get_effort_choice_state().as_str(),"unavailable");
     assert!(ui.get_model_choice_reason().contains("не предложил") && ui.get_effort_choice_reason().contains("не предложил"));
     assert_eq!(ui.get_available_models().row_count(),0);assert_eq!(ui.get_available_efforts().row_count(),0);
-    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    assert_eq!(ui.global::<ChatState>().get_models().row_count(), 0);
+    assert_eq!(ui.global::<ChatState>().get_efforts().row_count(), 0);
 }
 
 #[test]
@@ -1635,7 +1489,7 @@ fn terminal_runtime_rejects_late_inspect_before_the_session_header_consumer() {
 #[test]
 #[ignore = "requires owned QA home and explicit host/peer executable paths"]
 fn design_connected_host_path() {
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    use slint::platform::{Key, WindowEvent};
     let home=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_HOME").expect("owned QA home"));
     let qa_root=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_QA_ROOT").expect("explicit owned QA root"));
     assert_eq!(home.parent().and_then(|path|path.canonicalize().ok()),qa_root.canonicalize().ok());
@@ -1680,7 +1534,7 @@ fn design_connected_host_path() {
     let mut bridge=Ui::attach(home.clone(),None,None).expect("owned production host attaches");
     bridge.read_history=true; // Same production switch as main(), not the thin fixture default.
     let state=Rc::new(RefCell::new(bridge));
-    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui); ui.show().unwrap();
+    bind_callbacks(&ui,state.clone()); r4::bind(&ui); state.borrow_mut().sync(&ui); ui.show().unwrap();
     let settle=|phase:&str,predicate:&dyn Fn()->bool| {
         eprintln!("QA phase: {phase}");
         let deadline=Instant::now()+Duration::from_secs(15);
@@ -1692,18 +1546,11 @@ fn design_connected_host_path() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let click=|x:f32,y:f32| {
-        let position=slint::LogicalPosition::new(x,y);
-        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
-        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
-    };
     let save=|name:&str| {
         use std::io::Write;
         ui.window().request_redraw();
         let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];
         adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,900); });
-        let bounds=qa_picker_bounds(&ui,900,1000);
-        std::fs::write(home.join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
         let mut file=std::fs::File::create(home.join(format!("{name}.ppm"))).unwrap();
         writeln!(file,"P6\n900 1000\n255").unwrap();
         let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
@@ -1718,7 +1565,7 @@ fn design_connected_host_path() {
         ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
         ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
     };
-    click(28.0,124.0); // Real narrow New session rail trigger.
+    ui.global::<Shell>().invoke_new_tab("chat".into());
     settle("new no-project conversation",&||ui.get_has_session() && ui.get_available_models().row_count()>0);
     let unbound=ui.get_selected_session().to_string();
     assert!(ui.get_project_path().is_empty());
@@ -1730,21 +1577,13 @@ fn design_connected_host_path() {
     ui.invoke_new_session();
     settle("new project conversation",&||ui.get_selected_session().as_str()!=unbound && ui.get_available_models().row_count()>0);
     let origin=ui.get_selected_session().to_string();
-    click(ui.get_provider_picker_x(),ui.get_picker_y());
-    assert_eq!(ui.get_menu().as_str(),"providers");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     let model=ui.get_available_models().row_data(0).unwrap().id;
-    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"models");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    ui.global::<ChatState>().invoke_model_picked(model.clone());
     settle("public model selection acknowledged",&||ui.get_selected_model()==model
         && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight && face.revision.is_some()));
-    settle("offered efforts available",&||ui.get_effort_picker_enabled());
+    settle("offered efforts available",&||ui.get_available_efforts().row_count()>0);
     let effort=ui.get_available_efforts().row_data(0).unwrap().id;
-    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"efforts");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    ui.global::<ChatState>().invoke_effort_picked(effort.clone());
     settle("public effort selection acknowledged",&||ui.get_selected_effort()==effort
         && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight));
     let attachment=project.join("qa-note.txt");std::fs::write(&attachment,"Owned QA attachment, no adjacent directory access.").unwrap();
@@ -1772,7 +1611,6 @@ fn design_connected_host_path() {
             && matches!(outcome.state.as_str(),"cancelled"|"interrupted")));
     send("QA_PERMISSION");settle("observed native permission",&||ui.get_permission_pending());
     assert!(!ui.get_permission_title().is_empty() && !ui.get_permission_body().is_empty(),"decision pane contains the actual native request before its choices");
-    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
     save("connected-permission");
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
@@ -1784,13 +1622,12 @@ fn design_connected_host_path() {
     assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"terminal outcome cannot retain an obsolete local waiting notice");
     assert!(ui.get_recovery_note().contains("ошибкой") && !ui.get_recovery_note().contains("жив"),"native failure must defeat the earlier running inspection immediately");
     assert!(!ui.get_recovery_can_continue(),"terminal error alone does not invent a continuation");
-    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
     save("connected-error");
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     ui.invoke_session_picked(unbound.clone().into());settle("independent draft restored",&||ui.get_selected_session().as_str()==unbound);
     assert_eq!(ui.get_draft().as_str(),"independent draft");
-    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"provider_model_effort_public_input":true,"current_cli_settings_home":"conversation-header-popup","native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"stopped_native_attempt":held_attempt,"stop_basis":"same-attempt native_terminal cancelled/interrupted after actual native TurnStarted","native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
+    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"model_effort_r4_callbacks":true,"native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"stopped_native_attempt":held_attempt,"stop_basis":"same-attempt native_terminal cancelled/interrupted after actual native TurnStarted","native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
     std::fs::write(home.join("connected-proof.json"),serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
     ui.hide().unwrap();
 }
