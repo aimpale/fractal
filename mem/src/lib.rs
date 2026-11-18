@@ -30,6 +30,10 @@ fn process_write_lock() -> &'static Mutex<()> {
 }
 
 /// URI that opens an existing file and does not create it when the path is missing.
+///
+/// Native separators stay `%5C`. Replacing `\` with `/` and trimming a leading
+/// slash turns a Windows `\\?\` or UNC name into `file:///%3F/...`, which
+/// SQLite refuses to open.
 fn sqlite_existing_uri(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -38,11 +42,11 @@ fn sqlite_existing_uri(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    let text = absolute.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::from("file:///");
-    for byte in text.trim_start_matches('/').bytes() {
+    let text = absolute.to_string_lossy();
+    let mut encoded = String::from("file:");
+    for byte in text.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'.' | b'_' | b'-' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'~' => {
                 encoded.push(byte as char);
             }
             _ => encoded.push_str(&format!("%{byte:02X}")),
@@ -2321,5 +2325,37 @@ mod tests {
         let d = parse_directives("Запомни: проект использует SQLite\nпросто текст");
         assert_eq!(d.len(), 1);
         assert!(matches!(d[0], Directive::Remember { .. }));
+    }
+
+    fn decode_uri_path(uri: &str) -> String {
+        let rest = uri.strip_prefix("file:").expect("file scheme");
+        let path = rest.split('?').next().unwrap_or("");
+        let bytes = path.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(out).expect("decoded path")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_uri_keeps_extended_and_unc_names() {
+        let extended = Path::new(r"\\?\C:\mem\store.db");
+        let extended_uri = sqlite_existing_uri(extended);
+        assert!(extended_uri.starts_with("file:"));
+        assert!(!extended_uri.contains("file:///"));
+        assert_eq!(decode_uri_path(&extended_uri), r"\\?\C:\mem\store.db");
+        assert!(extended_uri.contains("%5C%5C%3F%5C"));
+        let unc = Path::new(r"\\server\share\store.db");
+        assert_eq!(decode_uri_path(&sqlite_existing_uri(unc)), r"\\server\share\store.db");
     }
 }

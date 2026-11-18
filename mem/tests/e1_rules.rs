@@ -642,3 +642,50 @@ fn open_ready_does_not_create_a_missing_store_or_guard() {
     assert!(db.is_file());
     assert!(!guard.exists());
 }
+
+#[test]
+fn canonical_ready_store_prepares_noproject_r1_for_another_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.db");
+    assert!(Memory::open_ready(&missing).unwrap_err().to_string().contains("not ready"));
+    assert!(!missing.exists());
+    assert!(!dir.path().join("guard.db").exists());
+
+    let (db, mut memory) = open(dir.path());
+    let owner = "local-owner";
+    let seed = context(dir.path(), owner, E1Scope::NoProject, "seed-origin", 1);
+    memory
+        .e1_rule(&command(
+            &seed,
+            "confirm",
+            "Подтверждаю правило для другой вкладки.",
+            E1RuleChange::Confirm {
+                rule: rule(
+                    "Сначала строка «Итог».",
+                    "внутрикомандная сводка",
+                    &["Для учебного разбора оставляй шаги"],
+                ),
+            },
+        ))
+        .unwrap();
+    drop(memory);
+
+    let canonical = std::fs::canonicalize(&db).unwrap();
+    #[cfg(windows)]
+    assert!(
+        canonical.to_string_lossy().starts_with(r"\\?\"),
+        "canonicalize did not keep the extended prefix: {}",
+        canonical.display()
+    );
+    let mut ready = Memory::open_ready(&canonical).unwrap();
+    let mut other = context(dir.path(), owner, E1Scope::NoProject, "other-tab", 1);
+    other.turn.session_id = "session-2".into();
+    let packet = ready
+        .e1_prepare(&other)
+        .unwrap()
+        .expect("another tab receives the active noproject r1");
+    assert!(matches!(packet.visibility, E1Scope::NoProject));
+    assert!(packet.text.contains("«Итог»"));
+    assert!(packet.text.contains("Для учебного разбора оставляй шаги"));
+    assert_eq!(packet.owner_id, owner);
+}
