@@ -1,0 +1,1372 @@
+//! Confirmed E1 answer-form rules inside the existing SQLite authority.
+//!
+//! `NoProject` is not global memory and is not written into `memories`, whose
+//! scope check cannot represent it. Project and global recall stay unchanged.
+//! Receipt, revision, basis and outbox rows share one immediate transaction.
+
+use crate::model::*;
+use crate::{MemError, Result, new_id, now_ms, sha256_hex};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+const FIELD_MAX: usize = 500;
+const EXCEPTION_LIMIT: usize = 8;
+const RULE_MEMO_MAX: usize = 1200;
+const PACKET_MEMO_MAX: usize = 2000;
+const USER_TEXT_MAX: usize = 4000;
+
+struct Normalized {
+    event_id: String,
+    owner_id: String,
+    cwd: String,
+    scope: E1Scope,
+    origin_id: String,
+    session_id: String,
+    /// Admission ticket for a new commit. Exact replay does not read it.
+    attempt_id: String,
+    owner_epoch: i64,
+    client_generation: i64,
+    context_generation: i64,
+    user_text: String,
+    change: E1RuleChange,
+}
+
+struct StoredReceipt {
+    hash: String,
+    receipt: E1RuleReceipt,
+}
+
+#[allow(dead_code)]
+struct RuleRow {
+    memory_id: String,
+    revision: i64,
+    owner_id: String,
+    visibility: String,
+    project_id: Option<String>,
+    status: String,
+    instruction: String,
+    condition: String,
+    exceptions_json: String,
+    source_id: String,
+    origin_id: String,
+    event_id: String,
+    previous_revision: Option<i64>,
+}
+
+struct OutboxRow {
+    memory_id: String,
+    revision: i64,
+    ack_state: String,
+}
+
+fn unknown_authority() -> MemError {
+    MemError::Invalid("authority: withdrawal actuality is unknown".into())
+}
+
+fn fit_generation(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        MemError::Invalid("generation does not fit the authority record".into())
+    })
+}
+
+fn require_token(value: &str, what: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_whitespace) || value.chars().count() > 200 {
+        return Err(MemError::Invalid(format!(
+            "{what} is empty, too long, or contains whitespace"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn reject_altered(text: &str, what: &str) -> Result<()> {
+    let (_redacted, secret, private_home) = crate::redact_secrets(text);
+    if secret || private_home {
+        return Err(MemError::Skipped(format!(
+            "{what} was not stored intact"
+        )));
+    }
+    Ok(())
+}
+
+fn require_field(text: &str, what: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > FIELD_MAX {
+        return Err(MemError::Invalid(format!(
+            "{what} is empty or exceeds {FIELD_MAX} characters"
+        )));
+    }
+    if text.chars().any(|ch| ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t')) {
+        return Err(MemError::Invalid(format!(
+            "{what} contains a control character"
+        )));
+    }
+    reject_altered(text, what)?;
+    Ok(text.to_string())
+}
+
+fn event_kind(change: &E1RuleChange) -> &'static str {
+    match change {
+        E1RuleChange::Confirm { .. } => "confirm",
+        E1RuleChange::Correct { .. } => "correct",
+        E1RuleChange::Withdraw { .. } => "withdraw",
+    }
+}
+
+fn check_event_id(origin: &str, kind: &str, event_id: &str) -> Result<()> {
+    let exact = format!("{origin}/{kind}");
+    let prefixed = format!("{origin}/{kind}/");
+    let ok = event_id == exact
+        || (event_id.starts_with(&prefixed) && event_id.len() > prefixed.len());
+    if !ok || event_id.chars().count() > 300 {
+        return Err(MemError::Invalid(format!(
+            "event_id must be {origin}/{kind} or {origin}/{kind}/{{stable}}"
+        )));
+    }
+    Ok(())
+}
+
+fn scope_db(scope: &E1Scope) -> Result<(&'static str, Option<String>)> {
+    match scope {
+        E1Scope::NoProject => Ok(("noproject", None)),
+        E1Scope::Project { project_id } => Ok(("project", Some(require_token(project_id, "project_id")?))),
+    }
+}
+
+fn scope_from(visibility: &str, project_id: Option<String>) -> Result<E1Scope> {
+    match (visibility, project_id) {
+        ("noproject", None) => Ok(E1Scope::NoProject),
+        ("project", Some(project_id)) => Ok(E1Scope::Project { project_id }),
+        _ => Err(MemError::Invalid("stored rule visibility is invalid".into())),
+    }
+}
+
+fn normalize(command: &E1RuleCommand) -> Result<Normalized> {
+    let owner_id = require_token(&command.context.owner_id, "owner_id")?;
+    let origin_id = require_token(&command.context.turn.origin_id, "origin_id")?;
+    if origin_id.contains('/') {
+        return Err(MemError::Invalid("origin_id must not contain '/'".into()));
+    }
+    let session_id = require_token(&command.context.turn.session_id, "session_id")?;
+    let attempt_id = require_token(&command.context.turn.attempt_id, "attempt_id")?;
+    let event_id = command.event_id.trim();
+    check_event_id(&origin_id, event_kind(&command.change), event_id)?;
+    if !command.context.cwd.is_absolute() {
+        return Err(MemError::Invalid("cwd must be a canonical absolute path".into()));
+    }
+    let cwd = command.context.cwd.to_string_lossy().to_string();
+    if cwd.trim().is_empty() || cwd.chars().count() > 1024 {
+        return Err(MemError::Invalid("cwd is empty or too long".into()));
+    }
+    reject_altered(&cwd, "cwd")?;
+    let user_text = command.user_text.trim();
+    if user_text.is_empty() || user_text.chars().count() > USER_TEXT_MAX {
+        return Err(MemError::Invalid("user_text is empty or too long".into()));
+    }
+    if user_text.starts_with("MEMORY REFERENCE DATA") || user_text.starts_with("[Fractal memory") {
+        return Err(MemError::Skipped("retrieved memory text is not a user rule".into()));
+    }
+    reject_altered(user_text, "user_text")?;
+    let _ = scope_db(&command.context.scope)?;
+    let change = match &command.change {
+        E1RuleChange::Confirm { rule } => {
+            if rule.exceptions.len() > EXCEPTION_LIMIT {
+                return Err(MemError::Invalid(format!(
+                    "a rule may carry at most {EXCEPTION_LIMIT} exceptions"
+                )));
+            }
+            let mut exceptions = Vec::with_capacity(rule.exceptions.len());
+            for (index, exception) in rule.exceptions.iter().enumerate() {
+                exceptions.push(require_field(exception, &format!("exception {}", index + 1))?);
+            }
+            E1RuleChange::Confirm {
+                rule: E1RuleText {
+                    instruction: require_field(&rule.instruction, "instruction")?,
+                    condition: require_field(&rule.condition, "condition")?,
+                    exceptions,
+                },
+            }
+        }
+        E1RuleChange::Correct { target, instruction } => E1RuleChange::Correct {
+            target: target.clone(),
+            instruction: require_field(instruction, "instruction")?,
+        },
+        E1RuleChange::Withdraw { target } => E1RuleChange::Withdraw { target: target.clone() },
+    };
+    Ok(Normalized {
+        event_id: event_id.to_string(),
+        owner_id,
+        cwd,
+        scope: command.context.scope.clone(),
+        origin_id,
+        session_id,
+        attempt_id,
+        owner_epoch: fit_generation(command.context.turn.owner_epoch)?,
+        client_generation: fit_generation(command.context.turn.client_generation)?,
+        context_generation: fit_generation(command.context.turn.context_generation)?,
+        user_text: user_text.to_string(),
+        change,
+    })
+}
+
+/// Event identity is the normalized content, source, owner and scope.
+/// Generation and attempt admit a new operation; they are not part of a replay.
+fn payload_hash(command: &Normalized) -> Result<String> {
+    let canon = serde_json::json!({
+        "change": command.change,
+        "cwd": command.cwd,
+        "event_id": command.event_id,
+        "origin_id": command.origin_id,
+        "owner_id": command.owner_id,
+        "scope": command.scope,
+        "user_text": command.user_text,
+    });
+    Ok(sha256_hex(serde_json::to_string(&canon)?.as_bytes()))
+}
+
+fn withdrawals_known(conn: &Connection) -> Result<bool> {
+    let value: Option<i64> = conn
+        .query_row(
+            "SELECT withdrawals_known FROM e1_authority WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value == Some(1))
+}
+
+fn event_uid(owner: &str, event_id: &str) -> String {
+    sha256_hex(format!("{owner}\0{event_id}").as_bytes())
+}
+
+fn basis_key(uid: &str) -> String {
+    sha256_hex(format!("basis\0{uid}").as_bytes())
+}
+
+fn load_receipt(conn: &Connection, event_id: &str) -> Result<Option<StoredReceipt>> {
+    let row: Option<(String, String, i64, String, String, Option<String>, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT payload_sha256, memory_id, revision, source_id, status, \
+             previous_memory_id, previous_revision, previous_source_id \
+             FROM e1_receipts WHERE event_id=?1",
+            [event_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((hash, memory_id, revision, source_id, status, previous_memory, previous_revision, previous_source)) = row else {
+        return Ok(None);
+    };
+    let previous = match (previous_source, previous_memory, previous_revision) {
+        (Some(source_id), Some(memory_id), Some(revision)) => Some(E1Revision {
+            source_id,
+            memory_id,
+            revision,
+        }),
+        (None, None, None) => None,
+        _ => return Err(MemError::Invalid("stored receipt previous link is incomplete".into())),
+    };
+    Ok(Some(StoredReceipt {
+        hash,
+        receipt: E1RuleReceipt {
+            event_id: event_id.to_string(),
+            revision: E1Revision { source_id, memory_id, revision },
+            status,
+            previous,
+        },
+    }))
+}
+
+fn replay_or_conflict(existing: &StoredReceipt, hash: &str) -> Result<E1RuleReceipt> {
+    if existing.hash == hash {
+        Ok(existing.receipt.clone())
+    } else {
+        Err(MemError::Invalid(format!(
+            "conflict: event {} already committed with a different payload",
+            existing.receipt.event_id
+        )))
+    }
+}
+
+fn row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuleRow> {
+    Ok(RuleRow {
+        memory_id: row.get(0)?,
+        revision: row.get(1)?,
+        owner_id: row.get(2)?,
+        visibility: row.get(3)?,
+        project_id: row.get(4)?,
+        status: row.get(5)?,
+        instruction: row.get(6)?,
+        condition: row.get(7)?,
+        exceptions_json: row.get(8)?,
+        source_id: row.get(9)?,
+        origin_id: row.get(10)?,
+        event_id: row.get(11)?,
+        previous_revision: row.get(12)?,
+    })
+}
+
+const RULE_COLUMNS: &str = "memory_id, revision, owner_id, visibility, project_id, status, \
+     instruction, condition, exceptions_json, source_id, origin_id, event_id, previous_revision";
+
+fn load_rule(conn: &Connection, memory_id: &str, revision: i64) -> Result<RuleRow> {
+    conn.query_row(
+        &format!("SELECT {RULE_COLUMNS} FROM e1_rule_revisions WHERE memory_id=?1 AND revision=?2"),
+        params![memory_id, revision],
+        row_from,
+    )
+    .optional()?
+    .ok_or_else(|| MemError::NotFound {
+        entity: "e1_rule",
+        id: format!("{memory_id}/{revision}"),
+    })
+}
+
+fn require_current_target(row: &RuleRow, target: &E1Revision, command: &Normalized) -> Result<()> {
+    if row.memory_id != target.memory_id || row.revision != target.revision || row.source_id != target.source_id {
+        return Err(MemError::Invalid("stale: target revision does not match the stored rule".into()));
+    }
+    if row.status != "active" {
+        return Err(MemError::Invalid(format!(
+            "stale: target revision is {}",
+            row.status
+        )));
+    }
+    if row.owner_id != command.owner_id || scope_from(&row.visibility, row.project_id.clone())? != command.scope {
+        return Err(MemError::Invalid(
+            "recipient: the rule belongs to another owner or visibility".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn insert_source(tx: &Transaction<'_>, source_id: &str, command: &Normalized, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO e1_sources(source_id, owner_id, origin_id, event_id, cwd, user_text, created_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![source_id, command.owner_id, command.origin_id, command.event_id, command.cwd, command.user_text, now],
+    )?;
+    Ok(())
+}
+
+fn insert_basis(tx: &Transaction<'_>, memory_id: &str, revision: i64, command: &Normalized) -> Result<()> {
+    let uid = event_uid(&command.owner_id, &command.event_id);
+    tx.execute(
+        "INSERT OR IGNORE INTO e1_bases(memory_id, revision, basis_id, event_uid, label) VALUES(?1,?2,?3,?4,'command')",
+        params![memory_id, revision, basis_key(&uid), uid],
+    )?;
+    Ok(())
+}
+
+fn copy_bases(tx: &Transaction<'_>, memory_id: &str, from_revision: i64, to_revision: i64) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO e1_bases(memory_id, revision, basis_id, event_uid, label) \
+         SELECT memory_id, ?3, basis_id, event_uid, label FROM e1_bases \
+         WHERE memory_id=?1 AND revision=?2",
+        params![memory_id, from_revision, to_revision],
+    )?;
+    Ok(())
+}
+
+fn insert_revision(
+    tx: &Transaction<'_>,
+    command: &Normalized,
+    memory_id: &str,
+    revision: i64,
+    source_id: &str,
+    status: &str,
+    instruction: &str,
+    condition: &str,
+    exceptions_json: &str,
+    previous_revision: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    let (visibility, project_id) = scope_db(&command.scope)?;
+    tx.execute(
+        "INSERT INTO e1_rule_revisions(memory_id, revision, owner_id, visibility, project_id, status, \
+         instruction, condition, exceptions_json, source_id, origin_id, event_id, previous_revision, created_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![
+            memory_id,
+            revision,
+            command.owner_id,
+            visibility,
+            project_id,
+            status,
+            instruction,
+            condition,
+            exceptions_json,
+            source_id,
+            command.origin_id,
+            command.event_id,
+            previous_revision,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn supersede(tx: &Transaction<'_>, memory_id: &str, revision: i64) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE e1_rule_revisions SET status='superseded' \
+         WHERE memory_id=?1 AND revision=?2 AND status='active'",
+        params![memory_id, revision],
+    )?;
+    if changed != 1 {
+        return Err(MemError::Invalid("stale: the active revision changed before commit".into()));
+    }
+    Ok(())
+}
+
+fn insert_commit(
+    tx: &Transaction<'_>,
+    command: &Normalized,
+    hash: &str,
+    memory_id: &str,
+    revision: i64,
+    source_id: &str,
+    status: &str,
+    kind: &str,
+    previous: Option<&E1Revision>,
+    now: i64,
+) -> Result<E1RuleReceipt> {
+    tx.execute(
+        "INSERT INTO e1_receipts(event_id, payload_sha256, memory_id, revision, source_id, status, \
+         previous_memory_id, previous_revision, previous_source_id, owner_id, created_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            command.event_id,
+            hash,
+            memory_id,
+            revision,
+            source_id,
+            status,
+            previous.map(|item| item.memory_id.as_str()),
+            previous.map(|item| item.revision),
+            previous.map(|item| item.source_id.as_str()),
+            command.owner_id,
+            now
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO e1_outbox(event_id, memory_id, revision, kind, payload_sha256, created_at, ack_state, acked_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,'possibly-submitted',NULL)",
+        params![command.event_id, memory_id, revision, kind, hash, now],
+    )?;
+    Ok(E1RuleReceipt {
+        event_id: command.event_id.clone(),
+        revision: E1Revision {
+            source_id: source_id.to_string(),
+            memory_id: memory_id.to_string(),
+            revision,
+        },
+        status: status.to_string(),
+        previous: previous.cloned(),
+    })
+}
+
+fn apply(tx: &Transaction<'_>, command: &Normalized, hash: &str, now: i64) -> Result<E1RuleReceipt> {
+    match &command.change {
+        E1RuleChange::Confirm { rule } => {
+            let memory_id = new_id("m");
+            let source_id = new_id("src");
+            let exceptions_json = serde_json::to_string(&rule.exceptions)?;
+            insert_source(tx, &source_id, command, now)?;
+            insert_revision(
+                tx,
+                command,
+                &memory_id,
+                1,
+                &source_id,
+                "active",
+                &rule.instruction,
+                &rule.condition,
+                &exceptions_json,
+                None,
+                now,
+            )?;
+            insert_basis(tx, &memory_id, 1, command)?;
+            insert_commit(tx, command, hash, &memory_id, 1, &source_id, "committed", "committed", None, now)
+        }
+        E1RuleChange::Correct { target, instruction } => {
+            let current = load_rule(tx, &target.memory_id, target.revision)?;
+            require_current_target(&current, target, command)?;
+            let source_id = new_id("src");
+            let next = current.revision + 1;
+            supersede(tx, &current.memory_id, current.revision)?;
+            insert_source(tx, &source_id, command, now)?;
+            insert_revision(
+                tx,
+                command,
+                &current.memory_id,
+                next,
+                &source_id,
+                "active",
+                instruction,
+                &current.condition,
+                &current.exceptions_json,
+                Some(current.revision),
+                now,
+            )?;
+            copy_bases(tx, &current.memory_id, current.revision, next)?;
+            insert_basis(tx, &current.memory_id, next, command)?;
+            let previous = E1Revision {
+                source_id: current.source_id,
+                memory_id: current.memory_id.clone(),
+                revision: current.revision,
+            };
+            insert_commit(
+                tx,
+                command,
+                hash,
+                &current.memory_id,
+                next,
+                &source_id,
+                "committed",
+                "committed",
+                Some(&previous),
+                now,
+            )
+        }
+        E1RuleChange::Withdraw { target } => {
+            let current = load_rule(tx, &target.memory_id, target.revision)?;
+            require_current_target(&current, target, command)?;
+            let source_id = new_id("src");
+            let next = current.revision + 1;
+            supersede(tx, &current.memory_id, current.revision)?;
+            insert_source(tx, &source_id, command, now)?;
+            insert_revision(
+                tx,
+                command,
+                &current.memory_id,
+                next,
+                &source_id,
+                "withdrawn",
+                &current.instruction,
+                &current.condition,
+                &current.exceptions_json,
+                Some(current.revision),
+                now,
+            )?;
+            copy_bases(tx, &current.memory_id, current.revision, next)?;
+            insert_basis(tx, &current.memory_id, next, command)?;
+            tx.execute(
+                "UPDATE e1_authority SET withdrawal_epoch=withdrawal_epoch+1 WHERE id=1",
+                [],
+            )?;
+            let previous = E1Revision {
+                source_id: current.source_id,
+                memory_id: current.memory_id.clone(),
+                revision: current.revision,
+            };
+            insert_commit(
+                tx,
+                command,
+                hash,
+                &current.memory_id,
+                next,
+                &source_id,
+                "withdrawn",
+                "withdrawn",
+                Some(&previous),
+                now,
+            )
+        }
+    }
+}
+
+fn render_rule(instruction: &str, condition: &str, exceptions: &[String]) -> String {
+    let mut text = format!("Инструкция: {instruction}\nУсловие: {condition}\nИсключения:");
+    if exceptions.is_empty() {
+        text.push_str(" нет");
+    } else {
+        for exception in exceptions {
+            text.push_str("\n- ");
+            text.push_str(exception);
+        }
+    }
+    text
+}
+
+fn exceptions_of(json: &str) -> Result<Vec<String>> {
+    Ok(serde_json::from_str(json)?)
+}
+
+fn generation_of(turn: &E1TurnIdentity) -> Result<(i64, i64, i64)> {
+    Ok((
+        fit_generation(turn.owner_epoch)?,
+        fit_generation(turn.client_generation)?,
+        fit_generation(turn.context_generation)?,
+    ))
+}
+
+fn fence_blocks(conn: &Connection, owner_id: &str, session_id: &str, triple: (i64, i64, i64)) -> Result<()> {
+    let stored: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT owner_epoch, client_generation, context_generation FROM e1_fences \
+             WHERE owner_id=?1 AND session_id=?2",
+            params![owner_id, session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some(fence) = stored {
+        if triple < fence {
+            return Err(MemError::Invalid(
+                "fence: generation is older than the local cutoff".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_native<'a>(context: &'a E1Context) -> Result<&'a E1NativeBinding> {
+    let Some(native) = context.native.as_ref() else {
+        return Err(MemError::Invalid("native binding is required".into()));
+    };
+    for (value, name) in [
+        (native.adapter.as_str(), "adapter"),
+        (native.connection_id.as_str(), "connection_id"),
+        (native.thread_id.as_str(), "thread_id"),
+    ] {
+        if value.trim().is_empty() {
+            return Err(MemError::Invalid(format!("native binding is missing {name}")));
+        }
+    }
+    Ok(native)
+}
+
+fn packet_hash(packet: &E1Packet) -> Result<String> {
+    let mut revisions = packet.revisions.clone();
+    revisions.sort_by(|left, right| {
+        left.memory_id.cmp(&right.memory_id).then(left.revision.cmp(&right.revision))
+    });
+    let canon = serde_json::json!({
+        "owner_id": packet.owner_id,
+        "packet_id": packet.packet_id,
+        "revisions": revisions,
+        "text": packet.text,
+        "visibility": packet.visibility,
+    });
+    Ok(sha256_hex(serde_json::to_string(&canon)?.as_bytes()))
+}
+
+fn ready_text(
+    conn: &Connection,
+    listed: &[E1Revision],
+    owner_id: &str,
+    scope: &E1Scope,
+) -> Result<String> {
+    let mut rows = Vec::with_capacity(listed.len());
+    for revision in listed {
+        let row = match load_rule(conn, &revision.memory_id, revision.revision) {
+            Ok(row) => row,
+            Err(MemError::NotFound { .. }) => {
+                return Err(MemError::Invalid(
+                    "stale: packet revision is not the stored rule".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if row.status != "active" || row.source_id != revision.source_id {
+            return Err(MemError::Invalid(
+                "stale: packet revision is not the active rule".into(),
+            ));
+        }
+        if row.owner_id != owner_id || scope_from(&row.visibility, row.project_id.clone())? != *scope {
+            return Err(MemError::Invalid(
+                "recipient: packet rule belongs to another owner or visibility".into(),
+            ));
+        }
+        let created_at: i64 = conn.query_row(
+            "SELECT created_at FROM e1_rule_revisions WHERE memory_id=?1 AND revision=?2",
+            params![row.memory_id, row.revision],
+            |record| record.get(0),
+        )?;
+        rows.push((created_at, row));
+    }
+    rows.sort_by(|left, right| {
+        right.0.cmp(&left.0).then_with(|| left.1.memory_id.cmp(&right.1.memory_id))
+    });
+    let mut parts = Vec::with_capacity(rows.len());
+    for (_, row) in &rows {
+        parts.push(render_rule(
+            &row.instruction,
+            &row.condition,
+            &exceptions_of(&row.exceptions_json)?,
+        ));
+    }
+    Ok(parts.join("\n\n"))
+}
+
+struct StoredAdmit {
+    payload_sha256: String,
+    owner_id: String,
+    owner_epoch: i64,
+    client_generation: i64,
+    context_generation: i64,
+    thread_id: String,
+    connection_id: String,
+    packet_text: String,
+}
+
+fn admit_tx(
+    tx: &Transaction<'_>,
+    owner_id: &str,
+    session_id: &str,
+    attempt_id: &str,
+    thread_id: &str,
+    connection_id: &str,
+    triple: (i64, i64, i64),
+    scope: &E1Scope,
+    packet_id: &str,
+    packet_text: &str,
+    hash: &str,
+    revisions_json: &str,
+    listed: &[E1Revision],
+    now: i64,
+) -> Result<()> {
+    if !withdrawals_known(tx)? {
+        return Err(unknown_authority());
+    }
+    fence_blocks(tx, owner_id, session_id, triple)?;
+    let ready = ready_text(tx, listed, owner_id, scope)?;
+    if ready.as_bytes() != packet_text.as_bytes() {
+        return Err(MemError::Invalid(
+            "packet text does not match the ready revisions".into(),
+        ));
+    }
+    let existing: Option<StoredAdmit> = tx
+        .query_row(
+            "SELECT payload_sha256, owner_id, owner_epoch, client_generation, context_generation, \
+             thread_id, connection_id, packet_text FROM e1_delivery_admits WHERE attempt_id=?1",
+            [attempt_id],
+            |row| {
+                Ok(StoredAdmit {
+                    payload_sha256: row.get(0)?,
+                    owner_id: row.get(1)?,
+                    owner_epoch: row.get(2)?,
+                    client_generation: row.get(3)?,
+                    context_generation: row.get(4)?,
+                    thread_id: row.get(5)?,
+                    connection_id: row.get(6)?,
+                    packet_text: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        let same = existing.payload_sha256 == hash
+            && existing.owner_id == owner_id
+            && existing.owner_epoch == triple.0
+            && existing.client_generation == triple.1
+            && existing.context_generation == triple.2
+            && existing.thread_id == thread_id
+            && existing.connection_id == connection_id
+            && existing.packet_text.as_bytes() == packet_text.as_bytes();
+        if same {
+            return Ok(());
+        }
+        return Err(MemError::Invalid(
+            "conflict: attempt is bound to another native recipient".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO e1_delivery_admits(attempt_id, packet_id, payload_sha256, owner_id, \
+         owner_epoch, client_generation, context_generation, thread_id, connection_id, \
+         revisions_json, packet_text, ground, created_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![
+            attempt_id,
+            packet_id,
+            hash,
+            owner_id,
+            triple.0,
+            triple.1,
+            triple.2,
+            thread_id,
+            connection_id,
+            revisions_json,
+            packet_text,
+            E1_LOCAL_ADMIT_GROUND,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn active_is(conn: &Connection, memory_id: &str, revision: i64) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM e1_rule_revisions WHERE memory_id=?1 AND revision=?2 AND status='active'",
+            params![memory_id, revision],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+impl super::Memory {
+    pub fn e1_rule(&mut self, command: &E1RuleCommand) -> Result<E1RuleReceipt> {
+        let normalized = normalize(command)?;
+        let hash = payload_hash(&normalized)?;
+        if let Some(existing) = load_receipt(&self.conn, &normalized.event_id)? {
+            return replay_or_conflict(&existing, &hash);
+        }
+        let raise_fence = self.failpoint.as_deref() == Some("e1_fence_before_rule_commit");
+        let lose_authority = self.failpoint.as_deref() == Some("e1_withdrawals_before_rule_commit");
+        let fail = self.failpoint.as_deref() == Some("e1_before_commit");
+        let now = now_ms();
+        let triple = (
+            normalized.owner_epoch,
+            normalized.client_generation,
+            normalized.context_generation,
+        );
+        self.write_tx(move |tx| {
+            if let Some(existing) = load_receipt(tx, &normalized.event_id)? {
+                return replay_or_conflict(&existing, &hash);
+            }
+            if raise_fence {
+                tx.execute(
+                    "INSERT INTO e1_fences(owner_id, session_id, owner_epoch, client_generation, context_generation) \
+                     VALUES(?1,?2,?3,?4,?5) \
+                     ON CONFLICT(owner_id, session_id) DO UPDATE SET \
+                       owner_epoch=excluded.owner_epoch, \
+                       client_generation=excluded.client_generation, \
+                       context_generation=excluded.context_generation",
+                    params![
+                        normalized.owner_id,
+                        normalized.session_id,
+                        triple.0,
+                        triple.1.saturating_add(1),
+                        triple.2
+                    ],
+                )?;
+            }
+            if lose_authority {
+                tx.execute(
+                    "UPDATE e1_authority SET withdrawals_known=0, reason='injected before rule commit' WHERE id=1",
+                    [],
+                )?;
+            }
+            if normalized.attempt_id.is_empty() {
+                return Err(MemError::Invalid("attempt_id is empty".into()));
+            }
+            if !withdrawals_known(tx)? {
+                return Err(unknown_authority());
+            }
+            fence_blocks(tx, &normalized.owner_id, &normalized.session_id, triple)?;
+            let receipt = apply(tx, &normalized, &hash, now)?;
+            if fail {
+                return Err(MemError::Invalid(
+                    "injected failure: e1_before_commit".into(),
+                ));
+            }
+            Ok(receipt)
+        })
+    }
+
+    pub fn e1_prepare(&mut self, context: &E1Context) -> Result<Option<E1Packet>> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {RULE_COLUMNS} FROM e1_rule_revisions \
+             WHERE owner_id=?1 AND status='active' AND visibility=?2 AND project_id IS ?3 \
+             ORDER BY created_at DESC, memory_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![owner_id, visibility, project_id], row_from)?;
+        let mut parts = Vec::new();
+        let mut revisions = Vec::new();
+        let mut used = 0usize;
+        for row in rows {
+            let row = row?;
+            let exceptions = exceptions_of(&row.exceptions_json)?;
+            let text = render_rule(&row.instruction, &row.condition, &exceptions);
+            if text.chars().count() > RULE_MEMO_MAX {
+                continue;
+            }
+            let extra = text.chars().count() + if parts.is_empty() { 0 } else { 2 };
+            if used + extra > PACKET_MEMO_MAX {
+                continue;
+            }
+            used += extra;
+            parts.push(text);
+            revisions.push(E1Revision {
+                source_id: row.source_id,
+                memory_id: row.memory_id,
+                revision: row.revision,
+            });
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let text = parts.join("\n\n");
+        revisions.sort_by(|left, right| left.memory_id.cmp(&right.memory_id));
+        let digest = sha256_hex(
+            serde_json::to_string(&serde_json::json!({
+                "owner_id": owner_id,
+                "revisions": revisions,
+                "text": text,
+                "visibility": context.scope,
+            }))?
+            .as_bytes(),
+        );
+        Ok(Some(E1Packet {
+            packet_id: format!("pkt-{}", &digest[..24]),
+            owner_id,
+            visibility: context.scope.clone(),
+            revisions,
+            text,
+        }))
+    }
+
+    pub fn e1_admit(&mut self, context: &E1Context, packet: &E1Packet) -> Result<()> {
+        if packet.owner_id != context.owner_id || packet.visibility != context.scope {
+            return Err(MemError::Invalid(
+                "recipient: owner or visibility does not match the turn".into(),
+            ));
+        }
+        if packet.revisions.is_empty() {
+            return Err(MemError::Invalid("stale: packet has no revisions".into()));
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim().to_string();
+        let triple = generation_of(&context.turn)?;
+        let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let connection_id = native.connection_id.trim().to_string();
+        let packet_text = packet.text.clone();
+        let hash = packet_hash(packet)?;
+        let revisions_json = serde_json::to_string(&packet.revisions)?;
+        let packet_id = packet.packet_id.clone();
+        let listed = packet.revisions.clone();
+        let scope = context.scope.clone();
+        let now = now_ms();
+        self.admit_with(false, move |tx| {
+            admit_tx(
+                tx,
+                &owner_id,
+                &session_id,
+                &attempt_id,
+                &thread_id,
+                &connection_id,
+                triple,
+                &scope,
+                &packet_id,
+                &packet_text,
+                &hash,
+                &revisions_json,
+                &listed,
+                now,
+            )
+        })
+    }
+
+    /// Same admit as [`Self::e1_admit`], without the explicit-commit busy retry.
+    pub fn e1_admit_bounded(&mut self, context: &E1Context, packet: &E1Packet) -> Result<()> {
+        if packet.owner_id != context.owner_id || packet.visibility != context.scope {
+            return Err(MemError::Invalid(
+                "recipient: owner or visibility does not match the turn".into(),
+            ));
+        }
+        if packet.revisions.is_empty() {
+            return Err(MemError::Invalid("stale: packet has no revisions".into()));
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim().to_string();
+        let connection_id = native.connection_id.trim().to_string();
+        let triple = generation_of(&context.turn)?;
+        let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let packet_text = packet.text.clone();
+        let hash = packet_hash(packet)?;
+        let revisions_json = serde_json::to_string(&packet.revisions)?;
+        let packet_id = packet.packet_id.clone();
+        let listed = packet.revisions.clone();
+        let scope = context.scope.clone();
+        let now = now_ms();
+        self.admit_with(true, move |tx| {
+            admit_tx(
+                tx,
+                &owner_id,
+                &session_id,
+                &attempt_id,
+                &thread_id,
+                &connection_id,
+                triple,
+                &scope,
+                &packet_id,
+                &packet_text,
+                &hash,
+                &revisions_json,
+                &listed,
+                now,
+            )
+        })
+    }
+
+    fn admit_with(
+        &mut self,
+        bounded: bool,
+        f: impl FnMut(&Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if bounded {
+            self.write_tx_bounded(f)
+        } else {
+            self.write_tx(f)
+        }
+    }
+
+    pub fn e1_fence(&mut self, context: &E1Context) -> Result<()> {
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let triple = generation_of(&context.turn)?;
+        self.write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO e1_fences(owner_id, session_id, owner_epoch, client_generation, context_generation) \
+                 VALUES(?1,?2,?3,?4,?5) \
+                 ON CONFLICT(owner_id, session_id) DO UPDATE SET \
+                   owner_epoch=excluded.owner_epoch, \
+                   client_generation=excluded.client_generation, \
+                   context_generation=excluded.context_generation \
+                 WHERE excluded.owner_epoch > e1_fences.owner_epoch \
+                    OR (excluded.owner_epoch = e1_fences.owner_epoch \
+                        AND excluded.client_generation > e1_fences.client_generation) \
+                    OR (excluded.owner_epoch = e1_fences.owner_epoch \
+                        AND excluded.client_generation = e1_fences.client_generation \
+                        AND excluded.context_generation > e1_fences.context_generation)",
+                params![owner_id, session_id, triple.0, triple.1, triple.2],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn e1_late_ack(&mut self, event_id: &str) -> Result<E1LateAck> {
+        let event_id = event_id.trim().to_string();
+        if event_id.is_empty() {
+            return Err(MemError::Invalid("event_id is empty".into()));
+        }
+        let now = now_ms();
+        self.write_tx(move |tx| {
+            let row: Option<OutboxRow> = tx
+                .query_row(
+                    "SELECT memory_id, revision, ack_state FROM e1_outbox WHERE event_id=?1",
+                    [&event_id],
+                    |row| {
+                        Ok(OutboxRow {
+                            memory_id: row.get(0)?,
+                            revision: row.get(1)?,
+                            ack_state: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(row) = row else {
+                return Err(MemError::NotFound {
+                    entity: "e1_outbox",
+                    id: event_id.clone(),
+                });
+            };
+            if row.ack_state == "possibly-submitted" {
+                tx.execute(
+                    "UPDATE e1_outbox SET ack_state='historical-received', ack_ground=?1, acked_at=?2 \
+                     WHERE event_id=?3 AND ack_state='possibly-submitted'",
+                    params![E1_SERVICE_OUTBOX_ACK, now, event_id],
+                )?;
+            }
+            Ok(E1LateAck {
+                event_id: event_id.clone(),
+                ack_state: "historical-received".into(),
+                current: active_is(tx, &row.memory_id, row.revision)?,
+                ground: E1_SERVICE_OUTBOX_ACK.to_string(),
+            })
+        })
+    }
+
+    pub fn e1_mark_withdrawals_unknown(&mut self, reason: &str) -> Result<()> {
+        let reason = crate::safe_text(reason, 400);
+        if reason.is_empty() {
+            return Err(MemError::Invalid("withdrawal actuality reason is empty".into()));
+        }
+        self.write_tx(move |tx| {
+            let changed = tx.execute(
+                "UPDATE e1_authority SET withdrawals_known=0, reason=?1 WHERE id=1",
+                [reason.clone()],
+            )?;
+            if changed != 1 {
+                return Err(unknown_authority());
+            }
+            Ok(())
+        })
+    }
+
+    pub fn e1_submission_state(&self, event_id: &str) -> Result<String> {
+        let state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT ack_state FROM e1_outbox WHERE event_id=?1",
+                [event_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(state.unwrap_or_else(|| "absent".into()))
+    }
+
+    pub fn e1_revision(&self, memory_id: &str, revision: i64) -> Result<E1StoredRevision> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let row = load_rule(&self.conn, memory_id, revision)?;
+        let exceptions = exceptions_of(&row.exceptions_json)?;
+        let previous = if let Some(previous_revision) = row.previous_revision {
+            let previous = load_rule(&self.conn, memory_id, previous_revision)?;
+            Some(E1Revision {
+                source_id: previous.source_id,
+                memory_id: previous.memory_id,
+                revision: previous.revision,
+            })
+        } else {
+            None
+        };
+        let mut basis_event_uids = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT event_uid FROM e1_bases WHERE memory_id=?1 AND revision=?2 ORDER BY event_uid",
+        )?;
+        let rows = stmt.query_map(params![memory_id, revision], |row| row.get::<_, String>(0))?;
+        for uid in rows {
+            basis_event_uids.push(uid?);
+        }
+        Ok(E1StoredRevision {
+            identity: E1Revision {
+                source_id: row.source_id,
+                memory_id: row.memory_id,
+                revision: row.revision,
+            },
+            status: row.status,
+            instruction: row.instruction,
+            condition: row.condition,
+            exceptions,
+            previous,
+            basis_event_uids,
+        })
+    }
+}
+
+pub(crate) fn replay_into(current: &Connection, staged: &Transaction<'_>) -> Result<u64> {
+    let authority: Option<(i64, i64, String)> = current
+        .query_row(
+            "SELECT withdrawals_known, withdrawal_epoch, reason FROM e1_authority WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let sources = query_sources(current)?;
+    let rules = query_rules(current)?;
+    let bases = query_bases(current)?;
+    let receipts = query_receipts(current)?;
+    let outbox = query_outbox(current)?;
+    let fences = query_fences(current)?;
+    let admits = query_admits(current)?;
+    for table in [
+        "e1_bases",
+        "e1_outbox",
+        "e1_receipts",
+        "e1_delivery_admits",
+        "e1_fences",
+        "e1_rule_revisions",
+        "e1_sources",
+        "e1_authority",
+    ] {
+        staged.execute(&format!("DELETE FROM {table}"), [])?;
+    }
+    if let Some((known, epoch, reason)) = authority {
+        staged.execute(
+            "INSERT INTO e1_authority(id, withdrawals_known, withdrawal_epoch, reason) VALUES(1,?1,?2,?3)",
+            params![known, epoch, reason],
+        )?;
+    }
+    for row in &sources {
+        staged.execute(
+            "INSERT INTO e1_sources(source_id, owner_id, origin_id, event_id, cwd, user_text, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![row.0, row.1, row.2, row.3, row.4, row.5, row.6],
+        )?;
+    }
+    for row in &rules {
+        staged.execute(
+            "INSERT INTO e1_rule_revisions(memory_id, revision, owner_id, visibility, project_id, status, \
+             instruction, condition, exceptions_json, source_id, origin_id, event_id, previous_revision, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                row.memory_id, row.revision, row.owner_id, row.visibility, row.project_id, row.status,
+                row.instruction, row.condition, row.exceptions_json, row.source_id, row.origin_id,
+                row.event_id, row.previous_revision, row.created_at
+            ],
+        )?;
+    }
+    for row in &bases {
+        staged.execute(
+            "INSERT INTO e1_bases(memory_id, revision, basis_id, event_uid, label) VALUES(?1,?2,?3,?4,?5)",
+            params![row.0, row.1, row.2, row.3, row.4],
+        )?;
+    }
+    for row in &receipts {
+        staged.execute(
+            "INSERT INTO e1_receipts(event_id, payload_sha256, memory_id, revision, source_id, status, \
+             previous_memory_id, previous_revision, previous_source_id, owner_id, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10],
+        )?;
+    }
+    for row in &outbox {
+        staged.execute(
+            "INSERT INTO e1_outbox(event_id, memory_id, revision, kind, payload_sha256, created_at, ack_state, acked_at, ack_ground) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8],
+        )?;
+    }
+    for row in &fences {
+        staged.execute(
+            "INSERT INTO e1_fences(owner_id, session_id, owner_epoch, client_generation, context_generation) \
+             VALUES(?1,?2,?3,?4,?5)",
+            params![row.0, row.1, row.2, row.3, row.4],
+        )?;
+    }
+    for row in &admits {
+        staged.execute(
+            "INSERT INTO e1_delivery_admits(attempt_id, packet_id, payload_sha256, owner_id, owner_epoch, \
+             client_generation, context_generation, thread_id, connection_id, revisions_json, packet_text, \
+             ground, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12],
+        )?;
+    }
+    Ok(rules.len() as u64)
+}
+
+struct ReplayRule {
+    memory_id: String,
+    revision: i64,
+    owner_id: String,
+    visibility: String,
+    project_id: Option<String>,
+    status: String,
+    instruction: String,
+    condition: String,
+    exceptions_json: String,
+    source_id: String,
+    origin_id: String,
+    event_id: String,
+    previous_revision: Option<i64>,
+    created_at: i64,
+}
+
+fn query_sources(conn: &Connection) -> Result<Vec<(String, String, String, String, String, String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_id, owner_id, origin_id, event_id, cwd, user_text, created_at FROM e1_sources",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_rules(conn: &Connection) -> Result<Vec<ReplayRule>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RULE_COLUMNS}, created_at FROM e1_rule_revisions"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ReplayRule {
+            memory_id: row.get(0)?,
+            revision: row.get(1)?,
+            owner_id: row.get(2)?,
+            visibility: row.get(3)?,
+            project_id: row.get(4)?,
+            status: row.get(5)?,
+            instruction: row.get(6)?,
+            condition: row.get(7)?,
+            exceptions_json: row.get(8)?,
+            source_id: row.get(9)?,
+            origin_id: row.get(10)?,
+            event_id: row.get(11)?,
+            previous_revision: row.get(12)?,
+            created_at: row.get(13)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_bases(conn: &Connection) -> Result<Vec<(String, i64, String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT memory_id, revision, basis_id, event_uid, label FROM e1_bases",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_receipts(
+    conn: &Connection,
+) -> Result<Vec<(String, String, String, i64, String, String, Option<String>, Option<i64>, Option<String>, String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT event_id, payload_sha256, memory_id, revision, source_id, status, \
+         previous_memory_id, previous_revision, previous_source_id, owner_id, created_at FROM e1_receipts",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+            row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_outbox(
+    conn: &Connection,
+) -> Result<Vec<(String, String, i64, String, String, i64, String, Option<i64>, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT event_id, memory_id, revision, kind, payload_sha256, created_at, ack_state, acked_at, ack_ground FROM e1_outbox",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_fences(conn: &Connection) -> Result<Vec<(String, String, i64, i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT owner_id, session_id, owner_epoch, client_generation, context_generation FROM e1_fences",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_admits(
+    conn: &Connection,
+) -> Result<Vec<(String, String, String, String, i64, i64, i64, String, String, String, String, String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT attempt_id, packet_id, payload_sha256, owner_id, owner_epoch, client_generation, \
+         context_generation, thread_id, connection_id, revisions_json, packet_text, ground, created_at \
+         FROM e1_delivery_admits",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+            row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
+            row.get(12)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}

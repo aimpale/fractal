@@ -11,14 +11,24 @@
 //! the delivered revision plus the actual remedy command. Assistant text, a
 //! shared tool name, or the next unrelated exit 0 is not application evidence.
 
-use crate::handoff::{MemoryHooks, NormalizedEvent, TurnContext, TurnOutcome};
-use fractal_mem::{HostSession, Memory, Outcome, ProjectRef, ToolObservation};
+use crate::handoff::{self, E1Memory, MemoryHooks, NormalizedEvent, TurnContext, TurnOutcome};
+use fractal_mem::{HostSession, MemError, Memory, Outcome, ProjectRef, ToolObservation};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+fn bridge<T: DeserializeOwned>(value: &impl Serialize) -> Result<T, String> {
+    serde_json::from_value(serde_json::to_value(value).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
+}
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub struct AutomaticMemory {
     db: PathBuf,
     host: Option<HostSession>,
+    /// Store already prepared by an explicit commit. Prepare and admit reuse it
+    /// and do not migrate or wait out a busy authority.
+    ready: Option<Memory>,
     attempt: Option<String>,
     notices: Vec<String>,
     last_error: Option<String>,
@@ -29,6 +39,7 @@ impl AutomaticMemory {
         Self {
             db: home.join("mem").join("store.db"),
             host: None,
+            ready: None,
             attempt: None,
             notices: Vec::new(),
             last_error: None,
@@ -68,6 +79,142 @@ impl AutomaticMemory {
 
     fn same_attempt(&self, attempt: &str) -> bool {
         self.attempt.as_deref() == Some(attempt)
+    }
+
+    fn open_explicit(&mut self) -> Result<Memory, String> {
+        match Memory::open(&self.db) {
+            Ok(memory) => Ok(memory),
+            Err(error) => {
+                self.error("e1", &error);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Reuse a prepared store. A missing, unfinished or busy store does not
+    /// migrate and does not block the ordinary turn.
+    fn ensure_ready(&mut self) -> bool {
+        if self.ready.is_some() {
+            return true;
+        }
+        match Memory::open_ready(&self.db) {
+            Ok(memory) => {
+                self.ready = Some(memory);
+                true
+            }
+            Err(error) => {
+                self.error("e1_ready", &error);
+                false
+            }
+        }
+    }
+
+    /// Confirmed user rule. Does not call a model. A store outage is reported
+    /// and also returned; a conflict stays an error without pretending the
+    /// store is down. The command type is the handoff DTO.
+    pub fn e1_rule(&mut self, command: &handoff::E1RuleCommand) -> Result<handoff::E1RuleReceipt, String> {
+        let command: fractal_mem::E1RuleCommand = bridge(command)?;
+        let mut memory = self.open_explicit()?;
+        let receipt = memory.e1_rule(&command).map_err(|error| self.e1_result("e1_rule", error))?;
+        bridge(&receipt)
+    }
+
+    /// Durable generation cutoff. Explicit commit, same authority as `e1_rule`.
+    /// Not part of the published `E1Memory` trait: `handoff.rs` belongs to dsh.
+    pub fn e1_fence(&mut self, context: &handoff::E1Context) -> Result<(), String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let mut memory = self.open_explicit()?;
+        memory.e1_fence(&context).map_err(|error| self.e1_result("e1_fence", error))
+    }
+
+    /// One short memo for the allowed owner and scope, or nothing. Absence,
+    /// suspension and a store error all leave the ordinary request usable.
+    pub fn e1_prepare(&mut self, context: &handoff::E1Context) -> Option<handoff::E1Packet> {
+        let context: fractal_mem::E1Context = match bridge(context) {
+            Ok(context) => context,
+            Err(_) => return None,
+        };
+        if !self.ensure_ready() {
+            return None;
+        }
+        match self.ready.as_mut().unwrap().e1_prepare(&context) {
+            Ok(Some(packet)) => match bridge::<handoff::E1Packet>(&packet) {
+                Ok(packet)
+                    if packet.text.len() <= handoff::E1_PACKET_MAX_BYTES
+                        && packet.validate().is_ok() =>
+                {
+                    Some(packet)
+                }
+                _ => None,
+            },
+            Ok(None) => None,
+            Err(error) => {
+                if error.to_string().contains("withdrawal actuality") {
+                    self.notices.push(
+                        "Память отключена: актуальность отзывов неизвестна; обычная работа продолжается."
+                            .into(),
+                    );
+                } else {
+                    let _ = self.e1_result("e1_prepare", error);
+                }
+                None
+            }
+        }
+    }
+
+    /// Last local check before a native write. The host must call this after a
+    /// withdrawal and must not write the memo when it fails. This adapter does
+    /// not hold the native stdin lock; that ordering belongs to the host.
+    pub fn e1_admit(
+        &mut self,
+        context: &handoff::E1Context,
+        packet: &handoff::E1Packet,
+    ) -> Result<(), String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let packet: fractal_mem::E1Packet = bridge(packet)?;
+        if !self.ensure_ready() {
+            return Err("memory store is not ready".into());
+        }
+        self.ready
+            .as_mut()
+            .unwrap()
+            .e1_admit_bounded(&context, &packet)
+            .map_err(|error| self.e1_result("e1_admit", error))
+    }
+
+    fn e1_result(&mut self, phase: &str, error: MemError) -> String {
+        let text = error.to_string();
+        if matches!(
+            error,
+            MemError::Sqlite(_)
+                | MemError::Io(_)
+                | MemError::Busy(_)
+                | MemError::Engine(_)
+                | MemError::Verify(_)
+                | MemError::FutureSchema { .. }
+                | MemError::Incompatible(_)
+        ) {
+            self.error(phase, &text);
+        }
+        text
+    }
+}
+
+impl E1Memory for AutomaticMemory {
+    fn e1_rule(&mut self, command: &handoff::E1RuleCommand) -> Result<handoff::E1RuleReceipt, String> {
+        AutomaticMemory::e1_rule(self, command)
+    }
+
+    fn e1_prepare(&mut self, context: &handoff::E1Context) -> Option<handoff::E1Packet> {
+        AutomaticMemory::e1_prepare(self, context)
+    }
+
+    fn e1_admit(
+        &mut self,
+        context: &handoff::E1Context,
+        packet: &handoff::E1Packet,
+    ) -> Result<(), String> {
+        AutomaticMemory::e1_admit(self, context, packet)
     }
 }
 
@@ -172,5 +319,123 @@ impl MemoryHooks for AutomaticMemory {
 
     fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
+    }
+}
+
+#[cfg(test)]
+mod e1_adapter {
+    use super::AutomaticMemory;
+    use crate::handoff::{
+        E1Context, E1Memory, E1NativeBinding, E1RuleChange, E1RuleCommand, E1RuleText, E1Scope,
+        E1TurnIdentity, MemoryHooks, TurnContext, SCHEMA,
+    };
+
+    fn context(dir: &std::path::Path) -> E1Context {
+        E1Context {
+            turn: E1TurnIdentity {
+                session_id: "session-1".into(),
+                attempt_id: "attempt-1".into(),
+                origin_id: "adapter-origin".into(),
+                owner_epoch: 1,
+                client_generation: 1,
+                context_generation: 1,
+            },
+            owner_id: "owner-a".into(),
+            cwd: dir.to_path_buf(),
+            scope: E1Scope::NoProject,
+            native: Some(E1NativeBinding {
+                adapter: "codex".into(),
+                connection_id: "conn-1".into(),
+                thread_id: "thread-1".into(),
+                turn_id: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn adapter_prepares_a_short_memo_and_leaves_ordinary_send_available() {
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let ctx = context(home.path());
+        assert!(automatic.e1_prepare(&ctx).is_none());
+        let missed = automatic.take_notices();
+        assert!(missed.iter().any(|notice| notice.contains("обычная работа продолжается")));
+        let receipt = automatic.e1_rule(&E1RuleCommand {
+            event_id: "adapter-origin/confirm".into(),
+            context: ctx.clone(),
+            user_text: "Подтверждаю форму ответа.".into(),
+            change: E1RuleChange::Confirm {
+                rule: E1RuleText {
+                    instruction: "Сначала строка «Итог».".into(),
+                    condition: "внутрикомандная сводка".into(),
+                    exceptions: vec!["Для учебного разбора оставляй шаги".into()],
+                },
+            },
+        }).unwrap();
+        let packet = E1Memory::e1_prepare(&mut automatic, &ctx).unwrap();
+        assert!(packet.validate().is_ok());
+        assert!(packet.text.contains("«Итог»"));
+        assert!(packet.text.contains("Для учебного разбора оставляй шаги"));
+        assert!(!packet.text.contains(&receipt.revision.memory_id));
+        E1Memory::e1_admit(&mut automatic, &ctx, &packet).unwrap();
+        let mut wrong = ctx.clone();
+        wrong.owner_id = "owner-b".into();
+        let rejected = automatic.e1_admit(&wrong, &packet).unwrap_err();
+        assert!(rejected.contains("recipient"), "{rejected}");
+
+        let turn = TurnContext {
+            schema: SCHEMA,
+            at_ms: 1,
+            project_id: "plain".into(),
+            project_path: home.path().to_string_lossy().into(),
+            session_id: "s".into(),
+            provider: "codex".into(),
+            native_session_id: None,
+            model: "m".into(),
+            effort: "low".into(),
+            attempt_id: "ordinary".into(),
+            user_text: "Обычный запрос без памятки в старом шве".into(),
+            sent_text: "Обычный запрос без памятки в старом шве".into(),
+            capabilities: serde_json::Value::Null,
+        };
+        assert!(automatic.before_send(&turn).is_none());
+        assert!(automatic.take_notices().iter().all(|notice| !notice.contains("недоступна")));
+    }
+
+    #[test]
+    fn store_open_failure_skips_the_optional_memo() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("mem"), b"not-a-directory").unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        assert!(automatic.e1_prepare(&context(home.path())).is_none());
+        let notices = automatic.take_notices();
+        assert!(notices.iter().any(|notice| notice.contains("обычная работа продолжается")));
+    }
+
+    #[test]
+    fn unready_store_skips_the_memo_without_creating_a_database() {
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let started = std::time::Instant::now();
+        assert!(automatic.e1_prepare(&context(home.path())).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "unready prepare waited {:?}",
+            started.elapsed()
+        );
+        assert!(!home.path().join("mem").join("store.db").exists());
+        let err = automatic.e1_admit(&context(home.path()), &crate::handoff::E1Packet {
+            packet_id: "pkt-missing".into(),
+            owner_id: "owner-a".into(),
+            visibility: E1Scope::NoProject,
+            revisions: vec![crate::handoff::E1Revision {
+                source_id: "src".into(),
+                memory_id: "m".into(),
+                revision: 1,
+            }],
+            text: "нет пакета".into(),
+        }).unwrap_err();
+        assert!(err.contains("not ready"), "{err}");
+        assert!(!home.path().join("mem").join("store.db").exists());
     }
 }

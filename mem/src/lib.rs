@@ -9,6 +9,7 @@ pub mod schema;
 pub mod search;
 mod source_copy;
 pub mod snapshot;
+pub(crate) mod e1;
 
 pub use error::{MemError, Result};
 pub use host::HostSession;
@@ -19,12 +20,21 @@ pub use snapshot::SnapshotInfo;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
+use std::time::Duration;
 
 static PROCESS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn process_write_lock() -> &'static Mutex<()> {
     PROCESS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn try_process_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
+    match process_write_lock().try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(MemError::Busy("memory authority is busy".into())),
+    }
 }
 
 const EVENT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -263,6 +273,88 @@ impl Memory {
         Err(last_busy
             .map(|e| MemError::Busy(format!("write retry budget exhausted: {e}")))
             .unwrap_or_else(|| MemError::Busy("write retry budget exhausted".into())))
+    }
+
+    /// Open a store that explicit commit has already prepared. No migration,
+    /// housekeeping or multi-second busy wait. A missing or unfinished file is
+    /// not ready.
+    pub fn open_ready(path: impl AsRef<Path>) -> Result<Self> {
+        let db_path = path.as_ref().to_path_buf();
+        if !db_path.is_file() {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        let guard_path = db_path.with_file_name("guard.db");
+        if !guard_path.is_file() {
+            return Err(MemError::Invalid("memory guard is not ready".into()));
+        }
+        let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(Duration::from_millis(50))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;\
+             PRAGMA synchronous=FULL;\
+             PRAGMA foreign_keys=ON;\
+             PRAGMA secure_delete=1;",
+        )?;
+        let version = schema::schema_version(&conn)?;
+        if version != SCHEMA_VERSION {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        let ledger: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='e1_authority'",
+            [],
+            |row| row.get(0),
+        )?;
+        if ledger != 1 {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        schema::attach_guard(&conn, &guard_path)?;
+        schema::check_engine(&conn)?;
+        Ok(Self {
+            conn,
+            db_path,
+            guard_path,
+            failpoint: None,
+            maintenance_notices: Vec::new(),
+        })
+    }
+
+    /// One immediate write. A busy authority returns without the retry budget
+    /// used by explicit commit.
+    pub(crate) fn write_tx_bounded<T, F>(&mut self, mut f: F) -> Result<T>
+    where
+        F: FnMut(&Transaction<'_>) -> Result<T>,
+    {
+        if self.failpoint.as_deref() == Some("e1_bounded_busy") {
+            return Err(MemError::Busy("memory authority is busy".into()));
+        }
+        let _guard = try_process_lock()?;
+        self.conn.busy_timeout(Duration::from_millis(50))?;
+        let tx = match self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        {
+            Ok(tx) => tx,
+            Err(error) => {
+                let err = MemError::from(error);
+                return Err(if error::is_busy(&err) {
+                    MemError::Busy(format!("bounded admit: {err}"))
+                } else {
+                    err
+                });
+            }
+        };
+        let value = f(&tx)?;
+        match tx.commit() {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                let err = MemError::from(error);
+                Err(if error::is_busy(&err) {
+                    MemError::Busy(format!("bounded admit: {err}"))
+                } else {
+                    err
+                })
+            }
+        }
     }
 
     // ------------------------------------------------------------------

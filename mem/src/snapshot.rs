@@ -211,6 +211,7 @@ impl super::Memory {
                             AND id IN (SELECT turn_id FROM delivery_items WHERE memory_id=?1)", [id])?;
                     }
                 }
+                crate::e1::replay_into(&self.conn, &tx)?;
                 let ids = crate::provenance::sanitize(&tx)?;
                 tx.execute("DELETE FROM snapshots", [])?;
                 tx.commit()?;
