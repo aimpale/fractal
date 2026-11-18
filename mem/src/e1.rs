@@ -1347,6 +1347,19 @@ impl super::Memory {
                     |row| row.get(0),
                 )
                 .optional()?;
+            let stage_id = mark_stage_event_id(&event_id, &owner_id, &session_id, thread_id);
+            let staged: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT ack_state FROM e1_outbox WHERE event_id=?1 AND kind='mark'",
+                    [&stage_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            // A staged mark may already have been written. Missing ACK does not reissue it.
+            if staged.is_some() && issued.is_none() {
+                continue;
+            }
             if issued.is_some() && basis != MarkBasis::ContextLost {
                 continue;
             }
@@ -1365,6 +1378,149 @@ impl super::Memory {
                 "more than one delivered withdrawal".into(),
             )),
         }
+    }
+
+    /// Stable outbox id for this recipient's mark. `e1_submission_state` reads it.
+    pub fn e1_mark_stage_id(&self, context: &E1Context, event_id: &str) -> Result<String> {
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(MemError::Invalid("native thread is required".into()));
+        }
+        let event_id = require_token(event_id, "event_id")?;
+        Ok(mark_stage_event_id(&event_id, &owner_id, &session_id, thread_id))
+    }
+
+    /// Record the mark in the outbox before the actor write. The same attempt
+    /// replays. Another attempt of the same cancellation conflicts until release
+    /// or an exact confirm.
+    pub fn e1_stage_mark(&mut self, context: &E1Context, mark: &E1WithdrawalMark) -> Result<()> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return Err(MemError::Invalid("native thread is required".into()));
+        }
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        let due = due_withdrawal_mark(&self.conn, context)?;
+        if due.as_ref() != Some(mark) {
+            return Err(MemError::Invalid("withdrawal mark is not due for this recipient".into()));
+        }
+        let stage_id = mark_stage_event_id(&mark.event_id, &owner_id, &session_id, &thread_id);
+        let hash = mark_stage_hash(
+            &owner_id,
+            visibility,
+            project_id.as_deref(),
+            &session_id,
+            &thread_id,
+            &attempt_id,
+            mark,
+        )?;
+        let memory_id = mark.withdrawn.memory_id.clone();
+        let revision = mark.withdrawn.revision;
+        let now = now_ms();
+        self.write_tx(move |tx| {
+            if !withdrawals_known(tx)? {
+                return Err(unknown_authority());
+            }
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT payload_sha256, ack_state, ack_ground FROM e1_outbox WHERE event_id=?1",
+                    [&stage_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((stored_hash, ack_state, ack_ground)) = existing {
+                let same_attempt = ack_ground == attempt_id || ack_state == E1_NATIVE_ACCEPTED;
+                if stored_hash == hash && ack_ground == attempt_id {
+                    return Ok(());
+                }
+                if stored_hash == hash && ack_state == E1_NATIVE_ACCEPTED && same_attempt {
+                    return Ok(());
+                }
+                return Err(MemError::Invalid(
+                    "conflict: withdrawal mark is already staged for another attempt".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO e1_outbox(event_id, memory_id, revision, kind, payload_sha256, created_at, \
+                 ack_state, acked_at, ack_ground) \
+                 VALUES(?1,?2,?3,'mark',?4,?5,'possibly-submitted',NULL,?6)",
+                params![stage_id, memory_id, revision, hash, now, attempt_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drop a staged mark only when this same attempt was definitely not written.
+    /// An absent ACK is not this call. A confirmed mark is not released.
+    pub fn e1_release_unwritten_mark(&mut self, context: &E1Context, mark: &E1WithdrawalMark) -> Result<()> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim().to_string();
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        let stage_id = mark_stage_event_id(&mark.event_id, &owner_id, &session_id, &thread_id);
+        let hash = mark_stage_hash(
+            &owner_id,
+            visibility,
+            project_id.as_deref(),
+            &session_id,
+            &thread_id,
+            &attempt_id,
+            mark,
+        )?;
+        let event_id = mark.event_id.clone();
+        self.write_tx(move |tx| {
+            if !withdrawals_known(tx)? {
+                return Err(unknown_authority());
+            }
+            let confirmed: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM e1_mark_deliveries WHERE event_id=?1 AND attempt_id=?2",
+                    params![event_id, attempt_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if confirmed.is_some() {
+                return Err(MemError::Invalid(
+                    "confirmed withdrawal mark was written and cannot be released".into(),
+                ));
+            }
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT payload_sha256, ack_state, ack_ground FROM e1_outbox WHERE event_id=?1 AND kind='mark'",
+                    [&stage_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((stored_hash, ack_state, ack_ground)) = existing else {
+                return Ok(());
+            };
+            if stored_hash != hash {
+                return Err(MemError::Invalid(
+                    "conflict: staged withdrawal mark has another payload".into(),
+                ));
+            }
+            if ack_state != "possibly-submitted" || ack_ground != attempt_id {
+                return Err(MemError::Invalid(
+                    "withdrawal mark is not an unwritten attempt".into(),
+                ));
+            }
+            tx.execute("DELETE FROM e1_outbox WHERE event_id=?1 AND kind='mark' AND ack_state='possibly-submitted' AND ack_ground=?2", params![stage_id, attempt_id])?;
+            Ok(())
+        })
     }
 
     /// Bind the mark to this attempt's native turn. The same mark replays.
@@ -1386,15 +1542,22 @@ impl super::Memory {
         let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
         let event_id = require_token(&mark.event_id, "event_id")?;
         let (visibility, project_id) = scope_db(&context.scope)?;
-        let expected = self.e1_withdrawal_mark(context, Some(E1_MARK_CONTEXT_LOST))?;
-        let Some(expected) = expected else {
-            return Err(MemError::Invalid("withdrawal mark is not due for this recipient".into()));
-        };
-        if &expected != mark {
+        let expected = due_withdrawal_mark(&self.conn, context)?;
+        if expected.as_ref() != Some(mark) {
             return Err(MemError::Invalid(
                 "withdrawal mark does not match the delivered revision".into(),
             ));
         }
+        let stage_id = mark_stage_event_id(&event_id, &owner_id, &session_id, &thread_id);
+        let hash = mark_stage_hash(
+            &owner_id,
+            visibility,
+            project_id.as_deref(),
+            &session_id,
+            &thread_id,
+            &attempt_id,
+            mark,
+        )?;
         let retired_json = serde_json::to_string(&mark.retired)?;
         let withdrawn_json = serde_json::to_string(&mark.withdrawn)?;
         let condition = mark.condition.clone();
@@ -1404,12 +1567,18 @@ impl super::Memory {
             if !withdrawals_known(tx)? {
                 return Err(unknown_authority());
             }
-            let existing: Option<(String, String, String, String, String, String, String)> = tx
+            let existing: Option<(String, String, String, String, String, String, String, String, String)> = tx
                 .query_row(
-                    "SELECT owner_id, visibility, session_id, thread_id, retired_json, withdrawn_json, text \
+                    "SELECT owner_id, visibility, session_id, thread_id, attempt_id, turn_id, \
+                     retired_json, withdrawn_json, text \
                      FROM e1_mark_deliveries WHERE event_id=?1",
                     [&event_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                            row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+                        ))
+                    },
                 )
                 .optional()?;
             if let Some(existing) = existing {
@@ -1417,14 +1586,32 @@ impl super::Memory {
                     && existing.1 == visibility
                     && existing.2 == session_id
                     && existing.3 == thread_id
-                    && existing.4 == retired_json
-                    && existing.5 == withdrawn_json
-                    && existing.6 == text;
+                    && existing.4 == attempt_id
+                    && existing.5 == turn_id
+                    && existing.6 == retired_json
+                    && existing.7 == withdrawn_json
+                    && existing.8 == text;
                 if same {
                     return Ok(());
                 }
                 return Err(MemError::Invalid(
                     "conflict: withdrawal mark already recorded with another payload".into(),
+                ));
+            }
+            let staged: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT payload_sha256, ack_state, ack_ground FROM e1_outbox \
+                     WHERE event_id=?1 AND kind='mark'",
+                    [&stage_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((stored_hash, ack_state, ack_ground)) = staged else {
+                return Err(MemError::Invalid("withdrawal mark was not staged".into()));
+            };
+            if stored_hash != hash || ack_state != "possibly-submitted" || ack_ground != attempt_id {
+                return Err(MemError::Invalid(
+                    "conflict: withdrawal mark is already staged for another attempt".into(),
                 ));
             }
             tx.execute(
@@ -1447,9 +1634,116 @@ impl super::Memory {
                     now
                 ],
             )?;
+            tx.execute(
+                "UPDATE e1_outbox SET ack_state=?1, ack_ground=?2, acked_at=?3 \
+                 WHERE event_id=?4 AND kind='mark' AND ack_state='possibly-submitted' AND ack_ground=?5",
+                params![E1_NATIVE_ACCEPTED, turn_id, now, stage_id, attempt_id],
+            )?;
             Ok(())
         })
     }
+}
+
+fn due_withdrawal_mark(conn: &Connection, context: &E1Context) -> Result<Option<E1WithdrawalMark>> {
+    let native = require_native(context)?;
+    let thread_id = native.thread_id.trim();
+    if thread_id.is_empty() {
+        return Err(MemError::Invalid("native thread is required".into()));
+    }
+    let owner_id = require_token(&context.owner_id, "owner_id")?;
+    let session_id = require_token(&context.turn.session_id, "session_id")?;
+    let (visibility, project_id) = scope_db(&context.scope)?;
+    let mut delivered = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT revisions_json FROM e1_native_deliveries \
+             WHERE owner_id=?1 AND visibility=?2 AND session_id=?3 AND thread_id=?4 AND project_id IS ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![owner_id, visibility, session_id, thread_id, project_id],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let mut revisions: Vec<E1Revision> = serde_json::from_str(&row?)?;
+            delivered.append(&mut revisions);
+        }
+    }
+    if delivered.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT memory_id, revision, source_id, condition, previous_revision, event_id \
+         FROM e1_rule_revisions \
+         WHERE owner_id=?1 AND visibility=?2 AND status='withdrawn' AND project_id IS ?3",
+    )?;
+    let rows = stmt.query_map(params![owner_id, visibility, project_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (memory_id, revision, source_id, condition, previous_revision, event_id) = row?;
+        let Some(previous_revision) = previous_revision else {
+            continue;
+        };
+        let previous = load_rule(conn, &memory_id, previous_revision)?;
+        let retired = E1Revision {
+            source_id: previous.source_id,
+            memory_id: previous.memory_id,
+            revision: previous.revision,
+        };
+        if !delivered.iter().any(|item| item == &retired) {
+            continue;
+        }
+        found.push(E1WithdrawalMark {
+            event_id,
+            retired,
+            withdrawn: E1Revision { source_id, memory_id, revision },
+            condition,
+            text: E1_WITHDRAWAL_MARK_TEXT.to_string(),
+        });
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(MemError::Invalid("more than one delivered withdrawal".into())),
+    }
+}
+
+fn mark_stage_event_id(event_id: &str, owner_id: &str, session_id: &str, thread_id: &str) -> String {
+    let digest = sha256_hex(format!("{owner_id}\0{session_id}\0{thread_id}").as_bytes());
+    format!("{event_id}/mark/{digest}")
+}
+
+fn mark_stage_hash(
+    owner_id: &str,
+    visibility: &str,
+    project_id: Option<&str>,
+    session_id: &str,
+    thread_id: &str,
+    attempt_id: &str,
+    mark: &E1WithdrawalMark,
+) -> Result<String> {
+    let canon = serde_json::json!({
+        "attempt_id": attempt_id,
+        "condition": mark.condition,
+        "event_id": mark.event_id,
+        "owner_id": owner_id,
+        "project_id": project_id,
+        "retired": mark.retired,
+        "session_id": session_id,
+        "text": mark.text,
+        "thread_id": thread_id,
+        "visibility": visibility,
+        "withdrawn": mark.withdrawn,
+    });
+    Ok(sha256_hex(serde_json::to_string(&canon)?.as_bytes()))
 }
 
 fn revisions_match(stored: &str, given: &[E1Revision]) -> Result<bool> {

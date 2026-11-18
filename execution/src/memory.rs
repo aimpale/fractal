@@ -211,6 +211,46 @@ impl AutomaticMemory {
             .map_err(|error| self.e1_result("e1_withdrawal_mark", error))
     }
 
+    /// Outbox id of a staged mark. `e1_submission_state` reads that id.
+    pub fn e1_mark_stage_id(
+        &mut self,
+        context: &handoff::E1Context,
+        event_id: &str,
+    ) -> Result<String, String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let memory = self.open_explicit()?;
+        memory
+            .e1_mark_stage_id(&context, event_id)
+            .map_err(|error| self.e1_result("e1_mark_stage_id", error))
+    }
+
+    /// Put the mark in the outbox before the actor write. Same attempt replays.
+    /// A second attempt conflicts until release or exact confirm.
+    pub fn e1_stage_mark(
+        &mut self,
+        context: &handoff::E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let mut memory = self.open_explicit()?;
+        memory
+            .e1_stage_mark(&context, mark)
+            .map_err(|error| self.e1_result("e1_stage_mark", error))
+    }
+
+    /// Remove a staged mark only when this attempt was definitely not written.
+    pub fn e1_release_unwritten_mark(
+        &mut self,
+        context: &handoff::E1Context,
+        mark: &fractal_mem::E1WithdrawalMark,
+    ) -> Result<(), String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let mut memory = self.open_explicit()?;
+        memory
+            .e1_release_unwritten_mark(&context, mark)
+            .map_err(|error| self.e1_result("e1_release_unwritten_mark", error))
+    }
+
     /// Bind the mark to this attempt's native turn. The same mark replays.
     pub fn e1_confirm_mark(
         &mut self,
@@ -551,6 +591,7 @@ mod e1_adapter {
         next.turn.attempt_id = "attempt-next".into();
         next.native.as_mut().unwrap().turn_id = Some("turn-next".into());
         let mark = automatic.e1_withdrawal_mark(&next, None).unwrap().unwrap();
+        automatic.e1_stage_mark(&next, &mark).unwrap();
         assert_eq!(mark.text, fractal_mem::E1_WITHDRAWAL_MARK_TEXT);
         assert_eq!(mark.retired.revision, 1);
         assert_eq!(mark.withdrawn.revision, 2);
