@@ -120,6 +120,10 @@ pub enum Event {
         executable: String,
         profile: String,
     },
+    /// The host-owned private socket endpoint for the native TUI handoff.
+    Socket {
+        endpoint: String,
+    },
     Efforts {
         model: String,
         efforts: Vec<Choice>,
@@ -476,19 +480,27 @@ struct Proc {
     spawned_at: Instant,
     spawn_ms: u64,
     dropped: Arc<AtomicU64>,
+    /// Present only for the socket transport: this backend owns the app-server
+    /// child and its private socket directory.
+    socket_dir: Option<PathBuf>,
+    socket_endpoint: Option<String>,
+    ws_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Proc {
     fn retire(&mut self) -> bool {
         self.closed=true;
+        if let Some(stop) = &self.ws_stop { stop.store(true, Ordering::SeqCst); }
         self.stdin.close();
         if self.child.kill_tree().is_err(){return false;}
         let deadline=Instant::now()+Duration::from_secs(2);
         loop {
-            match self.child.active_process_count(){Ok(0)=>return true,Err(_)=>return false,_=>{}}
+            match self.child.active_process_count(){Ok(0)=>break,Err(_)=>return false,_=>{}}
             if Instant::now()>=deadline{return false;}
             thread::sleep(Duration::from_millis(10));
         }
+        self.remove_socket_dir();
+        true
     }
     fn observe_activity(&mut self,tx:&crate::queue::Sender<Event>,baseline:bool) {
         let active=self.child.active_process_count().ok();
@@ -523,8 +535,18 @@ impl Proc {
     fn kill(&mut self) {
         if self.closed { return; }
         self.closed = true;
+        if let Some(stop) = &self.ws_stop { stop.store(true, Ordering::SeqCst); }
         self.stdin.close();
         let _ = self.child.kill_tree();
+        self.remove_socket_dir();
+    }
+
+    fn remove_socket_dir(&mut self) {
+        if let Some(dir) = self.socket_dir.take() {
+            // Best effort after the owned child is gone; a surviving handle is
+            // reported by the next prepare, never hidden.
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -1143,6 +1165,9 @@ fn start_live(
             return Err(error);
         }
     };
+    if let Some(endpoint) = proc.socket_endpoint.clone() {
+        let _ = event_tx.send(Event::Socket { endpoint });
+    }
     diag.stage(
         event_tx,
         &p,
@@ -1316,6 +1341,9 @@ fn spawn_proc(
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
 ) -> Result<Proc, String> {
+    let socket_mode = std::env::var("FRACTAL_CODEX_SOCKET")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut cmd = match provider {
         "codex" => {
             let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
@@ -1323,7 +1351,8 @@ fn spawn_proc(
             });
             if Path::new(&exe).is_file() {
                 let mut c = ProcessCommand::new(exe);
-                c.args(["app-server", "--listen", "stdio://"]);
+                if socket_mode { c.arg("app-server"); }
+                else { c.args(["app-server", "--listen", "stdio://"]); }
                 c
             } else {
                 let fallback = std::env::var("FRACTAL_CODEX_CMD")
@@ -1332,7 +1361,8 @@ fn spawn_proc(
                     return Err(format!("Codex CLI не найден: {exe} / {fallback}"));
                 }
                 let mut c = ProcessCommand::new(fallback);
-                c.args(["app-server", "--listen", "stdio://"]);
+                if socket_mode { c.arg("app-server"); }
+                else { c.args(["app-server", "--listen", "stdio://"]); }
                 c
             }
         }
@@ -1371,6 +1401,10 @@ fn spawn_proc(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(windows)]
+    if provider == "codex" && socket_mode {
+        return spawn_codex_socket(cmd, provider, cwd, epoch, home, proto_tx, diag_tx, dropped_readers);
+    }
     spawn_command(cmd, provider, cwd, epoch, home, proto_tx, diag_tx, dropped_readers)
 }
 
@@ -1441,6 +1475,152 @@ fn spawn_command(
         spawned_at: Instant::now(),
         spawn_ms,
         dropped: dropped_readers.clone(),
+        socket_dir: None,
+        socket_endpoint: None,
+        ws_stop: None,
+    })
+}
+
+/// The exact Codex app-server on a private Windows AF_UNIX socket. The WS
+/// reader and writer share one connection; the reader holds the lock only for
+/// a bounded idle timeout, so writes are never permanently starved.
+#[cfg(windows)]
+struct WsWriter {
+    shared: crate::native_socket::SharedWs,
+    buffer: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl std::io::Write for WsWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=position).collect();
+            let text = std::str::from_utf8(&line[..line.len() - 1])
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            self.shared.send_text(text).map_err(std::io::Error::other)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn spawn_codex_socket(
+    cmd: ProcessCommand,
+    provider: &str,
+    cwd: &str,
+    epoch: u64,
+    home: &Path,
+    proto_tx: &crate::queue::Sender<Wire>,
+    diag_tx: &SyncSender<Wire>,
+    dropped_readers: &Arc<AtomicU64>,
+) -> Result<Proc, String> {
+    use crate::native_socket::{self, SharedWs};
+    let started = Instant::now();
+    let socket_path = native_socket::prepare_socket_for(home, epoch)?;
+    let socket_dir = socket_path.parent().map(Path::to_path_buf);
+    let url = native_socket::socket_url(&socket_path);
+    let program = resolve_image(cmd.get_program())?;
+    let cwd_path = cmd
+        .get_current_dir()
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?);
+    let mut spec = NativeProcessSpec::new(
+        program,
+        std::fs::canonicalize(cwd_path).map_err(|error| format!("native cwd: {error}"))?,
+    );
+    spec.args(["app-server".to_string(), "--listen".to_string(), url.clone()]);
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value { spec.env(key, value); }
+        else { spec.env_remove(key); }
+    }
+    let mut child = OwnedProcess::spawn(&spec, provider)
+        .map_err(|error| format!("не удалось запустить {provider}: {error}"))?;
+    let spawn_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if let Some(mut stdout) = child.take_stdout() {
+        thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            while stdout.read(&mut buffer).map(|read| read > 0).unwrap_or(false) {}
+        });
+    }
+    if let Some(stderr) = child.take_stderr() {
+        let stderr_diag = diag_tx.clone();
+        let stderr_dropped = dropped_readers.clone();
+        thread::spawn(move || {
+            pump_stderr(stderr, epoch, &stderr_diag, &stderr_dropped, None);
+        });
+    }
+    let _ = child.take_stdin();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket_path.exists() {
+        if child.try_wait().ok().flatten().is_some() {
+            if let Some(dir) = &socket_dir { let _ = std::fs::remove_dir_all(dir); }
+            return Err("codex app-server exited before publishing its socket".into());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill_tree();
+            if let Some(dir) = &socket_dir { let _ = std::fs::remove_dir_all(dir); }
+            return Err(format!("socket not published within 10s: {}", socket_path.display()));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let shared = loop {
+        match SharedWs::connect(&socket_path, Duration::from_millis(60)) {
+            Ok(shared) => break shared,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill_tree();
+                if let Some(dir) = &socket_dir { let _ = std::fs::remove_dir_all(dir); }
+                return Err(format!("websocket attach failed: {error}"));
+            }
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = shared.clone();
+    let reader_stop = stop.clone();
+    let proto = proto_tx.clone();
+    thread::spawn(move || loop {
+        if reader_stop.load(Ordering::SeqCst) { break; }
+        match reader.read_value() {
+            Ok(Some(value)) => {
+                if proto.send(Wire::Json(epoch, value)).is_err() { break; }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = proto.send(Wire::Closed(epoch));
+                break;
+            }
+        }
+    });
+    // Confirm the WS client can actually receive before declaring the binding
+    // ready; the first `initialize` follows through the same framed transport.
+    Ok(Proc {
+        prepare_only: false,
+        prepared: false,
+        baseline_processes: None,
+        last_processes: None,
+        activity_checked: Instant::now(),
+        epoch,
+        child,
+        stdin: BoundedWriter::spawn_with_limit(
+            WsWriter { shared: shared.clone(), buffer: Vec::new() },
+            1024 * 1024,
+        ),
+        closed: false,
+        spawned_at: Instant::now(),
+        spawn_ms,
+        dropped: dropped_readers.clone(),
+        socket_dir,
+        socket_endpoint: Some(url),
+        ws_stop: Some(stop),
     })
 }
 
@@ -3404,6 +3584,26 @@ fn handle_codex_notification(
     tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
 ) {
+    // A second client (the native TUI) can start a new thread after `/clear`.
+    // The notification carries the new native ID; rebind before the ordinary
+    // thread filter drops it as "another thread".
+    if method == "thread/started" {
+        let id = p
+            .get("threadId")
+            .and_then(Value::as_str)
+            .or_else(|| p.get("thread").and_then(|thread| thread.get("id")).and_then(Value::as_str));
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            if c.thread_id.as_deref() != Some(id) {
+                c.thread_id = Some(id.to_string());
+                c.turn_id = None;
+                c.busy = false;
+                c.current_attempt = None;
+                let _ = tx.send(Event::SessionReady { native_id: id.to_string() });
+                let _ = tx.send(Event::Status("Native thread switched by another client".into()));
+            }
+        }
+        return;
+    }
     if p.get("threadId").and_then(Value::as_str).is_some_and(|id| c.thread_id.as_deref() != Some(id)) { return; }
     if method.starts_with("item/") && p.get("turnId").and_then(Value::as_str) != c.turn_id.as_deref() { return; }
     if method.starts_with("item/") {
@@ -5777,7 +5977,8 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         child.wait_timeout(Duration::from_secs(2)).unwrap();
         Proc { prepare_only:false,prepared:false,baseline_processes:None,last_processes:None,activity_checked:Instant::now(),epoch: 0, child, stdin: BoundedWriter::spawn(stdin), closed: false,
             spawned_at: Instant::now(), spawn_ms: 0,
-            dropped: Arc::new(AtomicU64::new(0)) }
+            dropped: Arc::new(AtomicU64::new(0)),
+            socket_dir: None, socket_endpoint: None, ws_stop: None }
     }
 
     #[test]

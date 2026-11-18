@@ -153,6 +153,48 @@ fn verify_existing_native_project_boundary() {
 }
 
 #[test]
+#[ignore = "live owned Codex socket app-server; explicit fresh home and installed 0.169.1"]
+fn socket_backend_reaches_thread_ready_without_a_model_turn() {
+    let root = std::path::PathBuf::from(
+        std::env::var("FRACTAL_SOCKET_PROBE_HOME").expect("explicit fresh probe home required"),
+    );
+    let exe = std::env::var("FRACTAL_SOCKET_PROBE_EXE").expect("exact Codex executable required");
+    assert!(root.is_absolute() && !root.exists(), "a fresh probe home is required");
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+    unsafe { std::env::set_var("FRACTAL_CODEX_SOCKET", "1"); }
+    unsafe { std::env::set_var("FRACTAL_CODEX_EXE", &exe); }
+    unsafe { std::env::set_var("FRACTAL_CODEX_HOME", root.join("codex")); }
+    let (tx, rx) = backend::event_channel();
+    let backend = Backend::spawn(root.clone(), tx);
+    backend.send(Command::Connect {
+        provider: "codex".into(),
+        cwd: root.to_string_lossy().into(),
+        model: String::new(),
+        effort: String::new(),
+        resume: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut endpoint = None;
+    let thread = loop {
+        assert!(Instant::now() < deadline, "socket session did not become ready");
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Event::Socket { endpoint: value }) => endpoint = Some(value),
+            Ok(Event::SessionReady { native_id }) => break native_id,
+            Ok(Event::Error(error)) => panic!("native error: {error}"),
+            Ok(Event::Disconnected(error)) => panic!("native disconnected: {error}"),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("event channel: {error}"),
+        }
+    };
+    assert!(endpoint.as_deref().is_some_and(|value| value.starts_with("unix://")));
+    assert!(!thread.is_empty());
+    let report = serde_json::json!({"mode":"live_socket_no_model_turn","endpoint":endpoint,"thread":thread,"exe":exe});
+    std::fs::write(root.join("socket-probe.json"), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    backend.shutdown();
+    println!("SOCKET_BACKEND_PROBE {}", report);
+}
+
+#[test]
 fn tool_records_keep_first_seen_order() {
     let mut tools = Vec::new();
     record_tool(&mut tools, ToolRecord { call_id: "b".into(), name: "one".into(), status: "running".into(), detail: String::new(), evidence: None });

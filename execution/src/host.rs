@@ -159,6 +159,9 @@ struct LiveSession {
     binding_executable: String,
     binding_profile: String,
     binding_native: String,
+    /// Private app-server endpoint reported by the socket transport; the next
+    /// native-TUI pass uses it to attach `codex resume --remote`.
+    socket_endpoint: String,
     scope_kind: ScopeKind,
     scope_confirmed: bool,
     scope_reason: String,
@@ -240,6 +243,7 @@ impl LiveSession {
             binding_executable: String::new(),
             binding_profile: String::new(),
             binding_native: String::new(),
+            socket_endpoint: String::new(),
             scope_kind: ScopeKind::Unbounded,
             scope_confirmed: false,
             scope_reason: String::new(),
@@ -4130,6 +4134,12 @@ impl Host {
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.binding_executable = executable;
                     live.binding_profile = profile;
+                }
+                true
+            }
+            NativeEvent::Socket { endpoint } => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    live.socket_endpoint = endpoint;
                 }
                 true
             }
