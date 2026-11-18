@@ -664,7 +664,7 @@ export component AppWindow inherits Window {
                     for option in root.permission-options: TextButton { label: option.title; multiline: true; activated => { root.permission-option(option.id); } }
                     if root.recovery-note != "": Caption { text: root.recovery-note; wrap: word-wrap; }
                     if root.recovery-can-continue: TextButton { label: root.recovery-action; activated => { root.continue-session(); } }
-                    if root.correction-available && !root.correction-mode: TextButton { label: "Поправить правило"; activated => { root.correct-rule(); } }
+                    if root.correction-available && !root.correction-mode: TextButton { label: "Поправить правило"; activated => { root.menu = ""; root.correct-rule(); } }
                     if root.correction-mode: TextButton { label: "Отменить поправку"; activated => { root.cancel-correction(); } }
                     if root.pinned-stop-available: TextButton { label: "Остановить CLI"; activated => { root.stop(); } }
                     if root.bootstrap-note != "": Caption { text: root.bootstrap-note; wrap: word-wrap; }
