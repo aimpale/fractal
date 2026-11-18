@@ -1271,7 +1271,9 @@ impl super::Memory {
 
     /// One cancellation for a revision that was native-delivered to this
     /// session and thread. An admit or a late outbox ACK does not qualify.
-    /// After the mark is confirmed, only [`E1_MARK_CONTEXT_LOST`] returns it again.
+    /// The same context generation stays delivered. A later generation is
+    /// returned again only for [`E1_MARK_CONTEXT_LOST`], and only when no
+    /// earlier receipt for this recipient is still unsettled.
     pub fn e1_withdrawal_mark(
         &mut self,
         context: &E1Context,
@@ -1337,30 +1339,33 @@ impl super::Memory {
             if !delivered.iter().any(|item| item == &retired) {
                 continue;
             }
-            let issued: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT 1 FROM e1_mark_deliveries \
-                     WHERE event_id=?1 AND owner_id=?2 AND visibility=?3 AND session_id=?4 AND thread_id=?5 \
-                       AND project_id IS ?6",
-                    params![event_id, owner_id, visibility, session_id, thread_id, project_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let stage_id = mark_stage_event_id(&event_id, &owner_id, &session_id, thread_id);
-            let staged: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT ack_state FROM e1_outbox WHERE event_id=?1 AND kind='mark'",
-                    [&stage_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            // A staged mark may already have been written. Missing ACK does not reissue it.
-            if staged.is_some() && issued.is_none() {
+            if mark_receipt_unsettled(&self.conn, &event_id, &owner_id, &session_id, thread_id)? {
                 continue;
             }
-            if issued.is_some() && basis != MarkBasis::ContextLost {
+            let current_generation = fit_generation(context.turn.context_generation)?;
+            let mut confirmed_here = false;
+            let mut confirmed_earlier = false;
+            {
+                let mut generations = self.conn.prepare(
+                    "SELECT context_generation FROM e1_mark_deliveries \
+                     WHERE event_id=?1 AND owner_id=?2 AND visibility=?3 AND session_id=?4 AND thread_id=?5 \
+                       AND project_id IS ?6",
+                )?;
+                let rows = generations.query_map(
+                    params![event_id, owner_id, visibility, session_id, thread_id, project_id],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                for generation in rows {
+                    if generation? == current_generation {
+                        confirmed_here = true;
+                    } else {
+                        confirmed_earlier = true;
+                    }
+                }
+            }
+            // The same generation stays delivered. A new generation repeats only
+            // when the host names context-lost. Restart and a new client do not.
+            if confirmed_here || (confirmed_earlier && basis != MarkBasis::ContextLost) {
                 continue;
             }
             found.push(E1WithdrawalMark {
@@ -1390,7 +1395,8 @@ impl super::Memory {
             return Err(MemError::Invalid("native thread is required".into()));
         }
         let event_id = require_token(event_id, "event_id")?;
-        Ok(mark_stage_event_id(&event_id, &owner_id, &session_id, thread_id))
+        let context_generation = fit_generation(context.turn.context_generation)?;
+        Ok(mark_stage_event_id(&event_id, &owner_id, &session_id, thread_id, context_generation))
     }
 
     /// Record the mark in the outbox before the actor write. The same attempt
@@ -1408,12 +1414,30 @@ impl super::Memory {
         let owner_id = require_token(&context.owner_id, "owner_id")?;
         let session_id = require_token(&context.turn.session_id, "session_id")?;
         let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let context_generation = fit_generation(context.turn.context_generation)?;
         let (visibility, project_id) = scope_db(&context.scope)?;
+        let stage_id = mark_stage_event_id(
+            &mark.event_id,
+            &owner_id,
+            &session_id,
+            &thread_id,
+            context_generation,
+        );
+        let stage_state = self.e1_submission_state(&stage_id)?;
+        // Another generation's open receipt stays put. This generation's own
+        // possibly-submitted or native-accepted row remains idempotent.
+        if mark_receipt_unsettled(&self.conn, &mark.event_id, &owner_id, &session_id, &thread_id)?
+            && stage_state != "possibly-submitted"
+            && stage_state != E1_NATIVE_ACCEPTED
+        {
+            return Err(MemError::Invalid(
+                "withdrawal mark receipt is unsettled".into(),
+            ));
+        }
         let due = delivered_mark_by_event(&self.conn, context, &mark.event_id)?;
         if due.as_ref() != Some(mark) {
             return Err(MemError::Invalid("withdrawal mark is not due for this recipient".into()));
         }
-        let stage_id = mark_stage_event_id(&mark.event_id, &owner_id, &session_id, &thread_id);
         let hash = mark_stage_hash(
             &owner_id,
             visibility,
@@ -1470,8 +1494,15 @@ impl super::Memory {
         let owner_id = require_token(&context.owner_id, "owner_id")?;
         let session_id = require_token(&context.turn.session_id, "session_id")?;
         let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
+        let context_generation = fit_generation(context.turn.context_generation)?;
         let (visibility, project_id) = scope_db(&context.scope)?;
-        let stage_id = mark_stage_event_id(&mark.event_id, &owner_id, &session_id, &thread_id);
+        let stage_id = mark_stage_event_id(
+            &mark.event_id,
+            &owner_id,
+            &session_id,
+            &thread_id,
+            context_generation,
+        );
         let hash = mark_stage_hash(
             &owner_id,
             visibility,
@@ -1488,8 +1519,10 @@ impl super::Memory {
             }
             let confirmed: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM e1_mark_deliveries WHERE event_id=?1 AND attempt_id=?2",
-                    params![event_id, attempt_id],
+                    "SELECT 1 FROM e1_mark_deliveries \
+                     WHERE event_id=?1 AND owner_id=?2 AND session_id=?3 AND thread_id=?4 \
+                       AND context_generation=?5 AND attempt_id=?6",
+                    params![event_id, owner_id, session_id, thread_id, context_generation, attempt_id],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -1541,6 +1574,7 @@ impl super::Memory {
         let session_id = require_token(&context.turn.session_id, "session_id")?;
         let attempt_id = require_token(&context.turn.attempt_id, "attempt_id")?;
         let event_id = require_token(&mark.event_id, "event_id")?;
+        let context_generation = fit_generation(context.turn.context_generation)?;
         let (visibility, project_id) = scope_db(&context.scope)?;
         let expected = delivered_mark_by_event(&self.conn, context, &event_id)?;
         if expected.as_ref() != Some(mark) {
@@ -1548,7 +1582,13 @@ impl super::Memory {
                 "withdrawal mark does not match the delivered revision".into(),
             ));
         }
-        let stage_id = mark_stage_event_id(&event_id, &owner_id, &session_id, &thread_id);
+        let stage_id = mark_stage_event_id(
+            &event_id,
+            &owner_id,
+            &session_id,
+            &thread_id,
+            context_generation,
+        );
         let hash = mark_stage_hash(
             &owner_id,
             visibility,
@@ -1567,36 +1607,64 @@ impl super::Memory {
             if !withdrawals_known(tx)? {
                 return Err(unknown_authority());
             }
-            let existing: Option<(String, String, String, String, String, String, String, String, String)> = tx
+            let existing: Option<(String, String, String, i64, String, String, String, String)> = tx
                 .query_row(
-                    "SELECT owner_id, visibility, session_id, thread_id, attempt_id, turn_id, \
-                     retired_json, withdrawn_json, text \
-                     FROM e1_mark_deliveries WHERE event_id=?1",
-                    [&event_id],
+                    "SELECT visibility, attempt_id, turn_id, context_generation, \
+                     retired_json, withdrawn_json, text, owner_id \
+                     FROM e1_mark_deliveries \
+                     WHERE event_id=?1 AND owner_id=?2 AND session_id=?3 AND thread_id=?4 \
+                       AND context_generation=?5",
+                    params![event_id, owner_id, session_id, thread_id, context_generation],
                     |row| {
                         Ok((
                             row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
-                            row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+                            row.get(5)?, row.get(6)?, row.get(7)?,
                         ))
                     },
                 )
                 .optional()?;
             if let Some(existing) = existing {
-                let same = existing.0 == owner_id
-                    && existing.1 == visibility
-                    && existing.2 == session_id
-                    && existing.3 == thread_id
-                    && existing.4 == attempt_id
-                    && existing.5 == turn_id
-                    && existing.6 == retired_json
-                    && existing.7 == withdrawn_json
-                    && existing.8 == text;
+                let same = existing.0 == visibility
+                    && existing.1 == attempt_id
+                    && existing.2 == turn_id
+                    && existing.3 == context_generation
+                    && existing.4 == retired_json
+                    && existing.5 == withdrawn_json
+                    && existing.6 == text
+                    && existing.7 == owner_id;
                 if same {
                     return Ok(());
                 }
                 return Err(MemError::Invalid(
                     "conflict: withdrawal mark already recorded with another payload".into(),
                 ));
+            }
+            let legacy: Option<(String, String, String, String, String, String)> = tx
+                .query_row(
+                    "SELECT visibility, attempt_id, turn_id, retired_json, withdrawn_json, text \
+                     FROM e1_mark_deliveries \
+                     WHERE event_id=?1 AND owner_id=?2 AND session_id=?3 AND thread_id=?4 \
+                       AND context_generation=0",
+                    params![event_id, owner_id, session_id, thread_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some(legacy) = legacy {
+                let same_receipt = context_generation != 0
+                    && legacy.0 == visibility
+                    && legacy.1 == attempt_id
+                    && legacy.2 == turn_id
+                    && legacy.3 == retired_json
+                    && legacy.4 == withdrawn_json
+                    && legacy.5 == text;
+                if same_receipt {
+                    return Ok(());
+                }
             }
             let staged: Option<(String, String, String)> = tx
                 .query_row(
@@ -1616,8 +1684,8 @@ impl super::Memory {
             }
             tx.execute(
                 "INSERT INTO e1_mark_deliveries(event_id, owner_id, visibility, project_id, session_id, thread_id, \
-                 attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                 context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     event_id,
                     owner_id,
@@ -1625,6 +1693,7 @@ impl super::Memory {
                     project_id,
                     session_id,
                     thread_id,
+                    context_generation,
                     attempt_id,
                     turn_id,
                     retired_json,
@@ -1710,9 +1779,46 @@ fn delivered_mark_by_event(
     }))
 }
 
-fn mark_stage_event_id(event_id: &str, owner_id: &str, session_id: &str, thread_id: &str) -> String {
-    let digest = sha256_hex(format!("{owner_id}\0{session_id}\0{thread_id}").as_bytes());
-    format!("{event_id}/mark/{digest}")
+fn mark_recipient_digest(owner_id: &str, session_id: &str, thread_id: &str) -> String {
+    sha256_hex(format!("{owner_id}\0{session_id}\0{thread_id}").as_bytes())
+}
+
+fn mark_stage_event_id(
+    event_id: &str,
+    owner_id: &str,
+    session_id: &str,
+    thread_id: &str,
+    context_generation: i64,
+) -> String {
+    let digest = mark_recipient_digest(owner_id, session_id, thread_id);
+    format!("{event_id}/mark/{digest}/{context_generation}")
+}
+
+fn mark_recipient_stage_prefix(event_id: &str, owner_id: &str, session_id: &str, thread_id: &str) -> String {
+    let digest = mark_recipient_digest(owner_id, session_id, thread_id);
+    format!("{event_id}/mark/{digest}/")
+}
+
+/// True when this recipient still has a mark receipt that is not native-accepted.
+/// A possibly-submitted or historical-received row holds every other generation.
+fn mark_receipt_unsettled(
+    conn: &Connection,
+    event_id: &str,
+    owner_id: &str,
+    session_id: &str,
+    thread_id: &str,
+) -> Result<bool> {
+    let prefix = mark_recipient_stage_prefix(event_id, owner_id, session_id, thread_id);
+    let legacy = prefix.trim_end_matches('/').to_string();
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM e1_outbox WHERE kind='mark' AND ack_state!=?1 \
+             AND (substr(event_id, 1, length(?2))=?2 OR event_id=?3) LIMIT 1",
+            params![E1_NATIVE_ACCEPTED, prefix, legacy],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn mark_stage_hash(
@@ -1883,12 +1989,12 @@ pub(crate) fn replay_into(current: &Connection, staged: &Transaction<'_>) -> Res
     for row in &marks {
         staged.execute(
             "INSERT INTO e1_mark_deliveries(event_id, owner_id, visibility, project_id, session_id, thread_id, \
-             attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+             context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 row.event_id, row.owner_id, row.visibility, row.project_id, row.session_id, row.thread_id,
-                row.attempt_id, row.turn_id, row.retired_json, row.withdrawn_json, row.condition, row.text,
-                row.created_at
+                row.context_generation, row.attempt_id, row.turn_id, row.retired_json, row.withdrawn_json,
+                row.condition, row.text, row.created_at
             ],
         )?;
     }
@@ -1917,6 +2023,7 @@ struct ReplayMarkDelivery {
     project_id: Option<String>,
     session_id: String,
     thread_id: String,
+    context_generation: i64,
     attempt_id: String,
     turn_id: String,
     retired_json: String,
@@ -2066,8 +2173,8 @@ fn query_native_deliveries(conn: &Connection) -> Result<Vec<ReplayNativeDelivery
 
 fn query_mark_deliveries(conn: &Connection) -> Result<Vec<ReplayMarkDelivery>> {
     let mut stmt = conn.prepare(
-        "SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, attempt_id, turn_id, \
-         retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries",
+        "SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, context_generation, \
+         attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(ReplayMarkDelivery {
@@ -2077,13 +2184,14 @@ fn query_mark_deliveries(conn: &Connection) -> Result<Vec<ReplayMarkDelivery>> {
             project_id: row.get(3)?,
             session_id: row.get(4)?,
             thread_id: row.get(5)?,
-            attempt_id: row.get(6)?,
-            turn_id: row.get(7)?,
-            retired_json: row.get(8)?,
-            withdrawn_json: row.get(9)?,
-            condition: row.get(10)?,
-            text: row.get(11)?,
-            created_at: row.get(12)?,
+            context_generation: row.get(6)?,
+            attempt_id: row.get(7)?,
+            turn_id: row.get(8)?,
+            retired_json: row.get(9)?,
+            withdrawn_json: row.get(10)?,
+            condition: row.get(11)?,
+            text: row.get(12)?,
+            created_at: row.get(13)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

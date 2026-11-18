@@ -127,8 +127,7 @@ fn delivered_r2_yields_one_r3_mark_for_the_same_recipient() {
     memory.e1_confirm_mark(&next, &mark).unwrap();
     memory.e1_confirm_mark(&next, &mark).unwrap();
     assert!(memory.e1_withdrawal_mark(&next, None).unwrap().is_none());
-    let again = memory.e1_withdrawal_mark(&next, Some(E1_MARK_CONTEXT_LOST)).unwrap().unwrap();
-    assert_eq!(again, mark);
+    assert!(memory.e1_withdrawal_mark(&next, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
     for denied in ["launch", "empty-search", "gui-instance", "topic-match"] {
         let err = memory.e1_withdrawal_mark(&next, Some(denied)).unwrap_err().to_string();
         assert!(err.contains("does not repeat") || err.contains("not an observed loss"), "{denied}: {err}");
@@ -141,10 +140,7 @@ fn delivered_r2_yields_one_r3_mark_for_the_same_recipient() {
     drop(memory);
     let mut reopened = Memory::open(&db).unwrap();
     assert!(reopened.e1_withdrawal_mark(&next, None).unwrap().is_none());
-    assert_eq!(
-        reopened.e1_withdrawal_mark(&next, Some(E1_MARK_CONTEXT_LOST)).unwrap().unwrap(),
-        mark
-    );
+    assert!(reopened.e1_withdrawal_mark(&next, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
     assert_eq!(count(&reopened, "e1_native_deliveries"), 1);
 
     let other = context(dir.path(), "session-1", "other-origin", "thread-1", None);
@@ -375,4 +371,206 @@ fn second_withdrawal_in_the_same_history_stages_once() {
     memory.e1_confirm_mark(&later, &second_mark).unwrap();
     assert!(memory.e1_withdrawal_mark(&later, None).unwrap().is_none());
     assert_eq!(count(&memory, "e1_mark_deliveries"), 2);
+}
+
+fn deliver(memory: &mut Memory, ctx: &E1Context, turn: &str) {
+    let packet = memory.e1_prepare(ctx).unwrap().unwrap();
+    memory.e1_admit(ctx, &packet).unwrap();
+    let mut accepted = ctx.clone();
+    accepted.native.as_mut().unwrap().turn_id = Some(turn.into());
+    memory
+        .e1_confirm_delivery(
+            &accepted,
+            &E1DeliveryConfirm {
+                turn_id: turn.into(),
+                packet_id: packet.packet_id,
+                revisions: packet.revisions,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn two_recipients_each_get_one_mark_and_a_new_generation_repeats_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.db");
+    let mut memory = Memory::open(&db).unwrap();
+    let source = context(dir.path(), "session-1", "confirm-origin", "thread-a", None);
+    let r1 = memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "confirm-origin/confirm".into(),
+            context: source.clone(),
+            user_text: "Подтверждаю заголовок сводки.".into(),
+            change: E1RuleChange::Confirm {
+                rule: rule("Сначала строка «Итог».", "внутрикомандная сводка"),
+            },
+        })
+        .unwrap();
+    let correct = context(dir.path(), "session-1", "correct-origin", "thread-a", None);
+    let r2 = memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "correct-origin/correct".into(),
+            context: correct,
+            user_text: "Меняю заголовок.".into(),
+            change: E1RuleChange::Correct {
+                target: r1.revision,
+                instruction: "Сначала строка «Ближайшие решения».".into(),
+            },
+        })
+        .unwrap();
+    let thread_a = context(dir.path(), "session-1", "deliver-a", "thread-a", None);
+    let thread_b = context(dir.path(), "session-1", "deliver-b", "thread-b", None);
+    let thread_held = context(dir.path(), "session-1", "deliver-held", "thread-held", None);
+    deliver(&mut memory, &thread_a, "turn-a");
+    deliver(&mut memory, &thread_b, "turn-b");
+    deliver(&mut memory, &thread_held, "turn-held");
+    assert_eq!(count(&memory, "e1_native_deliveries"), 3);
+
+    memory
+        .e1_rule(&E1RuleCommand {
+            event_id: "withdraw-origin/withdraw".into(),
+            context: context(dir.path(), "session-1", "withdraw-origin", "thread-a", None),
+            user_text: "Отзываю требование.".into(),
+            change: E1RuleChange::Withdraw { target: r2.revision },
+        })
+        .unwrap();
+
+    let next_a = context(dir.path(), "session-1", "next-a", "thread-a", Some("turn-mark-a"));
+    let next_b = context(dir.path(), "session-1", "next-b", "thread-b", Some("turn-mark-b"));
+    let foreign = context(dir.path(), "session-1", "next-foreign", "thread-foreign", Some("turn-foreign"));
+    let mark_a = memory.e1_withdrawal_mark(&next_a, None).unwrap().unwrap();
+    let mark_b = memory.e1_withdrawal_mark(&next_b, None).unwrap().unwrap();
+    assert_eq!(mark_a, mark_b);
+    assert_eq!(mark_a.event_id, "withdraw-origin/withdraw");
+    assert!(memory.e1_withdrawal_mark(&foreign, None).unwrap().is_none());
+    assert!(memory.e1_withdrawal_mark(&foreign, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    let foreign_stage = memory.e1_stage_mark(&foreign, &mark_a).unwrap_err().to_string();
+    assert!(foreign_stage.contains("not due"), "{foreign_stage}");
+
+    memory.e1_stage_mark(&next_a, &mark_a).unwrap();
+    memory.e1_confirm_mark(&next_a, &mark_a).unwrap();
+    memory.e1_confirm_mark(&next_a, &mark_a).unwrap();
+    memory.e1_stage_mark(&next_b, &mark_b).unwrap();
+    memory.e1_confirm_mark(&next_b, &mark_b).unwrap();
+    memory.e1_confirm_mark(&next_b, &mark_b).unwrap();
+    assert_eq!(count(&memory, "e1_mark_deliveries"), 2);
+    let stage_a = memory.e1_mark_stage_id(&next_a, &mark_a.event_id).unwrap();
+    let stage_b = memory.e1_mark_stage_id(&next_b, &mark_b.event_id).unwrap();
+    assert_ne!(stage_a, stage_b);
+    assert!(stage_a.ends_with("/1"), "{stage_a}");
+    assert!(stage_b.ends_with("/1"), "{stage_b}");
+    assert_eq!(memory.e1_submission_state(&stage_a).unwrap(), fractal_mem::E1_NATIVE_ACCEPTED);
+
+    assert!(memory.e1_withdrawal_mark(&next_a, None).unwrap().is_none());
+    assert!(memory.e1_withdrawal_mark(&next_a, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    let mut new_client = next_a.clone();
+    new_client.turn.client_generation = 9;
+    new_client.turn.attempt_id = "attempt-new-client".into();
+    assert!(memory.e1_withdrawal_mark(&new_client, None).unwrap().is_none());
+    assert!(memory.e1_withdrawal_mark(&new_client, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+
+    let next_held = context(dir.path(), "session-1", "next-held", "thread-held", Some("turn-mark-held"));
+    let mark_held = memory.e1_withdrawal_mark(&next_held, None).unwrap().unwrap();
+    memory.e1_stage_mark(&next_held, &mark_held).unwrap();
+    let held_stage = memory.e1_mark_stage_id(&next_held, &mark_held.event_id).unwrap();
+    assert_eq!(memory.e1_submission_state(&held_stage).unwrap(), "possibly-submitted");
+
+    drop(memory);
+    let mut memory = Memory::open(&db).unwrap();
+    assert!(memory.e1_withdrawal_mark(&next_a, None).unwrap().is_none());
+    assert!(memory.e1_withdrawal_mark(&next_a, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    assert!(memory.e1_withdrawal_mark(&new_client, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    assert_eq!(memory.e1_submission_state(&held_stage).unwrap(), "possibly-submitted");
+
+    let mut lost = next_a.clone();
+    lost.turn.context_generation = 2;
+    lost.turn.attempt_id = "attempt-lost".into();
+    lost.turn.origin_id = "lost-origin".into();
+    lost.native.as_mut().unwrap().turn_id = Some("turn-lost".into());
+    let repeated = memory.e1_withdrawal_mark(&lost, Some(E1_MARK_CONTEXT_LOST)).unwrap().unwrap();
+    assert_eq!(repeated, mark_a);
+    assert!(memory.e1_withdrawal_mark(&lost, None).unwrap().is_none());
+    memory.e1_stage_mark(&lost, &repeated).unwrap();
+    memory.e1_stage_mark(&lost, &repeated).unwrap();
+    memory.e1_confirm_mark(&lost, &repeated).unwrap();
+    memory.e1_confirm_mark(&lost, &repeated).unwrap();
+    assert!(memory.e1_withdrawal_mark(&lost, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    let stage_lost = memory.e1_mark_stage_id(&lost, &repeated.event_id).unwrap();
+    assert!(stage_lost.ends_with("/2"), "{stage_lost}");
+    assert_ne!(stage_lost, stage_a);
+    assert_eq!(count(&memory, "e1_mark_deliveries"), 3);
+
+    let mut held_lost = next_held.clone();
+    held_lost.turn.context_generation = 2;
+    held_lost.turn.attempt_id = "attempt-held-lost".into();
+    held_lost.native.as_mut().unwrap().turn_id = Some("turn-held-lost".into());
+    assert!(memory.e1_withdrawal_mark(&held_lost, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    let blocked = memory.e1_stage_mark(&held_lost, &mark_held).unwrap_err().to_string();
+    assert!(blocked.contains("unsettled"), "{blocked}");
+    memory.e1_late_ack(&held_stage).unwrap();
+    assert_eq!(memory.e1_submission_state(&held_stage).unwrap(), "historical-received");
+    assert!(memory.e1_withdrawal_mark(&held_lost, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    assert_eq!(count(&memory, "e1_mark_deliveries"), 3);
+}
+
+#[test]
+fn legacy_mark_receipt_keeps_generation_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.db");
+    let memory = Memory::open(&db).unwrap();
+    let digest = "0123456789abcdef".repeat(4);
+    let legacy_stage = format!("legacy-event/mark/{digest}");
+    memory
+        .connection()
+        .execute_batch(&format!(
+            "DROP TABLE e1_mark_deliveries;
+             CREATE TABLE e1_mark_deliveries (
+                event_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                visibility TEXT NOT NULL,
+                project_id TEXT,
+                session_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                retired_json TEXT NOT NULL,
+                withdrawn_json TEXT NOT NULL,
+                condition TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             INSERT INTO e1_mark_deliveries(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+              attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+              VALUES('legacy-event','owner-a','noproject',NULL,'session-1','thread-1','attempt-old','turn-old','{{}}','{{}}','cond','text',1);
+             INSERT INTO e1_outbox(event_id, memory_id, revision, kind, payload_sha256, created_at, ack_state, acked_at, ack_ground) \
+              VALUES('{legacy_stage}','mem',3,'mark','hash',1,'native-accepted',1,'turn-old');"
+        ))
+        .unwrap();
+    drop(memory);
+    let memory = Memory::open(&db).unwrap();
+    let generation: i64 = memory
+        .connection()
+        .query_row(
+            "SELECT context_generation FROM e1_mark_deliveries WHERE event_id='legacy-event' AND thread_id='thread-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, 0);
+    let stage: String = memory
+        .connection()
+        .query_row("SELECT event_id FROM e1_outbox WHERE kind='mark'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stage, format!("{legacy_stage}/0"));
+    memory
+        .connection()
+        .execute(
+            "INSERT INTO e1_mark_deliveries(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+             context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             VALUES('legacy-event','owner-a','noproject',NULL,'session-1','thread-2',0,'attempt-2','turn-2','{{}}','{{}}','cond','text',2)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(count(&memory, "e1_mark_deliveries"), 2);
+    assert_eq!(count(&memory, "e1_authority"), 1);
 }

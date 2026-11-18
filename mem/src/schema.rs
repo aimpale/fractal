@@ -360,19 +360,21 @@ CREATE INDEX IF NOT EXISTS idx_e1_native_deliveries_recipient
     ON e1_native_deliveries(owner_id, visibility, session_id, thread_id);
 
 CREATE TABLE IF NOT EXISTS e1_mark_deliveries (
-    event_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
     owner_id TEXT NOT NULL,
     visibility TEXT NOT NULL,
     project_id TEXT,
     session_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
+    context_generation INTEGER NOT NULL,
     attempt_id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
     retired_json TEXT NOT NULL,
     withdrawn_json TEXT NOT NULL,
     condition TEXT NOT NULL,
     text TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (event_id, owner_id, session_id, thread_id, context_generation)
 );
 "#;
 
@@ -388,8 +390,106 @@ pub(crate) fn ensure_e1(conn: &mut Connection) -> Result<()> {
         "ground",
         "TEXT NOT NULL DEFAULT 'local-admit-before-native-write'",
     )?;
+    widen_mark_recipient(&tx)?;
+    preserve_mark_stage_receipts(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Older stores keyed a withdrawal mark only by `event_id`, so a second
+/// native thread could not confirm the same receipt. Rows are copied forward.
+fn widen_mark_recipient(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let pk_count: i64 = tx.query_row(
+        "SELECT count(*) FROM pragma_table_info('e1_mark_deliveries') WHERE pk>0",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_generation: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('e1_mark_deliveries') WHERE name='context_generation')",
+        [],
+        |row| row.get(0),
+    )?;
+    if pk_count > 1 && has_generation {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE e1_mark_deliveries_next (
+            event_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            visibility TEXT NOT NULL,
+            project_id TEXT,
+            session_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            context_generation INTEGER NOT NULL,
+            attempt_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            retired_json TEXT NOT NULL,
+            withdrawn_json TEXT NOT NULL,
+            condition TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (event_id, owner_id, session_id, thread_id, context_generation)
+        );",
+    )?;
+    if has_generation {
+        tx.execute_batch(
+            "INSERT INTO e1_mark_deliveries_next(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+             context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, context_generation, \
+             attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries;",
+        )?;
+    } else {
+        tx.execute_batch(
+            "INSERT INTO e1_mark_deliveries_next(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+             context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, 0, \
+             attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries;",
+        )?;
+    }
+    tx.execute_batch(
+        "DROP TABLE e1_mark_deliveries; \
+         ALTER TABLE e1_mark_deliveries_next RENAME TO e1_mark_deliveries;",
+    )?;
+    Ok(())
+}
+
+/// Older stage ids are `{event}/mark/{digest}`. Append generation 0 so the
+/// receipt stays addressable and does not collide with a later generation.
+fn preserve_mark_stage_receipts(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let mut stmt = tx.prepare("SELECT event_id FROM e1_outbox WHERE kind='mark'")?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for id in ids {
+        let Some(next) = legacy_mark_stage_id(&id) else {
+            continue;
+        };
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM e1_outbox WHERE event_id=?1)",
+            [&next],
+            |row| row.get(0),
+        )?;
+        if taken {
+            continue;
+        }
+        tx.execute(
+            "UPDATE e1_outbox SET event_id=?1 WHERE event_id=?2 AND kind='mark'",
+            rusqlite::params![next, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn legacy_mark_stage_id(event_id: &str) -> Option<String> {
+    let marker = "/mark/";
+    let index = event_id.rfind(marker)?;
+    let rest = &event_id[index + marker.len()..];
+    if rest.len() == 64 && rest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(format!("{event_id}/0"))
+    } else {
+        None
+    }
 }
 
 fn add_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str, decl: &str) -> Result<()> {
