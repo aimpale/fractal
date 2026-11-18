@@ -480,10 +480,14 @@ struct Proc {
     spawned_at: Instant,
     spawn_ms: u64,
     dropped: Arc<AtomicU64>,
-    /// Present only for the socket transport: this backend owns the app-server
-    /// child and its private socket directory.
-    socket_dir: Option<PathBuf>,
+    /// Present only for the socket transport: this backend owns the exact
+    /// socket file and the directory it created.
+    socket_path: Option<PathBuf>,
     socket_endpoint: Option<String>,
+    #[cfg(windows)]
+    ws_writer: Option<Arc<Mutex<WsWriter>>>,
+    #[cfg(windows)]
+    ws_reader: Option<JoinHandle<()>>,
     ws_stop: Option<Arc<AtomicBool>>,
 }
 
@@ -491,6 +495,10 @@ impl Proc {
     fn retire(&mut self) -> bool {
         self.closed=true;
         if let Some(stop) = &self.ws_stop { stop.store(true, Ordering::SeqCst); }
+        #[cfg(windows)]
+        if let Some(reader) = self.ws_reader.take() { let _ = reader.join(); }
+        #[cfg(windows)]
+        { self.ws_writer = None; }
         self.stdin.close();
         if self.child.kill_tree().is_err(){return false;}
         let deadline=Instant::now()+Duration::from_secs(2);
@@ -499,7 +507,7 @@ impl Proc {
             if Instant::now()>=deadline{return false;}
             thread::sleep(Duration::from_millis(10));
         }
-        self.remove_socket_dir();
+        self.release_socket();
         true
     }
     fn observe_activity(&mut self,tx:&crate::queue::Sender<Event>,baseline:bool) {
@@ -513,6 +521,16 @@ impl Proc {
     fn write(&mut self, msg: &Value) -> Result<(), String> {
         let mut text = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         text.push('\n');
+        #[cfg(windows)]
+        if let Some(writer) = &self.ws_writer {
+            // The socket write is synchronous: Ok means the frame was written,
+            // not merely queued. The final E1 fence check happened immediately
+            // before this call on the same actor.
+            let mut writer = writer.lock().unwrap_or_else(|error| error.into_inner());
+            return writer
+                .send_line(text.trim_end_matches('\n'))
+                .map_err(|error| format!("socket possibly sent; no retry: {error}"));
+        }
         self.stdin.write(text.into_bytes(), Duration::from_secs(2))
             .map_err(|e| format!("stdin possibly sent; no retry: {e}"))
     }
@@ -536,16 +554,21 @@ impl Proc {
         if self.closed { return; }
         self.closed = true;
         if let Some(stop) = &self.ws_stop { stop.store(true, Ordering::SeqCst); }
+        #[cfg(windows)]
+        if let Some(reader) = self.ws_reader.take() { let _ = reader.join(); }
+        #[cfg(windows)]
+        { self.ws_writer = None; }
         self.stdin.close();
         let _ = self.child.kill_tree();
-        self.remove_socket_dir();
+        self.release_socket();
     }
 
-    fn remove_socket_dir(&mut self) {
-        if let Some(dir) = self.socket_dir.take() {
-            // Best effort after the owned child is gone; a surviving handle is
-            // reported by the next prepare, never hidden.
-            let _ = std::fs::remove_dir_all(dir);
+    fn release_socket(&mut self) {
+        #[cfg(windows)]
+        if let Some(path) = self.socket_path.take() {
+            // Exact file, then the directory only if it is empty. A foreign
+            // file in a reused path is never deleted.
+            crate::native_socket::release_socket(&path);
         }
     }
 }
@@ -1475,7 +1498,9 @@ fn spawn_command(
         spawned_at: Instant::now(),
         spawn_ms,
         dropped: dropped_readers.clone(),
-        socket_dir: None,
+        socket_path: None,
+        #[cfg(windows)] ws_writer: None,
+        #[cfg(windows)] ws_reader: None,
         socket_endpoint: None,
         ws_stop: None,
     })
@@ -1488,6 +1513,13 @@ fn spawn_command(
 struct WsWriter {
     shared: crate::native_socket::SharedWs,
     buffer: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl WsWriter {
+    fn send_line(&mut self, text: &str) -> Result<(), String> {
+        self.shared.send_text(text)
+    }
 }
 
 #[cfg(windows)]
@@ -1522,8 +1554,11 @@ fn spawn_codex_socket(
     use crate::native_socket::{self, SharedWs};
     let started = Instant::now();
     let socket_path = native_socket::prepare_socket_for(home, epoch)?;
-    let socket_dir = socket_path.parent().map(Path::to_path_buf);
     let url = native_socket::socket_url(&socket_path);
+    let fail_cleanup = |child: &mut fractal_control::process::OwnedProcess| {
+        let _ = child.kill_tree();
+        native_socket::release_socket(&socket_path);
+    };
     let program = resolve_image(cmd.get_program())?;
     let cwd_path = cmd
         .get_current_dir()
@@ -1559,12 +1594,11 @@ fn spawn_codex_socket(
     let deadline = Instant::now() + Duration::from_secs(10);
     while !socket_path.exists() {
         if child.try_wait().ok().flatten().is_some() {
-            if let Some(dir) = &socket_dir { let _ = std::fs::remove_dir_all(dir); }
+            fail_cleanup(&mut child);
             return Err("codex app-server exited before publishing its socket".into());
         }
         if Instant::now() >= deadline {
-            let _ = child.kill_tree();
-            if let Some(dir) = &socket_dir { let _ = std::fs::remove_dir_all(dir); }
+            fail_cleanup(&mut child);
             return Err(format!("socket not published within 10s: {}", socket_path.display()));
         }
         thread::sleep(Duration::from_millis(25));
@@ -1577,8 +1611,7 @@ fn spawn_codex_socket(
                 thread::sleep(Duration::from_millis(25));
             }
             Err(error) => {
-                let _ = child.kill_tree();
-                if let Some(dir) = &socket_dir { let _ = std::fs::remove_dir_all(dir); }
+                fail_cleanup(&mut child);
                 return Err(format!("websocket attach failed: {error}"));
             }
         }
@@ -1587,7 +1620,7 @@ fn spawn_codex_socket(
     let reader = shared.clone();
     let reader_stop = stop.clone();
     let proto = proto_tx.clone();
-    thread::spawn(move || loop {
+    let reader_handle = thread::spawn(move || loop {
         if reader_stop.load(Ordering::SeqCst) { break; }
         match reader.read_value() {
             Ok(Some(value)) => {
@@ -1600,6 +1633,7 @@ fn spawn_codex_socket(
             }
         }
     });
+    let writer = Arc::new(Mutex::new(WsWriter { shared: shared.clone(), buffer: Vec::new() }));
     // Confirm the WS client can actually receive before declaring the binding
     // ready; the first `initialize` follows through the same framed transport.
     Ok(Proc {
@@ -1618,8 +1652,10 @@ fn spawn_codex_socket(
         spawned_at: Instant::now(),
         spawn_ms,
         dropped: dropped_readers.clone(),
-        socket_dir,
+        socket_path: Some(socket_path),
         socket_endpoint: Some(url),
+        ws_writer: Some(writer),
+        ws_reader: Some(reader_handle),
         ws_stop: Some(stop),
     })
 }
@@ -5978,7 +6014,9 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         Proc { prepare_only:false,prepared:false,baseline_processes:None,last_processes:None,activity_checked:Instant::now(),epoch: 0, child, stdin: BoundedWriter::spawn(stdin), closed: false,
             spawned_at: Instant::now(), spawn_ms: 0,
             dropped: Arc::new(AtomicU64::new(0)),
-            socket_dir: None, socket_endpoint: None, ws_stop: None }
+            socket_path: None,
+        #[cfg(windows)] ws_writer: None,
+        #[cfg(windows)] ws_reader: None, socket_endpoint: None, ws_stop: None }
     }
 
     #[test]

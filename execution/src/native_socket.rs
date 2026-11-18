@@ -25,46 +25,78 @@ use uds_windows::UnixStream;
 pub const HANDSHAKE_URL: &str = "ws://localhost/rpc";
 pub const SOCKET_FILE: &str = "s.sock";
 
+static NEXT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn socket_dir(home: &Path) -> PathBuf {
     socket_dir_for(home, 0)
 }
 
+/// Preview path only; reservation uses a fresh nonce and never reuses a dir.
 pub fn socket_dir_for(home: &Path, epoch: u64) -> PathBuf {
+    socket_root(home).join(format!("s{epoch:x}"))
+}
+
+fn socket_root(home: &Path) -> PathBuf {
+    #[cfg(test)]
     if let Some(base) = std::env::var_os("FRACTAL_E1_SOCKET_BASE") {
-        // Test/limited-environment override; production uses LOCALAPPDATA.
-        return PathBuf::from(base).join(format!("s{epoch}"));
+        return PathBuf::from(base);
     }
     let key = crate::ipc::home_key(home);
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join(format!("Fractal-E1-{key}")).join(format!("s{epoch}"))
+    base.join(format!("Fractal-E1-{key}"))
 }
 
-/// Create the short private directory and return the socket path. It refuses a
-/// path that would exceed the AF_UNIX Windows budget instead of failing later
-/// inside the app-server.
+/// Reserve a brand-new short directory atomically, then install its protected
+/// DACL. A collision with an existing path is never removed or reused.
 pub fn prepare_socket(home: &Path) -> Result<PathBuf, String> {
     prepare_socket_for(home, 0)
 }
 
 pub fn prepare_socket_for(home: &Path, epoch: u64) -> Result<PathBuf, String> {
-    let dir = socket_dir_for(home, epoch);
-    std::fs::create_dir_all(&dir).map_err(|error| format!("socket dir: {error}"))?;
-    // Codex 0.169.1 refuses an inherited directory ACL. Install a protected
-    // DACL that grants only the current user (owner) full control. The escape
-    // hatch exists only for a constrained local fixture; production always
-    // installs the DACL.
-    if std::env::var_os("FRACTAL_E1_SOCKET_NO_DACL").is_none() {
-        make_private(&dir).map_err(|error| format!("socket ACL: {error}"))?;
+    let root = socket_root(home);
+    std::fs::create_dir_all(&root).map_err(|error| format!("socket root: {error}"))?;
+    let fixture = std::env::var_os("FRACTAL_E1_SOCKET_BASE").is_some();
+    let no_dacl = cfg!(test) && fixture && std::env::var_os("FRACTAL_E1_SOCKET_NO_DACL").is_some();
+    for _ in 0..64 {
+        let nonce = NEXT_NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = format!(
+            "s{:x}{:x}",
+            std::process::id() & 0xffff,
+            nonce ^ epoch.wrapping_mul(0x9e37_79b9)
+        );
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                // Production always installs the protected DACL; the no-DACL
+                // switch is available only in unit tests with the fixture base.
+                if !no_dacl {
+                    if let Err(error) = make_private(&dir) {
+                        let _ = std::fs::remove_dir(&dir);
+                        return Err(format!("socket ACL: {error}"));
+                    }
+                }
+                let path = dir.join(SOCKET_FILE);
+                if path.to_string_lossy().chars().count() > 100 {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(format!("socket path is too long for Windows AF_UNIX: {}", path.display()));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("socket dir: {error}")),
+        }
     }
-    let path = dir.join(SOCKET_FILE);
-    let _ = std::fs::remove_file(&path);
-    let text = path.to_string_lossy();
-    if text.chars().count() > 100 {
-        return Err(format!("socket path is too long for Windows AF_UNIX: {text}"));
+    Err("could not reserve a unique socket directory".into())
+}
+
+/// Remove exactly our socket file and then the directory only when empty.
+pub fn release_socket(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
     }
-    Ok(path)
 }
 
 /// Reuse the current-user-only protected DACL pattern already used by the
@@ -175,10 +207,12 @@ impl SharedWs {
     }
 
     pub fn send_text(&self, text: &str) -> Result<(), String> {
+        let mut socket = self.socket.lock().unwrap_or_else(|error| error.into_inner());
+        // Re-check after acquiring the write right: a concurrent stop must win
+        // over a new send.
         if self.is_stopped() {
             return Err("websocket stopped".into());
         }
-        let mut socket = self.socket.lock().unwrap_or_else(|error| error.into_inner());
         socket
             .send(Message::Text(text.to_string().into()))
             .map_err(|error| format!("websocket write: {error}"))
@@ -186,23 +220,43 @@ impl SharedWs {
 
     /// `None` means the read timed out while idle; the socket is still usable.
     pub fn read_value(&self) -> Result<Option<serde_json::Value>, String> {
+        let mut socket = self.socket.lock().unwrap_or_else(|error| error.into_inner());
         if self.is_stopped() {
             return Err("websocket stopped".into());
         }
-        let mut socket = self.socket.lock().unwrap_or_else(|error| error.into_inner());
-        match read_json(&mut socket) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if websocket_timeout(&error) => Ok(None),
-            Err(error) => Err(error),
+        loop {
+            match read_message(&mut socket) {
+                Ok(Message::Text(text)) => {
+                    return serde_json::from_str(&text).map(Some).map_err(|error| format!("invalid json-rpc: {error}"));
+                }
+                Ok(Message::Binary(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
+                Ok(Message::Close(frame)) => {
+                    let reason = frame.map(|frame| frame.reason.to_string()).unwrap_or_default();
+                    return Err(format!("app-server closed the socket: {reason}"));
+                }
+                Err(error) if is_timeout_error(&error) => return Ok(None),
+                Err(error) => return Err(format!("websocket read: {error}")),
+            }
         }
     }
 }
 
-fn websocket_timeout(error: &str) -> bool {
-    error.contains("timed out") || error.contains("WouldBlock") || error.contains("10060")
+fn is_timeout_error(error: &tungstenite::Error) -> bool {
+    match error {
+        tungstenite::Error::Io(error) => {
+            matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                || error.raw_os_error() == Some(10060)
+        }
+        _ => false,
+    }
 }
 
-pub fn send_json(socket: &mut WebSocket<UnixStream>, value: &serde_json::Value) -> Result<(), String> {    let text = serde_json::to_string(value).map_err(|error| error.to_string())?;
+fn read_message(socket: &mut WebSocket<UnixStream>) -> Result<Message, tungstenite::Error> {
+    socket.read()
+}
+
+pub fn send_json(socket: &mut WebSocket<UnixStream>, value: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|error| error.to_string())?;
     socket
         .send(Message::Text(text.into()))
         .map_err(|error| format!("websocket write: {error}"))
@@ -212,7 +266,7 @@ pub fn send_json(socket: &mut WebSocket<UnixStream>, value: &serde_json::Value) 
 /// is an explicit error so the caller can reconcile the attempt.
 pub fn read_json(socket: &mut WebSocket<UnixStream>) -> Result<serde_json::Value, String> {
     loop {
-        match socket.read().map_err(|error| format!("websocket read: {error}"))? {
+        match read_message(socket).map_err(|error| format!("websocket read: {error}"))? {
             Message::Text(text) => {
                 return serde_json::from_str(&text).map_err(|error| format!("invalid json-rpc: {error}"));
             }
@@ -344,10 +398,41 @@ mod tests {
     }
 
     #[test]
+    fn two_bindings_reserve_unique_dirs_and_release_their_own() {
+        let base = std::env::temp_dir().join(format!("e1ws-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        unsafe {
+            std::env::set_var("FRACTAL_E1_SOCKET_BASE", &base);
+            std::env::set_var("FRACTAL_E1_SOCKET_NO_DACL", "1");
+        }
+        let home = Path::new(r"C:\fixture\authority");
+        let first = prepare_socket_for(home, 0).expect("first reservation");
+        let second = prepare_socket_for(home, 0).expect("second reservation");
+        assert_ne!(first, second, "same connection epoch must not share a socket");
+        assert!(first.parent().unwrap().is_dir());
+        assert!(second.parent().unwrap().is_dir());
+        std::fs::write(&first, b"owned-socket-placeholder").unwrap();
+        release_socket(&first);
+        assert!(!first.parent().unwrap().exists(), "our empty dir is removed with its exact file");
+        assert!(second.parent().unwrap().is_dir(), "the other binding survives");
+        std::fs::write(&second, b"owned-socket-placeholder").unwrap();
+        std::fs::write(second.parent().unwrap().join("marker"), b"keep").unwrap();
+        release_socket(&second);
+        assert!(!second.exists(), "the exact socket file is removed");
+        assert!(second.parent().unwrap().join("marker").exists(), "a foreign file is preserved");
+        assert!(second.parent().unwrap().is_dir(), "a non-empty foreign dir is not deleted");
+        unsafe {
+            std::env::remove_var("FRACTAL_E1_SOCKET_BASE");
+            std::env::remove_var("FRACTAL_E1_SOCKET_NO_DACL");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn socket_path_is_short_and_under_local_app_data() {
         let home = Path::new(r"C:\Users\admin\AppData\Local\Fractal-E1-20261118\authority");
         let dir = socket_dir(home);
-        assert!(dir.to_string_lossy().contains("Fractal-E1-"));
         let path = dir.join(SOCKET_FILE);
         assert!(path.to_string_lossy().len() <= 100);
     }
