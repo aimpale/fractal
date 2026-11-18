@@ -500,6 +500,15 @@ fn two_recipients_each_get_one_mark_and_a_new_generation_repeats_once() {
     assert_ne!(stage_lost, stage_a);
     assert_eq!(count(&memory, "e1_mark_deliveries"), 3);
 
+    let mut stale = next_a.clone();
+    stale.turn.context_generation = 0;
+    stale.turn.attempt_id = "attempt-stale-generation".into();
+    stale.native.as_mut().unwrap().turn_id = Some("turn-stale".into());
+    assert!(memory.e1_withdrawal_mark(&stale, Some(E1_MARK_CONTEXT_LOST)).unwrap().is_none());
+    let stale_error = memory.e1_stage_mark(&stale, &mark_a).unwrap_err().to_string();
+    assert!(stale_error.contains("stale context generation"), "{stale_error}");
+    assert_eq!(count(&memory, "e1_mark_deliveries"), 3);
+
     let mut held_lost = next_held.clone();
     held_lost.turn.context_generation = 2;
     held_lost.turn.attempt_id = "attempt-held-lost".into();

@@ -1343,7 +1343,7 @@ impl super::Memory {
                 continue;
             }
             let current_generation = fit_generation(context.turn.context_generation)?;
-            let mut confirmed_here = false;
+            let mut confirmed_current_or_later = false;
             let mut confirmed_earlier = false;
             {
                 let mut generations = self.conn.prepare(
@@ -1356,8 +1356,8 @@ impl super::Memory {
                     |row| row.get::<_, i64>(0),
                 )?;
                 for generation in rows {
-                    if generation? == current_generation {
-                        confirmed_here = true;
+                    if generation? >= current_generation {
+                        confirmed_current_or_later = true;
                     } else {
                         confirmed_earlier = true;
                     }
@@ -1365,7 +1365,7 @@ impl super::Memory {
             }
             // The same generation stays delivered. A new generation repeats only
             // when the host names context-lost. Restart and a new client do not.
-            if confirmed_here || (confirmed_earlier && basis != MarkBasis::ContextLost) {
+            if confirmed_current_or_later || (confirmed_earlier && basis != MarkBasis::ContextLost) {
                 continue;
             }
             found.push(E1WithdrawalMark {
@@ -1449,6 +1449,7 @@ impl super::Memory {
         )?;
         let memory_id = mark.withdrawn.memory_id.clone();
         let revision = mark.withdrawn.revision;
+        let event_id = mark.event_id.clone();
         let now = now_ms();
         self.write_tx(move |tx| {
             if !withdrawals_known(tx)? {
@@ -1472,6 +1473,16 @@ impl super::Memory {
                 return Err(MemError::Invalid(
                     "conflict: withdrawal mark is already staged for another attempt".into(),
                 ));
+            }
+            let latest_confirmed: Option<i64> = tx.query_row(
+                "SELECT MAX(context_generation) FROM e1_mark_deliveries \
+                 WHERE event_id=?1 AND owner_id=?2 AND session_id=?3 AND thread_id=?4 \
+                   AND visibility=?5 AND project_id IS ?6",
+                params![event_id, owner_id, session_id, thread_id, visibility, project_id],
+                |row| row.get(0),
+            )?;
+            if latest_confirmed.is_some_and(|generation| context_generation <= generation) {
+                return Err(MemError::Invalid("stale context generation for withdrawal mark".into()));
             }
             tx.execute(
                 "INSERT INTO e1_outbox(event_id, memory_id, revision, kind, payload_sha256, created_at, \
