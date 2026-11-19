@@ -55,6 +55,31 @@ fn multiple_memory_rules_never_silently_use_the_first_revision() {
 }
 
 #[test]
+fn gui_return_identity_rejects_wrong_session_terminal_or_epoch() {
+    let pending = TerminalReturn {
+        session_id: "A".into(), step: TerminalStep::Confirm, request_id: "confirm".into(),
+        host_epoch: 1, terminal_id: "T-A".into(),
+        binding: TerminalBinding { endpoint: "endpoint-B".into(), thread_id: "thread-B".into() },
+        contract: TerminalContract::default(), open_failure: None,
+    };
+    let mut view = inspect_value("A", None);
+    view["terminal"] = serde_json::json!({
+        "cwd":"C:\\synthetic","available":true,"history":true,"reason":"",
+        "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui"
+    });
+    let session_view = serde_json::from_value::<fractal_execution::presentation::SessionView>(view).unwrap();
+    let hosted = HostedView::from_value(&serde_json::json!({
+        "terminal":{"managed_terminal_id":"T-A","hosted_alive":false}
+    }));
+    assert!(gui_return_identity_matches("A", &pending, &session_view, &hosted, 1));
+    assert!(!gui_return_identity_matches("B", &pending, &session_view, &hosted, 1));
+    assert!(!gui_return_identity_matches("A", &pending, &session_view, &hosted, 2));
+    let mut wrong_terminal = hosted.clone(); wrong_terminal.terminal_id = "T-B".into();
+    assert!(!gui_return_identity_matches("A", &pending, &session_view, &wrong_terminal, 1));
+}
+
+#[test]
 #[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic return sequence"]
 fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     Headless::install();
@@ -62,9 +87,13 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     let binding_a = TerminalBinding { endpoint: "endpoint-A".into(), thread_id: "thread-A".into() };
     let binding_b = TerminalBinding { endpoint: "endpoint-B".into(), thread_id: "thread-B".into() };
     fixture.ui.state.active_session = Some("A".into());
+    let live_tui_contract = TerminalContract {
+        input_generation: Some(1), peer_generation: Some(2), connection_seq: Some(1),
+        lease_token: Some("term-token".into()), peer_connected: Some(true), detached: false,
+    };
     fixture.ui.terminal = Some(RemoteTerminal {
         session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
-        binding: binding_a.clone(), host_epoch: 1, contract: TerminalContract::default(),
+        binding: binding_a.clone(), host_epoch: 1, contract: live_tui_contract.clone(),
         snapshot: terminal::RemoteSnapshot {
             terminal_id: "T-A".into(), text: String::new(), cursor_visible: false,
             finished: true, pid: None, revision: 1,
@@ -79,7 +108,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     fixture.ui.pending_terminal_return = Some(TerminalReturn {
         session_id: "A".into(), step: TerminalStep::Close, request_id: "close-1".into(),
         host_epoch: 1, terminal_id: "T-A".into(), binding: binding_a,
-        contract: TerminalContract::default(), open_failure: None,
+        contract: live_tui_contract, open_failure: None,
     });
     let recorder = fixture.record_commands();
     let commands = fixture.commands.clone();
@@ -92,7 +121,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     let close_reply = desk::HostReply {
         request_id: "close-1".into(), op: OP_TERMINAL_CLOSE.into(), outcome: "accepted".into(),
         code: "ok".into(), message: String::new(),
-        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B"}),
+        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B","input_generation":3}),
     };
     fixture.ui.on_terminal_close_reply(&close_cmd, &close_reply);
     wait_for_command_count(&commands, base + 1);
@@ -147,9 +176,11 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
 
     let mut retry_view = inspect_value("A", None);
     retry_view["terminal"] = serde_json::json!({
-        "managed_terminal_id":"T-A","hosted_alive":true,"renderer_available":false,
-        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"terminal",
-        "input_generation":2,"lease_token":"term-token"
+        "cwd":"C:\\synthetic","available":true,"history":true,"reason":"",
+        "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui",
+        "input_generation":3,"lease_token":"token3","peer_connected":false,
+        "peer_generation":0,"connection_seq":0
     });
     let retry_cmd = CommandEnvelope {
         protocol: PROTOCOL, kind: "command".into(), request_id: retry_req.clone(),
@@ -172,7 +203,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     let close2_reply = desk::HostReply {
         request_id: "close-2".into(), op: OP_TERMINAL_CLOSE.into(), outcome: "accepted".into(),
         code: "ok".into(), message: String::new(),
-        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B"}),
+        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B","input_generation":3}),
     };
     // Use the actual request id emitted by the explicit close.
     let close2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..close2_cmd };
@@ -188,7 +219,8 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         request_id: "lease-2".into(), op: OP_TERMINAL_LEASE.into(), outcome: "accepted".into(),
         code: "ok".into(), message: String::new(),
         result: serde_json::json!({"owner":"gui","endpoint":"endpoint-B","thread_id":"thread-B",
-            "input_generation":3,"lease_token":"gui-token"}),
+            "input_generation":3,"lease_token":"token3","peer_connected":false,
+            "peer_generation":0,"connection_seq":0}),
     };
     let lease2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..lease2_cmd };
     fixture.ui.on_terminal_lease(&lease2_cmd, &lease2_reply);
@@ -197,9 +229,11 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     assert!(fixture.ui.terminal_open);
     let mut confirm_view = inspect_value("A", None);
     confirm_view["terminal"] = serde_json::json!({
+        "cwd":"C:\\synthetic","available":true,"history":true,"reason":"",
         "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
         "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui",
-        "input_generation":3,"lease_token":"gui-token"
+        "input_generation":3,"lease_token":"token3","peer_connected":false,
+        "peer_generation":0,"connection_seq":0
     });
     let confirm_reply = desk::HostReply {
         request_id: "confirm".into(), op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),

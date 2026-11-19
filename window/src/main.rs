@@ -757,6 +757,7 @@ struct TerminalOpen {
     contract: TerminalContract,
 }
 
+#[derive(Clone, Debug)]
 struct TerminalReturn {
     session_id: String,
     step: TerminalStep,
@@ -958,6 +959,35 @@ fn hosted_lease_releases_gui(
 ) -> bool {
     terminal_view_lease_matches(view, "gui", binding)
         && !HostedView::from_value(raw).hosted_alive
+}
+
+/// GUI return is authorized by the observable input generation/token, not by
+/// the transport peer bit: the old native socket peer may still be draining
+/// after its input right was revoked. The caller separately verifies
+/// hosted_alive=false, exact GUI lease and exact endpoint/thread/session/
+/// terminal/epoch. Unknown/zero generation or an empty token never unlocks;
+/// known peer/connection counters retain their monotonic guard. TUI opening
+/// still uses the stricter contract comparison.
+fn gui_return_contract_agrees(view: &TerminalContract, expected: &TerminalContract) -> bool {
+    let Some(view_generation) = view.input_generation.filter(|value| *value > 0) else { return false; };
+    let Some(expected_generation) = expected.input_generation.filter(|value| *value > 0) else { return false; };
+    if view_generation != expected_generation { return false; }
+    let Some(view_token) = view.lease_token.as_deref().filter(|token| !token.is_empty()) else { return false; };
+    let Some(expected_token) = expected.lease_token.as_deref().filter(|token| !token.is_empty()) else { return false; };
+    view_token == expected_token && view.is_not_older_than(expected)
+}
+
+fn gui_return_identity_matches(
+    session: &str,
+    pending: &TerminalReturn,
+    view: &fractal_execution::presentation::SessionView,
+    hosted: &HostedView,
+    host_epoch: u64,
+) -> bool {
+    session == pending.session_id
+        && host_epoch == pending.host_epoch
+        && hosted.terminal_id == pending.terminal_id
+        && view.summary.id == pending.session_id
 }
 
 fn terminal_lease_payload(owner: &str, binding: &TerminalBinding, lease_token: &str) -> Value {
@@ -1271,6 +1301,56 @@ mod terminal_state_tests {
         desk.set_terminal_state("A", "T-A", false, false);
         assert!(!desk.sessions[0].terminal_alive);
         assert!(!desk.sessions[0].terminal_background);
+    }
+
+    #[test]
+    fn gui_return_allows_expected_peer_detach_but_not_input_or_binding_changes() {
+        let expected = TerminalContract {
+            input_generation: Some(3), peer_generation: Some(2), connection_seq: Some(1),
+            lease_token: Some("token-3".into()), peer_connected: Some(true), detached: false,
+        };
+        let detached = TerminalContract {
+            input_generation: Some(3), peer_generation: Some(0), connection_seq: Some(0),
+            lease_token: Some("token-3".into()), peer_connected: Some(false), detached: true,
+        };
+        assert!(gui_return_contract_agrees(&detached, &expected));
+        let wrong_input = TerminalContract { input_generation: Some(4), ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&wrong_input, &expected));
+        let wrong_token = TerminalContract { lease_token: Some("token-4".into()), ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&wrong_token, &expected));
+        let stale_peer = TerminalContract { peer_generation: Some(1), ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&stale_peer, &expected));
+        let new_peer_hello = TerminalContract { peer_generation: Some(3), ..detached.clone() };
+        assert!(gui_return_contract_agrees(&new_peer_hello, &expected), "a newer peer hello is not input authority");
+        let still_connected = TerminalContract { peer_connected: Some(true), ..detached.clone() };
+        assert!(gui_return_contract_agrees(&still_connected, &expected), "transport peer is not input authority");
+        let missing_generation = TerminalContract { input_generation: None, ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&missing_generation, &expected));
+        let zero_generation = TerminalContract { input_generation: Some(0), ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&zero_generation, &expected));
+        let missing_token = TerminalContract { lease_token: None, ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&missing_token, &expected));
+        let empty_token = TerminalContract { lease_token: Some(String::new()), ..detached.clone() };
+        assert!(!gui_return_contract_agrees(&empty_token, &expected));
+        let expected_unknown = TerminalContract { input_generation: None, ..expected.clone() };
+        assert!(!gui_return_contract_agrees(&detached, &expected_unknown));
+        let expected_empty_token = TerminalContract { lease_token: Some(String::new()), ..expected.clone() };
+        assert!(!gui_return_contract_agrees(&detached, &expected_empty_token));
+
+        let binding = binding();
+        let view = fractal_execution::presentation::TerminalView {
+            endpoint: binding.endpoint.clone(), thread_id: binding.thread_id.clone(),
+            lease: "gui".into(), ..Default::default()
+        };
+        let closed = serde_json::json!({"terminal": {"hosted_alive": false}});
+        assert!(hosted_lease_releases_gui(&view, &closed, &binding));
+        let mut wrong_endpoint = view.clone(); wrong_endpoint.endpoint = "other".into();
+        assert!(!hosted_lease_releases_gui(&wrong_endpoint, &closed, &binding));
+        let mut wrong_thread = view.clone(); wrong_thread.thread_id = "other".into();
+        assert!(!hosted_lease_releases_gui(&wrong_thread, &closed, &binding));
+        let mut wrong_lease = view.clone(); wrong_lease.lease = "terminal".into();
+        assert!(!hosted_lease_releases_gui(&wrong_lease, &closed, &binding));
+        assert!(!hosted_lease_releases_gui(&view, &serde_json::json!({"terminal": {"hosted_alive": true}}), &binding));
     }
 
     #[test]
@@ -3823,16 +3903,19 @@ impl Ui {
             self.fail_terminal_return("SessionView возврата не разобран".into());
             return;
         };
-        let Some((binding, expected)) = self.pending_terminal_return.as_ref()
-            .map(|pending| (pending.binding.clone(), pending.contract.clone()))
-        else { return; };
-        if view.summary.id != session || !hosted_lease_releases_gui(&view.terminal, &host.result, &binding) {
-            self.fail_terminal_return("SessionView не подтверждает lease gui/hosted_alive=false для этой привязки".into());
+        let Some(pending) = self.pending_terminal_return.clone() else { return; };
+        let binding = pending.binding.clone();
+        let expected = pending.contract.clone();
+        let hosted = HostedView::from_value(&host.result);
+        if !gui_return_identity_matches(session, &pending, &view, &hosted, self.client.host_epoch)
+            || !hosted_lease_releases_gui(&view.terminal, &host.result, &binding)
+        {
+            self.fail_terminal_return("SessionView не подтверждает exact session/terminal/epoch/endpoint/lease gui".into());
             return;
         }
         let view_contract = TerminalContract::from_view(&host.result);
-        if !view_contract.is_not_older_than(&expected) || !view_contract.agrees_with(&expected) {
-            self.fail_terminal_return("SessionView возврата не совпадает с exact receipt/generation".into());
+        if !gui_return_contract_agrees(&view_contract, &expected) {
+            self.fail_terminal_return("SessionView возврата не совпадает с exact input generation/token".into());
             return;
         }
         self.terminal_contract.merge(&view_contract);
