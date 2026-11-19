@@ -260,6 +260,12 @@ pub struct TerminalView {
     pub lease_token: String,
     #[serde(default)]
     pub peer_connected: bool,
+    #[serde(default)]
+    pub managed_terminal_id: String,
+    #[serde(default)]
+    pub hosted_alive: bool,
+    #[serde(default)]
+    pub renderer_available: bool,
     pub history: bool,
     pub reason: String,
 }

@@ -24,6 +24,8 @@ pub mod ipc;
 pub mod memory;
 pub mod model;
 #[cfg(windows)]
+pub mod managed_terminal;
+#[cfg(windows)]
 pub mod native_bridge;
 pub mod native_display;
 #[cfg(windows)]

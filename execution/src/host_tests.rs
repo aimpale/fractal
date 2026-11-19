@@ -1361,6 +1361,76 @@ fn last_client_closing_addresses_the_exact_attempt() {
     assert!(matches!(command, crate::backend::Command::Cancel { attempt_id } if attempt_id == "exact"));
 }
 
+#[cfg(windows)]
+#[test]
+fn hosted_terminal_reattach_keeps_same_terminal_and_fences_other_renderer() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 21);
+    f.host.attached_clients.insert("client-2".into(), 22);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 21;
+        live.input_lease = "terminal".into();
+        live.input_generation = 3;
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-1".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-1".into(),
+            renderer_owner: Some(("client-1".into(), 21)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let owner = ClientContext { client_id: "client-1".into(), generation: 21, owner_client_id: None, owner_generation: None };
+    let view = f.host.handle_command_with_client(f.command("hosted-view", OP_SESSION_INSPECT, serde_json::json!({"session_id":session}), serde_json::Value::Null), Some(owner.clone()));
+    assert_eq!(view.receipt.result["terminal"]["managed_terminal_id"], "terminal-1");
+    assert_eq!(view.receipt.result["terminal"]["hosted_alive"], true);
+    assert_eq!(view.receipt.result["terminal"]["renderer_available"], true);
+    let attach = f.host.handle_command_with_client(f.command(
+        "hosted-attach", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-1"}),
+    ), Some(owner));
+    assert_eq!(attach.receipt.outcome, "accepted", "{}", attach.receipt.message);
+    assert_eq!(attach.receipt.result["terminal_id"], "terminal-1");
+    assert_ne!(attach.receipt.result["renderer_token"], "token-1");
+    let pid_before = attach.receipt.result["snapshot"]["pid"].clone();
+    let other = ClientContext { client_id: "client-2".into(), generation: 22, owner_client_id: None, owner_generation: None };
+    let denied = f.host.handle_command_with_client(f.command(
+        "hosted-other", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-1"}),
+    ), Some(other));
+    assert_eq!(denied.receipt.code, "stale_client");
+    f.host.note_client_gone("client-1");
+    f.host.attached_clients.insert("client-2".into(), 22);
+    let reattach = f.host.handle_command_with_client(f.command(
+        "hosted-reattach", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-1"}),
+    ), Some(ClientContext { client_id: "client-2".into(), generation: 22, owner_client_id: None, owner_generation: None }));
+    assert_eq!(reattach.receipt.outcome, "accepted", "{}", reattach.receipt.message);
+    assert_eq!(reattach.receipt.result["terminal_id"], "terminal-1");
+    assert_eq!(reattach.receipt.result["snapshot"]["pid"], pid_before);
+    let token = reattach.receipt.result["renderer_token"].as_str().unwrap().to_string();
+    let close = f.host.handle_command_with_client(f.command(
+        "hosted-close", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-1","renderer_token":token}),
+    ), Some(ClientContext { client_id: "client-2".into(), generation: 22, owner_client_id: None, owner_generation: None }));
+    assert_eq!(close.receipt.outcome, "accepted", "{}", close.receipt.message);
+    let after = f.host.handle_command_with_client(f.command("hosted-after", OP_SESSION_INSPECT, serde_json::json!({"session_id":session}), serde_json::Value::Null), Some(ClientContext { client_id: "client-2".into(), generation: 22, owner_client_id: None, owner_generation: None }));
+    assert_eq!(after.receipt.result["terminal"]["hosted_alive"], false);
+    assert_eq!(after.receipt.result["terminal"]["lease"], "gui");
+}
+
 #[test]
 fn linked_control_lane_stops_exact_owner_attempt_and_rejects_outsider() {
     let mut f = Fixture::new();

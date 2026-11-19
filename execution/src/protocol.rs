@@ -40,6 +40,11 @@ pub const OP_MEMORY_RULE: &str = "memory.rule";
 pub const OP_MEMORY_STATE: &str = "memory.state";
 /// Explicit input-lease transfer between the ordinary GUI and the native TUI.
 pub const OP_TERMINAL_LEASE: &str = "terminal.lease";
+pub const OP_TERMINAL_OPEN: &str = "terminal.open";
+pub const OP_TERMINAL_ATTACH: &str = "terminal.attach";
+pub const OP_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
+pub const OP_TERMINAL_WRITE: &str = "terminal.write";
+pub const OP_TERMINAL_CLOSE: &str = "terminal.close";
 pub const OP_ATTACHMENT_PREPARE: &str = "attachment.prepare";
 pub const OP_ATTACHMENT_REMOVE: &str = "attachment.remove";
 pub const OP_CHAT_STOP: &str = "chat.stop";
