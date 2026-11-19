@@ -195,6 +195,9 @@ component TermView inherits Rectangle {
     property <length> cell-h: Math.max(1px, metrics.preferred-height);
     property <length> grid-w: Math.max(1px, self.width - 28px);
     property <length> grid-h: Math.max(1px, self.height - 50px);
+    // Start at column zero even while the host still has its wider old size.
+    // Share the actual viewport offset with pointer-to-cell conversion.
+    property <length> grid-scroll-x: 0px;
     property <int> want-cols: Math.max(1, Math.floor(grid-w / cell-w));
     property <int> want-rows: Math.max(1, Math.floor(grid-h / cell-h));
     changed want-cols => { if ChatState.term-geometry-cols != self.want-cols { ChatState.term-geometry-cols = self.want-cols; } }
@@ -209,7 +212,7 @@ component TermView inherits Rectangle {
     if ChatState.term-grid: Flickable { x: 8px; y: 38px; width: parent.width - 16px; height: parent.height - 46px;
         content-width: Math.max(self.width, ChatState.term-cols * cell-w + 8px);
         content-height: Math.max(self.height, ChatState.term-rows * cell-h + 8px);
-        content-x: min(0px, self.width - self.content-width);
+        content-x <=> root.grid-scroll-x;
         content-y: min(0px, self.height - self.content-height);
         Rectangle {
             width: Math.max(parent.width, ChatState.term-cols * cell-w + 8px);
@@ -297,7 +300,7 @@ component TermView inherits Rectangle {
             mouse-cursor: ChatState.term-grid ? text : default;
             // Match the real grid's measured advance and Flickable offsets.
             // Pointer coordinates stay cell-addressed; no native mouse bytes.
-            property <length> content-x: Math.min(0px, (parent.width - 16px) - Math.max(parent.width - 16px, ChatState.term-cols * cell-w + 8px));
+            property <length> content-x: root.grid-scroll-x;
             property <length> content-y: Math.min(0px, (parent.height - 46px) - Math.max(parent.height - 46px, ChatState.term-rows * cell-h + 8px));
             property <int> grid-column-index: Math.floor((self.mouse-x - 8px - self.content-x) / cell-w);
             property <int> grid-row-index: Math.floor((self.mouse-y - 38px - self.content-y) / cell-h);
