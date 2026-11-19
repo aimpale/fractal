@@ -313,6 +313,24 @@ fn thread_request(id: &str, method: &str, thread: &str) -> Value {
     json!({"id": id, "method": method, "params": params})
 }
 
+fn assert_no_context_compacted(receiver: &queue::Receiver<BridgeEvent>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match receiver.recv_timeout(left) {
+            Ok(BridgeEvent::ContextCompacted { .. }) => {
+                panic!("unrelated/legacy frame produced ContextCompacted")
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return,
+            Err(error) => panic!("bridge event wait failed: {error:?}"),
+        }
+    }
+}
+
 fn assert_no_thread_changed(receiver: &queue::Receiver<BridgeEvent>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1161,6 +1179,64 @@ fn close_during_pending_to_accepted_settlement_emits_exact_unknown_once() {
     assert!(unknown.len() == 1 && order.iter().filter(|item| item.starts_with("accepted:")).count() == 1);
     bridge_impl::test_hooks::clear();
     let _ = read(&mut tui);
+}
+
+#[test]
+fn canonical_context_compaction_emits_exact_observation() {
+    let (_fixture, handle, receiver, _fence, mut tui, mut upstream) = setup("context-compaction", LeaseOwner::Terminal);
+    let notification = json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "item": {
+                "id": "item-ctx-1",
+                "type": "contextCompaction",
+                "marker": "synthetic"
+            }
+        }
+    });
+    upstream.send(Message::Text(notification.to_string().into())).unwrap();
+    let raw = read(&mut tui).expect("raw context item forwarded to TUI");
+    assert_eq!(raw, notification, "raw native notification must stay unchanged");
+    let event = wait_event(&receiver, |event| matches!(event, BridgeEvent::ContextCompacted { .. }), Duration::from_secs(2));
+    let BridgeEvent::ContextCompacted { thread_id, item_id, source } = event else { unreachable!() };
+    assert_eq!(thread_id, "thread-1");
+    assert_eq!(item_id, "item-ctx-1");
+    assert_eq!(source, "item/completed");
+    assert_no_thread_changed(&receiver, Duration::from_millis(150));
+    assert_eq!(handle.current_thread(), "thread-1");
+    handle.close();
+}
+
+#[test]
+fn unrelated_or_legacy_compaction_does_not_emit_current_context() {
+    let (_fixture, handle, receiver, _fence, mut tui, mut upstream) = setup("context-unrelated", LeaseOwner::Terminal);
+    let unrelated = json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "thread-other",
+            "turnId": "turn-other",
+            "item": {"id": "item-ctx-other", "type": "contextCompaction"}
+        }
+    });
+    upstream.send(Message::Text(unrelated.to_string().into())).unwrap();
+    let raw = read(&mut tui).expect("unrelated raw item forwarded");
+    assert_eq!(raw, unrelated);
+    assert_no_context_compacted(&receiver, Duration::from_millis(200));
+    assert_no_thread_changed(&receiver, Duration::from_millis(100));
+
+    let legacy = json!({
+        "method": "thread/compacted",
+        "params": {"threadId": "thread-1", "turnId": "turn-1"}
+    });
+    upstream.send(Message::Text(legacy.to_string().into())).unwrap();
+    let raw = read(&mut tui).expect("legacy raw notification forwarded");
+    assert_eq!(raw, legacy);
+    assert_no_context_compacted(&receiver, Duration::from_millis(200));
+    assert_no_thread_changed(&receiver, Duration::from_millis(100));
+    assert_eq!(handle.current_thread(), "thread-1");
+    handle.close();
 }
 
 #[test]

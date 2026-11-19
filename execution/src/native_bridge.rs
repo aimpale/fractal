@@ -282,6 +282,14 @@ pub enum BridgeEvent {
         thread_id: String,
         source: String,
     },
+    /// Observed canonical Codex 0.170 context compaction item. This is a
+    /// read-only observation for the host's context authority; the bridge does
+    /// not change owner, binding or generation and does not cache/dedupe it.
+    ContextCompacted {
+        thread_id: String,
+        item_id: String,
+        source: String,
+    },
     Closed {
         connection_seq: u64,
         session_id: String,
@@ -1797,6 +1805,39 @@ impl Connection {
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         let params = value.get("params").cloned().unwrap_or(Value::Null);
         match method {
+            "item/completed" => {
+                // Canonical 0.170 context-compaction observation only. The
+                // raw notification is forwarded unchanged below. Legacy
+                // `thread/compacted`, unrelated threads and non-canonical item
+                // shapes never produce a second ContextCompacted event.
+                let thread_id = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let item = params.get("item");
+                let item_type = item.and_then(|item| item.get("type")).and_then(Value::as_str);
+                let item_id = item
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                if let (Some(thread_id), Some("contextCompaction"), Some(item_id)) =
+                    (thread_id, item_type, item_id)
+                {
+                    let gate = self.shared.fence.gate();
+                    let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                    // Current owned thread only; this is an observation and
+                    // must not rebind or otherwise mutate authority.
+                    if !self.closed.load(Ordering::SeqCst)
+                        && self.shared.lease.thread_id() == thread_id
+                    {
+                        let _ = self.emit(BridgeEvent::ContextCompacted {
+                            thread_id: thread_id.to_string(),
+                            item_id: item_id.to_string(),
+                            source: "item/completed".to_string(),
+                        });
+                    }
+                }
+            }
             "turn/completed" => {
                 let thread_id = params.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
                 let turn_id = params
