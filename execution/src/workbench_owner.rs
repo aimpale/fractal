@@ -1,9 +1,11 @@
 //! Stable memory-ownership identity of one Workbench.
 //!
 //! The identity is a UUID generated once for a confirmed-empty new Workbench and
-//! stored as `<home>/owner.json`. It is never derived from the path, an IPC
-//! home_key, a database row or a content hash. Path-specific IPC identity,
-//! leases and grants stay path-based and are not touched here.
+//! stored as `<home>/owner.json`. A **new** identity is never derived from the
+//! path, an IPC home_key, a database row or a content hash. A confirmed legacy
+//! Workbench instead preserves its exact historical `local:<ipc::home_key>` as
+//! carried compatibility metadata. Path-specific IPC identity, leases and
+//! grants stay path-based and are not touched here.
 //!
 //! Restore is the only path that brings an existing identity into another
 //! physical directory: packaging copies the verified bytes (origin
@@ -24,9 +26,10 @@ pub const CODE_LEGACY_IMPORT_REQUIRED: &str = "owner_legacy_import_required";
 pub enum OwnerOrigin {
     New,
     Restored { source_owner_id: String, backup_id: String },
-    /// Explicit packaging import of a verified legacy home. The historical
-    /// identity is `local:<hex>` (not a UUID); this shape is accepted only for
-    /// a manifest-verified `restore-home --legacy-owner` import.
+    /// Verified import of a trusted legacy home: the historical identity
+    /// `local:<hex>` is carried from the confirmed SOURCE HOME by the ordinary
+    /// packaged restore (no extra user flag); `--legacy-owner` is only an
+    /// override for an archive with independently verified provenance.
     RestoredLegacy { source_owner_id: String, backup_id: String },
 }
 
@@ -139,14 +142,14 @@ fn is_uuid_v4(value: &str) -> bool {
 }
 
 /// A home is confirmed fresh when it has no authoritative Workbench state
-/// (`state.json`, control DB, memory dir). Lease/scratch/owner-less files that
-/// `claim_home` creates before the first memory use do not block the fresh
+/// (`state/state.json`, control DB, memory dir). Lease/scratch/owner-less files
+/// that `claim_home` creates before the first memory use do not block the fresh
 /// identity, and an arbitrary DB without state is never adopted.
 fn is_confirmed_fresh(home: &Path) -> bool {
     if !home.exists() {
         return true;
     }
-    !home.join("state.json").exists()
+    !home.join("state").join("state.json").exists()
         && !home.join("control.db").exists()
         && !home.join("mem").exists()
 }
@@ -261,7 +264,8 @@ mod tests {
     #[test]
     fn a_non_empty_home_without_metadata_is_never_given_an_invented_owner() {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("state.json"), b"{}").unwrap();
+        std::fs::create_dir_all(temp.path().join("state")).unwrap();
+        std::fs::write(temp.path().join("state").join("state.json"), b"{}").unwrap();
         let error = owner_id(temp.path()).unwrap_err();
         assert_eq!(error.code(), CODE_PROVENANCE_MISSING);
         assert!(!owner_path(temp.path()).exists(), "an owner was invented for a non-empty home");
@@ -299,7 +303,8 @@ mod tests {
     #[test]
     fn an_existing_workbench_state_without_metadata_keeps_legacy_compatibility() {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("state.json"), b"{}").unwrap();
+        std::fs::create_dir_all(temp.path().join("state")).unwrap();
+        std::fs::write(temp.path().join("state").join("state.json"), b"{}").unwrap();
         assert_eq!(owner_id(temp.path()).unwrap_err().code(), CODE_PROVENANCE_MISSING);
         assert!(!owner_path(temp.path()).exists());
     }

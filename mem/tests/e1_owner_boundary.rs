@@ -218,3 +218,61 @@ fn separately_placed_foreign_or_unbound_db_is_not_adopted() {
     assert!(packet.text.contains(B_INSTRUCTION));
     assert_eq!(memory.e1_revision(&b.memory_id, b.revision).unwrap().status, "active");
 }
+
+const C_INSTRUCTION: &str = "Сначала строка «C».";
+
+/// A confirmed fresh Workbench has its own owner id and its own rule. The owner
+/// id itself is created by native (`workbench_owner::owner_id`); memory only
+/// consumes the confirmed value.
+#[test]
+fn fresh_workbench_gets_its_own_owner_and_own_c_rule() {
+    let fresh = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(fresh.path().join("store.db")).unwrap();
+    let owner = "owner-fresh-c";
+    let writer = context(fresh.path(), owner, "session-c", "c-origin", "thread-c");
+    confirm(&mut memory, &writer, "c-origin", C_INSTRUCTION, "сводка C");
+
+    let read = context(fresh.path(), owner, "session-c", "read-c", "thread-c");
+    let packet = memory.e1_prepare(&read).unwrap().expect("own C rule is visible");
+    assert_eq!(packet.owner_id, owner);
+    assert!(packet.text.contains(C_INSTRUCTION), "{}", packet.text);
+    let listed = memory.e1_rule_candidates(&read, None).unwrap();
+    assert!(listed.rules.iter().any(|rule| rule.instruction == C_INSTRUCTION));
+
+    // No other owner id in this Workbench sees the fresh owner's C rule.
+    let other = context(fresh.path(), "owner-other", "session-c", "read-other", "thread-c");
+    assert!(memory.e1_prepare(&other).unwrap().is_none());
+    assert!(memory.e1_rule_candidates(&other, None).unwrap().rules.is_empty());
+}
+
+/// Malformed or unbound owner values are refused by the production reads and
+/// never fall back to another owner's rules. Metadata parsing and the
+/// provenance error codes belong to native (`workbench_owner::owner_id`); this
+/// checks the memory boundary that consumes the confirmed value.
+#[test]
+fn malformed_or_missing_owner_never_resolves_to_another_owners_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(dir.path().join("store.db")).unwrap();
+    let owner = context(dir.path(), "owner-a", "session-1", "writer-origin", "thread-1");
+    let b = confirm(&mut memory, &owner, "b-origin", B_INSTRUCTION, "сводка B");
+
+    let long = "x".repeat(201);
+    for bad in ["", "   ", "owner a", long.as_str()] {
+        let mut ctx = context(dir.path(), bad, "session-1", "read-origin", "thread-1");
+        ctx.owner_id = bad.into();
+        let error = memory.e1_prepare(&ctx).unwrap_err().to_string();
+        assert!(error.contains("owner_id"), "{bad:?}: {error}");
+        let error = memory.e1_rule_candidates(&ctx, None).unwrap_err().to_string();
+        assert!(error.contains("owner_id"), "{bad:?}: {error}");
+    }
+
+    // A well-formed but foreign owner is not malformed: it simply has no rules.
+    let foreign = context(dir.path(), "owner-b", "session-1", "read-origin", "thread-1");
+    assert!(memory.e1_prepare(&foreign).unwrap().is_none());
+    assert!(memory.e1_rule_candidates(&foreign, None).unwrap().rules.is_empty());
+
+    // The legitimate owner's rows were not changed by the refused reads.
+    let packet = memory.e1_prepare(&owner).unwrap().unwrap();
+    assert!(packet.text.contains(B_INSTRUCTION));
+    assert_eq!(memory.e1_revision(&b.memory_id, b.revision).unwrap().status, "active");
+}

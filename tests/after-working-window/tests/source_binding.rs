@@ -88,3 +88,94 @@ fn window_ab_terminal_regression_is_present_and_distinguishes_the_tabs() {
     });
     fs::write(dir.join("ab-regression-guard.json"), serde_json::to_string_pretty(&record).unwrap()).unwrap();
 }
+
+#[test]
+fn window_fast_input_regression_is_present_and_binds_the_mechanism() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let main_path = root.join("window/src/main.rs");
+    let main_raw = fs::read_to_string(&main_path).expect("window/src/main.rs");
+    let sha = fractal_control::ids::sha256_hex(main_raw.as_bytes());
+    let main = main_raw.replace("\r\n", "\n");
+
+    assert!(
+        main.contains("mod fast_terminal_input_tests"),
+        "the fast-input behavioural module was removed"
+    );
+    assert!(
+        main.contains("struct BlockingHost"),
+        "the delayed-reply harness that fills the real control lane was removed"
+    );
+
+    // 1. A fast burst is admitted FIFO exactly once, no silent tail loss.
+    let burst = function_body(
+        &main,
+        "fn fast_input_burst_is_admitted_fifo_and_never_silently_lost",
+    )
+    .expect("the burst test was removed or renamed");
+    for marker in [
+        "BlockingHost::new()",
+        "host.hold()",
+        "refused.is_empty()",
+        "received == expected",
+        "write_targets(&host, \"B\")",
+        "tok-B",
+        "\\x1b[200~",
+    ] {
+        assert!(burst.contains(marker), "burst test lost its check: {marker}");
+    }
+
+    // 2. Deferred input is frozen to its receipt terminal; a replaced PTY never
+    //    receives the old tail and close waits for the unsent tail.
+    let deferred = function_body(
+        &main,
+        "fn deferred_input_is_frozen_to_its_receipt_terminal",
+    )
+    .expect("the deferred-input test was removed or renamed");
+    for marker in [
+        "tail-b",
+        "OP_TERMINAL_CLOSE",
+        "tok-B2",
+        "write_targets(&host, \"B\")",
+    ] {
+        assert!(deferred.contains(marker), "deferred test lost its check: {marker}");
+    }
+
+    // 3. Unknown is never retried; following bytes keep order.
+    let unknown = function_body(
+        &main,
+        "fn unknown_write_is_not_retried_and_following_bytes_keep_order",
+    )
+    .expect("the unknown-input test was removed or renamed");
+    for marker in [
+        "unknown_next_write",
+        "matches(\"unknown-bytes\").count()",
+        "ends_with(\"after-unknown\")",
+    ] {
+        assert!(unknown.contains(marker), "unknown test lost its check: {marker}");
+    }
+
+    let dir = root.join("evidence/coordination");
+    fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({
+        "guarded_file": "window/src/main.rs",
+        "guarded_sha256": sha,
+        "module": "fast_terminal_input_tests",
+        "tests": [
+            "fast_terminal_input_tests::fast_input_burst_is_admitted_fifo_and_never_silently_lost",
+            "fast_terminal_input_tests::deferred_input_is_frozen_to_its_receipt_terminal",
+            "fast_terminal_input_tests::unknown_write_is_not_retried_and_following_bytes_keep_order"
+        ],
+        "command": "cargo test --locked --offline --manifest-path window/Cargo.toml -j2 fast_terminal_input_tests",
+        "handoff": {
+            "red": "got 152 of 380 bytes; refused at [8..19]; status=\"Hosted terminal write не отправлен: viewer control lane full; command was not admitted\"",
+            "green": "3 passed; 0 failed"
+        },
+        "mechanism": "TerminalInputTarget{session_id,terminal_id,renderer_token,host_epoch,binding} frozen at receipt; per-session intent queue; known-not-admitted retained and retried in order; admitted never retried; unknown surfaced without a second effect; at most one admitted write per PTY; capacity not enlarged; delayed bytes not projected as text; close/return refuses while an unsent tail is queued; a replaced PTY never gets the old tail",
+        "this_file": "deletion/weakening guard only; the proof is the window behavioural run"
+    });
+    fs::write(
+        dir.join("fast-input-guard.json"),
+        serde_json::to_string_pretty(&record).unwrap(),
+    )
+    .unwrap();
+}

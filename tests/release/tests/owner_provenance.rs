@@ -12,7 +12,7 @@ use fractal_execution::bounded;
 use fractal_execution::journal::Journal;
 use fractal_execution::model::{AppState, Session, StoredAttachment};
 use fractal_execution::store;
-use fractal_release::hash::sha256_bytes;
+use fractal_release::hash::{sha256_bytes, sha256_file};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ use tempfile::tempdir;
 pub const OWNER_SCHEMA: &str = "fractal.workbench.owner.v1";
 pub const OWNER_A: &str = "11111111-2222-4333-8444-555555555555";
 pub const OWNER_B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+pub const OWNER_C: &str = "cccccccc-dddd-4eee-8fff-1234567890ab";
 pub const BACKUP_ID: &str = "backup-44b26ac-fixture";
 const ATTACHMENT: &[u8] = b"owner provenance attachment";
 
@@ -259,7 +260,9 @@ fn legacy_home(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn ordinary_backup_and_restore_migrates_a_trusted_legacy_home_without_a_flag() {
+fn trusted_legacy_ordinary_restore_keeps_exact_source_home_key_and_owner_mapping() {
+    // Live "B visible / A withdrawn" is root's host-level run; this regression
+    // asserts the ownership mapping and unchanged non-adopted DB bytes only.
     let dir = tempdir().unwrap();
     let (home, mut state) = base_home(dir.path(), "legacy-home");
     add_conversation(&home, &mut state, "session-old", "old draft", b"old working bytes");
@@ -396,4 +399,198 @@ fn a_fresh_empty_workbench_is_not_given_an_owner_or_adopted() {
     assert_eq!(error.code, "state_missing", "{error}");
     assert!(!empty.join("owner.json").exists(), "packaging invented an owner for an empty home");
     assert!(fs::read_dir(&empty).unwrap().next().is_none());
+}
+
+fn write_owner_value(home: &Path, value: &Value) {
+    fs::write(home.join("owner.json"), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+#[test]
+fn new_separate_workbench_gets_only_its_own_c_and_foreign_db_is_not_adopted() {
+    let dir = tempdir().unwrap();
+    let (home, mut state) = base_home(dir.path(), "workbench-c");
+    add_conversation(&home, &mut state, "session-c", "draft c", b"c working bytes");
+    store::save(&home, &state).unwrap();
+    let owner_c = new_owner_bytes(OWNER_C);
+    write_owner(&home, &owner_c);
+    // A standalone DB with other-owner content is carried as bytes only.
+    fs::write(home.join("foreign-standalone.db"), b"standalone-db-owner-b").unwrap();
+
+    let backup = dir.path().join("c-backup");
+    let snapshot = fractal_release::home::backup_home(&home, &backup).unwrap();
+    assert_eq!(snapshot.provenance.state, "confirmed");
+    assert_eq!(snapshot.provenance.origin, "new");
+    assert_eq!(snapshot.provenance.owner_id, OWNER_C);
+    assert!(snapshot.provenance.legacy_owner_id.is_empty());
+
+    let target = dir.path().join("c-restored");
+    let report = fractal_release::home::restore_home(&backup, &home, &target, &[]).unwrap();
+    assert!(report.published);
+    assert_eq!(read_owner(&target), owner_c);
+    assert_eq!(
+        fractal_execution::workbench_owner::owner_id(&target).unwrap(),
+        OWNER_C
+    );
+    assert_eq!(fs::read(target.join("foreign-standalone.db")).unwrap(), b"standalone-db-owner-b");
+
+    // Only C's own owner record exists; no A/B identity was synthesized.
+    let mut names: Vec<String> = fs::read_dir(&target)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.to_ascii_lowercase().contains("owner"))
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["owner.json".to_string()]);
+    let bytes = read_owner(&target);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains(OWNER_A));
+    assert!(!text.contains(OWNER_B));
+}
+
+#[test]
+fn malformed_owner_metadata_is_refused_with_exact_error_and_sources_preserved() {    let cases = [
+        json!({"schema":"wrong","owner_id":OWNER_A,"created_at_ms":1,"origin":{"kind":"new"}}),
+        json!({"schema":OWNER_SCHEMA,"owner_id":"not-a-uuid","created_at_ms":1,"origin":{"kind":"new"}}),
+        json!({"schema":OWNER_SCHEMA,"owner_id":OWNER_A,"created_at_ms":1,"origin":{"kind":"unknown"}}),
+    ];
+    for (index, bad) in cases.iter().enumerate() {
+        let dir = tempdir().unwrap();
+        let (home, mut state) = base_home(dir.path(), "bad-home");
+        add_conversation(&home, &mut state, "session-mal", "draft", b"malformed case bytes");
+        store::save(&home, &state).unwrap();
+        write_owner_value(&home, bad);
+        let before = read_owner(&home);
+        let backup = dir.path().join("bad-backup");
+        let error = fractal_release::home::backup_home(&home, &backup).unwrap_err();
+        assert_eq!(error.code, "owner_metadata_invalid", "case {index}: {error}");
+        assert!(!backup.join("backup-manifest.json").exists());
+        assert_eq!(read_owner(&home), before, "case {index}: source owner bytes changed");
+        assert_eq!(
+            fs::read(home.join("noproject/session-mal/notes.txt")).unwrap(),
+            b"malformed case bytes"
+        );
+    }
+}
+
+fn is_uuid_v4(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes[14] == b'4'
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 8 | 13 | 18 | 23)
+                || byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
+        })
+}
+
+fn release_host_exe() -> PathBuf {
+    if let Ok(path) = std::env::var("FRACTAL_RELEASE_HOST") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/post-audit/release/fractal.exe")
+}
+
+#[test]
+fn fresh_source_host_init_backup_is_confirmed_and_restore_preserves_uuid_and_rules() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("fresh-source");
+    fs::create_dir_all(&home).unwrap();
+    let exe = release_host_exe();
+    assert!(
+        exe.is_file(),
+        "release host not built at {}; build target/post-audit/release/fractal.exe first",
+        exe.display()
+    );
+    let mut child = Command::new(&exe)
+        .arg("host")
+        .arg("--home")
+        .arg(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the release host must spawn on a fresh synthetic home");
+
+    let owner_path = home.join("owner.json");
+    let state_path = home.join("state").join("state.json");
+    let control_path = home.join("control.db");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(owner_path.is_file() && state_path.is_file() && control_path.is_file()) {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "fresh host did not create owner.json + state/control within 30s (owner={} state={} control={})",
+                owner_path.is_file(),
+                state_path.is_file(),
+                control_path.is_file()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The sandbox denies the shutdown pipe (os error 5), so stop our own child.
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let owner = fs::read(&owner_path).unwrap();
+    let value: Value = serde_json::from_slice(&owner).unwrap();
+    assert_eq!(value["schema"], OWNER_SCHEMA);
+    assert_eq!(value["origin"]["kind"], "new");
+    let owner_id = value["owner_id"].as_str().unwrap();
+    assert!(is_uuid_v4(owner_id), "fresh owner must be UUID-v4: {owner_id}");
+
+    // The rules DB, when the host already created it, is carried unchanged.
+    let mem_file = home.join("mem").join("store.db");
+    let mem_before = mem_file.is_file().then(|| sha256_file(&mem_file).unwrap());
+
+    let backup = dir.path().join("fresh-backup");
+    let snapshot = match fractal_release::home::backup_home(&home, &backup) {
+        Ok(snapshot) => snapshot,
+        Err(error)
+            if error.code == "source_control"
+                && (error.detail.contains("control_io_failed")
+                    || error.detail.contains("os error 5")
+                    || error.detail.contains("Access is denied")
+                    || error.detail.contains("Отказано в доступе")) =>
+        {
+            panic!(
+                "ENVIRONMENT FAILURE: the confined sandbox denies the control source-copy ACL (SetNamedSecurityInfoW), so a real host-created home cannot be backed up here; run this test outside the ACL-confined sandbox: {error}"
+            );
+        }
+        Err(error) => panic!("fresh host backup failed outside the ACL boundary: {error}"),
+    };
+    assert_eq!(snapshot.provenance.state, "confirmed");
+    assert_eq!(snapshot.provenance.trusted, true);
+    assert_eq!(snapshot.provenance.origin, "new");
+    assert_eq!(snapshot.provenance.owner_id, owner_id);
+    assert!(snapshot.provenance.legacy_owner_id.is_empty());
+    assert_eq!(snapshot.provenance.sha256, sha256_bytes(&owner));
+    assert_eq!(snapshot.provenance.bytes, owner.len() as u64);
+
+    let target = dir.path().join("fresh-restored");
+    let report = fractal_release::home::restore_home(&backup, &home, &target, &[]).unwrap();
+    assert!(report.published);
+    assert_eq!(read_owner(&target), owner, "restore rewrote the fresh owner bytes");
+    assert_eq!(report.provenance.owner_id, owner_id);
+    assert_eq!(
+        fractal_execution::workbench_owner::owner_id(&target).unwrap(),
+        owner_id,
+        "the restored Workbench lost its UUID owner identity"
+    );
+    assert!(!report.provenance.written);
+    if let Some(before) = mem_before {
+        assert_eq!(
+            sha256_file(&target.join("mem").join("store.db")).unwrap(),
+            before,
+            "the rules DB bytes changed across backup/restore"
+        );
+    }
 }

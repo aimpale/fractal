@@ -4825,6 +4825,36 @@ fn absent_metadata_on_a_legacy_home_keeps_the_historical_path_identity() {
 }
 
 #[test]
+fn production_startup_creates_a_fresh_owner_once_before_memory_and_keeps_it_on_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("window.instance.lock"), b"").unwrap();
+    let first = initial_memory_owner(temp.path(), &crate::store::StateClass::Fresh).unwrap();
+    assert!(first.starts_with("local:") && !first.starts_with("local:local:"));
+    assert!(temp.path().join("owner.json").exists(), "fresh owner.json missing before the first memory use");
+    let second = initial_memory_owner(temp.path(), &crate::store::StateClass::Current).unwrap();
+    assert_eq!(first, second, "restart did not preserve the owner");
+}
+
+#[test]
+fn production_startup_keeps_the_exact_legacy_identity_for_a_confirmed_current_home() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("state")).unwrap();
+    std::fs::write(temp.path().join("state").join("state.json"), b"{}").unwrap();
+    let owner = initial_memory_owner(temp.path(), &crate::store::StateClass::Current).unwrap();
+    assert_eq!(owner, format!("local:{}", ipc::home_key(temp.path())));
+    assert!(!temp.path().join("owner.json").exists(), "a legacy home must not get a new identity");
+}
+
+#[test]
+fn production_startup_refuses_malformed_owner_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("state")).unwrap();
+    std::fs::write(temp.path().join("state").join("state.json"), b"{}").unwrap();
+    std::fs::write(temp.path().join("owner.json"), br#"{"schema":"wrong"}"#).unwrap();
+    assert!(initial_memory_owner(temp.path(), &crate::store::StateClass::Current).is_err());
+}
+
+#[test]
 fn owner_identity_keeps_a_restored_legacy_id_verbatim_and_prefixes_only_uuids() {
     assert_eq!(owner_identity("local:00112233445566778899aabb"), "local:00112233445566778899aabb");
     assert_eq!(owner_identity("11111111-1111-4111-8111-111111111111"), "local:11111111-1111-4111-8111-111111111111");

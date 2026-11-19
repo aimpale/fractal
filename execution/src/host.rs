@@ -729,6 +729,11 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     }
     let _lease = store::claim_home(&home).map_err(|e| format!("cannot claim state writer lease: {e}"))?;
     let loaded = store::load_writer(&home, &default_cwd).map_err(|e| format!("state load refused: {e}"))?;
+    // Confirmed Fresh/Current under the held writer lease, before the first
+    // save/open of memory: a genuinely new Workbench gets its own UUID record
+    // once; a confirmed existing home without metadata keeps the exact legacy
+    // `local:<home_key>`; invalid metadata is a hard error, never a fallback.
+    let _memory_owner = initial_memory_owner(&home, &class)?;
     let mut state = loaded.state;
     // A new host epoch has no Live.hosted object. Durable terminal_alive is
     // historical intent/metadata until this host reconciles an actual PTY.
@@ -792,6 +797,24 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     };
     host.notice("Host epoch запущен; fresh state version3; focus does not prepare a native actor");
     host.run_loop()
+}
+
+/// Confirmed startup memory identity. Called only under the held writer lease
+/// after `classify`/`load_writer`. A Fresh home is a genuinely new Workbench
+/// (foreign control/mem were refused earlier) and gets one UUID; Current/Legacy
+/// keeps its metadata or the exact historical `local:<home_key>`; invalid
+/// metadata is refused instead of being reinterpreted.
+fn initial_memory_owner(home: &Path, class: &store::StateClass) -> Result<String, String> {
+    if matches!(class, store::StateClass::Fresh) {
+        let owner = crate::workbench_owner::owner_id(home)
+            .map_err(|error| format!("fresh workbench owner init failed: {error}"))?;
+        return Ok(owner_identity(&owner));
+    }
+    match crate::workbench_owner::read_record(home) {
+        Ok(Some(record)) => Ok(owner_identity(&record.owner_id)),
+        Ok(None) => Ok(format!("local:{}", ipc::home_key(home))),
+        Err(error) => Err(format!("workbench owner metadata rejected: {error}")),
+    }
 }
 
 fn authority_initialized(state: &AppState) -> bool {

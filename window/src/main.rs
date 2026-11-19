@@ -596,6 +596,35 @@ enum RemoteKind {
     Attach,
 }
 
+/// Exact identity a terminal input intent was received for. It is frozen when
+/// the bytes arrive, so a tab switch or a replaced PTY can never redirect them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalInputTarget {
+    session_id: String,
+    terminal_id: String,
+    renderer_token: String,
+    host_epoch: u64,
+    binding: TerminalBinding,
+}
+
+impl TerminalInputTarget {
+    fn of(terminal: &RemoteTerminal) -> Self {
+        Self {
+            session_id: terminal.session_id.clone(),
+            terminal_id: terminal.terminal_id.clone(),
+            renderer_token: terminal.renderer_token.clone(),
+            host_epoch: terminal.host_epoch,
+            binding: terminal.binding.clone(),
+        }
+    }
+}
+
+/// Bytes accepted from the user but not yet admitted to the control lane.
+struct DeferredTerminalInput {
+    target: TerminalInputTarget,
+    text: String,
+}
+
 #[derive(Clone, Debug)]
 struct RemotePending {
     session_id: String,
@@ -1151,6 +1180,10 @@ struct Ui {
     /// from display labels, so an unchanged poll never resends resize.
     terminal_size: (u16, u16),
     pending_terminal_writes: HashSet<String>,
+    /// Bytes received but not admitted to the bounded control lane yet.
+    terminal_input_queue: HashMap<String, DeferredTerminalInput>,
+    /// Admitted writes by request id, with the exact identity frozen at receipt.
+    terminal_write_targets: HashMap<String, TerminalInputTarget>,
     pending_stop_requests: HashMap<String, StopNotice>,
     stop_notice: Option<StopNotice>,
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
@@ -2525,6 +2558,8 @@ impl Ui {
     terminal_resize_pending: None,
     terminal_size: (0, 0),
     pending_terminal_writes: HashSet::new(),
+    terminal_input_queue: HashMap::new(),
+    terminal_write_targets: HashMap::new(),
     pending_stop_requests: HashMap::new(),
     stop_notice: None,
     pending_emergency: None,
@@ -2843,6 +2878,10 @@ impl Ui {
         }
         self.flush_config_changes();
         self.flush_queued_submits();
+        // A refused admission is known-not-sent; retry it in order once the
+        // control lane has room. Admitted/unknown bytes are never retried here.
+        let queued_sessions: Vec<String> = self.terminal_input_queue.keys().cloned().collect();
+        for session in queued_sessions { self.pump_terminal_input(&session); }
         if self.draft_save_at.elapsed() >= Duration::from_millis(450) {
             self.draft_save_at = Instant::now();
             let dirty = self.desk.dirty_sessions();
@@ -4846,16 +4885,36 @@ impl Ui {
         let binding = terminal.binding.clone();
         let contract = terminal.contract.clone();
         if finished && self.pending_terminal_return.is_none() {
+            if let Some(queue) = self.terminal_input_queue.remove(&session) {
+                if !queue.text.is_empty() {
+                    self.status = format!(
+                        "{} символов не доставлены: hosted terminal завершился",
+                        queue.text.chars().count()
+                    );
+                }
+            }
             self.terminal_status = "Hosted terminal завершился; возвращаю GUI через close/lease/SessionView".into();
             self.begin_terminal_release(&session, &binding, &contract, None, false);
         }
     }
 
     fn on_terminal_write_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
-        if !self.pending_terminal_writes.remove(&command.request_id) { return; }
+        let tracked = self.pending_terminal_writes.remove(&command.request_id);
+        if !tracked { return; }
+        let target = self.terminal_write_targets.remove(&command.request_id);
         if host.outcome != "accepted" {
-            self.terminal_status = format!("Hosted terminal write отклонён ({}): {}", host.code, host.message);
+            // Admitted bytes are never resent: an accepted-but-rejected or
+            // unknown outcome may already have had an effect.
+            self.terminal_status = format!(
+                "Hosted terminal write {} ({}): {}; автоматического повтора нет",
+                host.outcome, host.code, host.message
+            );
+            if host.outcome == "unknown" {
+                self.status = "Судьба отправленных байт неизвестна; повтор не выполняется".into();
+                self.desk.last_notice = "Судьба отправленных байт неизвестна; повтор не выполняется".into();
+            }
         }
+        if let Some(target) = target { self.pump_terminal_input(&target.session_id); }
     }
 
     fn send_gui_lease_for_return(&mut self) {
@@ -5103,16 +5162,67 @@ impl Ui {
             self.terminal_status = "Hosted terminal без renderer token: ввод недоступен".into();
             return false;
         }
-        let payload = terminal_write_payload(&terminal.terminal_id, &terminal.renderer_token, text);
-        let session = terminal.session_id.clone();
-        match self.command(OP_TERMINAL_WRITE, serde_json::json!({"session_id": session}), payload) {
+        let target = TerminalInputTarget::of(terminal);
+        let session = target.session_id.clone();
+        // A replaced PTY must not receive bytes addressed to the old one. Keep
+        // the exact old bytes out of the new terminal and say what was lost.
+        if let Some(existing) = self.terminal_input_queue.get(&session) {
+            if existing.target != target {
+                let lost = existing.text.chars().count();
+                self.terminal_input_queue.remove(&session);
+                self.terminal_status = format!(
+                    "{lost} символов не отправлены: PTY этой вкладки заменён; новый PTY не получает старый ввод"
+                );
+            }
+        }
+        let queue = self.terminal_input_queue.entry(session.clone())
+            .or_insert_with(|| DeferredTerminalInput { target: target.clone(), text: String::new() });
+        queue.text.push_str(text);
+        self.pump_terminal_input(&session);
+        true
+    }
+
+    /// Admit at most one write per PTY. Bytes wait in their exact-receipt order
+    /// for an admitted write's reply, so the bounded control lane is never
+    /// flooded and no tail is dropped by a late `lane full` refusal.
+    fn pump_terminal_input(&mut self, session: &str) {
+        if self.terminal_write_targets.values().any(|target| target.session_id == session) {
+            return;
+        }
+        let Some(queue) = self.terminal_input_queue.get(session) else { return; };
+        if queue.text.is_empty() { self.terminal_input_queue.remove(session); return; }
+        let target = queue.target.clone();
+        let current = self.terminals.get(session).map(TerminalInputTarget::of);
+        if current.as_ref() != Some(&target) {
+            let lost = self.terminal_input_queue.remove(session)
+                .map(|queue| queue.text.chars().count()).unwrap_or(0);
+            if lost > 0 {
+                self.terminal_status = format!(
+                    "{lost} символов не отправлены: терминал этой вкладки уже заменён"
+                );
+            }
+            return;
+        }
+        let text = self.terminal_input_queue.remove(session).map(|queue| queue.text).unwrap_or_default();
+        let payload = terminal_write_payload(&target.terminal_id, &target.renderer_token, &text);
+        match self.command(OP_TERMINAL_WRITE, serde_json::json!({"session_id": target.session_id.clone()}), payload) {
             Ok(request_id) => {
-                self.pending_terminal_writes.insert(request_id);
-                true
+                self.pending_terminal_writes.insert(request_id.clone());
+                self.terminal_write_targets.insert(request_id, target);
+                if !self.terminal_input_queue.contains_key(session) {
+                    self.terminal_status = "Hosted terminal write отправлен".into();
+                }
             }
             Err(error) => {
-                self.terminal_status = format!("Hosted terminal write не отправлен: {}", short_chars(&error, 300));
-                false
+                // `send` returns Err only before admission. These exact bytes
+                // were never sent, so retaining them in order is safe.
+                let pending = self.terminal_input_queue.entry(session.to_string())
+                    .or_insert_with(|| DeferredTerminalInput { target: target.clone(), text: String::new() });
+                pending.text = format!("{text}{}", pending.text);
+                self.terminal_status = format!(
+                    "Ввод удержан: {} байт не допущены control lane; повтор только после отказа до допуска ({})",
+                    pending.text.len(), short_chars(&error, 160)
+                );
             }
         }
     }
@@ -5254,7 +5364,7 @@ impl Ui {
         self.terminal_contract.merge(&incoming);
         if previous_thread != self.terminal_thread {
             self.terminal_status = format!(
-                "Native binding обновлён после /clear · thread {} · generation {}",
+                "Native thread подтверждён host · thread {} · generation {}",
                 self.terminal_thread,
                 self.terminal_contract.input_generation.map(|value| value.to_string()).unwrap_or_else(|| "unknown".into())
             );
@@ -5445,6 +5555,19 @@ impl Ui {
     }
 
     fn terminal_close(&mut self) {
+        // Never hand the lease back while accepted user bytes are still only
+        // queued locally: that would drop the tail without telling anyone.
+        if let Some(session) = self.state.active_session.clone() {
+            let queued = self.terminal_input_queue.get(&session)
+                .map(|queue| queue.text.chars().count()).unwrap_or(0);
+            if queued > 0 {
+                self.terminal_status = format!(
+                    "Возврат ввода отложен: {queued} символов ещё не допущены control lane"
+                );
+                self.status = self.terminal_status.clone();
+                return;
+            }
+        }
         if self.pending_terminal_return.is_some() {
             self.terminal_status = "Ожидаю accepted terminal.lease owner gui; ввод удерживается".into();
             return;
@@ -8258,5 +8381,318 @@ mod ab_tab_terminal_tests {
             assert_eq!(fake.sent().iter().filter(|c| c.op == op).count(), 0,
                 "{op} was sent by a tab switch");
         }
+    }
+}
+
+// POST-AUDIT-20261119-r16 · fast terminal input: bounded-lane backpressure.
+// Production Ui terminal callbacks + real Viewer control lane; the fake host
+// holds terminal.write replies so the lane reaches its real capacity.
+#[cfg(test)]
+mod fast_terminal_input_tests {
+    use super::*;
+    use fractal_execution::model::CommandReceipt;
+    use fractal_execution::protocol::WireReply;
+    use fractal_execution::viewer::ViewerTransport;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const EPOCH: u64 = 9;
+
+    #[derive(Clone)]
+    struct BlockingHost {
+        sent: Arc<Mutex<Vec<CommandEnvelope>>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        unknown_next: Arc<Mutex<bool>>,
+    }
+
+    impl BlockingHost {
+        fn new() -> Self {
+            Self {
+                sent: Arc::new(Mutex::new(Vec::new())),
+                gate: Arc::new((Mutex::new(false), Condvar::new())),
+                unknown_next: Arc::new(Mutex::new(false)),
+            }
+        }
+        fn sent(&self) -> Vec<CommandEnvelope> { self.sent.lock().unwrap().clone() }
+        fn release(&self) {
+            let (lock, cv) = &*self.gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        fn hold(&self) {
+            let (lock, _) = &*self.gate;
+            *lock.lock().unwrap() = false;
+        }
+        fn unknown_next_write(&self) { *self.unknown_next.lock().unwrap() = true; }
+    }
+
+    fn session_of(command: &CommandEnvelope) -> &str {
+        command.target.get("session_id").and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn terminal_view(session: &str) -> Value {
+        serde_json::json!({
+            "endpoint": format!("ep-{session}"), "thread_id": format!("th-{session}"),
+            "cwd": "C:/tmp/fast-project", "available": true, "lease": "terminal",
+            "input_generation": 3, "peer_generation": 1, "connection_seq": 1,
+            "lease_token": format!("tok-{session}"), "peer_connected": true,
+            "managed_terminal_id": format!("term-{session}"), "hosted_alive": true,
+            "renderer_available": false, "background": false, "history": true, "reason": ""
+        })
+    }
+
+    fn session_view(session: &str) -> Value {
+        serde_json::json!({
+            "summary": {"id": session, "project_id": "proj", "title": session, "provider": "codex",
+                "updated_at": 1, "message_count": 0, "draft_revision": 0, "config_revision": 0,
+                "mode": "chat", "work_id": null, "recovery_state": "idle", "terminal_id": "",
+                "terminal_alive": false, "terminal_background": false},
+            "draft": "", "draft_revision": 0, "attachment_refs": [],
+            "config": {"revision": 0, "requested_model": "m", "requested_effort": "high",
+                "requested_mode": null, "effective_model": null, "effective_effort": null,
+                "effective_mode": null, "pending": false, "models": [], "modes": [], "session_trust": true},
+            "runtime": {"outcome": null, "native_background_pending": false, "actor_pinned": null,
+                "scope_hold_reason": null, "owned_active_processes": null, "owned_baseline_processes": null,
+                "session_id": session, "actor_id": null, "attempt_id": null, "connection_epoch": null,
+                "host_epoch": EPOCH, "phase": "ready", "busy": false, "ready": true,
+                "observed_at": 1, "cause": null, "timings": []},
+            "permissions": [], "commands_status": "", "commands": [], "attachment_capabilities": [],
+            "recovery": {"state": "idle", "reason": null, "can_reattach": false, "can_continue": false,
+                "continuation_kind": null, "basis_revision": 0, "outcome": "", "linked_id": "",
+                "source_attempt": ""},
+            "instructions": [], "terminal": terminal_view(session)
+        })
+    }
+
+    impl ViewerTransport for BlockingHost {
+        fn call(&self, command: CommandEnvelope, _timeout: Duration) -> std::io::Result<WireReply> {
+            self.sent.lock().unwrap().push(command.clone());
+            let mut outcome = "accepted";
+            if command.op == OP_TERMINAL_WRITE {
+                let marker = command.payload.get("data").and_then(Value::as_str).unwrap_or("").contains("unknown-bytes");
+                let unknown = marker || { let mut flag = self.unknown_next.lock().unwrap(); let was = *flag; *flag = false; was };
+                if unknown {
+                    outcome = "unknown";
+                } else {
+                    let (lock, cv) = &*self.gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released { released = cv.wait(released).unwrap(); }
+                }
+            }
+            let session = session_of(&command).to_string();
+            let result = match command.op.as_str() {
+                OP_SESSION_INSPECT => session_view(&session),
+                OP_TERMINAL_ATTACH | OP_TERMINAL_OPEN => serde_json::json!({
+                    "terminal_id": format!("term-{session}"),
+                    "renderer_token": format!("tok-{session}")
+                }),
+                _ => serde_json::json!({}),
+            };
+            Ok(WireReply {
+                protocol: PROTOCOL, kind: "reply".into(),
+                receipt: CommandReceipt {
+                    request_id: command.request_id.clone(), op: command.op.clone(),
+                    outcome: outcome.into(), code: String::new(), message: String::new(),
+                    seq: 1, at_ms: 1, result,
+                },
+                snapshot_seq: 1, snapshot: None,
+            })
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        let mut a = fractal_execution::Session::new("codex", "A");
+        a.id = "A".into();
+        let mut b = fractal_execution::Session::new("codex", "B");
+        b.id = "B".into();
+        let mut project = fractal_execution::Project::default();
+        project.id = "proj".into();
+        project.path = "C:/tmp/fast-project".into();
+        project.sessions = vec![a, b];
+        let mut state = AppState::default();
+        state.projects = vec![project];
+        state.active_project = Some("proj".into());
+        state.active_session = Some("B".into());
+        Snapshot {
+            protocol: PROTOCOL, kind: "snapshot".into(), home: "C:/tmp/fast-home".into(),
+            host_epoch: EPOCH, seq: 1, state, catalogs: Default::default(), contexts: Default::default(),
+            connected_sessions: Vec::new(), permissions: Vec::new(), status_line: String::new(),
+            process_label: String::new(), process_text: String::new(), notices: Vec::new(),
+            history_truncated: false, runtime: Default::default(), runtime_truncated: false,
+        }
+    }
+
+    fn attach_count(host: &BlockingHost, session: &str) -> usize {
+        host.sent().iter().filter(|c| {
+            matches!(c.op.as_str(), OP_TERMINAL_ATTACH | OP_TERMINAL_OPEN) && session_of(c) == session
+        }).count()
+    }
+
+    fn pump(ui: &mut Ui, host: &BlockingHost, want: impl Fn(&Ui, &BlockingHost) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            ui.poll_host();
+            if want(ui, host) { return true; }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_attached(ui: &mut Ui, host: &BlockingHost, session: &str) {
+        assert!(pump(ui, host, |ui, host| attach_count(host, session) >= 1 && ui.terminals.contains_key(session)),
+            "{session} did not attach: {:?}", host.sent().iter().map(|c| c.op.clone()).collect::<Vec<_>>());
+    }
+
+    fn be_writable(ui: &mut Ui, host: &BlockingHost, session: &str) {
+        host.hold();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            ui.poll_host();
+            if ui.terminal_owned_by_active() { break; }
+            assert!(Instant::now() < deadline, "{session} never became writable: {}", ui.terminal_status);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn send_until_ready(ui: &mut Ui, host: &BlockingHost, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            ui.poll_host();
+            if ui.terminal_send_input(text) { return; }
+            assert!(Instant::now() < deadline, "terminal never became writable: active={:?} terminals={:?} status={}", ui.state.active_session, ui.terminals.keys().collect::<Vec<_>>(), ui.terminal_status);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn write_bytes(host: &BlockingHost, session: &str) -> String {
+        host.sent().iter()
+            .filter(|c| c.op == OP_TERMINAL_WRITE && session_of(c) == session)
+            .filter_map(|c| c.payload.get("data").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    }
+
+    fn write_targets(host: &BlockingHost, session: &str) -> Vec<(String, String)> {
+        host.sent().iter()
+            .filter(|c| c.op == OP_TERMINAL_WRITE && session_of(c) == session)
+            .map(|c| (
+                c.payload.get("terminal_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                c.payload.get("renderer_token").and_then(Value::as_str).unwrap_or("").to_string(),
+            )).collect()
+    }
+
+    #[test]
+    fn fast_input_burst_is_admitted_fifo_and_never_silently_lost() {
+        let host = BlockingHost::new();
+        let viewer = Viewer::over_transport(EPOCH, Box::new(host.clone()), Box::new(host.clone()))
+            .expect("in-memory viewer lanes");
+        let mut ui = Ui::from_snapshot(PathBuf::from("C:/tmp/fast-home"), viewer, snapshot(), None);
+        ui.select_session("B");
+        ui.open_terminal_with_input(None);
+        wait_attached(&mut ui, &host, "B");
+
+        // The host holds write replies, so the real bounded control lane fills.
+        host.hold();
+        let mut chunks: Vec<String> = (0..16).map(|n| format!("qa-route-b-only[{n:02}]")).collect();
+        chunks.insert(3, "\n".into());
+        chunks.insert(5, "你".into());
+        chunks.insert(7, "\x1b[200~paste line 1\npaste line 2\x1b[201~".into());
+        chunks.insert(9, "é".into());
+        let expected: String = chunks.concat();
+        let mut refused = Vec::new();
+        let mut first_admitted = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            ui.poll_host();
+            if ui.terminal_send_input(&chunks[0]) { first_admitted = true; break; }
+            assert!(Instant::now() < deadline, "B never became writable: {}", ui.terminal_status);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(first_admitted);
+        for (n, chunk) in chunks.iter().enumerate().skip(1) {
+            if !ui.terminal_send_input(chunk) { refused.push(n); }
+        }
+        let status_during = ui.terminal_status.clone();
+        host.release();
+        let got = pump(&mut ui, &host, |_, host| write_bytes(host, "B") == expected);
+        let received = write_bytes(&host, "B");
+        assert!(got && received == expected,
+            "fast burst lost/reordered/duplicated bytes: got {} of {} bytes; refused at {:?}; status={:?}",
+            received.len(), expected.len(), refused, status_during);
+        assert!(refused.is_empty(), "known-not-admitted chunks were dropped instead of deferred: {:?}", refused);
+        assert!(write_targets(&host, "B").iter().all(|(id, token)| id == "term-B" && token == "tok-B"),
+            "burst was redirected to another terminal: {:?}", write_targets(&host, "B"));
+    }
+
+    #[test]
+    fn deferred_input_is_frozen_to_its_receipt_terminal() {
+        let host = BlockingHost::new();
+        let viewer = Viewer::over_transport(EPOCH, Box::new(host.clone()), Box::new(host.clone()))
+            .expect("in-memory viewer lanes");
+        let mut ui = Ui::from_snapshot(PathBuf::from("C:/tmp/fast-home"), viewer, snapshot(), None);
+        ui.select_session("B");
+        ui.open_terminal_with_input(None);
+        wait_attached(&mut ui, &host, "B");
+        ui.select_session("A");
+        ui.open_terminal_with_input(None);
+        wait_attached(&mut ui, &host, "A");
+        ui.select_session("B");
+
+        // Queue a tail on B while its first write is held, then switch tabs.
+        host.hold();
+        send_until_ready(&mut ui, &host, "fast-b:");
+        assert!(ui.terminal_send_input("tail-b"));
+        ui.select_session("A");
+        ui.select_session("B");
+        // An explicit return must wait for the unsent tail.
+        let closes = host.sent().iter().filter(|c| c.op == OP_TERMINAL_CLOSE).count();
+        ui.terminal_close();
+        assert_eq!(host.sent().iter().filter(|c| c.op == OP_TERMINAL_CLOSE).count(), closes,
+            "terminal.close was sent with an unsent tail");
+        assert!(ui.terminal_status.contains("отложен"), "return did not surface the deferred tail: {}", ui.terminal_status);
+
+        host.release();
+        assert!(pump(&mut ui, &host, |_, host| write_bytes(host, "B") == "fast-b:tail-b"),
+            "B tail was not delivered after resume: {:?}", write_bytes(&host, "B"));
+        assert!(write_targets(&host, "B").iter().all(|(id, token)| id == "term-B" && tok_is(token)),
+            "deferred bytes were redirected: {:?}", write_targets(&host, "B"));
+
+        // A replaced PTY must never receive the old queue.
+        host.hold();
+        send_until_ready(&mut ui, &host, "old:");
+        assert!(ui.terminal_send_input("tail-old"));
+        let mut replaced = ui.terminals.get("B").expect("B terminal").clone();
+        replaced.terminal_id = "term-B2".into();
+        replaced.renderer_token = "tok-B2".into();
+        ui.set_terminal_for_test(replaced);
+        host.release();
+        assert!(pump(&mut ui, &host, |ui, _| ui.terminal_status.contains("заменён")),
+            "replaced PTY did not surface the undeliverable tail: {}", ui.terminal_status);
+        assert!(write_targets(&host, "B").iter().all(|(_, token)| token != "tok-B2"),
+            "old bytes were redirected to the new PTY: {:?}", write_targets(&host, "B"));
+    }
+
+    fn tok_is(token: &str) -> bool { token == "tok-B" }
+
+    #[test]
+    fn unknown_write_is_not_retried_and_following_bytes_keep_order() {
+        let host = BlockingHost::new();
+        let viewer = Viewer::over_transport(EPOCH, Box::new(host.clone()), Box::new(host.clone()))
+            .expect("in-memory viewer lanes");
+        let mut ui = Ui::from_snapshot(PathBuf::from("C:/tmp/fast-home"), viewer, snapshot(), None);
+        ui.select_session("B");
+        ui.open_terminal_with_input(None);
+        wait_attached(&mut ui, &host, "B");
+
+        host.hold();
+        send_until_ready(&mut ui, &host, "unknown-bytes");
+        assert!(ui.terminal_send_input("after-unknown"));
+        host.unknown_next_write();
+        host.release();
+        assert!(pump(&mut ui, &host, |_, host| write_bytes(host, "B").contains("after-unknown")),
+            "following bytes were not sent after an unknown reply");
+        let bytes = write_bytes(&host, "B");
+        assert_eq!(bytes.matches("unknown-bytes").count(), 1, "unknown bytes were retried: {bytes:?}");
+        assert!(bytes.ends_with("after-unknown"), "order changed after unknown: {bytes:?}");
+        assert!(ui.terminal_status.contains("неизвестн") || ui.status.contains("неизвестн"),
+            "unknown outcome was not held honestly: terminal={:?} status={:?}", ui.terminal_status, ui.status);
     }
 }
