@@ -91,6 +91,7 @@ impl Fixture {
                 client: None,
                 e1_memory_epoch,
                 e1_gate,
+                ephemeral_terminal: HashMap::new(),
                 bridge_generation: 0,
                 provider_auth: HashMap::new(),
                 attached_clients: HashMap::new(),
@@ -1514,6 +1515,104 @@ fn hosted_natural_exit_without_gui_releases_retainer_for_closing() {
     f.host.no_clients_since = Some(Instant::now() - Duration::from_secs(31 * 60));
     f.host.update_idle_grace();
     assert!(f.host.closing_since.is_some(), "natural exit without GUI did not release cleanup");
+}
+
+#[cfg(windows)]
+#[test]
+fn duplicate_attach_request_reuses_renderer_token_without_mutation() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 35);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 35;
+        live.input_lease = "terminal".into();
+        live.input_generation = 9;
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-duplicate".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-initial".into(),
+            renderer_owner: None,
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let owner = ClientContext { client_id: "client-1".into(), generation: 35, owner_client_id: None, owner_generation: None };
+    let command = f.command(
+        "duplicate-attach", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-duplicate"}),
+    );
+    let first = f.host.handle_command_with_client(command.clone(), Some(owner.clone()));
+    assert_eq!(first.receipt.outcome, "accepted", "{}", first.receipt.message);
+    let token = first.receipt.result["renderer_token"].as_str().unwrap().to_string();
+    let revision = f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().revision;
+    let second = f.host.handle_command_with_client(command, Some(owner));
+    assert_eq!(second.receipt.outcome, "accepted");
+    assert_eq!(second.receipt.result["renderer_token"], token);
+    assert_eq!(f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().revision, revision);
+}
+
+#[cfg(windows)]
+#[test]
+fn old_open_replay_after_close_does_not_spawn_or_replay_initial_input() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 36);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 36;
+        live.input_lease = "terminal".into();
+        live.input_generation = 10;
+        live.socket_endpoint = "unix://C:/fixture/native.sock".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-open-old".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-open-old".into(),
+            renderer_owner: Some(("client-1".into(), 36)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let owner = ClientContext { client_id: "client-1".into(), generation: 36, owner_client_id: None, owner_generation: None };
+    let open = f.command(
+        "old-open", OP_TERMINAL_OPEN,
+        serde_json::json!({"session_id":session}), serde_json::json!({"initial_input":"/"}),
+    );
+    let first = f.host.handle_command_with_client(open.clone(), Some(owner.clone()));
+    assert_eq!(first.receipt.outcome, "accepted", "{}", first.receipt.message);
+    let close = f.host.handle_command_with_client(f.command(
+        "close-old-open", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-open-old","renderer_token":"token-open-old"}),
+    ), Some(owner.clone()));
+    assert_eq!(close.receipt.outcome, "accepted");
+    f.host.live.get_mut(&session).unwrap().input_lease = "terminal".into();
+    let replay = f.host.handle_command_with_client(open, Some(owner));
+    assert_eq!(replay.receipt.code, "stale_replay");
+    let hosted = f.host.live.get(&session).unwrap().hosted.as_ref().unwrap();
+    assert!(!hosted.alive);
+    assert_eq!(hosted.terminal_id, "terminal-open-old");
+    assert_eq!(hosted.renderer_token, "token-open-old");
+    assert!(hosted.initial_input.is_none());
 }
 
 #[cfg(windows)]

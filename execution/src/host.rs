@@ -172,6 +172,20 @@ impl Default for TurnState {
 }
 
 #[cfg(windows)]
+#[derive(Clone)]
+struct EphemeralTerminalReceipt {
+    op: String,
+    target_hash: String,
+    payload_hash: String,
+    result: serde_json::Value,
+    terminal_id: String,
+    renderer_token: String,
+    input_generation: u64,
+    renderer_owner: Option<(String, u64)>,
+    closed: bool,
+}
+
+#[cfg(windows)]
 struct HostedTerminal {
     terminal_id: String,
     terminal: ManagedTerminal,
@@ -615,6 +629,10 @@ pub struct Host {
     /// Serializes rule commit + epoch publication with the actor's final
     /// admission check + bounded write. Released before any native RPC wait.
     e1_gate: Arc<Mutex<()>>,
+    /// Ephemeral, current-epoch replay of terminal capability results. Never
+    /// serialized; durable receipts carry only redacted metadata.
+    #[cfg(windows)]
+    ephemeral_terminal: HashMap<String, EphemeralTerminalReceipt>,
     /// Monotonic generation minted for native bridge peers/input ownership.
     bridge_generation: u64,
     /// Last read-only native account observation per provider. It never holds
@@ -701,6 +719,8 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         client: None,
         e1_memory_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         e1_gate: Arc::new(Mutex::new(())),
+        #[cfg(windows)]
+        ephemeral_terminal: HashMap::new(),
         bridge_generation: 0,
         provider_auth: HashMap::new(),
         attached_clients: HashMap::new(),
@@ -1294,6 +1314,12 @@ impl Host {
                 return self.reply(receipt, None);
             }
         }
+        #[cfg(windows)]
+        if matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE) {
+            if let Some(receipt) = self.terminal_replay(&command, &th, &ph) {
+                return self.reply(receipt, None);
+            }
+        }
 
         let read_only = matches!(op.as_str(), OP_WORK_STATUS | OP_WORK_INSPECT | OP_MEMORY_STATE | OP_PROVIDER_STATUS);
         if request_id.is_empty() || request_id.len() > 160 {
@@ -1368,6 +1394,10 @@ impl Host {
         }
         let header_after=header_target.as_deref().and_then(|id|self.session_summary(id)).and_then(|v|serde_json::to_value(v).ok());
         if header_before!=header_after {self.state.index_revision=self.state.index_revision.saturating_add(1);self.dirty=true;}
+        #[cfg(windows)]
+        if matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE) {
+            self.remember_terminal_receipt(&command, &receipt, &th, &ph);
+        }
         if durable {
             let stored = sanitized_terminal_receipt(&op, &receipt);
             if let Err(error) = self.persist_receipt(&stored, &th, &ph) {
@@ -3312,6 +3342,89 @@ impl Host {
             "input_generation": generation,
         });
         receipt
+    }
+
+    #[cfg(windows)]
+    fn terminal_replay(&self, command: &CommandEnvelope, th: &str, ph: &str) -> Option<CommandReceipt> {
+        let cached = self.ephemeral_terminal.get(&command.request_id).cloned();
+        if cached.is_none() {
+            if let Some(existing) = self.journal.lookup(&command.request_id) {
+                if existing.op == command.op && existing.target_hash == th && existing.payload_hash == ph {
+                    return Some(CommandReceipt::rejected(
+                        &command.request_id,
+                        &command.op,
+                        self.seq,
+                        "stale_replay",
+                        "terminal effect already completed in a previous host epoch/lifetime; no replay",
+                    ));
+                }
+            }
+            return None;
+        }
+        let cached = cached.unwrap();
+        if cached.op != command.op || cached.target_hash != th || cached.payload_hash != ph {
+            return Some(CommandReceipt::rejected(
+                &command.request_id,
+                &command.op,
+                self.seq,
+                "request_id_conflict",
+                "same request_id with different terminal operation/payload was refused",
+            ));
+        }
+        let Some(session_id) = session_id_from(command) else { return None; };
+        if !self.current_client_valid_for(&session_id) {
+            return Some(CommandReceipt::rejected(&command.request_id, &command.op, self.seq, "stale_client", "terminal replay requires the current confirmed GUI"));
+        }
+        let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
+        let Some(live) = self.live.get(&session_id) else { return None; };
+        let Some(hosted) = live.hosted.as_ref() else { return None; };
+        if hosted.terminal_id != cached.terminal_id
+            || hosted.renderer_token != cached.renderer_token
+            || live.input_generation != cached.input_generation
+            || (!cached.closed && cached.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1)))
+        {
+            return Some(CommandReceipt::rejected(
+                &command.request_id,
+                &command.op,
+                self.seq,
+                "stale_replay",
+                "terminal effect belongs to a previous renderer/lease/PTY; no replay",
+            ));
+        }
+        if cached.closed {
+            if hosted.alive || live.input_lease != "gui" {
+                return Some(CommandReceipt::rejected(&command.request_id, &command.op, self.seq, "stale_replay", "terminal close is no longer current"));
+            }
+        } else if !hosted.alive {
+            return Some(CommandReceipt::rejected(&command.request_id, &command.op, self.seq, "stale_replay", "terminal is no longer live"));
+        }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "ephemeral terminal replay");
+        receipt.result = cached.result;
+        Some(receipt)
+    }
+
+    #[cfg(windows)]
+    fn remember_terminal_receipt(&mut self, command: &CommandEnvelope, receipt: &CommandReceipt, th: &str, ph: &str) {
+        if !matches!(receipt.outcome.as_str(), "accepted" | "unknown") {
+            return;
+        }
+        let Some(session_id) = session_id_from(command) else { return; };
+        let Some(live) = self.live.get(&session_id) else { return; };
+        let Some(hosted) = live.hosted.as_ref() else { return; };
+        let renderer_token = receipt.result.get("renderer_token").and_then(serde_json::Value::as_str)
+            .unwrap_or(hosted.renderer_token.as_str())
+            .to_string();
+        self.ephemeral_terminal.insert(command.request_id.clone(), EphemeralTerminalReceipt {
+            op: command.op.clone(),
+            target_hash: th.into(),
+            payload_hash: ph.into(),
+            result: receipt.result.clone(),
+            terminal_id: hosted.terminal_id.clone(),
+            renderer_token,
+            input_generation: live.input_generation,
+            renderer_owner: hosted.renderer_owner.clone(),
+            closed: command.op == OP_TERMINAL_CLOSE || !hosted.alive,
+        });
     }
 
     /// Read-only current rule address for this logical session. A tab that
