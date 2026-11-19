@@ -125,12 +125,19 @@ pub fn project(ui: &AppWindow) {
             if e.kind.as_str() != "session" { continue; }
             let is_open = open.contains(e.id.as_str());
             let p = provider_label(e.detail.as_str());
-            let state = if e.busy { "running" } else if is_open { "open" } else { "closed" };
+            let state = if e.terminal_background { "background" } else if e.busy { "running" } else if is_open { "open" } else { "closed" };
+            let journal_detail = if e.terminal_background {
+                format!("{} · фон · фактически работает", p)
+            } else if e.terminal_alive {
+                format!("{} · терминал работает", p)
+            } else {
+                format!("{} · {}", p, group)
+            };
             nav.push(NavItem { id: e.id.clone(), title: e.title.clone(),
-                detail: ss(&format!("{} · {}", p, if e.busy { "идёт ход" } else if is_open { "открыта" } else { "в журнале" })),
+                detail: ss(&format!("{} · {}", p, if e.terminal_background { "фон · работает" } else if e.busy { "идёт ход" } else if is_open { "открыта" } else { "в журнале" })),
                 kind: ss("session"), active: e.id.as_str() == selected, state: ss(state) });
-            journal.push(NavItem { id: e.id.clone(), title: e.title.clone(), detail: ss(&format!("{} · {}", p, group)),
-                kind: ss("session"), active: false, state: ss(if is_open { "open" } else { "closed" }) });
+            journal.push(NavItem { id: e.id.clone(), title: e.title.clone(), detail: ss(&journal_detail),
+                kind: ss("session"), active: false, state: ss(state) });
         }
         let prune = |v: Vec<NavItem>| -> Vec<NavItem> {
             let mut out: Vec<NavItem> = Vec::new();
@@ -374,6 +381,7 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); sh.on_journal_action(move |id, act| { if let Some(ui) = w.upgrade() {
         match act.as_str() {
             "open" => { ui.global::<Shell>().set_overlay(ss("")); ui.invoke_navigation_picked(ss("session"), id); }
+            "return" | "finish" => { ui.invoke_journal_terminal(id, act); }
             _ => toast(&ui, "Удаление беседы недоступно: в backend нет операции session.delete (запрос у Sol)"),
         }
     } }); }
@@ -513,6 +521,7 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); cs.on_term_input(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_send(t); } }); }
     { let w = ui.as_weak(); cs.on_term_raw(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_raw(t); } }); }
     { let w = ui.as_weak(); cs.on_term_enter(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_enter(); } }); }
+    { let w = ui.as_weak(); cs.on_terminal_background(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_background(); } }); }
 
     // ---- right rail ----
     { let w = ui.as_weak(); sd.on_open_work(move |id| { if let Some(ui) = w.upgrade() { ui.invoke_activity_picked(id); } }); }

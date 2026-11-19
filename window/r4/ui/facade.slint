@@ -2,7 +2,8 @@ export struct Message { author: string, body: string }
 export struct ChoiceEntry { id: string, title: string, detail: string }
 export struct NavigationEntry {
     id: string, title: string, detail: string, kind: string,
-    depth: int, expanded: bool, busy: bool
+    depth: int, expanded: bool, busy: bool,
+    terminal-alive: bool, terminal-background: bool
 }
 export struct DiffLine { text: string, added: bool }
 export struct PlanItem { text: string, state: string }

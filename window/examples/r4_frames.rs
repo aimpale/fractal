@@ -22,7 +22,7 @@ fn m<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::from(Rc::new(VecMod
 fn ev(kind: &str, title: &str, body: &str) -> EventExample { EventExample { kind: kind.into(), title: title.into(), body: body.into(), ..Default::default() } }
 fn ce(id: &str, title: &str, detail: &str) -> ChoiceEntry { ChoiceEntry { id: id.into(), title: title.into(), detail: detail.into() } }
 fn nav(id: &str, title: &str, detail: &str, kind: &str, busy: bool) -> NavigationEntry {
-    NavigationEntry { id: id.into(), title: title.into(), detail: detail.into(), kind: kind.into(), depth: if kind == "project" { 0 } else { 1 }, expanded: true, busy }
+    NavigationEntry { id: id.into(), title: title.into(), detail: detail.into(), kind: kind.into(), depth: if kind == "project" { 0 } else { 1 }, expanded: true, busy, terminal_alive: false, terminal_background: false }
 }
 
 fn base(ui: &AppWindow) {

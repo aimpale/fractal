@@ -1493,8 +1493,8 @@ fn r4_projection_and_callbacks_keep_offered_ids_and_navigation() {
     ui.set_selected_session("owned-session".into());
     qa_picker_catalogue(&ui);
     ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
-        NavigationEntry { id:"".into(), title:"Без проекта".into(), detail:"".into(), kind:"project".into(), depth:0, expanded:true, busy:false },
-        NavigationEntry { id:"owned-session".into(), title:"Owned".into(), detail:"codex".into(), kind:"session".into(), depth:1, expanded:false, busy:false },
+        NavigationEntry { id:"".into(), title:"Без проекта".into(), detail:"".into(), kind:"project".into(), depth:0, expanded:true, busy:false, terminal_alive:false, terminal_background:false },
+        NavigationEntry { id:"owned-session".into(), title:"Owned".into(), detail:"codex".into(), kind:"session".into(), depth:1, expanded:false, busy:false, terminal_alive:false, terminal_background:false },
     ])));
     r4::bind(&ui);
     r4::project(&ui);

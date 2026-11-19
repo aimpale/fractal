@@ -34,7 +34,13 @@ export component JournalPage inherits Rectangle {
                         HorizontalLayout { width: 214px; horizontal-stretch: 0; spacing: 7px;
                             Rectangle { width: 7px; Rectangle { y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 3.5px; background: j.state == "open" ? Palette.ok : Palette.tertiary.transparentize(0.3); } }
                             Caption { text: j.state == "open" ? "открыта во вкладке" : j.state == "closed" ? "вкладка закрыта" : j.state; font-size: 11.5px; vertical-alignment: center; } }
-                        VerticalLayout { alignment: center; width: 150px; horizontal-stretch: 0; Btn { label: j.state == "open" ? "Перейти" : "Вернуть во вкладку"; kind: "soft"; activated => { Shell.journal-action(j.id, "open"); } } }
+                        VerticalLayout { alignment: center; width: 150px; horizontal-stretch: 0;
+                            if j.state == "background": HorizontalLayout { spacing: 5px;
+                                Btn { label: "Вернуть"; kind: "soft"; activated => { Shell.journal-action(j.id, "return"); } }
+                                Btn { label: "Завершить"; kind: "danger"; activated => { Shell.journal-action(j.id, "finish"); } }
+                            }
+                            if j.state != "background": Btn { label: j.state == "open" ? "Перейти" : "Вернуть во вкладку"; kind: "soft"; activated => { Shell.journal-action(j.id, "open"); } }
+                        }
                         VerticalLayout { alignment: center; width: 84px; horizontal-stretch: 0; Btn { label: "Удалить…"; kind: "danger"; enabled: Shell.delete-available; hint: Shell.delete-available ? "Удаляет сохранённую историю этой сессии в Fractal. Спросит подтверждение." : "Удаление недоступно: в host нет операции session.delete (запрос к Sol)"; activated => { Shell.journal-action(j.id, "delete"); } } }
                     }
                     jt := TouchArea { enabled: false; }

@@ -27,6 +27,9 @@ const OP_TERMINAL_ATTACH: &str = "terminal.attach";
 const OP_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
 const OP_TERMINAL_WRITE: &str = "terminal.write";
 const OP_TERMINAL_CLOSE: &str = "terminal.close";
+const OP_TERMINAL_BACKGROUND: &str = "terminal.background";
+const OP_TERMINAL_TERMINATE: &str = "terminal.terminate";
+const OP_WINDOW_CLOSE: &str = "window.close";
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -464,6 +467,8 @@ struct HostedView {
     terminal_id: String,
     hosted_alive: bool,
     renderer_available: bool,
+    background: bool,
+    recovery_deadline_ms: Option<u64>,
 }
 
 impl HostedView {
@@ -473,6 +478,8 @@ impl HostedView {
             terminal_id: terminal.get("managed_terminal_id").and_then(Value::as_str).unwrap_or("").to_string(),
             hosted_alive: terminal.get("hosted_alive").and_then(Value::as_bool).unwrap_or(false),
             renderer_available: terminal.get("renderer_available").and_then(Value::as_bool).unwrap_or(false),
+            background: terminal.get("background").and_then(Value::as_bool).unwrap_or(false),
+            recovery_deadline_ms: terminal.get("recovery_deadline_ms").and_then(Value::as_u64),
         }
     }
 }
@@ -486,6 +493,7 @@ struct RemoteTerminal {
     host_epoch: u64,
     contract: TerminalContract,
     snapshot: terminal::RemoteSnapshot,
+    background: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +513,33 @@ struct RemotePending {
     contract: TerminalContract,
     initial_input: Option<String>,
     draft_before: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalMutationKind {
+    Background,
+    Terminate,
+}
+
+#[derive(Clone, Debug)]
+struct TerminalMutation {
+    session_id: String,
+    terminal_id: String,
+    request_id: String,
+    host_epoch: u64,
+    kind: TerminalMutationKind,
+}
+
+#[derive(Clone, Debug)]
+struct JournalTerminalAction {
+    session_id: String,
+    action: String,
+}
+
+#[derive(Clone, Debug)]
+struct WindowClosePending {
+    request_id: String,
+    host_epoch: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -757,6 +792,12 @@ struct Ui {
     correction_mode: Option<(String, fractal_execution::handoff::E1Revision)>,
     terminal: Option<RemoteTerminal>,
     terminal_open: bool,
+    terminal_background: bool,
+    pending_terminal_mutation: Option<TerminalMutation>,
+    pending_terminal_verify: Option<(String, TerminalMutationKind, String)>,
+    pending_journal_terminal: Option<JournalTerminalAction>,
+    pending_window_close: Option<WindowClosePending>,
+    window_close_acked: bool,
     terminal_status: String,
     terminal_endpoint: String,
     terminal_thread: String,
@@ -880,6 +921,19 @@ fn terminal_write_payload(terminal_id: &str, renderer_token: &str, data: &str) -
         "renderer_token": renderer_token,
         "data": data,
     })
+}
+
+fn terminal_lifecycle_payload(terminal_id: &str, renderer_token: &str) -> Value {
+    serde_json::json!({
+        "terminal_id": terminal_id,
+        "renderer_token": renderer_token,
+    })
+}
+
+const WINDOW_CLOSE_GRACE: Duration = Duration::from_secs(3);
+
+fn window_close_budget_expired(elapsed: Duration) -> bool {
+    elapsed >= WINDOW_CLOSE_GRACE
 }
 
 /// The local Stop notice is cleared only by a terminal outcome of the exact
@@ -1116,6 +1170,26 @@ mod terminal_state_tests {
         assert!(remote_snapshot_is_current(&current, &newer));
         assert!(!remote_snapshot_is_current(&current, &stale));
         assert!(!remote_snapshot_is_current(&current, &other));
+    }
+
+    #[test]
+    fn lifetime_payloads_and_bounded_close_are_exact() {
+        let payload = terminal_lifecycle_payload("terminal-A", "renderer-7");
+        assert_eq!(payload, serde_json::json!({
+            "terminal_id": "terminal-A", "renderer_token": "renderer-7"
+        }));
+        assert!(!window_close_budget_expired(Duration::from_millis(2999)));
+        assert!(window_close_budget_expired(WINDOW_CLOSE_GRACE));
+        let hosted = HostedView::from_value(&serde_json::json!({
+            "terminal": {
+                "managed_terminal_id": "terminal-A", "hosted_alive": true,
+                "renderer_available": false, "background": true,
+                "recovery_deadline_ms": 12000
+            }
+        }));
+        assert_eq!(hosted.terminal_id, "terminal-A");
+        assert!(hosted.background);
+        assert_eq!(hosted.recovery_deadline_ms, Some(12000));
     }
 
     #[test]
@@ -1356,6 +1430,12 @@ impl Ui {
     correction_mode: None,
     terminal: None,
     terminal_open: false,
+    terminal_background: false,
+    pending_terminal_mutation: None,
+    pending_terminal_verify: None,
+    pending_journal_terminal: None,
+    pending_window_close: None,
+    window_close_acked: false,
     terminal_status: String::new(),
     terminal_endpoint: String::new(),
     terminal_thread: String::new(),
@@ -1433,6 +1513,12 @@ impl Ui {
             self.stop_notice = None;
             self.pending_stop_requests.clear();
             self.pending_memory_target = None;
+            self.pending_terminal_mutation = None;
+            self.pending_terminal_verify = None;
+            self.pending_journal_terminal = None;
+            if self.pending_window_close.take().is_some() {
+                self.window_close_acked = true;
+            }
             self.status = "Host epoch сменился; viewer reattach без native replay".into();
             self.connected = false;
             return false;
@@ -1853,6 +1939,10 @@ impl Ui {
             desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(&host),
             desk::OP_ATTACHMENT_REMOVE => self.desk.observe_remove(&host),
             desk::OP_SESSION_INSPECT => {
+                if self.pending_terminal_verify.as_ref().is_some_and(|(request_id, _, _)| request_id == &command.request_id) {
+                    self.on_terminal_verify_reply(command, &host);
+                    return;
+                }
                 if self.inspect_inflight.get(session).is_some_and(|id| id == &command.request_id) { self.inspect_inflight.remove(session); }
                 let inspected = matches!(self.desk.observe_inspect(session, &host), Ok(true));
                 self.on_terminal_inspect(session, &command.request_id, &host);
@@ -1904,6 +1994,8 @@ impl Ui {
             OP_TERMINAL_SNAPSHOT => self.on_terminal_snapshot_reply(command, &host),
             OP_TERMINAL_WRITE => self.on_terminal_write_reply(command, &host),
             OP_TERMINAL_CLOSE => self.on_terminal_close_reply(command, &host),
+            OP_TERMINAL_BACKGROUND | OP_TERMINAL_TERMINATE => self.on_terminal_mutation_reply(command, &host),
+            OP_WINDOW_CLOSE => self.on_window_close_reply(command, &host),
             desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
             OP_CHAT_SEND => {
@@ -2149,14 +2241,31 @@ impl Ui {
     }
 
     fn begin_close(&mut self) {
-        self.close_requested = Some(Instant::now());
+        if self.close_requested.is_none() {
+            self.close_requested = Some(Instant::now());
+            self.window_close_acked = false;
+        }
         self.flush_config_changes();
         self.flush_queued_submits();
         for (id, text) in self.desk.dirty_sessions() {
             if !self.queued_submits.contains_key(&id) { self.flush_draft(&id, &text); }
         }
         self.save_view();
-        self.status = "Сохраняю черновики перед закрытием окна. Фоновая работа не останавливается.".into();
+        if self.pending_window_close.is_none() && !self.window_close_acked {
+            let epoch = self.client.host_epoch;
+            match self.command(OP_WINDOW_CLOSE, Value::Null, serde_json::json!({})) {
+                Ok(request_id) => {
+                    self.pending_window_close = Some(WindowClosePending { request_id, host_epoch: epoch });
+                    self.status = "Подтверждаю normal close host; non-background terminals завершатся без диалога".into();
+                }
+                Err(error) => {
+                    self.window_close_acked = true;
+                    self.status = format!("Host close intent не отправлен: {}", short_chars(&error, 240));
+                }
+            }
+        } else if self.pending_window_close.is_some() {
+            self.status = "Ожидаю bounded window.close receipt; окно закроется после локального сохранения".into();
+        }
     }
 
     fn close_ready(&self) -> bool {
@@ -2164,18 +2273,39 @@ impl Ui {
             && self.pending_inputs.is_empty() && self.desk.view_is_saved()
             && self.view_commands.is_empty() && !self.view_wait_snapshot
             && self.queued_config_changes.is_empty() && !self.desk.config.values().any(|face| face.request_inflight)
+            && self.window_close_acked && self.pending_window_close.is_none()
+    }
+
+    fn on_window_close_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let matches = self.pending_window_close.as_ref().is_some_and(|pending|
+            pending.request_id == command.request_id);
+        if !matches { return; }
+        let pending = self.pending_window_close.take();
+        if pending.is_some_and(|pending| pending.host_epoch != self.client.host_epoch) {
+            self.terminal_status = "window.close receipt относится к другому host epoch".into();
+        }
+        self.window_close_acked = true;
+        if host.outcome != "accepted" {
+            self.status = format!("Host не подтвердил window.close ({}): {}; закрываю по bounded local completion", host.code, host.message);
+        } else {
+            self.status = "Host принял normal close; non-background terminals завершаются".into();
+        }
     }
 
     fn finish_close(&mut self, ui: &AppWindow) {
         let Some(started) = self.close_requested else { return; };
         if self.close_ready() {
             self.close_requested = None;
+            self.pending_window_close = None;
             let _ = ui.hide();
             let _ = slint::quit_event_loop();
-        } else if started.elapsed() >= Duration::from_secs(3) {
+        } else if window_close_budget_expired(started.elapsed()) {
+            // Drafts/view were already flushed; a wedged host must not trap
+            // the window past a bounded normal close.
             self.close_requested = None;
-            self.status = "Не удалось подтвердить сохранение черновиков. Окно осталось открытым; текст сохранён во вводе.".into();
-            self.sync(ui);
+            self.pending_window_close = None;
+            let _ = ui.hide();
+            let _ = slint::quit_event_loop();
         }
     }
 
@@ -2846,6 +2976,16 @@ impl Ui {
             self.fail_terminal_open("Native TUI недоступен: host вернул пустой endpoint".into());
             return;
         }
+        if self.pending_journal_terminal.is_some() {
+            if !terminal_should_attach(&hosted) {
+                self.fail_terminal_open("Терминал из журнала уже не жив; новый PTY не создаётся".into());
+                return;
+            }
+            if hosted.renderer_available {
+                self.fail_terminal_open("Терминал занят живым другим renderer; ownership не перехватывается".into());
+                return;
+            }
+        }
         let contract = TerminalContract::from_view(&host.result);
         // Restoring the exact hosted PTY while its native turn/approval is
         // still pending is an attach, not a new lease or a new PTY. The host's
@@ -3122,6 +3262,9 @@ impl Ui {
     fn fail_remote_open(&mut self, reason: String) {
         let Some(pending) = self.pending_terminal_remote.take() else { return; };
         self.release_failed_remote_open(&pending);
+        if self.pending_journal_terminal.as_ref().is_some_and(|action| action.session_id == pending.session_id) {
+            self.pending_journal_terminal = None;
+        }
         self.terminal_open = false;
         self.terminal_status.clear();
         self.status = reason;
@@ -3202,8 +3345,16 @@ impl Ui {
             host_epoch: pending.host_epoch,
             contract: contract.clone(),
             snapshot: snapshot.clone(),
+            background: false,
         });
         self.terminal_open = true;
+        let was_background = self.desk.sessions.iter().find(|row| row.id == pending.session_id)
+            .is_some_and(|row| row.terminal_background);
+        self.terminal_background = was_background;
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.background = was_background;
+        }
+        self.desk.set_terminal_state(&pending.session_id, &open.terminal_id, true, was_background);
         self.terminal_session = pending.session_id.clone();
         self.terminal_endpoint = pending.binding.endpoint.clone();
         self.terminal_thread = pending.binding.thread_id.clone();
@@ -3236,6 +3387,15 @@ impl Ui {
                 && pending.draft_before == initial
             {
                 self.clear_local_draft();
+            }
+        }
+        if let Some(journal) = self.pending_journal_terminal.take() {
+            if journal.session_id == pending.session_id && !snapshot.finished {
+                if journal.action == "finish" {
+                    self.terminal_terminate_action();
+                } else {
+                    self.status = "Терминал возвращён из журнала в текущую вкладку".into();
+                }
             }
         }
         if snapshot.finished {
@@ -3562,6 +3722,11 @@ impl Ui {
                 return;
             }
         }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.background = hosted.background;
+        }
+        self.terminal_background = hosted.background;
+        self.desk.set_terminal_state(&view.summary.id, &hosted.terminal_id, hosted.hosted_alive, hosted.background);
         let incoming = TerminalContract::from_view(raw);
         if !has_nonzero_generation(incoming.input_generation, incoming.peer_generation, incoming.connection_seq) {
             // 0/absence is a current detach (not a stale rollback). Do not
@@ -3745,6 +3910,194 @@ impl Ui {
         };
         let contract = self.terminal_contract.clone();
         self.begin_terminal_release(&session_id, &binding, &contract, None);
+    }
+
+    fn terminal_background_action(&mut self) {
+        if self.pending_terminal_mutation.is_some() {
+            self.terminal_status = "Ожидаю ответ host по предыдущему terminal lifecycle action".into();
+            return;
+        }
+        let Some(terminal) = self.terminal.as_ref() else {
+            self.terminal_status = "Нет текущего hosted terminal для фона".into();
+            return;
+        };
+        let payload = terminal_lifecycle_payload(&terminal.terminal_id, &terminal.renderer_token);
+        let session_id = terminal.session_id.clone();
+        let terminal_id = terminal.terminal_id.clone();
+        let epoch = self.client.host_epoch;
+        match self.command(OP_TERMINAL_BACKGROUND, serde_json::json!({"session_id": session_id.clone()}), payload) {
+            Ok(request_id) => {
+                self.pending_terminal_mutation = Some(TerminalMutation {
+                    session_id,
+                    terminal_id,
+                    request_id,
+                    host_epoch: epoch,
+                    kind: TerminalMutationKind::Background,
+                });
+                self.terminal_status = "Оставляю точный hosted terminal в фоне; жду canonical view".into();
+            }
+            Err(error) => self.terminal_status = format!("Фон не запрошен: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn terminal_terminate_action(&mut self) {
+        if self.pending_terminal_mutation.is_some() {
+            self.terminal_status = "Ожидаю ответ host по предыдущему terminal lifecycle action".into();
+            return;
+        }
+        let Some(terminal) = self.terminal.as_ref() else {
+            self.terminal_status = "Нет текущего hosted terminal для завершения".into();
+            return;
+        };
+        let payload = terminal_lifecycle_payload(&terminal.terminal_id, &terminal.renderer_token);
+        let session_id = terminal.session_id.clone();
+        let terminal_id = terminal.terminal_id.clone();
+        let epoch = self.client.host_epoch;
+        match self.command(OP_TERMINAL_TERMINATE, serde_json::json!({"session_id": session_id.clone()}), payload) {
+            Ok(request_id) => {
+                self.pending_terminal_mutation = Some(TerminalMutation {
+                    session_id,
+                    terminal_id,
+                    request_id,
+                    host_epoch: epoch,
+                    kind: TerminalMutationKind::Terminate,
+                });
+                self.terminal_status = "Завершаю точный hosted terminal; жду actual closed".into();
+            }
+            Err(error) => self.terminal_status = format!("Завершение не запрошено: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn request_terminal_verify(&mut self, session_id: &str, kind: TerminalMutationKind, terminal_id: &str) {
+        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id}), Value::Null) {
+            Ok(request_id) => {
+                self.pending_terminal_verify = Some((request_id, kind, terminal_id.to_string()));
+                self.terminal_status = "Wait actual SessionView lifecycle state before success".into();
+            }
+            Err(error) => self.terminal_status = format!("Lifecycle view не запрошен: {}", short_chars(&error, 300)),
+        }
+    }
+
+    fn on_terminal_mutation_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let matches = self.pending_terminal_mutation.as_ref().is_some_and(|pending|
+            pending.request_id == command.request_id);
+        if !matches { return; }
+        let Some(pending) = self.pending_terminal_mutation.take() else { return; };
+        if pending.host_epoch != self.client.host_epoch {
+            self.terminal_status = "Ответ terminal lifecycle относится к другому host epoch".into();
+            return;
+        }
+        if host.outcome != "accepted" {
+            self.terminal_status = format!("Host lifecycle action отклонён ({}): {}", host.code, host.message);
+            return;
+        }
+        let view = HostedView::from_value(&host.result);
+        match pending.kind {
+            TerminalMutationKind::Background => {
+                if view.background {
+                    self.apply_terminal_background(&pending.session_id, &pending.terminal_id, true);
+                    self.terminal_status = "Терминал оставлен в фоне; input lease не передан другому GUI".into();
+                } else {
+                    self.request_terminal_verify(&pending.session_id, pending.kind, &pending.terminal_id);
+                }
+            }
+            TerminalMutationKind::Terminate => {
+                let closed = host.result.get("closed").and_then(Value::as_bool).unwrap_or(false);
+                if closed || !view.hosted_alive {
+                    self.finish_terminal_terminate(&pending.session_id);
+                } else {
+                    self.request_terminal_verify(&pending.session_id, pending.kind, &pending.terminal_id);
+                }
+            }
+        }
+    }
+
+    fn on_terminal_verify_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let matches = self.pending_terminal_verify.as_ref().is_some_and(|(request_id, _, _)| request_id == &command.request_id);
+        if !matches { return; }
+        let Some((_, kind, terminal_id)) = self.pending_terminal_verify.take() else { return; };
+        if host.outcome != "accepted" {
+            self.terminal_status = format!("Lifecycle view не принят ({}): {}", host.code, host.message);
+            return;
+        }
+        let view = HostedView::from_value(&host.result);
+        match kind {
+            TerminalMutationKind::Background => {
+                if view.background {
+                    let session = self.terminal.as_ref().map(|terminal| terminal.session_id.clone()).unwrap_or_default();
+                    self.apply_terminal_background(&session, &terminal_id, true);
+                    self.terminal_status = "Терминал оставлен в фоне; input lease не передан другому GUI".into();
+                } else {
+                    self.terminal_status = "Host не подтвердил background=true; фон не показан как успех".into();
+                }
+            }
+            TerminalMutationKind::Terminate => {
+                if !view.hosted_alive {
+                    let session = self.terminal.as_ref().map(|terminal| terminal.session_id.clone()).unwrap_or_default();
+                    self.finish_terminal_terminate(&session);
+                } else {
+                    self.terminal_status = "Терминал ещё жив после receipt; завершение не показано как closed".into();
+                }
+            }
+        }
+    }
+
+    fn apply_terminal_background(&mut self, session_id: &str, terminal_id: &str, background: bool) {
+        if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.session_id == session_id) {
+            terminal.background = background;
+        }
+        if self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == session_id) {
+            self.terminal_background = background;
+        }
+        self.desk.set_terminal_state(session_id, terminal_id, background || self.terminal.is_some(), background);
+    }
+
+    fn finish_terminal_terminate(&mut self, session_id: &str) {
+        if self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == session_id) {
+            self.terminal = None;
+            self.terminal_open = false;
+            self.terminal_background = false;
+            self.terminal_session.clear();
+            self.terminal_endpoint.clear();
+            self.terminal_thread.clear();
+            self.terminal_status.clear();
+        }
+        self.desk.set_terminal_state(session_id, "", false, false);
+        if self.pending_journal_terminal.as_ref().is_some_and(|action| action.session_id == session_id) {
+            self.pending_journal_terminal = None;
+        }
+        self.status = "Hosted terminal завершён; история в этой вкладке сохранена".into();
+    }
+
+    fn journal_terminal_action(&mut self, session_id: &str, action: &str) {
+        if action != "return" && action != "finish" {
+            self.status = "Неизвестное действие терминала в журнале".into();
+            return;
+        }
+        if self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == session_id) {
+            if action == "finish" {
+                self.terminal_terminate_action();
+            } else {
+                self.status = "Терминал уже открыт в этой вкладке".into();
+            }
+            return;
+        }
+        if self.terminal.is_some() {
+            self.status = "Сначала верните управление текущему hosted terminal; чужой renderer не перехватывается".into();
+            return;
+        }
+        if self.pending_terminal_return.is_some() || self.pending_terminal_open.is_some()
+            || self.pending_terminal_remote.is_some()
+        {
+            self.status = "Журнал ждёт завершения текущего terminal transition".into();
+            return;
+        }
+        self.pending_journal_terminal = Some(JournalTerminalAction {
+            session_id: session_id.to_string(),
+            action: action.to_string(),
+        });
+        self.select_session(session_id);
+        self.open_terminal_with_input(None);
     }
 
     fn memory_view(&mut self) {
@@ -4541,10 +4894,16 @@ impl Ui {
                 *owner == project && (query.is_empty() || format!("{title} {provider} {name}").to_lowercase().contains(&query))).collect();
             if !query.is_empty() && children.is_empty() { continue; }
             let expanded = !self.navigation_collapsed.contains(&path) || !query.is_empty();
-            rows.push(NavigationEntry {id:path.clone().into(),title:name.into(),detail:path.clone().into(),kind:"project".into(),depth:0,expanded,busy:false});
+            rows.push(NavigationEntry {id:path.clone().into(),title:name.into(),detail:path.clone().into(),kind:"project".into(),depth:0,expanded,busy:false,terminal_alive:false,terminal_background:false});
             if expanded {
-                rows.extend(children.into_iter().map(|(id,_,title,provider)| NavigationEntry {
-                    id:id.clone().into(),title:if title.is_empty(){"Без названия".into()}else{title.clone().into()},detail:provider.clone().into(),kind:"session".into(),depth:1,expanded:false,busy:self.session_is_busy(id),
+                rows.extend(children.into_iter().map(|(id,_,title,provider)| {
+                    let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
+                    let current = self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == *id);
+                    NavigationEntry {
+                        id:id.clone().into(),title:if title.is_empty(){"Без названия".into()}else{title.clone().into()},detail:provider.clone().into(),kind:"session".into(),depth:1,expanded:false,busy:self.session_is_busy(id),
+                        terminal_alive: current || terminal.is_some_and(|row| row.terminal_alive),
+                        terminal_background: current && self.terminal_background || terminal.is_some_and(|row| row.terminal_background),
+                    }
                 }));
             }
         }
@@ -4552,7 +4911,15 @@ impl Ui {
         // that real conversation reachable without inventing a directory.
         rows.extend(sessions.iter().filter(|(_,owner,title,provider)| owner.as_ref().is_some_and(|owner| !projects.iter().any(|(id,_,_)|id==owner))
             && (query.is_empty() || format!("{title} {provider}").to_lowercase().contains(&query)))
-            .map(|(id,_,title,provider)|NavigationEntry{id:id.clone().into(),title:title.clone().into(),detail:provider.clone().into(),kind:"session".into(),depth:0,expanded:false,busy:self.session_is_busy(id)}));
+            .map(|(id,_,title,provider)| {
+                let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
+                let current = self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == *id);
+                NavigationEntry {
+                    id:id.clone().into(),title:title.clone().into(),detail:provider.clone().into(),kind:"session".into(),depth:0,expanded:false,busy:self.session_is_busy(id),
+                    terminal_alive: current || terminal.is_some_and(|row| row.terminal_alive),
+                    terminal_background: current && self.terminal_background || terminal.is_some_and(|row| row.terminal_background),
+                }
+            }));
         rows
     }
 
@@ -5216,6 +5583,24 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         ui.on_terminal_close(move || { if let Some(ui) = weak.upgrade() {
             let mut st = state.borrow_mut();
             st.terminal_close();
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_terminal_background(move || { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_background_action();
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_journal_terminal(move |session, action| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.journal_terminal_action(session.as_str(), action.as_str());
             st.sync(&ui);
         }});
     }
