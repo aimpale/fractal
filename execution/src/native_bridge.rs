@@ -9,8 +9,10 @@
 //! `backend::Event` / host state. No new `backend::Event` variants are needed.
 //!
 //! Ownership rules:
-//! * the host issues the peer generation (`hello`);
-//! * the host owns lease/closing/thread shared state;
+//! * the host issues the peer generation (`hello`); it identifies the
+//!   connection only and never grants input authority;
+//! * the host owns lease/closing/thread shared state; the confirmed input
+//!   generation is published by `set_lease`/`update_binding`;
 //! * `StartArgs.fence` is the same `E1Fence` the GUI actor uses, so the final
 //!   write races against rule commits on one gate;
 //! * the bridge never invents a turn id, a rule receipt or an approval result.
@@ -635,7 +637,9 @@ struct Connection {
     pending_permissions: Mutex<HashMap<String, PendingPermission>>,
     turn_attempts: Mutex<HashMap<String, String>>,
     active_turns: Mutex<Vec<ActiveTurn>>,
-    generation: AtomicU64,
+    /// Peer handshake sequence from `hello`. It is connection metadata only;
+    /// confirmed input authority lives in `shared.lease.generation`.
+    peer_generation: AtomicU64,
     closed: AtomicBool,
     closing_interrupted: AtomicBool,
     bridge_request_ids: Mutex<HashSet<String>>,
@@ -770,7 +774,7 @@ impl Connection {
             pending_permissions: Mutex::new(HashMap::new()),
             turn_attempts: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(Vec::new()),
-            generation: AtomicU64::new(0),
+            peer_generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             closing_interrupted: AtomicBool::new(false),
             bridge_request_ids: Mutex::new(HashSet::new()),
@@ -778,9 +782,13 @@ impl Connection {
         }
     }
 
-    fn hello(&self, generation: u64) {
-        self.generation.store(generation, Ordering::SeqCst);
-        self.shared.lease.generation.store(generation, Ordering::SeqCst);
+    fn hello(&self, peer_generation: u64) {
+        // A handshake identifies the peer connection, not input authority.
+        // Only host `set_lease`/`update_binding` publish the lease generation.
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.peer_generation.store(peer_generation, Ordering::SeqCst);
         *self
             .hello_lock
             .lock()
@@ -788,8 +796,8 @@ impl Connection {
         self.hello_cv.notify_all();
     }
 
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+    fn peer_generation(&self) -> u64 {
+        self.peer_generation.load(Ordering::SeqCst)
     }
 
     fn next_request_key(&self) -> u64 {
@@ -816,8 +824,9 @@ impl Connection {
         if self.shared.lease.owner() != LeaseOwner::Terminal {
             return Err("lease_held".into());
         }
-        let generation = self.generation();
-        if generation == 0 || self.shared.lease.generation() != generation {
+        // The connection's peer/hello sequence is not input authority. The
+        // host-published lease generation is the confirmed client generation.
+        if self.shared.lease.generation() == 0 {
             return Err("stale_generation".into());
         }
         if let Some(thread_id) = params
@@ -1159,7 +1168,7 @@ impl Connection {
                         method: method_owned.clone(),
                         authority: ThreadAuthority {
                             connection_seq: this.seq,
-                            generation: this.generation(),
+                            generation: this.shared.lease.generation(),
                             context_generation: this.shared.lease.context_generation(),
                             previous_thread_id: this.shared.lease.thread_id(),
                             method: method_owned,
@@ -1320,14 +1329,9 @@ impl Connection {
             self.unwritten(Some(request_key), method, Some(attempt_id), Some(origin_id), Some(id.clone()), "lease changed after admission");
             return Ok(());
         }
-        if self.generation() == 0 || self.generation() != generation_at_admit {
+        if generation_at_admit == 0 || self.shared.lease.generation() != generation_at_admit {
             self.reject(id, -32000, "stale_generation");
-            self.unwritten(Some(request_key), method, Some(attempt_id), Some(origin_id), Some(id.clone()), "connection generation changed after admission");
-            return Ok(());
-        }
-        if self.shared.lease.generation() != generation_at_admit {
-            self.reject(id, -32000, "stale_generation");
-            self.unwritten(Some(request_key), method, Some(attempt_id), Some(origin_id), Some(id.clone()), "peer generation changed after admission");
+            self.unwritten(Some(request_key), method, Some(attempt_id), Some(origin_id), Some(id.clone()), "input generation changed after admission");
             return Ok(());
         }
         if self.shared.lease.thread_id() != thread_id || components.thread_id != thread_id {
@@ -1518,7 +1522,6 @@ impl Connection {
         };
         let current = pending.owner == PermissionOwner::Terminal
             && pending.connection_seq == self.seq
-            && pending.generation == self.generation()
             && self.shared.lease.generation() == pending.generation
             && self.shared.lease.owner() == LeaseOwner::Terminal
             && !self.shared.lease.is_closing()
@@ -1956,7 +1959,6 @@ impl Connection {
     /// only while all of it is still true.
     fn thread_authority_current_locked(&self, authority: &ThreadAuthority) -> bool {
         authority.connection_seq == self.seq
-            && authority.generation == self.generation()
             && self.shared.lease.generation() == authority.generation
             && self.shared.lease.context_generation() == authority.context_generation
             && self.shared.lease.thread_id() == authority.previous_thread_id
@@ -1986,7 +1988,8 @@ impl Connection {
                     "connection_seq": self.seq,
                     "method": authority.method,
                     "request_generation": authority.generation,
-                    "current_generation": self.generation(),
+                    "current_generation": self.shared.lease.generation(),
+                    "current_peer_generation": self.peer_generation(),
                     "request_context_generation": authority.context_generation,
                     "current_context_generation": self.shared.lease.context_generation(),
                     "request_previous_thread_id": authority.previous_thread_id,

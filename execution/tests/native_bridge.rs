@@ -910,6 +910,66 @@ fn reconnect_gets_monotonic_keys_and_old_admit_is_stale() {
 }
 
 #[test]
+fn peer_hello_does_not_replace_confirmed_input_generation() {
+    let (_fixture, handle, receiver, fence, mut tui, mut upstream) =
+        setup("hello-generation", LeaseOwner::Terminal);
+    // Host Attached: terminal input generation 7 is confirmed, while the new
+    // peer handshake sequence is 8.
+    handle.update_binding(LeaseOwner::Terminal, 7, "thread-1", 1);
+    handle.hello(8);
+    assert_eq!(handle.lease_snapshot_for_test(), (LeaseOwner::Terminal, 7, "thread-1".into(), 1));
+    assert_eq!(fence.client_generation(), 7);
+
+    send(&mut tui, turn_start("hello-turn", "thread-1", "generation mismatch"));
+    let BridgeEvent::Admit { request_key, .. } =
+        wait_event(&receiver, |event| matches!(event, BridgeEvent::Admit { .. }), Duration::from_secs(3))
+    else { unreachable!() };
+    assert!(handle.admit_result(request_key, AdmitDecision::Write {
+        attempt_id: "hello-attempt".into(),
+        origin_id: "hello-origin".into(),
+        context_generation: 1,
+        components: empty_components("thread-1"),
+    }));
+    let forwarded = read(&mut upstream).expect("admitted turn reaches app-server");
+    assert_eq!(forwarded["id"], "hello-turn");
+    wait_event(&receiver, |event| matches!(event, BridgeEvent::Written { .. }), Duration::from_secs(3));
+    send(&mut upstream, json!({"id": "hello-turn", "result": {"turn": {"id": "hello-native-turn"}}}));
+    wait_event(&receiver, |event| matches!(event, BridgeEvent::ExactAccepted { .. }), Duration::from_secs(3));
+    let _ = read(&mut tui).expect("exact ACK reaches TUI");
+
+    // A terminal approval reply is still keyed by the confirmed input
+    // generation, not by the peer sequence.
+    upstream.send(Message::Text(json!({
+        "id": 41,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-1", "turnId": "hello-native-turn", "itemId": "item-41",
+                   "kind": "command", "availableDecisions": ["accept", "decline"]}
+    }).to_string().into())).unwrap();
+    wait_event(&receiver, |event| matches!(event, BridgeEvent::ServerRequest { owner: PermissionOwner::Terminal, .. }), Duration::from_secs(3));
+    assert_eq!(read(&mut tui).expect("terminal request")["id"], 41);
+    send(&mut tui, json!({"id": 41, "result": {"decision": "accept"}}));
+    assert_eq!(read(&mut upstream).expect("approval reply")["result"]["decision"], "accept");
+    wait_event(&receiver, |event| matches!(event, BridgeEvent::ServerRequestResolved { .. }), Duration::from_secs(3));
+    handle.close();
+}
+
+#[test]
+fn peer_hello_does_not_grant_owner_gui_input_authority() {
+    let (_fixture, handle, _receiver, _fence, mut tui, mut upstream) =
+        setup("hello-gui", LeaseOwner::Gui);
+    handle.update_binding(LeaseOwner::Gui, 8, "thread-1", 1);
+    handle.hello(9);
+    assert_eq!(handle.lease_snapshot_for_test(), (LeaseOwner::Gui, 8, "thread-1".into(), 1));
+    send(&mut tui, turn_start("gui-turn", "thread-1", "owner is gui"));
+    let reply = read(&mut tui).expect("GUI owner is read-only");
+    assert_eq!(reply["error"]["code"], -32000);
+    assert_eq!(reply["error"]["message"], "lease_held");
+    assert!(read(&mut upstream).is_none(), "GUI-owned peer must not write");
+    assert_eq!(handle.lease_snapshot_for_test(), (LeaseOwner::Gui, 8, "thread-1".into(), 1));
+    handle.close();
+}
+
+#[test]
 fn permission_generation_change_rejects_answer_without_wire() {
     let (_fixture, handle, receiver, _fence, mut tui, mut upstream) = setup("permission-stale", LeaseOwner::Terminal);
     handle.set_lease(LeaseOwner::Gui, 8);
