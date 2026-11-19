@@ -602,7 +602,14 @@ impl ViewerFixture {
             let server = FixtureServer(Some(server));
             while !flag.load(std::sync::atomic::Ordering::SeqCst) {
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(fractal_execution::ipc::ServerIncoming::Command { command, .. }) => {
+                    Ok(fractal_execution::ipc::ServerIncoming::Command { command, reply, .. }) => {
+                        let receipt = fractal_execution::CommandReceipt::accepted(
+                            &command.request_id, &command.op, 1, "recorded test dispatch",
+                        );
+                        let _ = reply.send(fractal_execution::protocol::WireReply {
+                            protocol: PROTOCOL, kind: "reply".into(), receipt,
+                            snapshot_seq: 1, snapshot: None,
+                        });
                         commands.lock().unwrap().push(command);
                     }
                     _ => {}
