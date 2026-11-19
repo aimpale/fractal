@@ -37,7 +37,7 @@ $data   = 'C:\Users\admin\fractal\dev\graph-runtime\current'
 & $fgraph index  --root $root --data $data --json
 & $fgraph status --root $root --data $data --json
 & $fgraph impact --root $root --data $data `
-    --target window/src/model.rs --depth 2 --limit 200 --json
+    --target execution/src/model.rs --depth 2 --limit 200 --json
 ```
 
 `--root` и `--data` обязательны. `--data` обязан быть вне выбранного корня.
@@ -72,8 +72,8 @@ reparse/hardlink и пути вне разрешённого root. На врем
 | `status` | Показать принятый снимок, `FRESH/STALE`, изменённые пути, покрытие. |
 | `impact` | Потребители/договоры/проверки/unknown/транзитивные связи для `--target`. |
 
-`--target` — путь от корня (`window/src/model.rs`), квалифицированный символ
-(`fractal_window_prototype::model::AppState`), публичный re-export
+`--target` — путь от корня (`execution/src/model.rs`), квалифицированный символ
+(`fractal_execution::model::AppState`), публичный re-export
 (`fractal_mem::HostSession` → определение `fractal_mem::host::HostSession`),
 `путь::Символ` или имя пакета. Неоднозначное имя возвращает `AMBIGUOUS_TARGET`
 со списком кандидатов, а не угадывается.
