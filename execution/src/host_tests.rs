@@ -10,6 +10,174 @@ use crate::model::MODE_CHAT;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+#[cfg(windows)]
+fn hosted_projection_fixture() -> (Fixture, String, ClientContext) {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("projection-owner".into(), 73);
+    let cwd = f.host.home.to_string_lossy().into_owned();
+    let live = f.host.live.get_mut(&session).unwrap();
+    live.gui_owner_client_id = "projection-owner".into();
+    live.gui_owner_generation = 73;
+    live.input_lease = "terminal".into();
+    live.hosted = Some(HostedTerminal {
+        terminal_id: "terminal-projection".into(),
+        terminal: ManagedTerminal::start(PtySpec {
+            program: "powershell.exe".into(),
+            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                "$e=[char]27; [Console]::Write($e+'[31mHOSTVT'+$e+'[0m'); Start-Sleep -Seconds 30".into()],
+            cwd, env: vec![], cols: 80, rows: 24,
+        }).unwrap(),
+        renderer_token: "projection-token".into(),
+        renderer_owner: Some(("projection-owner".into(), 73)),
+        revision: 1, initial_input: Some(b"/".to_vec()), initial_sent: false, alive: true,
+    });
+    let owner = ClientContext { client_id: "projection-owner".into(), generation: 73, owner_client_id: None, owner_generation: None };
+    (f, session, owner)
+}
+
+#[cfg(windows)]
+#[test]
+fn hosted_projection_keeps_real_vt_cells_and_resizes_same_owned_process() {
+    let (mut f, session, owner) = hosted_projection_fixture();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let before = loop {
+        let reply = f.host.handle_command_with_client(f.command("vt-observe", OP_TERMINAL_SNAPSHOT,
+            serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-projection"})), Some(owner.clone()));
+        assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+        if reply.receipt.result["text"].as_str().unwrap().contains("HOSTVT") { break reply.receipt.result; }
+        assert!(Instant::now() < deadline, "real ConPTY output did not arrive");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert_eq!(before["cols"], 80);
+    assert_eq!(before["rows"], 24);
+    assert_eq!(before["cells"].as_array().unwrap().len(), 80 * 24);
+    assert!(serde_json::to_vec(&before).unwrap().len() < crate::protocol::MAX_FRAME_BYTES / 2,
+        "ordinary styled viewport exceeds the terminal response budget");
+    assert!(before["cells"].as_array().unwrap().iter().any(|cell|
+        cell["text"] == "H" && cell["fg"] != serde_json::json!({"kind":"named","index":7})
+        && cell["fg"] != serde_json::json!({"kind":"named","index":0})));
+    let resize_command = f.command("vt-resize", OP_TERMINAL_RESIZE, serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","renderer_token":"projection-token","cols":100,"rows":30}));
+    let resize = f.host.handle_command_with_client(resize_command, Some(owner.clone()));
+    assert_eq!(resize.receipt.outcome, "accepted", "{}", resize.receipt.message);
+    assert_eq!(resize.receipt.result["cols"], 100);
+    let after = f.host.handle_command_with_client(f.command("vt-after", OP_TERMINAL_SNAPSHOT,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-projection"})), Some(owner));
+    assert_eq!(after.receipt.result["cols"], 100);
+    assert_eq!(after.receipt.result["rows"], 30);
+    assert_eq!(after.receipt.result["cells"].as_array().unwrap().len(), 3000);
+    assert_eq!(before["pid"], after.receipt.result["pid"]);
+    assert_eq!(before["terminal_id"], after.receipt.result["terminal_id"]);
+    assert!(after.receipt.result["cursor"]["line"].as_u64().unwrap() < 30);
+    assert!(after.receipt.result["cursor"]["column"].as_u64().unwrap() < 100);
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.input_lease, "terminal");
+    assert_eq!(live.hosted.as_ref().unwrap().renderer_token, "projection-token");
+    assert!(!live.hosted.as_ref().unwrap().initial_sent);
+    assert_eq!(live.hosted.as_ref().unwrap().initial_input.as_deref(), Some(b"/".as_slice()));
+    f.no_effect();
+}
+
+#[cfg(windows)]
+#[test]
+fn hosted_resize_rejects_foreign_renderer_bad_size_lease_and_binding_before_effect() {
+    let (mut f, session, owner) = hosted_projection_fixture();
+    let base = serde_json::json!({"terminal_id":"terminal-projection","renderer_token":"projection-token","cols":100,"rows":30});
+    for (field, value) in [
+        ("renderer_token", serde_json::json!("wrong")), ("terminal_id", serde_json::json!("other-terminal")),
+        ("cols", serde_json::json!(0)), ("rows", serde_json::json!(0)),
+        ("cols", serde_json::json!(-1)), ("cols", serde_json::json!(1.5)),
+        ("cols", serde_json::json!(513)), ("rows", serde_json::json!(257)),
+        ("cols", serde_json::json!(65535)),
+    ] {
+        let mut payload = base.clone(); payload[field] = value;
+        let command = f.command(&format!("deny-{field}-{}", payload[field]), OP_TERMINAL_RESIZE, serde_json::json!({"session_id":session}), payload);
+        let reply = f.host.handle_command_with_client(command, Some(owner.clone()));
+        assert_eq!(reply.receipt.outcome, "rejected", "unexpected acceptance for {field}");
+    }
+    f.host.attached_clients.insert("other-window".into(), 74);
+    let foreign = ClientContext { client_id:"other-window".into(), generation:74, owner_client_id:None, owner_generation:None };
+    for (name, context) in [("foreign",Some(foreign.clone())),("no-client",None)] {
+        let reply = f.host.handle_command_with_client(f.command(name, OP_TERMINAL_RESIZE, serde_json::json!({"session_id":session}), base.clone()),context);
+        assert_eq!(reply.receipt.code,"stale_client");
+    }
+    f.host.live.get_mut(&session).unwrap().input_lease="gui".into();
+    let denied = f.host.handle_command_with_client(f.command("resize-gui-lease",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),base.clone()),Some(owner.clone()));
+    assert_eq!(denied.receipt.code,"lease_held");
+    f.host.live.get_mut(&session).unwrap().input_lease="terminal".into();
+    f.host.live.get_mut(&session).unwrap().binding_native="replaced-thread".into();
+    let denied = f.host.handle_command_with_client(f.command("resize-wrong-thread",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),base.clone()),Some(owner.clone()));
+    assert_eq!(denied.receipt.code,"stale_revision");
+    f.host.live.get_mut(&session).unwrap().binding_native="thread-a".into();
+    let original_context=f.host.state.session(&session).unwrap().context_generation;
+    f.host.state.session_mut(&session).unwrap().context_generation=original_context.saturating_add(1);
+    let denied=f.host.handle_command_with_client(f.command("resize-wrong-context",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),base.clone()),Some(owner.clone()));
+    assert_eq!(denied.receipt.code,"stale_revision");
+    f.host.state.session_mut(&session).unwrap().context_generation=original_context;
+    let denied=f.host.handle_command_with_client(f.command("resize-too-many-cells",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","renderer_token":"projection-token","cols":512,"rows":256})),Some(owner.clone()));
+    assert_eq!(denied.receipt.code,"invalid_argument");
+    let snapshot=f.host.live.get_mut(&session).unwrap().hosted.as_mut().unwrap().terminal.snapshot();
+    assert_eq!((snapshot.cols,snapshot.rows),(80,24),"denied resize changed real VT dimensions");
+    let command=f.command("resize-replay",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),base);
+    let ok=f.host.handle_command_with_client(command.clone(),Some(owner));
+    assert_eq!(ok.receipt.outcome,"accepted");
+    let replay=f.host.handle_command_with_client(command,Some(foreign));
+    assert_eq!(replay.receipt.code,"stale_client","durable replay bypassed renderer ownership");
+    f.host.live.get_mut(&session).unwrap().e1_fence.set_closing();
+    let denied=f.host.handle_command_with_client(f.command("resize-closing",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","renderer_token":"projection-token","cols":110,"rows":40})),
+        Some(ClientContext{client_id:"projection-owner".into(),generation:73,owner_client_id:None,owner_generation:None}));
+    assert_eq!(denied.receipt.code,"lease_held");
+    f.no_effect();
+}
+
+#[cfg(windows)]
+#[test]
+fn hosted_projection_preserves_cursor_selection_styles_and_redacts_cell_content() {
+    use crate::managed_terminal::{PtyCell,PtyColor,PtyCursor,PtySelection,PtySnapshot};
+    let snapshot=PtySnapshot {
+        text:"private-cell".into(), cursor_visible:true,finished:false,pid:Some(123),cols:1,rows:1,
+        cells:vec![PtyCell{text:"private-cell".into(),fg:PtyColor::Rgb{r:1,g:2,b:3},bg:PtyColor::Indexed{index:4},flags:32,underline_color:Some(PtyColor::Named{index:6})}],
+        cursor:PtyCursor{line:0,column:0,visible:true,shape:"block".into()},
+        selection:Some(PtySelection{start_line:0,start_column:0,end_line:0,end_column:0,is_block:true}),
+    };
+    let projected=hosted_snapshot_json(snapshot.clone(),"owned-terminal",9);
+    assert_eq!(serde_json::from_value::<PtySnapshot>(projected.clone()).unwrap(),snapshot);
+    let mut receipt=CommandReceipt::accepted("redact",OP_TERMINAL_ATTACH,1,"attached");
+    receipt.result=serde_json::json!({"terminal_id":"owned-terminal","renderer_token":"private-token","snapshot":projected});
+    let durable=sanitized_terminal_receipt(OP_TERMINAL_ATTACH,&receipt);
+    let encoded=serde_json::to_string(&durable.result).unwrap();
+    assert!(!encoded.contains("private-cell"));
+    assert!(!encoded.contains("private-token"));
+    assert_eq!(durable.result["snapshot"]["cols"],1);
+}
+
+#[cfg(windows)]
+#[test]
+fn terminal_snapshot_observer_retains_read_access_without_renderer_ownership() {
+    let (mut f,session,_) = hosted_projection_fixture();
+    {
+        let live=f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id.clear();
+        live.gui_owner_generation=0;
+        live.hosted.as_mut().unwrap().renderer_owner=None;
+    }
+    f.host.attached_clients.insert("metadata-observer".into(),91);
+    let observer=ClientContext{client_id:"metadata-observer".into(),generation:91,owner_client_id:None,owner_generation:None};
+    let read=f.host.handle_command_with_client(f.command("observer-read",OP_TERMINAL_SNAPSHOT,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection"})),Some(observer.clone()));
+    assert_eq!(read.receipt.outcome,"accepted");
+    let live=f.host.live.get(&session).unwrap();
+    assert!(live.gui_owner_client_id.is_empty());
+    assert!(live.hosted.as_ref().unwrap().renderer_owner.is_none());
+    let resize=f.host.handle_command_with_client(f.command("observer-resize",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","renderer_token":"projection-token","cols":100,"rows":30})),Some(observer));
+    assert_eq!(resize.receipt.code,"stale_client");
+    assert!(f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().renderer_owner.is_none());
+}
+
 struct Fixture {
     host: Host,
     native: Receiver<NativeCommand>,
@@ -2336,6 +2504,11 @@ fn terminal_snapshot_is_ephemeral_and_attach_redacts_token_in_journal() {
         serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-ephemeral"}),
     ), Some(owner.clone()));
     assert_eq!(snapshot.receipt.outcome, "accepted");
+    assert_eq!(snapshot.receipt.result["cols"], 80);
+    assert_eq!(snapshot.receipt.result["rows"], 24);
+    assert_eq!(snapshot.receipt.result["cells"].as_array().unwrap().len(), 80 * 24);
+    assert!(snapshot.receipt.result["cursor"].is_object());
+    assert!(snapshot.receipt.result.get("selection").is_some());
     assert!(f.host.journal.lookup("ephemeral-snapshot").is_none(), "snapshot entered durable journal");
     let hosted = f.host.live.get(&session).unwrap().hosted.as_ref().unwrap();
     assert!(!hosted.initial_sent);
@@ -2348,6 +2521,8 @@ fn terminal_snapshot_is_ephemeral_and_attach_redacts_token_in_journal() {
     let stored = f.host.journal.lookup("ephemeral-attach").expect("attach metadata receipt");
     assert!(!stored.result_json.contains("token-secret"));
     assert!(!stored.result_json.contains("renderer_token"));
+    let stored_result: serde_json::Value = serde_json::from_str(&stored.result_json).unwrap();
+    assert!(stored_result["snapshot"].get("cells").is_none(), "durable receipt retained native screen cells");
     let _ = f.host.handle_command_with_client(f.command(
         "ephemeral-close", OP_TERMINAL_CLOSE,
         serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-ephemeral","renderer_token":attach.receipt.result["renderer_token"]}),

@@ -37,7 +37,7 @@ use crate::protocol::{
     OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_PROVIDER_STATUS, OP_SESSION_CLOSE,
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
     OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
-    OP_TERMINAL_OPEN, OP_TERMINAL_ATTACH, OP_TERMINAL_SNAPSHOT, OP_TERMINAL_WRITE, OP_TERMINAL_CLOSE,
+    OP_TERMINAL_OPEN, OP_TERMINAL_ATTACH, OP_TERMINAL_SNAPSHOT, OP_TERMINAL_WRITE, OP_TERMINAL_RESIZE, OP_TERMINAL_CLOSE,
     OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
     OP_VIEWER_SAVE, OP_WORK_INSPECT,
     OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
@@ -1252,6 +1252,16 @@ fn session_id_from(command: &CommandEnvelope) -> Option<String> {
         .or_else(|| command.payload.get("session_id").and_then(|v| v.as_str()).map(str::to_string))
 }
 
+#[cfg(windows)]
+fn hosted_snapshot_json(snapshot: crate::managed_terminal::PtySnapshot, terminal_id: &str, revision: u64) -> serde_json::Value {
+    // Keep the producer's VT cells, styles, cursor and selection intact, along
+    // with every legacy snapshot field. Only host identity is added here.
+    let mut value = serde_json::to_value(snapshot).expect("serializable terminal snapshot");
+    value["terminal_id"] = terminal_id.into();
+    value["revision"] = revision.into();
+    value
+}
+
 fn sanitized_terminal_receipt(op: &str, receipt: &CommandReceipt) -> CommandReceipt {
     let mut stored = receipt.clone();
     if matches!(op, OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_BACKGROUND) {
@@ -1259,6 +1269,7 @@ fn sanitized_terminal_receipt(op: &str, receipt: &CommandReceipt) -> CommandRece
             object.remove("renderer_token");
             if let Some(snapshot) = object.get_mut("snapshot").and_then(serde_json::Value::as_object_mut) {
                 snapshot.remove("text");
+                snapshot.remove("cells");
             }
         }
     }
@@ -1357,7 +1368,9 @@ impl Host {
         if let Some(existing) = self.journal.lookup(&request_id).cloned()
         {
             if existing.op == op && existing.target_hash == th && existing.payload_hash == ph {
-                if !matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE) {
+                // Renderer mutations must revalidate the current capability;
+                // a durable resize receipt is not a right for another window.
+                if !matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE | OP_TERMINAL_RESIZE) {
                     let result = serde_json::from_str(&existing.result_json)
                         .unwrap_or(serde_json::Value::Null);
                     let receipt = CommandReceipt {
@@ -1445,6 +1458,7 @@ impl Host {
             OP_TERMINAL_ATTACH => self.command_terminal_attach(&command),
             OP_TERMINAL_SNAPSHOT => self.command_terminal_snapshot(&command),
             OP_TERMINAL_WRITE => self.command_terminal_write(&command),
+            OP_TERMINAL_RESIZE => self.command_terminal_resize(&command),
             OP_TERMINAL_CLOSE => self.command_terminal_close(&command),
             OP_TERMINAL_BACKGROUND => self.command_terminal_background(&command),
             OP_TERMINAL_TERMINATE => self.command_terminal_terminate(&command),
@@ -3302,14 +3316,8 @@ impl Host {
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal opened");
         let mut result = self.hosted_json(&session_id, false);
         if let Some(snapshot) = snapshot {
-            result["snapshot"] = serde_json::json!({
-                "terminal_id": terminal_id,
-                "text": snapshot.text,
-                "cursor_visible": snapshot.cursor_visible,
-                "finished": snapshot.finished,
-                "pid": snapshot.pid,
-                "revision": self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0),
-            });
+            let revision = self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0);
+            result["snapshot"] = hosted_snapshot_json(snapshot, &terminal_id, revision);
         }
         receipt.result = result;
         receipt
@@ -3342,14 +3350,8 @@ impl Host {
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "same hosted terminal attached");
         let mut result = self.hosted_json(&session_id, false);
         if let Some(snapshot) = snapshot {
-            result["snapshot"] = serde_json::json!({
-                "terminal_id": terminal_id,
-                "text": snapshot.text,
-                "cursor_visible": snapshot.cursor_visible,
-                "finished": snapshot.finished,
-                "pid": snapshot.pid,
-                "revision": self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0),
-            });
+            let revision = self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0);
+            result["snapshot"] = hosted_snapshot_json(snapshot, terminal_id, revision);
         }
         receipt.result = result;
         receipt
@@ -3360,23 +3362,65 @@ impl Host {
         let Some(session_id) = session_id_from(command) else { return self.reject(command, "invalid_argument", "session_id missing"); };
         let Some(terminal_id) = command.payload.get("terminal_id").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "terminal_id missing"); };
         if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted snapshot requires the current confirmed GUI"); }
+        let current = self.client.as_ref().map(|client| client.effective_owner());
         let mut snapshot = None;
         if let Some(live) = self.live.get_mut(&session_id) {
             let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
+            if let Some(current) = current {
+                if hosted.renderer_owner.as_ref().is_some_and(|owner| owner != &(current.0.to_string(), current.1)) {
+                    return self.reject(command, "stale_client", "snapshot belongs to another GUI renderer");
+                }
+            }
             let current = hosted.terminal.snapshot();
             hosted.revision = hosted.revision.saturating_add(1);
             snapshot = Some(current);
         }
         let Some(snapshot) = snapshot else { return self.reject(command, "not_found", "hosted terminal is not open"); };
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal snapshot");
-        receipt.result = serde_json::json!({
-            "terminal_id": terminal_id,
-            "text": snapshot.text,
-            "cursor_visible": snapshot.cursor_visible,
-            "finished": snapshot.finished,
-            "pid": snapshot.pid,
-            "revision": self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0),
-        });
+        let revision = self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0);
+        receipt.result = hosted_snapshot_json(snapshot, terminal_id, revision);
+        receipt
+    }
+
+    #[cfg(windows)]
+    fn command_terminal_resize(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(session_id) = session_id_from(command) else { return self.reject(command, "invalid_argument", "session_id missing"); };
+        let Some(terminal_id) = command.payload.get("terminal_id").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "terminal_id missing"); };
+        let Some(token) = command.payload.get("renderer_token").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "renderer_token missing"); };
+        let size = command.payload.get("cols").and_then(serde_json::Value::as_u64)
+            .zip(command.payload.get("rows").and_then(serde_json::Value::as_u64));
+        let Some((cols, rows)) = size.filter(|&(cols, rows)| (1..=512).contains(&cols) && (1..=256).contains(&rows) && cols * rows <= 16384) else {
+            return self.reject(command, "invalid_argument", "cols must be 1..512, rows 1..256, with at most 16384 visible cells");
+        };
+        if self.client.is_none() || !self.current_client_valid_for(&session_id) {
+            return self.reject(command, "stale_client", "hosted resize requires the current confirmed GUI");
+        }
+        let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session missing"); };
+        let current = self.client.as_ref().unwrap().effective_owner();
+        let Some(live) = self.live.get_mut(&session_id) else { return self.reject(command, "not_found", "live session missing"); };
+        if live.gui_owner_client_id != current.0 || live.gui_owner_generation != current.1 {
+            return self.reject(command, "stale_client", "hosted resize requires this window's bound GUI owner");
+        }
+        let gate = live.e1_fence.gate();
+        let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+        if live.input_lease != "terminal" || live.e1_fence.is_closing() {
+            return self.reject(command, "lease_held", "hosted resize requires the current terminal lease");
+        }
+        if session.native_session_id.as_deref() != Some(live.binding_native.as_str())
+            || session.context_generation != live.e1_fence.context_generation()
+        {
+            return self.reject(command, "stale_revision", "hosted resize binding changed after admission");
+        }
+        let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id && hosted.alive) else { return self.reject(command, "not_found", "hosted terminal is not live"); };
+        if hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1)) {
+            return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+        }
+        if let Err(error) = hosted.terminal.resize(cols as u16, rows as u16) {
+            return self.reject(command, "native_unavailable", error);
+        }
+        hosted.revision = hosted.revision.saturating_add(1);
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "same hosted terminal resized");
+        receipt.result = serde_json::json!({"terminal_id": terminal_id, "cols": cols, "rows": rows, "revision": hosted.revision});
         receipt
     }
 

@@ -44,6 +44,8 @@ pub const OP_TERMINAL_OPEN: &str = "terminal.open";
 pub const OP_TERMINAL_ATTACH: &str = "terminal.attach";
 pub const OP_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
 pub const OP_TERMINAL_WRITE: &str = "terminal.write";
+/// Resize the same managed PTY/VT using the current renderer capability.
+pub const OP_TERMINAL_RESIZE: &str = "terminal.resize";
 pub const OP_TERMINAL_CLOSE: &str = "terminal.close";
 pub const OP_TERMINAL_BACKGROUND: &str = "terminal.background";
 pub const OP_TERMINAL_TERMINATE: &str = "terminal.terminate";
