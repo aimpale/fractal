@@ -250,6 +250,16 @@ pub struct TerminalView {
     pub cwd: String,
     pub available: bool,
     pub lease: String,
+    #[serde(default)]
+    pub input_generation: u64,
+    #[serde(default)]
+    pub peer_generation: u64,
+    #[serde(default)]
+    pub connection_seq: u64,
+    #[serde(default)]
+    pub lease_token: String,
+    #[serde(default)]
+    pub peer_connected: bool,
     pub history: bool,
     pub reason: String,
 }

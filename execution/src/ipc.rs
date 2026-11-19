@@ -19,6 +19,7 @@ use crate::protocol::{
     ClientHello, CommandEnvelope, ServerHello, WireReply, MAX_FRAME_BYTES, PROTOCOL,
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_CONNECTED, ERROR_IO_INCOMPLETE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, ERROR_IO_INCOMPLETE, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -42,6 +43,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Threading::GetProcessTimes;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     GetNamedPipeClientSessionId, GetNamedPipeServerSessionId, GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE,
@@ -69,16 +71,43 @@ const SHUTDOWN_ACK_GRACE: Duration = Duration::from_secs(2);
 static IO_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
 static RETIRED_IO: OnceLock<Mutex<Vec<PendingIo>>> = OnceLock::new();
 
+#[derive(Clone, Debug)]
+struct OwnerBinding {
+    client_id: String,
+    generation: u64,
+    pid: u32,
+    created: u64,
+}
+
+struct CapabilityGuard {
+    map: Arc<Mutex<HashMap<String, OwnerBinding>>>,
+    key: String,
+}
+
+impl Drop for CapabilityGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.key);
+    }
+}
+
 pub enum ServerIncoming {
     Connected {
         client_id: String,
         client_generation: u64,
+        /// Effective ordinary GUI owner for a linked control lane.
+        owner_client_id: Option<String>,
+        owner_generation: Option<u64>,
     },
     Command {
         client_id: String,
         /// Host-issued generation from the accepted hello. It is not the native
         /// connection epoch; the two values stay separate.
         client_generation: u64,
+        owner_client_id: Option<String>,
+        owner_generation: Option<u64>,
         command: CommandEnvelope,
         reply: SyncSender<WireReply>,
     },
@@ -150,13 +179,15 @@ pub fn start_server(home: &Path, host_epoch: u64) -> std::io::Result<ServerHandl
     let clients = Arc::new(AtomicUsize::new(0));
     let shutdown_replies = Arc::new(AtomicUsize::new(0));
     let generations = Arc::new(AtomicU64::new(0));
+    let capabilities = Arc::new(Mutex::new(HashMap::<String, OwnerBinding>::new()));
+    let thread_capabilities = capabilities.clone();
     let thread_stop = stop.clone();
     let thread_clients = clients.clone();
     let thread_home = home.clone();
     let thread_shutdown_replies = shutdown_replies.clone();
     thread::Builder::new()
         .name("fractal-ipc-listener".into())
-        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients, thread_shutdown_replies, generations))?;
+        .spawn(move || listener_loop(thread_home, name, host_epoch, tx, thread_stop, thread_clients, thread_shutdown_replies, generations, thread_capabilities))?;
     Ok(ServerHandle {
         incoming: rx,
         home,
@@ -176,6 +207,7 @@ fn listener_loop(
     clients: Arc<AtomicUsize>,
     shutdown_replies: Arc<AtomicUsize>,
     generations: Arc<AtomicU64>,
+    capabilities: Arc<Mutex<HashMap<String, OwnerBinding>>>,
 ) {
     let mut next_client = 1u64;
     let mut first_instance = true;
@@ -212,10 +244,11 @@ fn listener_loop(
         let stop = stop.clone();
         let shutdown_replies = shutdown_replies.clone();
         let generations = generations.clone();
+        let capabilities = capabilities.clone();
         let count_on_failure = clients.clone();
         if thread::Builder::new()
             .name(format!("fractal-ipc-{client_id}"))
-            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop, shutdown_replies, generations)).is_err() {
+            .spawn(move || connection_loop(pipe, home, host_epoch, client_id, incoming, clients, stop, shutdown_replies, generations, capabilities)).is_err() {
             count_on_failure.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -545,6 +578,37 @@ fn write_hello(
             kind: "hello".into(),
             home: home.display().to_string(),
             host_epoch: epoch,
+            client_id: String::new(),
+            owner_capability: String::new(),
+            client_generation,
+            seq,
+            ok,
+            error: error.into(),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_hello_owner(
+    pipe: &Pipe,
+    home: &Path,
+    epoch: u64,
+    client_generation: u64,
+    client_id: &str,
+    owner_capability: &str,
+    seq: u64,
+    ok: bool,
+    error: &str,
+) -> std::io::Result<()> {
+    write_json(
+        pipe,
+        &ServerHello {
+            protocol: PROTOCOL,
+            kind: "hello".into(),
+            home: home.display().to_string(),
+            host_epoch: epoch,
+            client_id: client_id.into(),
+            owner_capability: owner_capability.into(),
             client_generation,
             seq,
             ok,
@@ -563,6 +627,7 @@ fn connection_loop(
     stop: Arc<AtomicBool>,
     shutdown_replies: Arc<AtomicUsize>,
     generations: Arc<AtomicU64>,
+    capabilities: Arc<Mutex<HashMap<String, OwnerBinding>>>,
 ) {
     struct ClientCount(Arc<AtomicUsize>);
     impl Drop for ClientCount {
@@ -596,7 +661,13 @@ fn connection_loop(
         let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "hello home mismatch");
         return;
     }
-    if !peer_is_current_user(pipe.handle()) || !pipe_sessions(pipe.handle()).is_some_and(|(client, server)| client == server) {
+    let Some((peer_pid, peer_created)) = peer_process_identity(pipe.handle()) else {
+        let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "peer process identity unavailable");
+        return;
+    };
+    if !process_is_current_user(peer_pid)
+        || !pipe_sessions(pipe.handle()).is_some_and(|(client, server)| client == server)
+    {
         let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "peer SID does not match host user");
         return;
     }
@@ -604,18 +675,71 @@ fn connection_loop(
         let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "client role missing");
         return;
     }
+    let linked = if hello.owner_capability.is_empty() {
+        None
+    } else {
+        let binding = capabilities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&hello.owner_capability)
+            .cloned();
+        let Some(binding) = binding else {
+            let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "owner capability is not current");
+            return;
+        };
+        if binding.pid != peer_pid || binding.created != peer_created {
+            let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "owner capability belongs to another process incarnation");
+            return;
+        }
+        Some(binding)
+    };
     let client_generation = generations.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+    let (owner_capability, capability_key) = if linked.is_none() {
+        let capability = uuid::Uuid::new_v4().to_string();
+        capabilities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(capability.clone(), OwnerBinding {
+                client_id: client_id.clone(),
+                generation: client_generation,
+                pid: peer_pid,
+                created: peer_created,
+            });
+        (capability.clone(), Some(capability))
+    } else {
+        (hello.owner_capability.clone(), None)
+    };
+    let _capability_guard = capability_key.map(|key| CapabilityGuard {
+        map: capabilities.clone(),
+        key,
+    });
+    let owner_client_id = linked.as_ref().map(|binding| binding.client_id.clone());
+    let owner_generation = linked.as_ref().map(|binding| binding.generation);
     if incoming
         .try_send(ServerIncoming::Connected {
             client_id: client_id.clone(),
             client_generation,
+            owner_client_id: owner_client_id.clone(),
+            owner_generation,
         })
         .is_err()
     {
         let _ = write_hello(&pipe, &home, host_epoch, 0, 0, false, "host is not accepting connections");
         return;
     }
-    if write_hello(&pipe, &home, host_epoch, client_generation, 0, true, "").is_err() {
+    if write_hello_owner(
+        &pipe,
+        &home,
+        host_epoch,
+        client_generation,
+        &client_id,
+        &owner_capability,
+        0,
+        true,
+        "",
+    )
+    .is_err()
+    {
         return;
     }
     loop {
@@ -664,6 +788,8 @@ fn connection_loop(
         if incoming.try_send(ServerIncoming::Command {
             client_id: client_id.clone(),
             client_generation,
+            owner_client_id: owner_client_id.clone(),
+            owner_generation,
             command,
             reply: reply_tx,
         }).is_err() {
@@ -750,11 +876,24 @@ pub struct Client {
     pub home: PathBuf,
     pub host_epoch: u64,
     pub initial_seq: u64,
+    pub server_client_id: String,
+    pub owner_capability: String,
     closed: AtomicBool,
 }
 
 impl Client {
     pub fn attach(home: &Path, role: &str) -> std::io::Result<Self> {
+        Self::attach_with_owner(home, role, "")
+    }
+
+    pub fn attach_control(home: &Path, role: &str, owner_capability: &str) -> std::io::Result<Self> {
+        if owner_capability.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "owner capability missing"));
+        }
+        Self::attach_with_owner(home, role, owner_capability)
+    }
+
+    fn attach_with_owner(home: &Path, role: &str, owner_capability: &str) -> std::io::Result<Self> {
         // Attaching is observational. Demand-start callers create/claim a home
         // separately; status/inspect must not create a missing directory.
         let home = std::fs::canonicalize(home)?;
@@ -771,6 +910,7 @@ impl Client {
             home: home.display().to_string(),
             role: role.into(),
             client_id: format!("{}-{}", role, std::process::id()),
+            owner_capability: owner_capability.into(),
         };
         write_json(&pipe, &hello)?;
         let mut frames = FrameReader::new();
@@ -797,6 +937,8 @@ impl Client {
             home,
             host_epoch: server.host_epoch,
             initial_seq: server.seq,
+            server_client_id: server.client_id,
+            owner_capability: server.owner_capability,
             closed: AtomicBool::new(false),
         })
     }
@@ -953,12 +1095,27 @@ fn current_user_sid_string() -> std::io::Result<String> {
     Ok(string)
 }
 
-fn peer_is_current_user(pipe: HANDLE) -> bool {
+fn peer_process_identity(pipe: HANDLE) -> Option<(u32, u64)> {
     let mut pid = 0u32;
     if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
-        return false;
+        return None;
     }
-    process_is_current_user(pid)
+    let created = process_created(pid)?;
+    Some((pid, created))
+}
+
+fn process_created(pid: u32) -> Option<u64> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let ok = unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+    unsafe { CloseHandle(process) };
+    ok.then(|| ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
 }
 
 fn token_logon(token: HANDLE) -> std::io::Result<(u32, i32)> {
@@ -1032,6 +1189,41 @@ mod tests {
         assert!(!connect_pipe_stoppable(&pipe, Duration::from_secs(30), Some(&stop)));
         assert!(started.elapsed() < Duration::from_secs(1), "a stopped listener must not retain its 30s pending connect");
         cancel.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "worker IPC environment denies local pipe; Root runs this on normal Windows"]
+    fn control_lane_is_linked_to_the_ordinary_peer_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_server(dir.path(), 51).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = String::new();
+        let ordinary = loop {
+            match Client::attach(dir.path(), "window") {
+                Ok(client) => break client,
+                Err(error) => last = error.to_string(),
+            }
+            assert!(Instant::now() < deadline, "ordinary attach failed: {last}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let Ok(ServerIncoming::Connected { client_id: ordinary_id, client_generation: ordinary_generation, owner_client_id: None, .. }) =
+            server.incoming.recv_timeout(Duration::from_secs(2)) else { panic!("ordinary handshake missing"); };
+        assert!(!ordinary.owner_capability.is_empty());
+        let control = Client::attach_control(dir.path(), "viewer-control", &ordinary.owner_capability).unwrap();
+        let Ok(ServerIncoming::Connected { client_id: control_id, owner_client_id, owner_generation, .. }) =
+            server.incoming.recv_timeout(Duration::from_secs(2)) else { panic!("control handshake missing"); };
+        assert_ne!(control_id, ordinary_id);
+        assert_eq!(owner_client_id.as_deref(), Some(ordinary_id.as_str()));
+        assert_eq!(owner_generation, Some(ordinary_generation));
+        let outsider = Client::attach(dir.path(), "window").unwrap();
+        let Ok(ServerIncoming::Connected { owner_client_id: outsider_owner, .. }) =
+            server.incoming.recv_timeout(Duration::from_secs(2)) else { panic!("outsider handshake missing"); };
+        assert!(outsider_owner.is_none());
+        assert_ne!(outsider.owner_capability, ordinary.owner_capability);
+        drop(control);
+        drop(ordinary);
+        drop(outsider);
+        server.stop();
     }
 
     #[test]

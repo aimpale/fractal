@@ -1128,6 +1128,7 @@ fn native_bridge_endpoint_and_input_generation_are_host_owned() {
     }
     assert!(f.host.apply_native_bridge_event(&session, NativeBridgeEvent::Attached {
         connection_seq: 7,
+        session_id: session.clone(),
     }));
     {
         let live = f.host.live.get(&session).unwrap();
@@ -1158,8 +1159,21 @@ fn native_bridge_endpoint_and_input_generation_are_host_owned() {
         }),
     ));
     assert_eq!(back.receipt.result["input_generation"], 3);
+    let view = f.host.handle_command(f.command(
+        "bridge-view",
+        OP_SESSION_INSPECT,
+        serde_json::json!({"session_id": session}),
+        serde_json::Value::Null,
+    ));
+    assert_eq!(view.receipt.result["terminal"]["input_generation"], 3);
+    assert_eq!(view.receipt.result["terminal"]["peer_generation"], 1);
+    assert_eq!(view.receipt.result["terminal"]["connection_seq"], 7);
+    assert_eq!(view.receipt.result["terminal"]["lease"], "gui");
+    assert_eq!(view.receipt.result["terminal"]["peer_connected"], true);
+    assert!(view.receipt.result["terminal"]["lease_token"].as_str().unwrap().ends_with(":3"));
     f.host.apply_native_bridge_event(&session, NativeBridgeEvent::Closed {
         connection_seq: 7,
+        session_id: session.clone(),
         reason: "test close".into(),
     });
     assert!(!f.host.live.get(&session).unwrap().bridge_active);
@@ -1345,6 +1359,172 @@ fn last_client_closing_addresses_the_exact_attempt() {
     assert!(f.host.closing_since.is_some());
     let command = f.native.try_recv().expect("closing command");
     assert!(matches!(command, crate::backend::Command::Cancel { attempt_id } if attempt_id == "exact"));
+}
+
+#[test]
+fn linked_control_lane_stops_exact_owner_attempt_and_rejects_outsider() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    f.host.attached_clients.insert("client-ordinary".into(), 11);
+    f.host.attached_clients.insert("client-control".into(), 12);
+    f.host.attached_clients.insert("client-outsider".into(), 13);
+    let ordinary = ClientContext {
+        client_id: "client-ordinary".into(),
+        generation: 11,
+        owner_client_id: None,
+        owner_generation: None,
+    };
+    let send = f.host.handle_command_with_client(
+        f.command("owner-send", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("owner task")),
+        Some(ordinary),
+    );
+    assert_eq!(send.receipt.outcome, "accepted", "{}", send.receipt.message);
+    let attempt = send.receipt.result["attempt_id"].as_str().unwrap().to_string();
+    assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::PromptInput { .. }));
+    let control = ClientContext {
+        client_id: "client-control".into(),
+        generation: 12,
+        owner_client_id: Some("client-ordinary".into()),
+        owner_generation: Some(11),
+    };
+    let stop = f.host.handle_command_with_client(
+        f.command("owner-stop", OP_CHAT_STOP, serde_json::json!({"session_id":session}), serde_json::json!({"attempt_id":attempt})),
+        Some(control),
+    );
+    assert_eq!(stop.receipt.outcome, "accepted", "{}", stop.receipt.code);
+    let stop_effect = f.native.try_recv().unwrap();
+    assert!(matches!(&stop_effect, NativeCommand::Cancel { attempt_id } if attempt_id == &attempt), "unexpected Stop effect: {stop_effect:?}");
+    assert_eq!(f.host.live.get(&session).unwrap().input_lease, "gui");
+    let outsider = ClientContext {
+        client_id: "client-outsider".into(),
+        generation: 13,
+        owner_client_id: Some("client-outsider".into()),
+        owner_generation: Some(13),
+    };
+    let denied = f.host.handle_command_with_client(
+        f.command("outside-stop", OP_CHAT_STOP, serde_json::json!({"session_id":session}), serde_json::json!({"attempt_id":"turn-other"})),
+        Some(outsider),
+    );
+    assert_eq!(denied.receipt.code, "stale_client");
+    let stale = ClientContext {
+        client_id: "client-control".into(),
+        generation: 12,
+        owner_client_id: Some("client-ordinary".into()),
+        owner_generation: Some(10),
+    };
+    let denied = f.host.handle_command_with_client(
+        f.command("stale-stop", OP_CHAT_STOP, serde_json::json!({"session_id":session}), serde_json::json!({"attempt_id":"turn-other"})),
+        Some(stale),
+    );
+    assert_eq!(denied.receipt.code, "stale_client");
+}
+
+#[test]
+fn steer_acceptance_keeps_the_existing_attempt_and_turn_identity() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    {
+        let state = f.host.state.session_mut(&session).unwrap();
+        state.in_flight = Some("attempt-live".into());
+        state.native_session_id = Some("thread-a".into());
+        state.last_sent = Some(crate::model::SentTurn {
+            attempt_id: "attempt-live".into(),
+            native_thread_id: "thread-a".into(),
+            native_turn_id: "turn-old".into(),
+            ..Default::default()
+        });
+    }
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some("attempt-live".into());
+    }
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::SteerAccepted {
+        request_key: 1,
+        attempt_id: "attempt-live".into(),
+        origin_id: "origin-steer".into(),
+        native_request_id: serde_json::json!(1),
+        thread_id: "thread-a".into(),
+        turn_id: "turn-same".into(),
+        input_sha256: "sha".into(),
+        input_bytes: 3,
+        frame_sha256: "frame".into(),
+        frame_bytes: 4,
+    });
+    let state = f.host.state.session(&session).unwrap();
+    assert_eq!(state.in_flight.as_deref(), Some("attempt-live"));
+    let sent = state.last_sent.as_ref().unwrap();
+    assert_eq!(sent.attempt_id, "attempt-live");
+    assert_eq!(sent.native_turn_id, "turn-same");
+    assert_eq!(sent.native_thread_id, "thread-a");
+    assert_eq!(f.host.live.get(&session).unwrap().turn.attempt_id.as_deref(), Some("attempt-live"));
+}
+
+#[test]
+fn hide_display_policy_clears_streamed_and_persisted_body() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    f.host.apply_native(&session, NativeEvent::AssistantDisplay {
+        id: "answer-1".into(),
+        mode: "show".into(),
+        raw: Some("{\"mode\":\"show\"}".into()),
+    });
+    f.host.apply_native(&session, NativeEvent::AssistantStart { id: "answer-1".into() });
+    f.host.apply_native(&session, NativeEvent::AssistantDelta { id: "answer-1".into(), delta: "visible".into() });
+    f.host.apply_native(&session, NativeEvent::AssistantDisplay {
+        id: "answer-1".into(),
+        mode: "hide".into(),
+        raw: Some("{\"mode\":\"hide\"}".into()),
+    });
+    f.host.apply_native(&session, NativeEvent::AssistantDone { id: "answer-1".into(), text: "must not return".into() });
+    let message = f.host.state.session(&session).unwrap().messages.iter().find(|message| message.id == "answer-1").unwrap();
+    assert_eq!(message.display_mode, "hide");
+    assert_eq!(message.display_raw.as_deref(), Some("{\"mode\":\"hide\"}"));
+    assert!(message.body.is_empty(), "hidden body returned: {:?}", message.body);
+    assert!(f.host.live.get(&session).unwrap().turn.assistant.is_empty());
+}
+
+#[test]
+fn unknown_display_policy_hides_original_and_keeps_raw() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    f.host.apply_native(&session, NativeEvent::AssistantDisplay {
+        id: "answer-unknown".into(),
+        mode: "unknown".into(),
+        raw: Some("{\"mode\":\"future\"}".into()),
+    });
+    f.host.apply_native(&session, NativeEvent::AssistantStart { id: "answer-unknown".into() });
+    f.host.apply_native(&session, NativeEvent::AssistantDelta { id: "answer-unknown".into(), delta: "must stay hidden".into() });
+    f.host.apply_native(&session, NativeEvent::AssistantDone { id: "answer-unknown".into(), text: "must stay hidden".into() });
+    let message = f.host.state.session(&session).unwrap().messages.iter().find(|message| message.id == "answer-unknown").unwrap();
+    assert_eq!(message.display_mode, "unknown");
+    assert_eq!(message.display_raw.as_deref(), Some("{\"mode\":\"future\"}"));
+    assert!(message.body.is_empty(), "unknown policy leaked original body: {:?}", message.body);
+}
+
+#[test]
+fn context_compaction_is_deduplicated_and_ignores_other_thread() {
+    let mut f = Fixture::new();
+    let session = f.session();
+    f.host.state.session_mut(&session).unwrap().native_session_id = Some("thread-a".into());
+    let before = f.host.state.session(&session).unwrap().context_generation;
+    f.host.apply_native(&session, NativeEvent::ContextCompacted {
+        thread_id: "thread-other".into(),
+        item_id: "item-1".into(),
+        source: "item/completed".into(),
+    });
+    assert_eq!(f.host.state.session(&session).unwrap().context_generation, before);
+    for _ in 0..2 {
+        f.host.apply_native(&session, NativeEvent::ContextCompacted {
+            thread_id: "thread-a".into(),
+            item_id: "item-1".into(),
+            source: "item/completed".into(),
+        });
+    }
+    let session_state = f.host.state.session(&session).unwrap();
+    assert_eq!(session_state.context_generation, before + 1);
+    assert!(session_state.context_lost_reason.contains("item-1"));
 }
 
 #[test]
@@ -1776,7 +1956,7 @@ fn e1_handshake_client_generation_reaches_the_actor_admission() {
     f.host.attached_clients.insert("client-test".into(), 9);
     let reply = f.host.handle_command_with_client(
         f.command("e1-handshake", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("проверка поколения клиента")),
-        Some(ClientContext { client_id: "client-test".into(), generation: 9 }),
+        Some(ClientContext { client_id: "client-test".into(), generation: 9, owner_client_id: None, owner_generation: None }),
     );
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let (memo, fence) = match f.native.try_recv().expect("prompt") {
@@ -2058,7 +2238,7 @@ fn e1_input_owner_leave_before_write_drops_only_the_memo() {
     f.host.attached_clients.insert("client-owner".into(), 9);
     let reply = f.host.handle_command_with_client(
         f.command("e1-owner-queued", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("сводка после ухода владельца")),
-        Some(ClientContext { client_id: "client-owner".into(), generation: 9 }),
+        Some(ClientContext { client_id: "client-owner".into(), generation: 9, owner_client_id: None, owner_generation: None }),
     );
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     assert!(f.host.live.get(&session).unwrap().queued.is_some());

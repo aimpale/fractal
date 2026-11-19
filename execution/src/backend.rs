@@ -135,6 +135,13 @@ pub enum Event {
     AssistantStart {
         id: String,
     },
+    /// Native moderation.display policy for one item. Missing/null policy is
+    /// emitted as show with empty raw; malformed/unknown keeps the native raw.
+    AssistantDisplay {
+        id: String,
+        mode: String,
+        raw: Option<String>,
+    },
     AssistantDelta {
         id: String,
         delta: String,
@@ -142,6 +149,13 @@ pub enum Event {
     AssistantDone {
         id: String,
         text: String,
+    },
+    /// Observed native context compaction for the current thread. The host
+    /// deduplicates by thread+item across GUI/bridge subscriptions.
+    ContextCompacted {
+        thread_id: String,
+        item_id: String,
+        source: String,
     },
     Tool {
         evidence: Option<ToolEvidence>,
@@ -2707,6 +2721,21 @@ fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
 
 /// Success is only a top-level exit code of 0 with no nested failure.
 /// Nested `rc` / `isError` / partial / unknown never promote `success`.
+fn send_display_policy(tx: &crate::queue::Sender<Event>, id: &str, item: &Value) {
+    if id.is_empty() {
+        return;
+    }
+    let policy = crate::native_display::parse_display(item);
+    let mode = match policy.mode {
+        crate::native_display::Mode::Show => "show",
+        crate::native_display::Mode::Hide => "hide",
+        crate::native_display::Mode::Block => "block",
+        crate::native_display::Mode::Unknown => "unknown",
+    };
+    let raw = policy.raw.as_ref().and_then(|raw| serde_json::to_string(raw).ok());
+    let _ = tx.send(Event::AssistantDisplay { id: id.into(), mode: mode.into(), raw });
+}
+
 fn command_evidence(item: &Value, source: &str, terminal: bool) -> Option<ToolEvidence> {
     let status = item.get("status").and_then(Value::as_str).unwrap_or("");
     if !terminal || matches!(status, "pending" | "running" | "in_progress" | "inProgress") { return None; }
@@ -4115,6 +4144,7 @@ fn handle_codex_notification(
             if !matches!(typ,""|"agentMessage"|"reasoning"|"userMessage"|"hookPrompt") {emit_tool_activity(tx,id,true);}
             match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                 "agentMessage" => {
+                    send_display_policy(tx, id, &item);
                     let _ = tx.send(Event::AssistantStart { id: id.into() });
                 }
                 "reasoning" => {
@@ -4183,7 +4213,17 @@ fn handle_codex_notification(
             let item = p.get("item").cloned().unwrap_or(Value::Null);
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if typ == "agentMessage" {
+            if typ == "contextCompaction" {
+                let thread_id = p.get("threadId").and_then(Value::as_str).unwrap_or("");
+                if !id.is_empty() && !thread_id.is_empty() {
+                    let _ = tx.send(Event::ContextCompacted {
+                        thread_id: thread_id.into(),
+                        item_id: id.into(),
+                        source: "item/completed".into(),
+                    });
+                }
+            } else if typ == "agentMessage" {
+                send_display_policy(tx, id, &item);
                 let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 let _ = tx.send(Event::AssistantDone {
                     id: id.into(),
@@ -5046,6 +5086,75 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event, Event::TurnUnwritten { attempt_id, .. } if attempt_id == "attempt-1")));
         let Live::Codex(c) = &live else { unreachable!() };
         assert!(c.pending.is_empty(), "stale input reached the pending/write RPC");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_prompt_input_does_not_reach_mock_wire_and_control_does() {
+        let home = test_home("fractal-input-barrier");
+        let marker = home.join("wire.txt");
+        let marker_py = marker.to_string_lossy().replace('\\', "/");
+        let body = format!(
+            "import sys\nf=open(r'{marker_py}','a')\nfor line in sys.stdin:\n f.write(line); f.flush()\n"
+        );
+        let mut peer = python_peer(&home, &body);
+        peer.creation_flags(CREATE_NO_WINDOW);
+        let (proto_tx, _proto_rx) = wire_channel();
+        let (diag_tx, _diag_rx) = mpsc::sync_channel(DIAG_WIRE_CAPACITY);
+        let mut codex = test_support::test_codex(spawn_command(
+            peer, "codex", &home.to_string_lossy(), 1, &home,
+            &proto_tx, &diag_tx, &Arc::new(AtomicU64::new(0)),
+        ).unwrap());
+        codex.thread_id = Some("thread-1".into());
+        codex.current_attempt = Some("attempt-1".into());
+        let fence = E1Fence::with_epoch(None, Arc::new(AtomicU64::new(0)));
+        fence.set_identity(1, 9, 1);
+        let mut live = Live::Codex(codex);
+        let (tx, _rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        let identity = |generation: u64| InputIdentity {
+            attempt_id: "attempt-1".into(),
+            owner_epoch: 1,
+            client_generation: generation,
+            context_generation: 1,
+            connection_id: "session/1".into(),
+            thread_id: "thread-1".into(),
+        };
+        handle_command(&mut live, Command::PromptInput {
+            attempt_id: "attempt-1".into(),
+            text: "STALE-MUST-NOT-WRITE".into(),
+            memo: None,
+            mark: None,
+            fence: fence.clone(),
+            input: identity(8),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!marker.exists() || std::fs::read_to_string(&marker).unwrap().is_empty());
+        handle_command(&mut live, Command::PromptInput {
+            attempt_id: "attempt-1".into(),
+            text: "VALID-CONTROL".into(),
+            memo: None,
+            mark: None,
+            fence,
+            input: identity(9),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = String::new();
+        while Instant::now() < deadline {
+            seen = std::fs::read_to_string(&marker).unwrap_or_default();
+            if seen.contains("VALID-CONTROL") { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(seen.contains("VALID-CONTROL"), "control never reached mock wire: {seen:?}");
+        assert!(!seen.contains("STALE-MUST-NOT-WRITE"), "stale input reached mock wire: {seen:?}");
+        if let Live::Codex(c) = &mut live { c.proc.kill(); }
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

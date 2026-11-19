@@ -81,6 +81,10 @@ pub struct ClientHello {
     pub home: String,
     pub role: String,
     pub client_id: String,
+    /// Host-issued opaque capability for a linked control lane. Empty on the
+    /// ordinary owner handshake and never trusted as an identity by itself.
+    #[serde(default)]
+    pub owner_capability: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +93,10 @@ pub struct ServerHello {
     pub kind: String,
     pub home: String,
     pub host_epoch: u64,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub owner_capability: String,
     /// Host-issued generation of this confirmed IPC client connection. It is
     /// separate from the native connection epoch.
     #[serde(default)]
@@ -268,6 +276,7 @@ pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
                             while !message.body.is_char_boundary(end) { end -= 1; }
                             let excerpt = ChatMessage { id: message.id.clone(), role: message.role.clone(),
                                 author: message.author.clone(), status: message.status.clone(), updated_at: message.updated_at,
+                                display_mode: message.display_mode.clone(), display_raw: message.display_raw.clone(),
                                 origin_id: message.origin_id.clone(),
                                 meta: format!("{} · projection_fragment", message.meta),
                                 body: format!("{}\n\n[Показан фрагмент длинного сообщения.]", &message.body[..end]) };

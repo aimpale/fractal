@@ -138,6 +138,7 @@ struct TurnState {
     ctx: Option<TurnContext>,
     confirmed: bool,
     assistant: String,
+    assistant_id: Option<String>,
     tools: Vec<ToolRecord>,
     started_at: Option<Instant>,
     last_status: String,
@@ -155,6 +156,7 @@ impl Default for TurnState {
             ctx: None,
             confirmed: false,
             assistant: String::new(),
+            assistant_id: None,
             tools: Vec::new(),
             started_at: None,
             last_status: String::new(),
@@ -222,6 +224,7 @@ struct LiveSession {
     /// client cannot inherit it merely by being registered.
     gui_owner_client_id: String,
     gui_owner_generation: u64,
+    seen_context_compactions: HashSet<String>,
     binding_cwd: String,
     binding_policy: String,
     binding_provider: String,
@@ -248,6 +251,10 @@ struct LiveSession {
     bridge_active: bool,
     #[cfg(windows)]
     bridge_peer_generation: u64,
+    #[cfg(windows)]
+    bridge_connection_seq: u64,
+    #[cfg(windows)]
+    resume_threads: Arc<Mutex<HashSet<String>>>,
     #[cfg(windows)]
     input_generation: u64,
     /// GUI-visible bridge approvals: permission id -> (bridge key, native method).
@@ -406,6 +413,7 @@ impl LiveSession {
             e1_owner_client_generation: 0,
             gui_owner_client_id: String::new(),
             gui_owner_generation: 0,
+            seen_context_compactions: HashSet::new(),
             binding_cwd: String::new(),
             binding_policy: String::new(),
             binding_provider: String::new(),
@@ -426,6 +434,10 @@ impl LiveSession {
             bridge_active: false,
             #[cfg(windows)]
             bridge_peer_generation: 0,
+            #[cfg(windows)]
+            bridge_connection_seq: 0,
+            #[cfg(windows)]
+            resume_threads: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(windows)]
             input_generation: 0,
             #[cfg(windows)]
@@ -506,6 +518,18 @@ pub struct HostOptions {
 struct ClientContext {
     client_id: String,
     generation: u64,
+    /// Effective ordinary owner for a linked control lane.
+    owner_client_id: Option<String>,
+    owner_generation: Option<u64>,
+}
+
+impl ClientContext {
+    fn effective_owner(&self) -> (&str, u64) {
+        match (&self.owner_client_id, self.owner_generation) {
+            (Some(id), Some(generation)) => (id.as_str(), generation),
+            _ => (&self.client_id, self.generation),
+        }
+    }
 }
 
 struct PreparedActor {
@@ -677,19 +701,19 @@ impl Host {
         while !self.shutdown {
             for _ in 0..32 {
                 match self.server.incoming.try_recv() {
-                    Ok(ServerIncoming::Connected { client_id, client_generation }) => {
+                    Ok(ServerIncoming::Connected { client_id, client_generation, .. }) => {
                         self.attached_clients.insert(client_id, client_generation);
                         self.no_clients_since = None;
                         self.closing_since = None;
                     }
-                    Ok(ServerIncoming::Command { client_id, client_generation, command, reply }) => {
+                    Ok(ServerIncoming::Command { client_id, client_generation, owner_client_id, owner_generation, command, reply }) => {
                         if std::env::var_os("FRACTAL_DEBUG_IPC").is_some() {
                             eprintln!("fractal host: command id={} op={}", command.request_id, command.op);
                         }
                         let op = command.op.clone();
                         let mut response = self.handle_command_with_client(
                             command,
-                            Some(ClientContext { client_id, generation: client_generation }),
+                            Some(ClientContext { client_id, generation: client_generation, owner_client_id, owner_generation }),
                         );
                         if !matches!(op.as_str(), OP_SNAPSHOT | OP_HISTORY | OP_WORK_STATUS | OP_WORK_INSPECT | OP_PROVIDER_STATUS) {
                             self.seq = self.seq.saturating_add(1);
@@ -2105,6 +2129,7 @@ impl Host {
             native_bridge_event_cost,
             |_| NativeBridgeEvent::Closed {
                 connection_seq: 0,
+                session_id: String::new(),
                 reason: "native bridge event queue overflow".into(),
             },
         );
@@ -2119,7 +2144,22 @@ impl Host {
             lease.clone(),
         );
         args.lease = lease.clone();
-        let handle = crate::native_bridge::start(args)?;
+        let resume_threads = live.resume_threads.clone();
+        if let Some(session) = self.state.session(session_id) {
+            let mut allowed = resume_threads.lock().unwrap_or_else(|error| error.into_inner());
+            for thread in &session.native_thread_history {
+                if !thread.is_empty() {
+                    allowed.insert(thread.clone());
+                }
+            }
+        }
+        let authorizer = Arc::new(move |current: &str, requested: &str| {
+            if requested.is_empty() || requested == current {
+                return false;
+            }
+            resume_threads.lock().unwrap_or_else(|error| error.into_inner()).contains(requested)
+        });
+        let handle = crate::native_bridge::start_with_resume_authorizer(args, Some(authorizer))?;
         let bridge_endpoint = handle.endpoint_url().to_string();
         let Some(live) = self.live.get_mut(session_id) else {
             handle.close();
@@ -2429,17 +2469,26 @@ impl Host {
             config: self.config_view(id), runtime, permissions: permissions.clone(), commands_status, commands,
             attachment_capabilities: vec![presentation::text_attachment_capability(), presentation::binary_attachment_capability()],
             recovery, instructions,
-            terminal: presentation::TerminalView {
-                endpoint: self.live.get(id).map(|live| live.terminal_endpoint().to_string()).unwrap_or_default(),
-                thread_id: session.native_session_id.clone().unwrap_or_default(),
-                cwd: self.state.project_of_session(id).map(|project| project.path.clone())
-                    .filter(|path| !path.is_empty())
-                    .unwrap_or_else(|| session.scratch_path.clone()),
-                available: self.live.get(id).is_some_and(|live| !live.terminal_endpoint().is_empty()),
-                lease: self.live.get(id).map(|live| live.input_lease.clone()).unwrap_or_default(),
-                history: !session.messages.is_empty(),
-                reason: self.live.get(id).filter(|live| live.terminal_endpoint().is_empty())
-                    .map(|_| "socket backend is not active".to_string()).unwrap_or_default(),
+            terminal: {
+                let live = self.live.get(id);
+                let input_generation = live.map(|live| live.input_generation).unwrap_or(0);
+                presentation::TerminalView {
+                    endpoint: live.map(|live| live.terminal_endpoint().to_string()).unwrap_or_default(),
+                    thread_id: session.native_session_id.clone().unwrap_or_default(),
+                    cwd: self.state.project_of_session(id).map(|project| project.path.clone())
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| session.scratch_path.clone()),
+                    available: live.is_some_and(|live| !live.terminal_endpoint().is_empty()),
+                    lease: live.map(|live| live.input_lease.clone()).unwrap_or_default(),
+                    input_generation,
+                    peer_generation: live.map(|live| live.bridge_peer_generation).unwrap_or(0),
+                    connection_seq: live.map(|live| live.bridge_connection_seq).unwrap_or(0),
+                    lease_token: format!("{}:{}:{}", id, self.epoch, input_generation),
+                    peer_connected: live.is_some_and(|live| live.bridge_active),
+                    history: !session.messages.is_empty(),
+                    reason: live.filter(|live| live.terminal_endpoint().is_empty())
+                        .map(|_| "socket backend is not active".to_string()).unwrap_or_default(),
+                }
             },
         };
         if presentation::encoded_len(&view, crate::protocol::MAX_FRAME_BYTES.saturating_sub(4096)).is_err() {
@@ -2509,7 +2558,7 @@ impl Host {
     fn owner_client_generation(&self) -> Option<u64> {
         self.client
             .as_ref()
-            .map(|client| client.generation)
+            .map(|client| client.effective_owner().1)
             .filter(|generation| *generation > 0)
     }
 
@@ -2782,16 +2831,24 @@ impl Host {
         if self.attached_clients.get(&client.client_id) != Some(&client.generation) {
             return false;
         }
+        let (owner_id, owner_generation) = client.effective_owner();
+        if self.attached_clients.get(owner_id) != Some(&owner_generation) {
+            return false;
+        }
         let Some(live) = self.live.get(session_id) else { return false; };
+        if client.owner_client_id.is_some() && live.gui_owner_client_id.is_empty() {
+            return false;
+        }
         live.gui_owner_client_id.is_empty()
-            || (live.gui_owner_client_id == client.client_id
-                && live.gui_owner_generation == client.generation)
+            || (live.gui_owner_client_id == owner_id
+                && live.gui_owner_generation == owner_generation)
     }
 
     fn bind_gui_owner(&mut self, session_id: &str) -> Result<(), String> {
         let Some(client) = &self.client else { return Ok(()); };
-        let client_id = client.client_id.clone();
-        let generation = client.generation;
+        let (owner_id, owner_generation) = client.effective_owner();
+        let client_id = owner_id.to_string();
+        let generation = owner_generation;
         let Some(live) = self.live.get_mut(session_id) else {
             return Err("live session not found".into());
         };
@@ -2890,11 +2947,16 @@ impl Host {
         let lease_token = format!("{}:{}:{}", session_id, self.epoch, input_generation);
         let mut reply = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "input lease updated");
         reply.result = serde_json::json!({
+            "session_id": session_id,
+            "host_epoch": self.epoch,
             "owner": live.input_lease,
             "endpoint": live.terminal_endpoint(),
             "thread_id": session.native_session_id,
             "history": !session.messages.is_empty(),
             "input_generation": input_generation,
+            "peer_generation": live.bridge_peer_generation,
+            "connection_seq": live.bridge_connection_seq,
+            "peer_connected": live.bridge_active,
             "lease_token": lease_token,
         });
         reply
@@ -4186,17 +4248,17 @@ impl Host {
             for _ in 0..4 {
                 let Ok(incoming) = self.server.incoming.try_recv() else { break };
                 match incoming {
-                    ServerIncoming::Command { client_id, client_generation, command, reply } => {
+                    ServerIncoming::Command { client_id, client_generation, owner_client_id, owner_generation, command, reply } => {
                         let mut response = self.handle_command_with_client(
                             command,
-                            Some(ClientContext { client_id, generation: client_generation }),
+                            Some(ClientContext { client_id, generation: client_generation, owner_client_id, owner_generation }),
                         );
                         self.seq = self.seq.saturating_add(1);
                         response.snapshot_seq = self.seq;
                         response.snapshot = crate::protocol::bound_snapshot(self.snapshot(Some(self.seq))).ok();
                         let _ = reply.try_send(response);
                     }
-                    ServerIncoming::Connected { client_id, client_generation } => {
+                    ServerIncoming::Connected { client_id, client_generation, .. } => {
                         self.attached_clients.insert(client_id, client_generation);
                         self.closing_since = None;
                     }
@@ -4721,12 +4783,13 @@ impl Host {
     #[cfg(windows)]
     fn apply_native_bridge_event(&mut self, session_id: &str, event: NativeBridgeEvent) -> bool {
         match event {
-            NativeBridgeEvent::Attached { connection_seq } => {
+            NativeBridgeEvent::Attached { connection_seq, .. } => {
                 self.bridge_generation = self.bridge_generation.saturating_add(1);
                 let generation = self.bridge_generation;
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.bridge_active = true;
                     live.bridge_peer_generation = generation;
+                    live.bridge_connection_seq = connection_seq;
                     live.input_generation = generation;
                     if let Some(bridge) = &live.bridge {
                         bridge.hello(generation);
@@ -4740,10 +4803,14 @@ impl Host {
                 self.notice("Native TUI подключён к bridge");
                 true
             }
-            NativeBridgeEvent::Closed { connection_seq, reason } => {
+            NativeBridgeEvent::ContextCompacted { thread_id, item_id, source } => {
+                self.observe_context_compacted(session_id, &thread_id, &item_id, &source)
+            }
+            NativeBridgeEvent::Closed { connection_seq, reason, .. } => {
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.bridge_active = false;
                     live.bridge_peer_generation = 0;
+                    live.bridge_connection_seq = 0;
                     live.status = format!("Native TUI closed ({connection_seq})");
                 }
                 if !self.live.values().any(|live| live.bridge_retained())
@@ -4825,11 +4892,27 @@ impl Host {
                 }));
                 true
             }
-            NativeBridgeEvent::SteerAccepted { attempt_id, turn_id, .. } => {
+            NativeBridgeEvent::SteerAccepted { attempt_id, thread_id, turn_id, .. } => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
+                        || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str())
+                    {
+                        if let Some(ctx) = live.turn.ctx.as_mut() {
+                            ctx.native_session_id = Some(thread_id.clone());
+                        }
+                    }
+                }
+                if let Some(session) = self.state.session_mut(session_id) {
+                    if let Some(sent) = session.last_sent.as_mut().filter(|sent| sent.attempt_id == attempt_id) {
+                        sent.native_thread_id = thread_id.clone();
+                        sent.native_turn_id = turn_id.clone();
+                    }
+                }
                 self.record_prompt_stage(session_id, "accepted", Some(&turn_id));
                 crate::handoff::e1_observe(&self.home, "bridge-steer-accepted", serde_json::json!({
                     "session_id": session_id,
                     "attempt_id": attempt_id,
+                    "thread_id": thread_id,
                     "turn_id": turn_id,
                 }));
                 true
@@ -4928,8 +5011,8 @@ impl Host {
             }
             false
         };
-        if method != "turn/start" {
-            return reject(self, -32601, "native bridge supports ordinary turn/start first");
+        if !matches!(method, "turn/start" | "turn/steer") {
+            return reject(self, -32601, "native bridge supports ordinary turn/start and turn/steer");
         }
         let Some(session) = self.state.session(session_id).cloned() else {
             return reject(self, -32000, "logical session is missing");
@@ -4943,8 +5026,11 @@ impl Host {
         if live.input_lease != "terminal" || live.bridge_lease.is_closing() {
             return reject(self, -32000, "terminal input lease is not active");
         }
-        if session.in_flight.is_some() {
+        if method == "turn/start" && session.in_flight.is_some() {
             return reject(self, -32000, "native turn is already in flight");
+        }
+        if method == "turn/steer" && session.in_flight.is_none() {
+            return reject(self, -32000, "turn/steer requires a current native turn");
         }
         let thread_id = params.get("threadId").and_then(|value| value.as_str()).unwrap_or("");
         if thread_id.is_empty()
@@ -4952,6 +5038,32 @@ impl Host {
             || live.binding_native != thread_id
         {
             return reject(self, -32000, "native thread does not match the confirmed binding");
+        }
+        if method == "turn/steer" {
+            let Some(attempt_id) = live.turn.attempt_id.clone()
+                .or_else(|| session.in_flight.clone())
+                .filter(|attempt| !attempt.is_empty())
+            else {
+                return reject(self, -32000, "turn/steer has no current exact attempt");
+            };
+            let context_generation = session.context_generation;
+            let decision = BridgeAdmitDecision::Write {
+                attempt_id,
+                origin_id: uuid::Uuid::new_v4().to_string(),
+                context_generation,
+                components: TurnComponents {
+                    memo: None,
+                    mark: None,
+                    thread_id: thread_id.to_string(),
+                    input_sha256: String::new(),
+                    input_bytes: 0,
+                },
+            };
+            let admitted = self.live.get(session_id)
+                .and_then(|live| live.bridge.as_ref())
+                .is_some_and(|bridge| bridge.admit_result(request_key, decision));
+            if !admitted { return reject(self, -32000, "turn/steer admission was not delivered"); }
+            return true;
         }
         let capabilities = live.capabilities.clone();
         let text = bridge_input_text(params);
@@ -5495,6 +5607,31 @@ impl Host {
         }
     }
 
+    fn observe_context_compacted(&mut self, session_id: &str, thread_id: &str, item_id: &str, source: &str) -> bool {
+        if self.state.session(session_id).and_then(|session| session.native_session_id.as_deref()) != Some(thread_id) {
+            return false;
+        }
+        let key = format!("{thread_id}/{item_id}");
+        if let Some(live) = self.live.get_mut(session_id) {
+            if !live.seen_context_compactions.insert(key) {
+                return false;
+            }
+        }
+        let generation = if let Some(session) = self.state.session_mut(session_id) {
+            session.context_generation = session.context_generation.saturating_add(1);
+            session.context_lost_reason = format!("native_context_compacted:{source}:{item_id}");
+            Some(session.context_generation)
+        } else {
+            None
+        };
+        if let (Some(live), Some(generation)) = (self.live.get_mut(session_id), generation) {
+            live.e1_fence.set_context_generation(generation);
+            live.status = "Native context compacted; memo/mark presence is unknown".into();
+        }
+        self.dirty = true;
+        true
+    }
+
     fn apply_native(&mut self,session_id:&str,event:NativeEvent)->bool {
         let before=self.session_summary(session_id).and_then(|v|serde_json::to_value(v).ok());
         let changed=self.apply_native_inner(session_id,event);
@@ -5724,12 +5861,20 @@ impl Host {
                         target.native_binding_provisional = true;
                     }
                     target.native_session_id = Some(native_id.clone());
+                    target.context_lost_reason.clear();
                     target.updated_at = now_ms();
                     target.context_generation
                 } else {
                     0
                 };
+                let history = self.state.session(session_id).map(|session| session.native_thread_history.clone()).unwrap_or_default();
                 if let Some(live) = self.live.get_mut(session_id) {
+                    {
+                        let mut allowed = live.resume_threads.lock().unwrap_or_else(|error| error.into_inner());
+                        for thread in history {
+                            if !thread.is_empty() { allowed.insert(thread); }
+                        }
+                    }
                     live.binding_native = native_id.clone();
                     live.e1_fence.set_context_generation(context_generation);
                     live.connected = true;
@@ -5745,6 +5890,37 @@ impl Host {
                 self.dirty = true;
                 true
             }
+            NativeEvent::ContextCompacted { thread_id, item_id, source } => {
+                self.observe_context_compacted(session_id, &thread_id, &item_id, &source)
+            }
+            NativeEvent::AssistantDisplay { id, mode, raw } => {
+                let hidden = !mode.is_empty() && mode != "show";
+                if let Some(target) = self.state.session_mut(session_id) {
+                    if let Some(message) = target.messages.iter_mut().find(|message| message.id == id) {
+                        message.display_mode = mode.clone();
+                        message.display_raw = raw.clone();
+                        if hidden {
+                            message.body.clear();
+                        }
+                        message.updated_at = now_ms();
+                    } else {
+                        let mut message = ChatMessage::new("assistant", author, "");
+                        message.id = id.clone();
+                        message.status = "streaming".into();
+                        message.display_mode = mode.clone();
+                        message.display_raw = raw.clone();
+                        target.messages.push(message);
+                    }
+                }
+                if hidden {
+                    if let Some(live) = self.live.get_mut(session_id) {
+                        if live.turn.assistant_id.as_deref() == Some(id.as_str()) {
+                            live.turn.assistant.clear();
+                        }
+                    }
+                }
+                true
+            }
             NativeEvent::AssistantStart { id } => {
                 self.commit_pending_user(session_id);
                 if let Some(target) = self.state.session_mut(session_id) {
@@ -5753,40 +5929,50 @@ impl Host {
                         message.updated_at = now_ms();
                     } else {
                         let mut message = ChatMessage::new("assistant", author, "");
-                        message.id = id;
+                        message.id = id.clone();
                         message.status = "streaming".into();
                         target.messages.push(message);
                     }
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
+                    live.turn.assistant_id = Some(id.clone());
                     live.status = "Печатает…".into();
                 }
                 true
             }
             NativeEvent::AssistantDelta { id, delta } => {
                 self.commit_pending_user(session_id);
+                let mut hidden = false;
                 if let Some(target) = self.state.session_mut(session_id) {
                     if let Some(message) = target.messages.iter_mut().find(|m| m.id == id) {
-                        message.body.push_str(&delta);
-                        message.status = "streaming".into();
-                        message.updated_at = now_ms();
+                        hidden = !message.display_mode.is_empty() && message.display_mode != "show";
+                        if !hidden {
+                            message.body.push_str(&delta);
+                            message.status = "streaming".into();
+                            message.updated_at = now_ms();
+                        }
                     } else {
                         let mut message = ChatMessage::new("assistant", author, &delta);
-                        message.id = id;
+                        message.id = id.clone();
                         message.status = "streaming".into();
                         target.messages.push(message);
                     }
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
-                    live.turn.assistant.push_str(&delta);
+                    live.turn.assistant_id = Some(id);
+                    if !hidden {
+                        live.turn.assistant.push_str(&delta);
+                    }
                     live.status = "Печатает…".into();
                 }
                 true
             }
             NativeEvent::AssistantDone { id, text } => {
+                let mut hidden = false;
                 if let Some(target) = self.state.session_mut(session_id) {
                     if let Some(message) = target.messages.iter_mut().find(|m| m.id == id) {
-                        if !text.is_empty() {
+                        hidden = !message.display_mode.is_empty() && message.display_mode != "show";
+                        if !text.is_empty() && !hidden {
                             message.body = text.clone();
                         }
                         message.status = "done".into();
@@ -5794,8 +5980,11 @@ impl Host {
                     }
                 }
                 if let Some(live) = self.live.get_mut(session_id) {
-                    if !text.is_empty() {
+                    if !text.is_empty() && !hidden {
                         live.turn.assistant = text;
+                    }
+                    if hidden {
+                        live.turn.assistant.clear();
                     }
                 }
                 self.dirty = true;

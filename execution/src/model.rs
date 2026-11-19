@@ -197,6 +197,10 @@ pub struct Session {
     /// continued under a different context.
     #[serde(default)]
     pub context_generation: u64,
+    /// Observed native context loss reason (e.g. contextCompaction). Empty
+    /// means no observed loss for the current generation.
+    #[serde(default)]
+    pub context_lost_reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -209,6 +213,12 @@ pub struct ChatMessage {
     pub status: String,
     pub meta: String,
     pub updated_at: u64,
+    /// Native moderation.display policy for this assistant item. Empty means
+    /// legacy/absent policy; `raw` is the bounded native display object.
+    #[serde(default)]
+    pub display_mode: String,
+    #[serde(default)]
+    pub display_raw: Option<String>,
     /// E1 origin assigned once to this accepted direct reply (or addressed
     /// operation). Empty for legacy records and non-user rows.
     #[serde(default)]
@@ -466,6 +476,7 @@ impl Session {
             continuation_linked: String::new(),
             session_trust: false,
             context_generation: 0,
+            context_lost_reason: String::new(),
         }
     }
 
@@ -521,6 +532,8 @@ impl ChatMessage {
             status: "done".into(),
             meta: String::new(),
             updated_at: now_ms(),
+            display_mode: String::new(),
+            display_raw: None,
             origin_id: String::new(),
         }
     }

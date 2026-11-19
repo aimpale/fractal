@@ -25,6 +25,7 @@ pub mod memory;
 pub mod model;
 #[cfg(windows)]
 pub mod native_bridge;
+pub mod native_display;
 #[cfg(windows)]
 pub mod native_socket;
 pub mod presentation;

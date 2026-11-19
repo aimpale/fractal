@@ -481,7 +481,9 @@ impl Drop for Viewer {
 impl Viewer {
     pub fn start(client: Client) -> Result<Self, String> {
         let host_epoch = client.host_epoch;
-        let control = Client::attach(&client.home, "viewer-control").map_err(|error| format!("control lane attach failed: {}", io_cause(&error)))?;
+        let owner_capability = client.owner_capability.clone();
+        let control = Client::attach_control(&client.home, "viewer-control", &owner_capability)
+            .map_err(|error| format!("control lane attach failed: {}", io_cause(&error)))?;
         if control.host_epoch != host_epoch || host_epoch == 0 {
             return Err(format!(
                 "viewer lanes disagree on host epoch; reattach before a new intent; ordinary {host_epoch} control {}",
@@ -766,7 +768,7 @@ mod tests {
                         } else if release {
                             let _ = reply.send(accept(&command));
                         } else {
-                            held = Some(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, command, reply });
+                            held = Some(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, owner_client_id: None, owner_generation: None, command, reply });
                         }
                     }
                     Ok(ipc::ServerIncoming::Connected { .. }) => {}
@@ -845,7 +847,7 @@ mod tests {
                         } else if release {
                             let _ = reply.send(accept(&command));
                         } else {
-                            held.push(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, command, reply });
+                            held.push(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, owner_client_id: None, owner_generation: None, command, reply });
                         }
                     }
                     Ok(ipc::ServerIncoming::Connected { .. }) => {}
