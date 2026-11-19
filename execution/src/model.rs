@@ -149,6 +149,13 @@ pub struct Session {
     /// written ordinary input yet. Such a binding is never resumed blindly.
     #[serde(default)]
     pub native_binding_provisional: bool,
+    /// Durable current hosted-terminal metadata. Raw VT/token is never stored.
+    #[serde(default)]
+    pub terminal_id: String,
+    #[serde(default)]
+    pub terminal_alive: bool,
+    #[serde(default)]
+    pub terminal_background: bool,
     pub model: String,
     pub effort: String,
     pub messages: Vec<ChatMessage>,
@@ -449,6 +456,9 @@ impl Session {
             native_session_id: None,
             native_thread_history: Vec::new(),
             native_binding_provisional: false,
+            terminal_id: String::new(),
+            terminal_alive: false,
+            terminal_background: false,
             model,
             effort,
             messages: Vec::new(),

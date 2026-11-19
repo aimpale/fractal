@@ -16,7 +16,8 @@ use crate::ipc::Client;
 use crate::model::new_id;
 use crate::protocol::{
     CommandEnvelope, Snapshot, WireReply, OP_CHAT_PERMISSION, OP_CHAT_STOP, OP_SHUTDOWN, OP_SNAPSHOT,
-    OP_TERMINAL_CLOSE, OP_TERMINAL_WRITE, OP_WORK_REVOKE, OP_WORK_STOP, PROTOCOL,
+    OP_TERMINAL_CLOSE, OP_TERMINAL_WRITE, OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
+    OP_WORK_REVOKE, OP_WORK_STOP, PROTOCOL,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,7 +95,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn is_control(op: &str) -> bool {
-    matches!(op, OP_CHAT_STOP | OP_CHAT_PERMISSION | OP_WORK_STOP | OP_WORK_REVOKE | OP_SHUTDOWN | OP_TERMINAL_WRITE | OP_TERMINAL_CLOSE)
+    matches!(op, OP_CHAT_STOP | OP_CHAT_PERMISSION | OP_WORK_STOP | OP_WORK_REVOKE | OP_SHUTDOWN | OP_TERMINAL_WRITE | OP_TERMINAL_CLOSE | OP_TERMINAL_BACKGROUND | OP_TERMINAL_TERMINATE | OP_WINDOW_CLOSE)
 }
 
 fn epoch_label(epoch: Option<u64>) -> String {

@@ -99,6 +99,12 @@ pub struct SessionSummary {
     pub mode: String,
     pub work_id: Option<String>,
     pub recovery_state: String,
+    #[serde(default)]
+    pub terminal_id: String,
+    #[serde(default)]
+    pub terminal_alive: bool,
+    #[serde(default)]
+    pub terminal_background: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -266,6 +272,10 @@ pub struct TerminalView {
     pub hosted_alive: bool,
     #[serde(default)]
     pub renderer_available: bool,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub recovery_deadline_ms: Option<u64>,
     pub history: bool,
     pub reason: String,
 }
@@ -458,6 +468,7 @@ mod tests {
             id: format!("s{n}"), project_id: None, title: format!("t{n}"), provider: "codex".into(),
             updated_at: n as u64, message_count: 0, draft_revision: 0, config_revision: 0,
             mode: "chat".into(), work_id: None, recovery_state: "idle".into(),
+            terminal_id: String::new(), terminal_alive: false, terminal_background: false,
         }).collect();
         let first = page_items(&items, 3, "all", None).unwrap();
         assert!(!first.complete);

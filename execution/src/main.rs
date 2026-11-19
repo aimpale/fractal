@@ -211,7 +211,7 @@ fn print_work(work: &WorkRecord) {
 fn command_host(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let cwd = value(args, "--cwd").map(PathBuf::from);
-    host::run(host::HostOptions { home, cwd }).map_err(CliError::new)
+    host::run(host::HostOptions { home, cwd, recovery_grace: std::time::Duration::from_secs(30) }).map_err(CliError::new)
 }
 
 fn command_status(args: &[String]) -> Result<(), CliError> {

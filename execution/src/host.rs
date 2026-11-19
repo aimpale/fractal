@@ -38,6 +38,7 @@ use crate::protocol::{
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
     OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
     OP_TERMINAL_OPEN, OP_TERMINAL_ATTACH, OP_TERMINAL_SNAPSHOT, OP_TERMINAL_WRITE, OP_TERMINAL_CLOSE,
+    OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
     OP_VIEWER_SAVE, OP_WORK_INSPECT,
     OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
@@ -298,6 +299,10 @@ struct LiveSession {
     #[cfg(windows)]
     hosted: Option<HostedTerminal>,
     #[cfg(windows)]
+    hosted_background: bool,
+    #[cfg(windows)]
+    hosted_recovery_deadline: Option<Instant>,
+    #[cfg(windows)]
     input_generation: u64,
     /// GUI-visible bridge approvals: permission id -> (bridge key, native method).
     #[cfg(windows)]
@@ -497,6 +502,10 @@ impl LiveSession {
             #[cfg(windows)]
             hosted: None,
             #[cfg(windows)]
+            hosted_background: false,
+            #[cfg(windows)]
+            hosted_recovery_deadline: None,
+            #[cfg(windows)]
             input_generation: 0,
             #[cfg(windows)]
             bridge_permissions: HashMap::new(),
@@ -573,6 +582,9 @@ impl LiveSession {
 pub struct HostOptions {
     pub home: PathBuf,
     pub cwd: Option<PathBuf>,
+    /// Provisional crash-recovery grace for orphan non-background PTYs.
+    /// Production default is not accepted until measured by Root.
+    pub recovery_grace: Duration,
 }
 
 /// The confirmed IPC connection that issued the command currently in the
@@ -648,6 +660,7 @@ pub struct Host {
     shutdown: bool,
     no_clients_since: Option<Instant>,
     closing_since: Option<Instant>,
+    recovery_grace: Duration,
     client: Option<ClientContext>,
     /// One memory epoch for the whole authority; all tabs share it.
     e1_memory_epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -669,6 +682,7 @@ pub struct Host {
 }
 
 pub fn run(options: HostOptions) -> Result<(), String> {
+    let recovery_grace = options.recovery_grace;
     let home = ipc::canonical_home(&options.home).map_err(|e| format!("authority home unavailable: {e}"))?;
     let default_cwd = options
         .cwd
@@ -741,6 +755,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         shutdown: false,
         no_clients_since: None,
         closing_since: None,
+        recovery_grace,
         client: None,
         e1_memory_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         e1_gate: Arc::new(Mutex::new(())),
@@ -1230,6 +1245,9 @@ impl Host {
                 if hosted.renderer_owner.as_ref().is_some_and(|owner| owner.0 == client_id) {
                     hosted.renderer_owner = None;
                     hosted.renderer_token.clear();
+                    if hosted.alive && !live.hosted_background {
+                        live.hosted_recovery_deadline = Some(Instant::now() + self.recovery_grace);
+                    }
                 }
             }
         }
@@ -1392,6 +1410,9 @@ impl Host {
             OP_TERMINAL_SNAPSHOT => self.command_terminal_snapshot(&command),
             OP_TERMINAL_WRITE => self.command_terminal_write(&command),
             OP_TERMINAL_CLOSE => self.command_terminal_close(&command),
+            OP_TERMINAL_BACKGROUND => self.command_terminal_background(&command),
+            OP_TERMINAL_TERMINATE => self.command_terminal_terminate(&command),
+            OP_WINDOW_CLOSE => self.command_window_close(&command),
             OP_ATTACHMENT_PREPARE => self.command_attachment_prepare(&command),
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
@@ -2471,6 +2492,9 @@ impl Host {
             mode: session.mode.clone(),
             work_id: session.work_id.clone(),
             recovery_state: session.observed_recovery(live_busy).to_string(),
+            terminal_id: session.terminal_id.clone(),
+            terminal_alive: session.terminal_alive,
+            terminal_background: session.terminal_background,
         })
     }
 
@@ -2616,6 +2640,8 @@ impl Host {
                     managed_terminal_id: live.and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.terminal_id.clone()).unwrap_or_default(),
                     hosted_alive: live.is_some_and(|live| live.hosted_retained()),
                     renderer_available: live.and_then(|live| live.hosted.as_ref()).is_some_and(|hosted| hosted.alive && hosted.renderer_owner.is_some()),
+                    background: live.is_some_and(|live| live.hosted_background),
+                    recovery_deadline_ms: live.and_then(|live| live.hosted_recovery_deadline).map(|deadline| now_ms().saturating_add(deadline.saturating_duration_since(Instant::now()).as_millis() as u64)),
                     history: !session.messages.is_empty(),
                     reason: live.filter(|live| live.terminal_endpoint().is_empty())
                         .map(|_| "socket backend is not active".to_string()).unwrap_or_default(),
@@ -3151,6 +3177,9 @@ impl Host {
             "renderer_token": hosted.map(|hosted| hosted.renderer_token.clone()).unwrap_or_default(),
             "hosted_alive": hosted.is_some_and(|hosted| hosted.alive),
             "renderer_available": hosted.is_some_and(|hosted| hosted.alive && hosted.renderer_owner.is_some()),
+            "background": self.live.get(session_id).is_some_and(|live| live.hosted_background),
+            "recovery_deadline_ms": self.live.get(session_id).and_then(|live| live.hosted_recovery_deadline)
+                .map(|deadline| now_ms().saturating_add(deadline.saturating_duration_since(Instant::now()).as_millis() as u64)),
             "endpoint": live.map(|live| live.terminal_endpoint().to_string()).unwrap_or_default(),
             "thread_id": session.and_then(|session| session.native_session_id.clone()).unwrap_or_default(),
             "owner": live.map(|live| live.input_lease.clone()).unwrap_or_default(),
@@ -3210,6 +3239,13 @@ impl Host {
                 initial_sent: false,
                 alive: true,
             });
+            live.hosted_background = false;
+            live.hosted_recovery_deadline = None;
+        }
+        if let Some(state) = self.state.session_mut(&session_id) {
+            state.terminal_id = terminal_id.clone();
+            state.terminal_alive = true;
+            state.terminal_background = false;
         }
         self.no_clients_since = None;
         self.closing_since = None;
@@ -3249,6 +3285,9 @@ impl Host {
             let token = uuid::Uuid::new_v4().to_string();
             hosted.renderer_token = token;
             hosted.revision = hosted.revision.saturating_add(1);
+        }
+        if let Some(live) = self.live.get_mut(&session_id) {
+            live.hosted_recovery_deadline = None;
         }
         let snapshot = self.live.get_mut(&session_id)
             .and_then(|live| live.hosted.as_mut())
@@ -3347,6 +3386,12 @@ impl Host {
             }
             hosted.alive = false;
             hosted.renderer_owner = None;
+            live.hosted_background = false;
+            live.hosted_recovery_deadline = None;
+        }
+        if let Some(state) = self.state.session_mut(&session_id) {
+            state.terminal_alive = false;
+            state.terminal_background = false;
         }
         self.bridge_generation = self.bridge_generation.saturating_add(1);
         let generation = self.bridge_generation;
@@ -3462,6 +3507,111 @@ impl Host {
             renderer_owner: hosted.renderer_owner.clone(),
             closed: command.op == OP_TERMINAL_CLOSE || !hosted.alive,
         });
+    }
+
+    #[cfg(windows)]
+    fn command_terminal_background(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(session_id) = session_id_from(command) else { return self.reject(command, "invalid_argument", "session_id missing"); };
+        let Some(terminal_id) = command.payload.get("terminal_id").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "terminal_id missing"); };
+        let Some(token) = command.payload.get("renderer_token").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "renderer_token missing"); };
+        if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted background requires the current confirmed GUI"); }
+        let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
+        let Some(live) = self.live.get_mut(&session_id) else { return self.reject(command, "not_found", "live session missing"); };
+        let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id && hosted.alive) else { return self.reject(command, "not_found", "hosted terminal is not live"); };
+        if hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1)) {
+            return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+        }
+        live.hosted_background = true;
+        live.hosted_recovery_deadline = None;
+        if let Some(state) = self.state.session_mut(&session_id) { state.terminal_background = true; }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal retained in background");
+        receipt.result = self.hosted_json(&session_id, false);
+        receipt
+    }
+
+    #[cfg(windows)]
+    fn command_terminal_terminate(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(session_id) = session_id_from(command) else { return self.reject(command, "invalid_argument", "session_id missing"); };
+        let Some(terminal_id) = command.payload.get("terminal_id").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "terminal_id missing"); };
+        let Some(token) = command.payload.get("renderer_token").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "renderer_token missing"); };
+        if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted terminate requires the current confirmed GUI"); }
+        let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
+        let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session not found"); };
+        let Some(live) = self.live.get_mut(&session_id) else { return self.reject(command, "not_found", "live session missing"); };
+        let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
+        if hosted.renderer_owner.is_some() && (hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1))) {
+            return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+        }
+        if hosted.alive { hosted.terminal.stop(); }
+        hosted.alive = false;
+        hosted.renderer_owner = None;
+        live.hosted_background = false;
+        live.hosted_recovery_deadline = None;
+        if let Some(state) = self.state.session_mut(&session_id) {
+            state.terminal_alive = false;
+            state.terminal_background = false;
+        }
+        self.bridge_generation = self.bridge_generation.saturating_add(1);
+        let generation = self.bridge_generation;
+        live.input_lease = "gui".into();
+        live.input_generation = generation;
+        let thread_id = session.native_session_id.clone().unwrap_or_default();
+        if let Some(bridge) = &live.bridge {
+            bridge.update_binding(BridgeLeaseOwner::Gui, generation, &thread_id, session.context_generation);
+        }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal explicitly terminated; pending approval not auto-answered");
+        receipt.result = serde_json::json!({
+            "terminal_id": terminal_id,
+            "closed": true,
+            "owner": "gui",
+            "endpoint": live.terminal_endpoint(),
+            "thread_id": thread_id,
+            "input_generation": generation,
+        });
+        receipt
+    }
+
+    #[cfg(windows)]
+    fn command_window_close(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let owner = self.client.as_ref().map(|client| client.effective_owner()).map(|(id, generation)| (id.to_string(), generation)).unwrap_or_default();
+        if owner.0.is_empty() {
+            return self.reject(command, "stale_client", "window.close requires a verified logical GUI owner");
+        }
+        let ids: Vec<String> = self.live.iter()
+            .filter(|(_, live)| live.gui_owner_client_id == owner.0 && live.gui_owner_generation == owner.1)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return self.reject(command, "stale_client", "window.close owner has no owned logical sessions");
+        }
+        let mut closed = Vec::new();
+        let mut background = Vec::new();
+        for id in ids {
+            let Some(live) = self.live.get_mut(&id) else { continue; };
+            let Some(hosted) = live.hosted.as_mut() else { continue; };
+            if !hosted.alive { continue; }
+            if live.hosted_background {
+                background.push(hosted.terminal_id.clone());
+                continue;
+            }
+            hosted.terminal.stop();
+            hosted.alive = false;
+            hosted.renderer_owner = None;
+            live.hosted_background = false;
+            live.hosted_recovery_deadline = None;
+            closed.push(hosted.terminal_id.clone());
+            if let Some(state) = self.state.session_mut(&id) {
+                state.terminal_alive = false;
+                state.terminal_background = false;
+            }
+        }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "normal window close completed for owned non-background terminals");
+        receipt.result = serde_json::json!({
+            "owner": owner.0,
+            "closed_terminal_ids": closed,
+            "background_terminal_ids": background,
+        });
+        receipt
     }
 
     /// Read-only current rule address for this logical session. A tab that
@@ -5298,6 +5448,12 @@ impl Host {
         let Some(hosted) = live.hosted.as_mut() else { return false; };
         if !hosted.alive { return false; }
         hosted.alive = false;
+        live.hosted_background = false;
+        live.hosted_recovery_deadline = None;
+        if let Some(state) = self.state.session_mut(session_id) {
+            state.terminal_alive = false;
+            state.terminal_background = false;
+        }
         if live.input_lease == "terminal" {
             self.bridge_generation = self.bridge_generation.saturating_add(1);
             let generation = self.bridge_generation;
@@ -5317,17 +5473,42 @@ impl Host {
     }
 
     #[cfg(windows)]
+    fn expire_orphan_hosted(&mut self, session_id: &str) -> bool {
+        let Some(live) = self.live.get_mut(session_id) else { return false; };
+        let Some(hosted) = live.hosted.as_mut() else { return false; };
+        if !hosted.alive || live.hosted_background || live.hosted_recovery_deadline.is_none() {
+            return false;
+        }
+        hosted.terminal.stop();
+        hosted.alive = false;
+        hosted.renderer_owner = None;
+        live.hosted_background = false;
+        live.hosted_recovery_deadline = None;
+        if let Some(state) = self.state.session_mut(session_id) {
+            state.terminal_alive = false;
+            state.terminal_background = false;
+        }
+        true
+    }
+
+    #[cfg(windows)]
     fn poll_hosted(&mut self) -> bool {
         let ids: Vec<String> = self.live.iter().filter(|(_, live)| live.hosted.is_some()).map(|(id, _)| id.clone()).collect();
         let mut changed = false;
         for id in ids {
             let mut finished = false;
+            let mut expired = false;
             let mut initial_ready = false;
             let mut initial = None;
             if let Some(live) = self.live.get_mut(&id) {
                 let Some(hosted) = live.hosted.as_mut() else { continue; };
                 if hosted.alive && hosted.terminal.is_finished() {
                     finished = true;
+                }
+                if hosted.alive && !live.hosted_background
+                    && live.hosted_recovery_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    expired = true;
                 }
                 if hosted.alive && !hosted.initial_sent && live.input_lease == "terminal" && live.bridge_active {
                     let session_ready = self.state.session(&id).is_some_and(|session| {
@@ -5344,6 +5525,8 @@ impl Host {
                 }
             }
             if finished && self.settle_hosted_exit(&id) {
+                changed = true;
+            } else if expired && self.expire_orphan_hosted(&id) {
                 changed = true;
             }
             if initial_ready {

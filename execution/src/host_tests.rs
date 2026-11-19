@@ -88,6 +88,7 @@ impl Fixture {
                 shutdown: false,
                 no_clients_since: None,
                 closing_since: None,
+                recovery_grace: Duration::from_secs(1),
                 client: None,
                 e1_memory_epoch,
                 e1_gate,
@@ -1500,6 +1501,141 @@ fn last_client_closing_addresses_the_exact_attempt() {
     assert!(f.host.closing_since.is_some());
     let command = f.native.try_recv().expect("closing command");
     assert!(matches!(command, crate::backend::Command::Cancel { attempt_id } if attempt_id == "exact"));
+}
+
+#[cfg(windows)]
+#[test]
+fn explicit_background_survives_window_close_and_terminate_finishes_it() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 41);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 41;
+        live.input_lease = "terminal".into();
+        live.input_generation = 11;
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-bg".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-bg".into(),
+            renderer_owner: Some(("client-1".into(), 41)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let owner = ClientContext { client_id: "client-1".into(), generation: 41, owner_client_id: None, owner_generation: None };
+    let background = f.host.handle_command_with_client(f.command(
+        "background-exact", OP_TERMINAL_BACKGROUND,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-bg","renderer_token":"token-bg"}),
+    ), Some(owner.clone()));
+    assert_eq!(background.receipt.outcome, "accepted", "{}", background.receipt.message);
+    assert_eq!(background.receipt.result["background"], true);
+    assert!(f.host.state.session(&session).unwrap().terminal_background);
+    let close = f.host.handle_command_with_client(f.command(
+        "window-close-bg", OP_WINDOW_CLOSE, serde_json::Value::Null, serde_json::Value::Null,
+    ), Some(owner.clone()));
+    assert_eq!(close.receipt.outcome, "accepted", "{}", close.receipt.message);
+    assert!(close.receipt.result["closed_terminal_ids"].as_array().unwrap().is_empty());
+    assert_eq!(close.receipt.result["background_terminal_ids"][0], "terminal-bg");
+    assert!(f.host.live.get(&session).unwrap().hosted_retained());
+    let terminate = f.host.handle_command_with_client(f.command(
+        "terminate-bg", OP_TERMINAL_TERMINATE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-bg","renderer_token":"token-bg"}),
+    ), Some(owner));
+    assert_eq!(terminate.receipt.outcome, "accepted", "{}", terminate.receipt.message);
+    assert!(!f.host.live.get(&session).unwrap().hosted_retained());
+    assert!(!f.host.state.session(&session).unwrap().terminal_alive);
+}
+
+#[cfg(windows)]
+#[test]
+fn crash_grace_reattaches_same_pty_then_expires_orphan() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 43);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 43;
+        live.input_lease = "terminal".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-crash".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-crash".into(),
+            renderer_owner: Some(("client-1".into(), 43)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    f.host.note_client_gone("client-1");
+    assert!(f.host.live.get(&session).unwrap().hosted_recovery_deadline.is_some());
+    f.host.attached_clients.insert("client-2".into(), 44);
+    let attach = f.host.handle_command_with_client(f.command(
+        "crash-reattach", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-crash"}),
+    ), Some(ClientContext { client_id: "client-2".into(), generation: 44, owner_client_id: None, owner_generation: None }));
+    assert_eq!(attach.receipt.outcome, "accepted", "{}", attach.receipt.message);
+    assert!(f.host.live.get(&session).unwrap().hosted_recovery_deadline.is_none());
+    f.host.note_client_gone("client-2");
+    f.host.live.get_mut(&session).unwrap().hosted_recovery_deadline = Some(Instant::now() - Duration::from_secs(1));
+    f.host.poll_hosted();
+    assert!(!f.host.live.get(&session).unwrap().hosted_retained());
+}
+
+#[cfg(windows)]
+#[test]
+fn window_close_finishes_owned_non_background_terminal() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 42);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 42;
+        live.input_lease = "terminal".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-close".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-close".into(),
+            renderer_owner: Some(("client-1".into(), 42)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let close = f.host.handle_command_with_client(f.command(
+        "window-close", OP_WINDOW_CLOSE, serde_json::Value::Null, serde_json::Value::Null,
+    ), Some(ClientContext { client_id: "client-1".into(), generation: 42, owner_client_id: None, owner_generation: None }));
+    assert_eq!(close.receipt.outcome, "accepted", "{}", close.receipt.message);
+    assert_eq!(close.receipt.result["closed_terminal_ids"][0], "terminal-close");
+    assert!(!f.host.live.get(&session).unwrap().hosted_retained());
 }
 
 #[cfg(windows)]
@@ -3044,7 +3180,7 @@ fn future_control_refuses_startup_before_state_journal_or_default_project_effect
     let original_control = std::fs::read(home.join("control.db")).unwrap();
     let absent_project = dir.path().join("must-not-be-created");
     assert!(!home.join("command-journal-v1.jsonl").exists());
-    assert!(run(HostOptions { home:home.clone(), cwd:Some(absent_project.clone()) }).is_err());
+    assert!(run(HostOptions { home:home.clone(), cwd:Some(absent_project.clone()), recovery_grace: Duration::from_secs(1) }).is_err());
     assert_eq!(std::fs::read(store::state_path(&home)).unwrap(), original_state);
     assert_eq!(std::fs::read(home.join("control.db")).unwrap(), original_control);
     assert!(!home.join("command-journal-v1.jsonl").exists());
@@ -3158,7 +3294,7 @@ fn missing_journal_on_initialized_home_refuses_before_mutation() {
     store::save(&home, &state).unwrap();
     let before = std::fs::read(store::state_path(&home)).unwrap();
     let absent_project = dir.path().join("must-not-be-created");
-    assert!(run(HostOptions { home:home.clone(), cwd:Some(absent_project.clone()) }).is_err());
+    assert!(run(HostOptions { home:home.clone(), cwd:Some(absent_project.clone()), recovery_grace: Duration::from_secs(1) }).is_err());
     assert_eq!(std::fs::read(store::state_path(&home)).unwrap(), before);
     assert!(!home.join("command-journal-v1.jsonl").exists());
     assert!(!home.join("control.db").exists());
@@ -4129,3 +4265,4 @@ fn b03_capacity_and_ttl_retire_only_idle_actor_preserving_busy_permission_coordi
         assert!(f.host.state.session(busy).unwrap().in_flight.is_some());
     }
 }
+
