@@ -81,7 +81,9 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         host_epoch: 1, terminal_id: "T-A".into(), binding: binding_a,
         contract: TerminalContract::default(), open_failure: None,
     });
+    let recorder = fixture.record_commands();
     let commands = fixture.commands.clone();
+    let base = commands.lock().unwrap().len();
     let close_cmd = CommandEnvelope {
         protocol: PROTOCOL, kind: "command".into(), request_id: "close-1".into(),
         op: OP_TERMINAL_CLOSE.into(), target: serde_json::json!({"session_id":"A"}),
@@ -93,6 +95,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B"}),
     };
     fixture.ui.on_terminal_close_reply(&close_cmd, &close_reply);
+    wait_for_command_count(&commands, base + 1);
     assert_eq!(fixture.ui.terminal.as_ref().unwrap().binding, binding_b, "canonical close thread/endpoint must replace local A");
     let lease_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
     let lease_reject = desk::HostReply {
@@ -108,7 +111,8 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     let failure = fixture.ui.terminal_return_failure.as_ref().expect("failed lease latches exact B");
     assert_eq!(failure.binding, binding_b);
     assert!(fixture.ui.terminal_open);
-    let after_reject = commands.lock().unwrap().len();
+    let after_reject = base + 1;
+    wait_for_command_count(&commands, after_reject);
 
     for revision in 2..102u64 {
         let request_id = format!("finished-{revision}");
@@ -128,15 +132,17 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         };
         fixture.ui.on_terminal_snapshot_reply(&command, &reply);
     }
+    std::thread::sleep(Duration::from_millis(40));
     assert_eq!(commands.lock().unwrap().len(), after_reject, "finished snapshots must not send close/lease");
     assert!(fixture.ui.terminal_open, "composer remains blocked after rejected handback");
     assert!(fixture.ui.terminal.is_some());
 
     fixture.ui.terminal_close();
     assert!(fixture.ui.pending_terminal_retry.is_some(), "explicit Return starts one read-only reconcile");
-    assert_eq!(commands.lock().unwrap().len(), after_reject + 1, "explicit Return sends only one inspect");
+    wait_for_command_count(&commands, after_reject + 1);
     let retry_req = fixture.ui.pending_terminal_retry.as_ref().unwrap().request_id.clone();
     fixture.ui.terminal_close();
+    std::thread::sleep(Duration::from_millis(40));
     assert_eq!(commands.lock().unwrap().len(), after_reject + 1, "second click during reconcile adds no request");
 
     let mut retry_view = inspect_value("A", None);
@@ -156,7 +162,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     };
     fixture.ui.on_terminal_return_retry(&retry_cmd, &retry_reply);
     assert_eq!(fixture.ui.pending_terminal_return.as_ref().unwrap().step, TerminalStep::Close);
-    assert_eq!(commands.lock().unwrap().len(), after_reject + 2, "reconcile sends exactly one close");
+    wait_for_command_count(&commands, after_reject + 2);
     let close2 = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
     let close2_cmd = CommandEnvelope {
         protocol: PROTOCOL, kind: "command".into(), request_id: close2,
@@ -171,6 +177,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     // Use the actual request id emitted by the explicit close.
     let close2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..close2_cmd };
     fixture.ui.on_terminal_close_reply(&close2_cmd, &close2_reply);
+    wait_for_command_count(&commands, after_reject + 3);
     let lease2_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
     let lease2_cmd = CommandEnvelope {
         protocol: PROTOCOL, kind: "command".into(), request_id: lease2_req,
@@ -185,6 +192,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     };
     let lease2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..lease2_cmd };
     fixture.ui.on_terminal_lease(&lease2_cmd, &lease2_reply);
+    wait_for_command_count(&commands, after_reject + 4);
     assert!(fixture.ui.terminal.is_some(), "accepted close/lease without matching SessionView must not unlock");
     assert!(fixture.ui.terminal_open);
     let mut confirm_view = inspect_value("A", None);
@@ -199,6 +207,8 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     };
     let confirm_view = serde_json::from_value::<fractal_execution::presentation::SessionView>(confirm_view).unwrap();
     fixture.ui.handle_return_confirm("A", &confirm_reply, Some(confirm_view));
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 4, "matching confirm sends no extra command");
     assert!(fixture.ui.terminal.is_none(), "matching canonical view completes handback");
     assert!(!fixture.ui.terminal_open);
     assert!(fixture.ui.terminal_return_failure.is_none());
@@ -227,11 +237,14 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         "terminal_id":"T-A", "endpoint":"endpoint-A", "thread_id":"thread-A", "input_generation":4
     });
     fixture.ui.on_terminal_close_reply(&stale_command, &stale_reply);
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 4, "stale receipt sends no command");
     assert_eq!(fixture.ui.terminal.as_ref().unwrap().binding, binding_b);
     assert_eq!(fixture.ui.terminal_endpoint, "endpoint-B");
     assert_eq!(fixture.ui.terminal_thread, "thread-B");
     assert!(fixture.ui.terminal_open);
     assert!(fixture.ui.pending_terminal_return.is_none());
+    drop(recorder);
 }
 
 #[test]
@@ -517,6 +530,29 @@ fn r4_bare_slash_edit_enters_the_native_adapter_with_consumed_gui_draft() {
 }
 
 struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
+struct CommandRecorder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for CommandRecorder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+    }
+}
+fn wait_for_command_count(
+    commands: &std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>,
+    expected: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = commands.lock().unwrap().len();
+        assert!(count <= expected, "unexpected extra command: got {count}, expected {expected}");
+        if count == expected { return; }
+        assert!(Instant::now() < deadline, "timed out waiting for {expected} fixture commands; got {count}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 struct FixtureHome(PathBuf);
 struct FixtureServer(Option<fractal_execution::ipc::ServerHandle>);
 impl FixtureServer {
@@ -557,6 +593,26 @@ impl ViewerFixture {
         ui.apply_snapshot(snapshot);
         Self { ui, server:FixtureServer(Some(server)), home:home.clone(), commands:Default::default(), _cleanup:FixtureHome(home) }
     }
+    fn record_commands(&mut self) -> CommandRecorder {
+        let server = self.server.take().unwrap();
+        let commands = self.commands.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let server = FixtureServer(Some(server));
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match server.incoming.recv_timeout(Duration::from_millis(20)) {
+                    Ok(fractal_execution::ipc::ServerIncoming::Command { command, .. }) => {
+                        commands.lock().unwrap().push(command);
+                    }
+                    _ => {}
+                }
+            }
+            server.stop();
+        });
+        CommandRecorder { stop, handle: Some(handle) }
+    }
+
     fn respond(&mut self, op: &'static str, mut snapshot: Snapshot) -> std::thread::JoinHandle<()> {
         self.respond_sequence(vec![op],snapshot)
     }
