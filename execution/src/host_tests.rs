@@ -481,6 +481,11 @@ impl Fixture {
     fn next_prompt(&mut self) -> String {
         match self.native.try_recv().expect("native prompt") {
             NativeCommand::Prompt { text, .. } => text,
+            NativeCommand::PromptInput { text, memo: Some(memo), mark: Some(mark), .. } =>
+                format!("{}\n\n{}\n\n{}", memo.text, mark.text, text),
+            NativeCommand::PromptInput { text, memo: Some(memo), mark: None, .. } => format!("{}\n\n{}", memo.text, text),
+            NativeCommand::PromptInput { text, memo: None, mark: Some(mark), .. } => format!("{}\n\n{}", mark.text, text),
+            NativeCommand::PromptInput { text, memo: None, mark: None, .. } => text,
             NativeCommand::PromptWithMemo { text, memo, mark: Some(mark), .. } =>
                 format!("{}\n\n{}\n\n{}", memo.text, mark.text, text),
             NativeCommand::PromptWithMemo { text, memo, mark: None, .. } => format!("{}\n\n{}", memo.text, text),
@@ -1343,6 +1348,29 @@ fn last_client_closing_addresses_the_exact_attempt() {
 }
 
 #[test]
+fn bare_gui_send_carries_input_identity_and_fence() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let reply = f.host.handle_command(f.command(
+        "bare-fenced",
+        OP_CHAT_SEND,
+        serde_json::json!({"session_id":session}),
+        send_payload("bare ordinary input"),
+    ));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    let attempt = reply.receipt.result["attempt_id"].as_str().unwrap().to_string();
+    let NativeCommand::PromptInput { attempt_id, memo, mark, fence, input, .. } = f.native.try_recv().unwrap() else {
+        panic!("bare GUI send did not use PromptInput");
+    };
+    assert_eq!(attempt_id, attempt);
+    assert_eq!(input.attempt_id, attempt);
+    assert!(memo.is_none() && mark.is_none());
+    assert!(input.client_generation > 0);
+    assert!(fence.check_input(&input).is_ok());
+}
+
+#[test]
 fn native_bridge_input_and_upstream_helpers_are_bounded() {
     let params = serde_json::json!({
         "input": [
@@ -1745,13 +1773,15 @@ fn e1_handshake_client_generation_reaches_the_actor_admission() {
         f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
         "accepted"
     );
+    f.host.attached_clients.insert("client-test".into(), 9);
     let reply = f.host.handle_command_with_client(
         f.command("e1-handshake", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("проверка поколения клиента")),
         Some(ClientContext { client_id: "client-test".into(), generation: 9 }),
     );
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let (memo, fence) = match f.native.try_recv().expect("prompt") {
-        NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
+        NativeCommand::PromptInput { memo: Some(memo), fence, .. }
+        | NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
         other => panic!("expected a memo prompt, got {other:?}"),
     };
     assert_eq!(memo.client_generation, 9, "handshake generation, not the native connection epoch");
@@ -1777,7 +1807,8 @@ fn e1_withdraw_between_admission_and_actor_write_is_fenced() {
         "accepted"
     );
     let (memo, fence) = match f.native.try_recv().expect("prompt") {
-        NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
+        NativeCommand::PromptInput { memo: Some(memo), fence, .. }
+        | NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
         other => panic!("expected a memo prompt, got {other:?}"),
     };
     assert!(fence.check(&memo).is_ok(), "the memo is current when queued");
@@ -1999,7 +2030,8 @@ fn e1_withdraw_in_another_tab_fences_a_queued_memo() {
         "accepted"
     );
     let (memo, fence) = match native.try_recv().expect("memo prompt") {
-        NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
+        NativeCommand::PromptInput { memo: Some(memo), fence, .. }
+        | NativeCommand::PromptWithMemo { memo, fence, .. } => (memo, fence),
         other => panic!("expected a memo prompt, got {other:?}"),
     };
     assert!(fence.check(&memo).is_ok());
@@ -2023,13 +2055,13 @@ fn e1_input_owner_leave_before_write_drops_only_the_memo() {
         "accepted"
     );
     f.host.live.get_mut(&session).unwrap().connected = false;
+    f.host.attached_clients.insert("client-owner".into(), 9);
     let reply = f.host.handle_command_with_client(
         f.command("e1-owner-queued", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("сводка после ухода владельца")),
         Some(ClientContext { client_id: "client-owner".into(), generation: 9 }),
     );
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     assert!(f.host.live.get(&session).unwrap().queued.is_some());
-    f.host.attached_clients.insert("client-owner".into(), 9);
     f.host.note_client_gone("client-owner");
     f.ready_codex(&session);
     f.host.try_send_queued(&session).expect("ordinary send continues");
@@ -2596,7 +2628,7 @@ fn reference_context_is_not_stored_as_the_user_origin() {
     let reply = f.host.handle_command(f.command("send-rule", OP_CHAT_SEND, serde_json::json!({"session_id": session}), send_payload("do the task")));
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let prompt = match f.native.try_recv().unwrap() {
-        NativeCommand::Prompt { text, .. } => text,
+        NativeCommand::Prompt { text, .. } | NativeCommand::PromptInput { text, .. } => text,
         other => panic!("expected prompt, got {other:?}"),
     };
     assert!(prompt.contains("[Fractal reference context]"));
@@ -2663,7 +2695,7 @@ fn requested_config_stays_pending_until_native_observation() {
     assert!(!f.host.live.get(&session).unwrap().config_pending);
     let mut saw_prompt = false;
     while let Ok(command) = f.native.try_recv() {
-        if matches!(command, NativeCommand::Prompt { .. }) { saw_prompt = true; }
+        if matches!(command, NativeCommand::Prompt { .. } | NativeCommand::PromptInput { .. }) { saw_prompt = true; }
     }
     assert!(!saw_prompt);
 }
@@ -2854,7 +2886,9 @@ fn addressed_return_defers_busy_then_uses_the_original_primary_once_after_viewer
     });
     assert!(f.host.drive_addressed_return());
     responder.join().unwrap();
-    assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt {attempt_id,..} if attempt_id=="return-ntf-1"));
+    assert!(matches!(f.native.try_recv().unwrap(),
+        NativeCommand::Prompt {attempt_id,..} | NativeCommand::PromptInput {attempt_id,..}
+        if attempt_id=="return-ntf-1"));
     assert!(f.host.live.get(&id).unwrap().turn.ctx.is_none());
     assert!(f.host.live.get(&id).unwrap().turn.native_command);
     assert_eq!(f.host.state.session(&id).unwrap().native_session_id.as_deref(),Some("thread-a"));
@@ -3194,7 +3228,7 @@ fn b03_incompatible_busy_permission_and_coordinator_actors_refuse_without_retire
             "busy" => {
                 let send = f.host.handle_command(f.command("busy-send", OP_CHAT_SEND, serde_json::json!({"session_id": id}), send_payload("held attempt")));
                 assert_eq!(send.receipt.outcome, "accepted");
-                assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+                assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Prompt { .. } | NativeCommand::PromptInput { .. }));
             }
             "permission" => b03_permission(&mut f, &id),
             "coordinator" => f.host.work_session = Some(id.clone()),
@@ -3224,7 +3258,7 @@ fn b03_four_pinned_actors_refuse_fifth_until_exact_stop_terminal_releases_a_slot
     let send = f.host.handle_command(f.command("first-busy", OP_CHAT_SEND, serde_json::json!({"session_id": busy}), send_payload("actual held prompt")));
     assert_eq!(send.receipt.outcome, "accepted");
     let attempt = send.receipt.result["attempt_id"].as_str().unwrap().to_string();
-    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+    assert!(matches!(busy_commands.try_recv().unwrap(), NativeCommand::Prompt { .. } | NativeCommand::PromptInput { .. }));
     f.host.apply_native(busy, NativeEvent::TurnStarted { attempt_id: attempt.clone(), turn_id: "held-native-turn".into() });
     b03_permission(&mut f, &actors[1].0);
     f.host.work_session = Some(actors[2].0.clone());
@@ -3271,7 +3305,7 @@ fn b03_capacity_and_ttl_retire_only_idle_actor_preserving_busy_permission_coordi
         let (busy, commands) = &actors[0];
         let send = f.host.handle_command(f.command("keep-busy", OP_CHAT_SEND, serde_json::json!({"session_id":busy}), send_payload("do not evict")));
         assert_eq!(send.receipt.outcome, "accepted");
-        assert!(matches!(commands.try_recv().unwrap(), NativeCommand::Prompt { .. }));
+        assert!(matches!(commands.try_recv().unwrap(), NativeCommand::Prompt { .. } | NativeCommand::PromptInput { .. }));
         b03_permission(&mut f, &actors[1].0);
         f.host.work_session = Some(actors[2].0.clone());
         let expired = Instant::now() - ACTOR_IDLE_TTL - Duration::from_secs(1);

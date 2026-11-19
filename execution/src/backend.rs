@@ -266,6 +266,19 @@ pub enum Command {
         effort: String,
         expected_mode: String,
     },
+    /// Every production ordinary GUI/TUI write: one identity/fence even when
+    /// memo and mark are both absent.
+    PromptInput {
+        attempt_id: String,
+        text: String,
+        memo: Option<crate::handoff::E1Admission>,
+        mark: Option<fractal_mem::E1WithdrawalMark>,
+        fence: E1Fence,
+        input: InputIdentity,
+        model: String,
+        effort: String,
+        expected_mode: String,
+    },
     /// A withdrawal mark without an admitted memo. The mark is metadata for the
     /// exact ACK; its text is composed by the actor.
     PromptWithMark {
@@ -336,10 +349,24 @@ pub struct E1Fence {
     /// Owner-wide memory epoch. Every tab of the same authority shares this
     /// value, so a withdrawal in one tab invalidates a memo queued in another.
     memory_epoch: Arc<AtomicU64>,
+    /// Irreversible Closing fence. Once set, no queued ordinary input may write.
+    closing: Arc<AtomicBool>,
     /// Serializes a rule commit + epoch publication with the actor's final
     /// fence check + input serialization + bounded transport write.
     gate: Arc<Mutex<()>>,
     home: Option<PathBuf>,
+}
+
+/// Identity captured for every ordinary GUI/TUI write. It is deliberately
+/// independent from optional memo/mark preparation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputIdentity {
+    pub attempt_id: String,
+    pub owner_epoch: u64,
+    pub client_generation: u64,
+    pub context_generation: u64,
+    pub connection_id: String,
+    pub thread_id: String,
 }
 
 impl E1Fence {
@@ -360,7 +387,43 @@ impl E1Fence {
         memory_epoch: Arc<AtomicU64>,
         gate: Arc<Mutex<()>>,
     ) -> Self {
-        Self { state: Arc::new(E1FenceState::default()), memory_epoch, gate, home }
+        Self {
+            state: Arc::new(E1FenceState::default()),
+            memory_epoch,
+            closing: Arc::new(AtomicBool::new(false)),
+            gate,
+            home,
+        }
+    }
+
+    pub fn set_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Final write fence for every GUI/TUI ordinary input. Memory epoch is
+    /// intentionally not part of this check: optional memo can be dropped
+    /// while the ordinary input still belongs to its owner.
+    pub fn check_input(&self, input: &InputIdentity) -> Result<(), String> {
+        if self.is_closing() {
+            return Err("input owner is Closing".into());
+        }
+        if input.attempt_id.trim().is_empty() {
+            return Err("input attempt is missing".into());
+        }
+        if self.state.owner_epoch.load(Ordering::SeqCst) != input.owner_epoch {
+            return Err("owner epoch changed after input admission".into());
+        }
+        if self.state.client_generation.load(Ordering::SeqCst) != input.client_generation {
+            return Err("input generation changed after admission".into());
+        }
+        if self.state.context_generation.load(Ordering::SeqCst) != input.context_generation {
+            return Err("context generation changed after admission".into());
+        }
+        Ok(())
     }
 
     pub fn gate(&self) -> Arc<Mutex<()>> {
@@ -2221,7 +2284,18 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
     let mut e1_mark: Option<fractal_mem::E1WithdrawalMark> = None;
     let mut e1_expected_thread: Option<String> = None;
     let mut e1_gate: Option<Arc<Mutex<()>>> = None;
+    let mut e1_input: Option<InputIdentity> = None;
+    let mut e1_fence: Option<E1Fence> = None;
     let cmd = match cmd {
+        Command::PromptInput { attempt_id, text, memo, mark, fence, input, model, effort, expected_mode } => {
+            e1_memo = memo.map(|memo| (memo, fence.clone()));
+            e1_mark = mark;
+            e1_expected_thread = Some(input.thread_id.clone());
+            e1_gate = Some(fence.gate());
+            e1_input = Some(input);
+            e1_fence = Some(fence);
+            Command::Prompt { attempt_id, text, model, effort, expected_mode }
+        }
         Command::PromptWithMemo { attempt_id, text, memo, fence, mark, expected_thread_id, gate, model, effort, expected_mode } => {
             e1_memo = Some((memo, fence));
             e1_mark = mark;
@@ -2316,6 +2390,21 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             // serialization and bounded stdin write. It is released before any
             // RPC response is awaited.
             let gate_guard = e1_gate.as_ref().map(|gate| gate.lock().unwrap());
+            if let (Some(input), Some(fence)) = (&e1_input, &e1_fence) {
+                let fence_error = fence.check_input(input).err().or_else(|| {
+                    (c.thread_id.as_deref() != Some(input.thread_id.as_str()))
+                        .then(|| "native thread changed after input admission".to_string())
+                });
+                if let Some(reason) = fence_error {
+                    let _ = tx.send(Event::TurnUnwritten {
+                        attempt_id: attempt_id.clone(),
+                        reason,
+                        memo_packet_id: e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone()),
+                        mark_event_id: e1_mark.as_ref().map(|mark| mark.event_id.clone()),
+                    });
+                    return;
+                }
+            }
             let expected_thread = e1_expected_thread.take();
             let thread_matches = expected_thread.as_deref()
                 .is_none_or(|expected| Some(expected) == c.thread_id.as_deref());
@@ -4923,6 +5012,40 @@ mod tests {
         assert!(is_auth_error(&json!({"data":{"codexErrorInfo":"unauthorized"}}), None));
         assert!(is_auth_error(&json!({"data":"unauthorized"}), None));
         assert!(!is_auth_error(&json!({"data":{"message":"unauthorized"}}), Some(-32603)));
+    }
+
+    #[test]
+    fn stale_bare_input_fence_is_unwritten_before_any_write() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.thread_id = Some("thread-1".into());
+        c.current_attempt = Some("attempt-1".into());
+        let fence = E1Fence::with_epoch(None, Arc::new(AtomicU64::new(0)));
+        fence.set_identity(1, 2, 1);
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::PromptInput {
+            attempt_id: "attempt-1".into(),
+            text: "stale bare input".into(),
+            memo: None,
+            mark: None,
+            fence,
+            input: InputIdentity {
+                attempt_id: "attempt-1".into(),
+                owner_epoch: 1,
+                client_generation: 1,
+                context_generation: 1,
+                connection_id: "session/1".into(),
+                thread_id: "thread-1".into(),
+            },
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnUnwritten { attempt_id, .. } if attempt_id == "attempt-1")));
+        let Live::Codex(c) = &live else { unreachable!() };
+        assert!(c.pending.is_empty(), "stale input reached the pending/write RPC");
     }
 
     #[test]

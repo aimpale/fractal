@@ -141,6 +141,10 @@ pub struct Session {
     pub title: String,
     pub provider: String,
     pub native_session_id: Option<String>,
+    /// Previous native thread addresses remain readable in the journal after a
+    /// /clear or binding replacement.
+    #[serde(default)]
+    pub native_thread_history: Vec<String>,
     /// The current native thread was created provisionally and has received no
     /// written ordinary input yet. Such a binding is never resumed blindly.
     #[serde(default)]
@@ -433,6 +437,7 @@ impl Session {
             title: title.to_string(),
             provider: provider.to_string(),
             native_session_id: None,
+            native_thread_history: Vec::new(),
             native_binding_provisional: false,
             model,
             effort,
