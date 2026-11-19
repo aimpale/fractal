@@ -4464,3 +4464,38 @@ fn b03_capacity_and_ttl_retire_only_idle_actor_preserving_busy_permission_coordi
     }
 }
 
+
+
+#[test]
+fn late_writer_observation_cannot_change_the_next_attempt_ledger() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some("attempt-b".into());
+        live.turn.pending_attempt = Some("attempt-b".into());
+        live.turn.ctx = Some(TurnContext {
+            schema: "fractal.turn.v1", at_ms: now_ms(), project_id: "p".into(),
+            project_path: f.host.home.to_string_lossy().into_owned(),
+            session_id: session.clone(), provider: "codex".into(),
+            native_session_id: Some("thread-b".into()), model: "m".into(),
+            effort: "low".into(), attempt_id: "attempt-b".into(),
+            user_text: "task b".into(), sent_text: "task b".into(),
+            capabilities: serde_json::Value::Null,
+        });
+    }
+    f.host.apply_native(&session, NativeEvent::WriterObserved {
+        stage: "written".into(), attempt_id: "attempt-b".into(),
+        thread_id: "thread-b".into(), components: None,
+    });
+    let before = serde_json::to_value(&f.host.state.session(&session).unwrap().last_sent).unwrap();
+    assert!(!before.is_null());
+    assert!(!f.host.apply_native(&session, NativeEvent::WriterObserved {
+        stage: "possibly-submitted".into(), attempt_id: "attempt-a".into(),
+        thread_id: "thread-a".into(), components: None,
+    }));
+    assert_eq!(before, serde_json::to_value(&f.host.state.session(&session).unwrap().last_sent).unwrap());
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.turn.writer_thread.as_deref(), Some("thread-b"));
+    assert_eq!(live.turn.ctx.as_ref().unwrap().native_session_id.as_deref(), Some("thread-b"));
+}

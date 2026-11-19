@@ -6563,21 +6563,21 @@ impl Host {
                 true
             }
             NativeEvent::WriterObserved { stage, attempt_id, thread_id, components } => {
-                if let Some(live) = self.live.get_mut(session_id) {
-                    let matches = live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
-                        || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str());
-                    if matches {
-                        if !thread_id.is_empty() {
-                            if let Some(ctx) = live.turn.ctx.as_mut() {
-                                if ctx.attempt_id == attempt_id {
-                                    ctx.native_session_id = Some(thread_id.clone());
-                                }
-                            }
-                            live.turn.writer_thread = Some(thread_id);
-                        }
-                        live.turn.writer_components = components;
-                    }
+                let Some(live) = self.live.get_mut(session_id) else { return false; };
+                let matches = live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
+                    || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str());
+                if !matches {
+                    return false;
                 }
+                if !thread_id.is_empty() {
+                    if let Some(ctx) = live.turn.ctx.as_mut() {
+                        if ctx.attempt_id == attempt_id {
+                            ctx.native_session_id = Some(thread_id.clone());
+                        }
+                    }
+                    live.turn.writer_thread = Some(thread_id);
+                }
+                live.turn.writer_components = components;
                 let truthful_stage = if stage == "written" { "written" } else { "possibly-submitted" };
                 self.record_prompt_stage(session_id, truthful_stage, None);
                 true
