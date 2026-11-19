@@ -1240,6 +1240,21 @@ fn unrelated_or_legacy_compaction_does_not_emit_current_context() {
 }
 
 #[test]
+fn update_binding_is_atomic_without_outer_gate_deadlock() {
+    let fixture = Fixture::new("update-binding");
+    let (handle, _receiver, fence) = start_bridge(&fixture, LeaseOwner::Terminal, "update-binding");
+    handle.update_binding(LeaseOwner::Terminal, 7, "thread-new", 3);
+    let (owner, generation, thread, context) = handle.lease_snapshot_for_test();
+    assert_eq!(owner, LeaseOwner::Terminal);
+    assert_eq!(generation, 7);
+    assert_eq!(thread, "thread-new");
+    assert_eq!(context, 3);
+    assert_eq!(fence.client_generation(), 7);
+    assert_eq!(fence.context_generation(), 3);
+    handle.close();
+}
+
+#[test]
 fn compression_header_is_not_echoed() {
     let fixture = Fixture::new("compression");
     let upstream_rx = spawn_upstream(&fixture.upstream);

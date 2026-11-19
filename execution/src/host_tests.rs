@@ -1180,6 +1180,110 @@ fn native_bridge_endpoint_and_input_generation_are_host_owned() {
     assert!(!f.host.live.get(&session).unwrap().bridge_active);
 }
 
+#[cfg(windows)]
+#[test]
+fn hosted_spec_sets_term_and_uses_remote_before_materialized_resume() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    {
+        let state = f.host.state.session_mut(&session).unwrap();
+        state.native_session_id = None;
+        state.native_binding_provisional = true;
+    }
+    f.host.live.get_mut(&session).unwrap().socket_endpoint = "unix://C:/fixture/native.sock".into();
+    let spec = f.host.hosted_spec(&session, f.host.state.session(&session).unwrap()).unwrap();
+    assert!(spec.env.iter().any(|(key, value)| key == "TERM" && value == "xterm-256color"));
+    assert_eq!(spec.args.first().map(String::as_str), Some("--remote"));
+    let state = f.host.state.session_mut(&session).unwrap();
+    state.native_session_id = Some("thread-materialized".into());
+    state.native_binding_provisional = false;
+    let spec = f.host.hosted_spec(&session, f.host.state.session(&session).unwrap()).unwrap();
+    assert_eq!(spec.args.first().map(String::as_str), Some("resume"));
+    assert!(spec.args.iter().any(|arg| arg == "thread-materialized"));
+}
+
+#[test]
+fn exact_writer_thread_survives_reprepare_for_same_attempt() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let attempt = "attempt-reprepared";
+    f.host.state.session_mut(&session).unwrap().in_flight = Some(attempt.into());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some(attempt.into());
+        live.turn.pending_attempt = Some(attempt.into());
+        live.binding_native = "thread-new".into();
+        live.turn.ctx = Some(TurnContext {
+            schema: "fractal.turn.v1",
+            at_ms: now_ms(),
+            project_id: "p".into(),
+            project_path: f.host.home.to_string_lossy().into_owned(),
+            session_id: session.clone(),
+            provider: "codex".into(),
+            native_session_id: Some("thread-old".into()),
+            model: "m".into(),
+            effort: "low".into(),
+            attempt_id: attempt.into(),
+            user_text: "task".into(),
+            sent_text: "task".into(),
+            capabilities: serde_json::Value::Null,
+        });
+    }
+    let components = TurnComponents { memo: None, mark: None, thread_id: "thread-new".into(), input_sha256: String::new(), input_bytes: 0 };
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::Written {
+        request_key: 1,
+        method: "turn/start".into(),
+        attempt_id: attempt.into(),
+        origin_id: "origin".into(),
+        native_request_id: serde_json::json!(1),
+        thread_id: "thread-new".into(),
+        input_sha256: "sha".into(),
+        input_bytes: 4,
+        frame_sha256: "frame".into(),
+        frame_bytes: 5,
+        components: components.clone(),
+        memo_omitted: None,
+    });
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::ExactAccepted {
+        request_key: 1,
+        method: "turn/start".into(),
+        attempt_id: attempt.into(),
+        origin_id: "origin".into(),
+        native_request_id: serde_json::json!(1),
+        thread_id: "thread-new".into(),
+        turn_id: "turn-new".into(),
+        components,
+        input_sha256: "sha".into(),
+        input_bytes: 4,
+        frame_sha256: "frame".into(),
+        frame_bytes: 5,
+    });
+    let sent = f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap();
+    assert_eq!(sent.attempt_id, attempt);
+    assert_eq!(sent.native_thread_id, "thread-new");
+    assert_eq!(sent.native_turn_id, "turn-new");
+}
+
+#[test]
+fn attached_peer_preserves_authorised_terminal_lease() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.input_lease = "terminal".into();
+        live.input_generation = 7;
+        live.binding_native = "thread-a".into();
+    }
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::Attached {
+        connection_seq: 3,
+        session_id: session.clone(),
+    });
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.input_lease, "terminal");
+    assert_eq!(live.input_generation, 7);
+    assert!(live.bridge_active);
+}
+
 #[test]
 fn tui_lease_blocks_gui_handback_and_stop_until_settled() {
     let mut f = Fixture::new();

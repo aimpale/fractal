@@ -323,8 +323,19 @@ impl BridgeHandle {
         self.shared.lease.context_generation()
     }
 
+    #[cfg(test)]
+    pub fn lease_snapshot_for_test(&self) -> (LeaseOwner, u64, String, u64) {
+        (
+            self.shared.lease.owner(),
+            self.shared.lease.generation(),
+            self.shared.lease.thread_id(),
+            self.shared.lease.context_generation(),
+        )
+    }
+
     pub fn hello(&self, client_generation: u64) {
-        self.shared.lease.generation.store(client_generation, Ordering::SeqCst);
+        // Handshake generation is not input ownership. update_binding publishes
+        // the lease/fence generation separately under the shared gate.
         if let Some(connection) = self.current() {
             connection.hello(client_generation);
         } else {
@@ -362,6 +373,32 @@ impl BridgeHandle {
         let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
         self.shared.lease.owner.store(owner.as_u8(), Ordering::SeqCst);
         self.shared.lease.generation.store(generation, Ordering::SeqCst);
+    }
+
+    /// API3: publish owner/generation/thread/context atomically under the one
+    /// E1Fence gate. Host callers must not hold that gate themselves.
+    pub fn update_binding(
+        &self,
+        owner: LeaseOwner,
+        generation: u64,
+        thread_id: &str,
+        context_generation: u64,
+    ) {
+        let gate = self.shared.fence.gate();
+        let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+        self.shared.lease.owner.store(owner.as_u8(), Ordering::SeqCst);
+        self.shared.lease.generation.store(generation, Ordering::SeqCst);
+        *self
+            .shared
+            .lease
+            .thread_id
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = thread_id.to_string();
+        self.shared
+            .lease
+            .context_generation
+            .store(context_generation, Ordering::SeqCst);
+        self.shared.fence.set_identity(self.shared.epoch, generation, context_generation);
     }
 
     pub fn set_thread(&self, thread_id: &str, context_generation: u64) {
@@ -454,6 +491,7 @@ pub fn start_with_resume_authorizer(
     }
     let endpoint_url = crate::native_socket::socket_url(&endpoint);
     let shared = Arc::new(Shared {
+        epoch: args.epoch,
         events: args.events,
         fence: args.fence,
         lease: args.lease,
@@ -489,6 +527,7 @@ pub fn start_with_resume_authorizer(
 }
 
 struct Shared {
+    epoch: u64,
     events: queue::Sender<BridgeEvent>,
     fence: E1Fence,
     lease: BridgeLease,

@@ -1048,9 +1048,11 @@ impl Host {
         for id in ids {
             let Some(live) = self.live.get_mut(&id) else { continue; };
             live.status = format!("Closing: {}", short_chars(reason, 160));
-            let gate = live.e1_fence.gate();
-            let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
-            live.e1_fence.set_closing();
+            {
+                let gate = live.e1_fence.gate();
+                let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                live.e1_fence.set_closing();
+            }
             #[cfg(windows)]
             if let Some(bridge) = &live.bridge {
                 bridge.set_closing(reason);
@@ -3033,20 +3035,25 @@ impl Host {
         };
         live.input_lease = owner.to_string();
         live.input_generation = input_generation;
-        if input_generation > 0 {
+        let thread_id = session.native_session_id.clone().unwrap_or_default();
+        #[cfg(windows)]
+        if let Some(bridge) = &live.bridge {
+            bridge.update_binding(
+                if owner == "terminal" { BridgeLeaseOwner::Terminal } else { BridgeLeaseOwner::Gui },
+                input_generation,
+                &thread_id,
+                session.context_generation,
+            );
+        } else if input_generation > 0 {
             let gate = live.e1_fence.gate();
             let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
             live.e1_fence.set_identity(self.epoch, input_generation, session.context_generation);
         }
-        #[cfg(windows)]
-        if let Some(bridge) = &live.bridge {
-            bridge.set_lease(
-                if owner == "terminal" { BridgeLeaseOwner::Terminal } else { BridgeLeaseOwner::Gui },
-                input_generation,
-            );
-            if let Some(thread_id) = session.native_session_id.as_deref() {
-                bridge.set_thread(thread_id, session.context_generation);
-            }
+        #[cfg(not(windows))]
+        if input_generation > 0 {
+            let gate = live.e1_fence.gate();
+            let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+            live.e1_fence.set_identity(self.epoch, input_generation, session.context_generation);
         }
         let lease_token = format!("{}:{}:{}", session_id, self.epoch, input_generation);
         let mut reply = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "input lease updated");
@@ -3087,7 +3094,7 @@ impl Host {
             .map(|project| project.path.clone())
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| session.scratch_path.clone());
-        let mut env = Vec::new();
+        let mut env = vec![("TERM".into(), "xterm-256color".into())];
         if !profile.is_empty() && profile != "default" {
             // Exact selected profile, including an explicitly missing directory:
             // never silently fall back to another inherited CODEX_HOME.
@@ -3321,15 +3328,20 @@ impl Host {
         if let Some(live) = self.live.get_mut(&session_id) {
             live.input_lease = "gui".into();
             live.input_generation = generation;
-            let gate = live.e1_fence.gate();
-            let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
-            live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
+            let thread_id = session.native_session_id.clone().unwrap_or_default();
             #[cfg(windows)]
             if let Some(bridge) = &live.bridge {
-                bridge.set_lease(BridgeLeaseOwner::Gui, generation);
-                if let Some(thread_id) = session.native_session_id.as_deref() {
-                    bridge.set_thread(thread_id, session.context_generation);
-                }
+                bridge.update_binding(BridgeLeaseOwner::Gui, generation, &thread_id, session.context_generation);
+            } else {
+                let gate = live.e1_fence.gate();
+                let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
+            }
+            #[cfg(not(windows))]
+            {
+                let gate = live.e1_fence.gate();
+                let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
             }
         }
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal closed; GUI lease restored");
@@ -5228,14 +5240,13 @@ impl Host {
             let generation = self.bridge_generation;
             live.input_lease = "gui".into();
             live.input_generation = generation;
-            let gate = live.e1_fence.gate();
-            let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
-            live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
+            let thread_id = session.native_session_id.clone().unwrap_or_default();
             if let Some(bridge) = &live.bridge {
-                bridge.set_lease(BridgeLeaseOwner::Gui, generation);
-                if let Some(thread_id) = session.native_session_id.as_deref() {
-                    bridge.set_thread(thread_id, session.context_generation);
-                }
+                bridge.update_binding(BridgeLeaseOwner::Gui, generation, &thread_id, session.context_generation);
+            } else {
+                let gate = live.e1_fence.gate();
+                let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
             }
         }
         self.dirty = true;
@@ -5335,10 +5346,21 @@ impl Host {
                     live.bridge_active = true;
                     live.bridge_peer_generation = generation;
                     live.bridge_connection_seq = connection_seq;
-                    live.input_generation = generation;
+                    let lease_owner = if live.input_lease == "terminal" {
+                        BridgeLeaseOwner::Terminal
+                    } else {
+                        live.input_generation = generation;
+                        BridgeLeaseOwner::Gui
+                    };
+                    let thread_id = if !live.binding_native.is_empty() {
+                        live.binding_native.clone()
+                    } else {
+                        self.state.session(session_id).and_then(|session| session.native_session_id.clone()).unwrap_or_default()
+                    };
+                    let context_generation = self.state.session(session_id).map(|session| session.context_generation).unwrap_or(0);
                     if let Some(bridge) = &live.bridge {
+                        bridge.update_binding(lease_owner, live.input_generation, &thread_id, context_generation);
                         bridge.hello(generation);
-                        bridge.set_lease(BridgeLeaseOwner::Gui, generation);
                     }
                     live.status = format!("Native TUI attached ({connection_seq})");
                 }
@@ -5375,7 +5397,8 @@ impl Host {
                     .unwrap_or(0);
                 if let Some(live) = self.live.get_mut(session_id) {
                     if let Some(bridge) = &live.bridge {
-                        bridge.set_thread(&thread_id, context_generation);
+                        let owner = if live.input_lease == "terminal" { BridgeLeaseOwner::Terminal } else { BridgeLeaseOwner::Gui };
+                        bridge.update_binding(owner, live.input_generation, &thread_id, context_generation);
                     }
                 }
                 crate::handoff::e1_observe(&self.home, "bridge-thread-changed", serde_json::json!({
@@ -5944,6 +5967,10 @@ impl Host {
         if existing.as_ref().is_some_and(|sent| prompt_stage_rank(&sent.stage) > prompt_stage_rank(stage)) {
             return;
         }
+        let exact_existing_thread = existing.as_ref()
+            .map(|sent| sent.native_thread_id.clone())
+            .filter(|thread| !thread.is_empty())
+            .filter(|_| matches!(stage, "accepted" | "terminal"));
         let mut sent: SentTurn = existing.unwrap_or_default();
         sent.attempt_id = attempt_id;
         sent.stage = stage.to_string();
@@ -5951,7 +5978,7 @@ impl Host {
         sent.effort = ctx.effort;
         sent.cwd = ctx.project_path;
         sent.connection_id = connection_id;
-        sent.native_thread_id = native_thread_id;
+        sent.native_thread_id = exact_existing_thread.unwrap_or(native_thread_id);
         if let Some(turn_id) = native_turn_id.filter(|value| !value.is_empty()) {
             sent.native_turn_id = turn_id.to_string();
         }
@@ -6941,7 +6968,13 @@ impl Host {
             live.cleanup_requested=attempt.as_ref().is_some_and(|a|live.backend.as_ref().is_some_and(|b|b.send(NativeCommand::Retire{attempt_id:a.clone()})));
         } else if !live.scope_retained() {live.scope_expanded=false;}
         let original = ctx.as_ref().map(|ctx| ctx.user_text.clone());
-        let observed=crate::model::ObservedOutcome{attempt_id:attempt.clone().unwrap_or_default(),state:normalized_terminal(&status).into(),source,observed_at:now_ms(),connection_epoch:Some(live.connection_epoch),native_session_id:ctx.as_ref().and_then(|ctx|ctx.native_session_id.clone()).or_else(||self.state.session(session_id).and_then(|s|s.native_session_id.clone())),native_turn_id,cause:safe_cause(live)};
+        let exact_thread = attempt.as_ref().and_then(|attempt| {
+            self.state.session(session_id)
+                .and_then(|session| session.last_sent.as_ref())
+                .filter(|sent| &sent.attempt_id == attempt && !sent.native_thread_id.is_empty())
+                .map(|sent| sent.native_thread_id.clone())
+        });
+        let observed=crate::model::ObservedOutcome{attempt_id:attempt.clone().unwrap_or_default(),state:normalized_terminal(&status).into(),source,observed_at:now_ms(),connection_epoch:Some(live.connection_epoch),native_session_id:exact_thread.or_else(||ctx.as_ref().and_then(|ctx|ctx.native_session_id.clone())).or_else(||self.state.session(session_id).and_then(|s|s.native_session_id.clone())),native_turn_id,cause:safe_cause(live)};
         crate::handoff::e1_observe(
             &e1_home,
             "terminal",
