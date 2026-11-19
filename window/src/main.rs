@@ -344,17 +344,31 @@ struct TerminalContract {
     connection_seq: Option<u64>,
     lease_token: Option<String>,
     peer_connected: Option<bool>,
+    /// Current view reports no nonzero peer/connection generation (detach or
+    /// pre-feature producer). High-water generations stay captured for monotonic
+    /// comparisons but cannot be treated as a current ready peer.
+    detached: bool,
+}
+
+fn has_nonzero_generation(input: Option<u64>, peer: Option<u64>, connection: Option<u64>) -> bool {
+    input.is_some_and(|value| value > 0)
+        || peer.is_some_and(|value| value > 0)
+        || connection.is_some_and(|value| value > 0)
 }
 
 impl TerminalContract {
     fn from_view(value: &Value) -> Self {
         let terminal = value.get("terminal").unwrap_or(value);
+        let input_generation = terminal.get("input_generation").and_then(Value::as_u64);
+        let peer_generation = terminal.get("peer_generation").and_then(Value::as_u64);
+        let connection_seq = terminal.get("connection_seq").and_then(Value::as_u64);
         Self {
-            input_generation: terminal.get("input_generation").and_then(Value::as_u64),
-            peer_generation: terminal.get("peer_generation").and_then(Value::as_u64),
-            connection_seq: terminal.get("connection_seq").and_then(Value::as_u64),
+            input_generation,
+            peer_generation,
+            connection_seq,
             lease_token: terminal.get("lease_token").and_then(Value::as_str).map(str::to_string),
             peer_connected: terminal.get("peer_connected").and_then(Value::as_bool),
+            detached: !has_nonzero_generation(input_generation, peer_generation, connection_seq),
         }
     }
 
@@ -363,15 +377,19 @@ impl TerminalContract {
         // The receipt contract guarantees input_generation/lease_token. Peer
         // and connection fields are view fields; only consume them from an
         // explicit nested terminal object, never from a defaulted top level.
+        let input_generation = value.get("input_generation").and_then(Value::as_u64)
+            .or_else(|| terminal.and_then(|item| item.get("input_generation")).and_then(Value::as_u64));
+        let peer_generation = terminal.and_then(|item| item.get("peer_generation")).and_then(Value::as_u64);
+        let connection_seq = terminal.and_then(|item| item.get("connection_seq")).and_then(Value::as_u64);
         Self {
-            input_generation: value.get("input_generation").and_then(Value::as_u64)
-                .or_else(|| terminal.and_then(|item| item.get("input_generation")).and_then(Value::as_u64)),
-            peer_generation: terminal.and_then(|item| item.get("peer_generation")).and_then(Value::as_u64),
-            connection_seq: terminal.and_then(|item| item.get("connection_seq")).and_then(Value::as_u64),
+            input_generation,
+            peer_generation,
+            connection_seq,
             lease_token: value.get("lease_token").and_then(Value::as_str)
                 .or_else(|| terminal.and_then(|item| item.get("lease_token")).and_then(Value::as_str))
                 .map(str::to_string),
             peer_connected: terminal.and_then(|item| item.get("peer_connected")).and_then(Value::as_bool),
+            detached: !has_nonzero_generation(input_generation, peer_generation, connection_seq),
         }
     }
 
@@ -380,16 +398,20 @@ impl TerminalContract {
     }
 
     fn peer_ready(&self) -> bool {
-        self.peer_connected == Some(true)
-            && (self.peer_generation.is_some() || self.connection_seq.is_some() || self.input_generation.is_some())
+        !self.detached
+            && self.peer_connected == Some(true)
+            && (self.peer_generation.is_some_and(|value| value > 0)
+                || self.connection_seq.is_some_and(|value| value > 0)
+                || self.input_generation.is_some_and(|value| value > 0))
     }
 
-    /// Reject a stale view/receipt before it can roll back a captured
-    /// generation. Unknown fields do not block compatibility with the current
-    /// producer, but a known lower value is never accepted.
+    /// Only a known nonzero counter is monotonic within one host epoch and
+    /// bridge endpoint. A detach (0/absent) is a current-peer state, not a
+    /// rollback of the captured generation, so it must not be rejected as
+    /// stale. A new endpoint is a new acquire and resets the captured state.
     fn is_not_older_than(&self, earlier: &Self) -> bool {
         let not_lower = |new: Option<u64>, old: Option<u64>| match (new, old) {
-            (Some(new), Some(old)) => new >= old,
+            (Some(new), Some(old)) if new > 0 && old > 0 => new >= old,
             _ => true,
         };
         not_lower(self.input_generation, earlier.input_generation)
@@ -397,11 +419,11 @@ impl TerminalContract {
             && not_lower(self.connection_seq, earlier.connection_seq)
     }
 
-    /// Known fields must agree for the final receipt/view handshake. Unknown
-    /// fields remain pending instead of becoming invented values.
+    /// Known nonzero fields must agree for the final receipt/view handshake.
+    /// Zero/absent means detached/unknown and is not compared as a generation.
     fn agrees_with(&self, other: &Self) -> bool {
         let same = |left: Option<u64>, right: Option<u64>| match (left, right) {
-            (Some(left), Some(right)) => left == right,
+            (Some(left), Some(right)) if left > 0 && right > 0 => left == right,
             _ => true,
         };
         same(self.input_generation, other.input_generation)
@@ -418,13 +440,15 @@ impl TerminalContract {
     }
 
     fn merge(&mut self, incoming: &Self) {
-        if incoming.input_generation.is_some() {
+        // Preserve the last known nonzero high-water value on detach. Current
+        // peer state is carried separately by peer_connected.
+        if incoming.input_generation.is_some_and(|value| value > 0) {
             self.input_generation = incoming.input_generation;
         }
-        if incoming.peer_generation.is_some() {
+        if incoming.peer_generation.is_some_and(|value| value > 0) {
             self.peer_generation = incoming.peer_generation;
         }
-        if incoming.connection_seq.is_some() {
+        if incoming.connection_seq.is_some_and(|value| value > 0) {
             self.connection_seq = incoming.connection_seq;
         }
         if let Some(token) = &incoming.lease_token {
@@ -432,6 +456,18 @@ impl TerminalContract {
         }
         if incoming.peer_connected.is_some() {
             self.peer_connected = incoming.peer_connected;
+        }
+        if has_nonzero_generation(incoming.input_generation, incoming.peer_generation, incoming.connection_seq) {
+            self.detached = false;
+        } else if incoming.input_generation == Some(0)
+            || incoming.peer_generation == Some(0)
+            || incoming.connection_seq == Some(0)
+            || incoming.peer_connected == Some(false)
+            || (incoming.input_generation.is_none()
+                && incoming.peer_generation.is_none()
+                && incoming.connection_seq.is_none())
+        {
+            self.detached = true;
         }
     }
 }
@@ -466,6 +502,13 @@ struct TerminalReturn {
     /// Set when the PTY could not start. The overlay stays open until the
     /// host acknowledges the gui lease, then reports this reason.
     open_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StopNotice {
+    session_id: String,
+    attempt_id: String,
+    message: String,
 }
 
 struct Ui {
@@ -542,8 +585,11 @@ struct Ui {
     terminal_contract: TerminalContract,
     terminal_initial: Option<TerminalInitial>,
     terminal_has_output: bool,
+    terminal_cursor_ready: bool,
     pending_terminal_open: Option<TerminalOpen>,
     pending_terminal_return: Option<TerminalReturn>,
+    pending_stop_requests: HashMap<String, StopNotice>,
+    stop_notice: Option<StopNotice>,
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
     pending_emergency: Option<String>,
     emergency: Option<std::process::Child>,
@@ -619,13 +665,14 @@ fn terminal_gui_receipt_matches(host: &desk::HostReply, binding: &TerminalBindin
         && !binding.endpoint.is_empty()
 }
 
-fn terminal_initial_ready(contract: &TerminalContract, has_output: bool) -> bool {
-    contract.peer_ready() && has_output
+fn terminal_initial_ready(contract: &TerminalContract, has_output: bool, cursor_visible: bool) -> bool {
+    contract.peer_ready() && has_output && cursor_visible
 }
 
 fn post_start_terminal_contract(mut contract: TerminalContract) -> TerminalContract {
     // A pre-PTY view cannot prove the peer that will own the new TUI.
     contract.peer_connected = None;
+    contract.detached = true;
     contract
 }
 
@@ -634,6 +681,24 @@ fn post_start_terminal_contract(mut contract: TerminalContract) -> TerminalContr
 /// handback receipt can still provide the final actual thread.
 fn refreshed_terminal_thread<'a>(current: &'a str, incoming: &'a str) -> &'a str {
     if incoming.is_empty() { current } else { incoming }
+}
+
+/// The local Stop notice is cleared only by a terminal outcome of the exact
+/// requested attempt. An accepted stop receipt or a terminal outcome of another
+/// history/attempt is not enough.
+fn stop_notice_terminal(notice: &StopNotice, session: &fractal_execution::Session) -> bool {
+    if notice.attempt_id.is_empty()
+        || session.id != notice.session_id
+        || session.in_flight.as_deref() == Some(notice.attempt_id.as_str())
+    {
+        return false;
+    }
+    let Some(outcome) = session.last_outcome.as_ref() else { return false; };
+    outcome.attempt_id == notice.attempt_id
+        && outcome.source == fractal_execution::model::OutcomeSource::NativeTerminal
+        && matches!(outcome.state.as_str(),
+            "completed" | "complete" | "failed" | "cancelled" | "interrupted"
+                | "refused" | "max_tokens" | "unknown")
 }
 
 /// The GUI EXE accepts an explicit socket flag. It is applied only to this
@@ -729,12 +794,14 @@ mod terminal_state_tests {
         }));
         assert_eq!(absent.input_generation, None);
         assert_eq!(absent.peer_connected, None);
+        assert!(absent.detached);
         assert!(!absent.peer_ready());
-        assert!(!terminal_initial_ready(&absent, true));
+        assert!(!terminal_initial_ready(&absent, true, true));
 
         let bool_only = TerminalContract::from_view(&serde_json::json!({
             "terminal": {"peer_connected": true}
         }));
+        assert!(bool_only.detached);
         assert!(!bool_only.peer_ready(), "a bare peer bool without a generation is still pending");
 
         let ready = TerminalContract::from_view(&serde_json::json!({
@@ -751,8 +818,9 @@ mod terminal_state_tests {
         assert_eq!(ready.input_generation, Some(4));
         assert_eq!(ready.lease_token.as_deref(), Some("issued-token"));
         assert!(ready.peer_ready());
-        assert!(terminal_initial_ready(&ready, true));
-        assert!(!terminal_initial_ready(&ready, false));
+        assert!(terminal_initial_ready(&ready, true, true));
+        assert!(!terminal_initial_ready(&ready, false, true));
+        assert!(!terminal_initial_ready(&ready, true, false));
     }
 
     #[test]
@@ -774,7 +842,20 @@ mod terminal_state_tests {
         assert_eq!(current.peer_generation, Some(2));
         assert_eq!(current.connection_seq, Some(8));
         assert_eq!(current.lease_token.as_deref(), Some("new"));
+        assert!(!current.detached);
         assert!(current.peer_ready());
+
+        let detached = TerminalContract::from_view(&serde_json::json!({
+            "terminal": {"input_generation": 0, "peer_generation": 0, "connection_seq": 0,
+                "lease_token": "detached", "peer_connected": false}
+        }));
+        assert!(detached.is_not_older_than(&current));
+        current.merge(&detached);
+        assert!(current.detached);
+        assert!(!current.peer_ready());
+        assert_eq!(current.input_generation, Some(5));
+        assert_eq!(current.peer_generation, Some(2));
+        assert_eq!(current.connection_seq, Some(8));
     }
 
     #[test]
@@ -816,8 +897,48 @@ mod terminal_state_tests {
         assert!(before.peer_ready());
         let after = post_start_terminal_contract(before);
         assert!(!after.peer_ready());
+        assert!(after.detached);
         assert_eq!(after.input_generation, Some(4));
         assert_eq!(after.connection_seq, Some(7));
+    }
+
+    #[test]
+    fn stop_notice_clears_only_for_native_terminal_of_its_exact_attempt() {
+        let notice = StopNotice {
+            session_id: "session-a".into(),
+            attempt_id: "attempt-a".into(),
+            message: "Stop сессии session-a запрошен. Подтверждение остановки ожидается.".into(),
+        };
+        let outcome = |attempt: &str, state: &str, source: fractal_execution::model::OutcomeSource|
+            fractal_execution::model::ObservedOutcome {
+                attempt_id: attempt.into(), state: state.into(), source, observed_at: 1,
+                connection_epoch: Some(1), native_session_id: Some("thread-a".into()),
+                native_turn_id: Some("turn-a".into()), cause: None,
+            };
+        let mut session = fractal_execution::Session::default();
+        session.id = "session-a".into();
+        session.last_outcome = Some(outcome("attempt-a", "cancelled", fractal_execution::model::OutcomeSource::NativeTerminal));
+        assert!(stop_notice_terminal(&notice, &session));
+
+        let mut accepted_only = session.clone();
+        accepted_only.last_outcome = None;
+        assert!(!stop_notice_terminal(&notice, &accepted_only));
+
+        let mut other_attempt = session.clone();
+        other_attempt.last_outcome = Some(outcome("attempt-b", "cancelled", fractal_execution::model::OutcomeSource::NativeTerminal));
+        assert!(!stop_notice_terminal(&notice, &other_attempt));
+
+        let mut other_source = session.clone();
+        other_source.last_outcome = Some(outcome("attempt-a", "failed", fractal_execution::model::OutcomeSource::AdapterRejection));
+        assert!(!stop_notice_terminal(&notice, &other_source));
+
+        let mut still_in_flight = session.clone();
+        still_in_flight.in_flight = Some("attempt-a".into());
+        assert!(!stop_notice_terminal(&notice, &still_in_flight));
+
+        let mut other_session = session.clone();
+        other_session.id = "session-b".into();
+        assert!(!stop_notice_terminal(&notice, &other_session));
     }
 }
 
@@ -912,8 +1033,11 @@ impl Ui {
     terminal_contract: TerminalContract::default(),
     terminal_initial: None,
     terminal_has_output: false,
+    terminal_cursor_ready: false,
     pending_terminal_open: None,
     pending_terminal_return: None,
+    pending_stop_requests: HashMap::new(),
+    stop_notice: None,
     pending_emergency: None,
     emergency: None,
     emergency_endpoint: String::new(),
@@ -974,6 +1098,8 @@ impl Ui {
 
     fn apply_snapshot(&mut self, mut snapshot: Snapshot) -> bool {
         if snapshot.host_epoch != self.snapshot.host_epoch {
+            self.stop_notice = None;
+            self.pending_stop_requests.clear();
             self.status = "Host epoch сменился; viewer reattach без native replay".into();
             self.connected = false;
             return false;
@@ -1004,6 +1130,19 @@ impl Ui {
             }
         }
         for session in snapshot.state.iter_sessions() {
+            let stop_cleared = self.stop_notice.as_ref()
+                .is_some_and(|notice| stop_notice_terminal(notice, session));
+            if stop_cleared {
+                if let Some(notice) = self.stop_notice.take() {
+                    if self.status == notice.message {
+                        self.status = if snapshot.status_line.is_empty() {
+                            "Stop: native terminal outcome этого attempt получен".into()
+                        } else {
+                            snapshot.status_line.clone()
+                        };
+                    }
+                }
+            }
             let previous = self.snapshot.state.session(&session.id);
             let terminal = session.last_outcome.as_ref().map(|outcome| (&outcome.attempt_id, &outcome.state));
             let previous_terminal = previous.and_then(|item| item.last_outcome.as_ref()).map(|outcome| (&outcome.attempt_id, &outcome.state));
@@ -1518,7 +1657,20 @@ impl Ui {
                 }
             }
             OP_CHAT_CONFIG => self.desk.observe_config(session, &host),
-            OP_CHAT_STOP => { let _ = self.desk.observe_stop(&host); }
+            OP_CHAT_STOP => {
+                if let Some(notice) = self.pending_stop_requests.remove(&command.request_id) {
+                    if host.outcome != "accepted"
+                        && self.stop_notice.as_ref().is_some_and(|active|
+                            active.session_id == notice.session_id && active.attempt_id == notice.attempt_id)
+                    {
+                        self.stop_notice = None;
+                    }
+                }
+                // An accepted Stop receipt is not a terminal outcome. Keep the
+                // exact session/attempt notice until that attempt's native
+                // terminal snapshot arrives.
+                let _ = self.desk.observe_stop(&host);
+            }
             desk::OP_SESSION_CONTINUE => {
                 let captured = self.continue_requests.remove(&command.request_id);
                 self.desk.last_notice = if host.outcome == "accepted"
@@ -2420,6 +2572,7 @@ impl Ui {
                 self.terminal_host_epoch = self.client.host_epoch;
                 self.terminal_contract = post_start_terminal_contract(pending.contract.clone());
                 self.terminal_has_output = false;
+                self.terminal_cursor_ready = false;
                 self.terminal_initial = pending.initial_input.map(|text| TerminalInitial {
                     text,
                     draft_before: pending.draft_before,
@@ -2662,6 +2815,7 @@ impl Ui {
         self.terminal_contract = TerminalContract::default();
         self.terminal_initial = None;
         self.terminal_has_output = false;
+        self.terminal_cursor_ready = false;
         self.status = pending.open_failure.unwrap_or_else(|| {
             "Ввод возвращён GUI; native thread остаётся в истории".into()
         });
@@ -2713,10 +2867,11 @@ impl Ui {
             return;
         }
         let incoming = TerminalContract::from_view(raw);
-        if incoming.input_generation.is_none()
-            && incoming.peer_generation.is_none()
-            && incoming.connection_seq.is_none()
-        {
+        if !has_nonzero_generation(incoming.input_generation, incoming.peer_generation, incoming.connection_seq) {
+            // 0/absence is a current detach (not a stale rollback). Do not
+            // move the thread from an unversioned view; only capture the
+            // explicit no-current-peer state.
+            self.terminal_contract.merge(&incoming);
             return;
         }
         if !incoming.is_not_older_than(&self.terminal_contract) { return; }
@@ -2751,12 +2906,12 @@ impl Ui {
             if self.terminal_status != status { self.terminal_status = status.into(); }
             return;
         }
-        if !terminal_initial_ready(&self.terminal_contract, self.terminal_has_output) {
+        if !terminal_initial_ready(&self.terminal_contract, self.terminal_has_output, self.terminal_cursor_ready) {
             if !self.terminal_contract.peer_ready() {
                 let status = "Ожидаю native peer/trust; initial '/' удерживается";
                 if self.terminal_status != status { self.terminal_status = status.into(); }
             } else {
-                let status = "Native peer подтверждён; жду готового вывода TUI для initial '/'";
+                let status = "Native peer подтверждён; жду вывода и стандартного cursor readiness TUI";
                 if self.terminal_status != status { self.terminal_status = status.into(); }
             }
             return;
@@ -3362,9 +3517,21 @@ impl Ui {
         let payload = attempt.as_ref().map(|id| serde_json::json!({"attempt_id": id})).unwrap_or_else(|| serde_json::json!({}));
         match self.command(OP_CHAT_STOP, serde_json::json!({"session_id": session.id}), payload) {
             Ok(request_id) => {
-                self.desk.note_stop(request_id, &session.id, attempt.as_deref().unwrap_or(""));
+                self.desk.note_stop(request_id.clone(), &session.id, attempt.as_deref().unwrap_or(""));
                 self.stopping = true;
-                self.status = format!("Stop сессии {} запрошен. Подтверждение остановки ожидается.", session.id);
+                let message = format!("Stop сессии {} запрошен. Подтверждение остановки ожидается.", session.id);
+                if let Some(attempt_id) = attempt.filter(|attempt| !attempt.is_empty()) {
+                    let notice = StopNotice {
+                        session_id: session.id.clone(),
+                        attempt_id,
+                        message: message.clone(),
+                    };
+                    self.pending_stop_requests.insert(request_id, notice.clone());
+                    self.stop_notice = Some(notice);
+                } else {
+                    self.stop_notice = None;
+                }
+                self.status = message;
             }
             Err(e) => self.status = short_chars(&e, 300),
         }
@@ -3736,9 +3903,11 @@ impl Ui {
         let snapshot = self.terminal.as_ref().map(|session| session.snapshot());
         if let Some(snapshot) = snapshot {
             self.terminal_has_output = !snapshot.trim().is_empty();
+            self.terminal_cursor_ready = self.terminal.as_ref().is_some_and(|session| session.cursor_visible());
             ui.set_terminal_text(snapshot.into());
         } else {
             self.terminal_has_output = false;
+            self.terminal_cursor_ready = false;
             ui.set_terminal_text("".into());
         }
         ui.set_terminal_open(self.terminal_open);

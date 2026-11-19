@@ -8,7 +8,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -109,6 +109,13 @@ impl TerminalSession {
         output
     }
 
+    /// Standard VT input readiness already maintained by the terminal model.
+    /// This is only an additional signal; it does not prove Folder Trust or a
+    /// semantic native-menu readiness.
+    pub fn cursor_visible(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::SHOW_CURSOR)
+    }
+
     pub fn send_text(&self, text: &str) -> Result<(), String> {
         self.input.send(Msg::Input(text.as_bytes().to_vec().into())).map_err(|error| error.to_string())
     }
@@ -161,6 +168,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("PTY screen did not contain the command output: {}", session.snapshot());
+    }
+
+    #[test]
+    fn conpty_exposes_the_standard_show_cursor_signal() {
+        let session = TerminalSession::start_shell(
+            "cmd.exe",
+            vec!["/c".into(), "echo CURSOR_READY".into()],
+            ".",
+            vec![],
+            80,
+            24,
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if session.snapshot().contains("CURSOR_READY") {
+                assert!(session.cursor_visible(), "SHOW_CURSOR is the standard VT cursor mode");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("PTY screen did not contain the command output");
     }
 
     #[test]
