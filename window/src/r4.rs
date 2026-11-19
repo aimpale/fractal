@@ -31,6 +31,9 @@ thread_local! { static ST: RefCell<R4> = RefCell::new(R4::default()); }
 fn ss(s: &str) -> SharedString { s.into() }
 
 fn memory_notice(text: &str) -> String {
+    if text.starts_with("Stop сессии") && text.contains("Подтверждение остановки ожидается") {
+        return "Запрошена остановка. Ожидается подтверждение исполнителя.".into();
+    }
     if !["Правило исправлено", "Правило доступно", "Правило памяти записано"]
         .iter().any(|prefix| text.starts_with(prefix)) {
         return text.to_owned();
