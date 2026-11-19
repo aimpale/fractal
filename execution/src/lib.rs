@@ -24,6 +24,8 @@ pub mod ipc;
 pub mod memory;
 pub mod model;
 #[cfg(windows)]
+pub mod native_bridge;
+#[cfg(windows)]
 pub mod native_socket;
 pub mod presentation;
 pub mod protocol;

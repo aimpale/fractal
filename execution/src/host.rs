@@ -15,6 +15,12 @@ use crate::handoff::{
     TurnOutcome,
 };
 use crate::ipc::{self, ServerHandle, ServerIncoming};
+#[cfg(windows)]
+use crate::native_bridge::{
+    AdmitDecision as BridgeAdmitDecision, BridgeEvent as NativeBridgeEvent, BridgeHandle,
+    BridgeLease, LeaseOwner as BridgeLeaseOwner, PermissionOwner as BridgePermissionOwner,
+    StartArgs as BridgeStartArgs,
+};
 use crate::memory::AutomaticMemory;
 use crate::model::{
     new_id, now_ms, AppState, ChatMessage, CommandReceipt,
@@ -48,6 +54,7 @@ const WORK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const WORK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SAVE_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_GRACE: Duration = Duration::from_secs(20);
+const CLOSING_GRACE: Duration = Duration::from_secs(5);
 const ACTOR_IDLE_TTL: Duration = Duration::from_secs(45);
 const MAX_ORDINARY_ACTORS: usize = 4;
 const MAX_RECEIPTS: usize = 500;
@@ -207,6 +214,10 @@ struct LiveSession {
     /// Host-issued generation of the client whose accepted input owns this
     /// logical session.
     e1_client_generation: u64,
+    /// IPC handshake generation that owns the current input generation. It is
+    /// separate so a GUI disconnect can still invalidate a memo after the host
+    /// issued a new input generation on handback.
+    e1_owner_client_generation: u64,
     binding_cwd: String,
     binding_policy: String,
     binding_provider: String,
@@ -219,6 +230,25 @@ struct LiveSession {
     /// Private app-server endpoint reported by the socket transport; the next
     /// native-TUI pass uses it to attach `codex resume --remote`.
     socket_endpoint: String,
+    /// Native TUI bridge for this session. It listens on its own private
+    /// endpoint and forwards ordinary native RPC to the same app-server.
+    #[cfg(windows)]
+    bridge: Option<BridgeHandle>,
+    #[cfg(windows)]
+    bridge_events: Option<crate::queue::Receiver<NativeBridgeEvent>>,
+    #[cfg(windows)]
+    bridge_lease: BridgeLease,
+    #[cfg(windows)]
+    bridge_endpoint: String,
+    #[cfg(windows)]
+    bridge_active: bool,
+    #[cfg(windows)]
+    bridge_peer_generation: u64,
+    #[cfg(windows)]
+    input_generation: u64,
+    /// GUI-visible bridge approvals: permission id -> (bridge key, native method).
+    #[cfg(windows)]
+    bridge_permissions: HashMap<String, (String, String)>,
     /// "gui" or "terminal": only the current lease owner may submit ordinary
     /// input.
     input_lease: String,
@@ -369,6 +399,7 @@ impl LiveSession {
                 e1_gate,
             ),
             e1_client_generation: 0,
+            e1_owner_client_generation: 0,
             binding_cwd: String::new(),
             binding_policy: String::new(),
             binding_provider: String::new(),
@@ -377,6 +408,22 @@ impl LiveSession {
             binding_native: String::new(),
             provider_auth: None,
             socket_endpoint: String::new(),
+            #[cfg(windows)]
+            bridge: None,
+            #[cfg(windows)]
+            bridge_events: None,
+            #[cfg(windows)]
+            bridge_lease: BridgeLease::new(),
+            #[cfg(windows)]
+            bridge_endpoint: String::new(),
+            #[cfg(windows)]
+            bridge_active: false,
+            #[cfg(windows)]
+            bridge_peer_generation: 0,
+            #[cfg(windows)]
+            input_generation: 0,
+            #[cfg(windows)]
+            bridge_permissions: HashMap::new(),
             input_lease: "gui".into(),
             scope_kind: ScopeKind::Unbounded,
             scope_confirmed: false,
@@ -401,6 +448,19 @@ impl LiveSession {
 
     fn busy(&self) -> bool {
         self.queued.is_some() || self.turn.pending_attempt.is_some() || self.turn.attempt_id.is_some() || self.native_background_pending() || self.cleanup_pending || !self.permissions.is_empty()
+    }
+    fn terminal_endpoint(&self) -> &str {
+        #[cfg(windows)]
+        if !self.bridge_endpoint.is_empty() {
+            return &self.bridge_endpoint;
+        }
+        &self.socket_endpoint
+    }
+    fn bridge_retained(&self) -> bool {
+        #[cfg(windows)]
+        { self.bridge_active }
+        #[cfg(not(windows))]
+        { false }
     }
     fn native_background_pending(&self)->bool {
         !self.pending_tools.is_empty() || self.opaque_tools
@@ -493,12 +553,15 @@ pub struct Host {
     work_session: Option<String>,
     shutdown: bool,
     no_clients_since: Option<Instant>,
+    closing_since: Option<Instant>,
     client: Option<ClientContext>,
     /// One memory epoch for the whole authority; all tabs share it.
     e1_memory_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Serializes rule commit + epoch publication with the actor's final
     /// admission check + bounded write. Released before any native RPC wait.
     e1_gate: Arc<Mutex<()>>,
+    /// Monotonic generation minted for native bridge peers/input ownership.
+    bridge_generation: u64,
     /// Last read-only native account observation per provider. It never holds
     /// account IDs, email, tokens or profile contents.
     provider_auth: HashMap<String, ProviderAuthObservation>,
@@ -579,9 +642,11 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         work_session,
         shutdown: false,
         no_clients_since: None,
+        closing_since: None,
         client: None,
         e1_memory_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         e1_gate: Arc::new(Mutex::new(())),
+        bridge_generation: 0,
         provider_auth: HashMap::new(),
         attached_clients: HashMap::new(),
     };
@@ -609,6 +674,7 @@ impl Host {
                     Ok(ServerIncoming::Connected { client_id, client_generation }) => {
                         self.attached_clients.insert(client_id, client_generation);
                         self.no_clients_since = None;
+                        self.closing_since = None;
                     }
                     Ok(ServerIncoming::Command { client_id, client_generation, command, reply }) => {
                         if std::env::var_os("FRACTAL_DEBUG_IPC").is_some() {
@@ -650,7 +716,7 @@ impl Host {
                     }
                 }
             }
-            let changed = self.poll_native() | self.poll_warm() | self.poll_bridge() | self.poll_work() | self.drive_addressed_return() | self.diagnostics.poll();
+            let changed = self.poll_native() | self.poll_native_bridge() | self.poll_warm() | self.poll_bridge() | self.poll_work() | self.drive_addressed_return() | self.diagnostics.poll();
             if changed { self.seq = self.seq.saturating_add(1); }
             if self.dirty && self.last_save.elapsed() >= SAVE_INTERVAL {
                 self.save_state()?;
@@ -859,19 +925,52 @@ impl Host {
         (self.status_line.clone(), String::new(), short_chars(&self.status_line, 360))
     }
 
+    fn begin_closing(&mut self, reason: &str) {
+        if self.closing_since.is_some() { return; }
+        self.closing_since = Some(Instant::now());
+        let ids = self.live.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let Some(live) = self.live.get_mut(&id) else { continue; };
+            live.status = format!("Closing: {}", short_chars(reason, 160));
+            #[cfg(windows)]
+            if let Some(bridge) = &live.bridge {
+                bridge.set_closing(reason);
+            }
+            if !live.bridge_retained() {
+                if let Some(attempt) = live.turn.attempt_id.clone().or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone())) {
+                    if let Some(backend) = &live.backend {
+                        let _ = backend.send(NativeCommand::Cancel { attempt_id: attempt });
+                    }
+                }
+            }
+        }
+        self.notice(format!("Closing: {}", short_chars(reason, 160)));
+    }
+
     fn update_idle_grace(&mut self) {
         self.expire_idle_actors(Instant::now());
         let clients = self.server.client_count();
-        if clients > 0 { self.no_clients_since = None; return; }
+        let bridge_clients = self.live.values().filter(|live| live.bridge_retained()).count();
+        if clients + bridge_clients > 0 {
+            self.no_clients_since = None;
+            self.closing_since = None;
+            return;
+        }
         let now = Instant::now();
         let since = *self.no_clients_since.get_or_insert(now);
         self.expire_idle_actors(now);
-        // Closing the viewer is not a stop. Admitted work keeps its own
-        // budget, terminal, or explicit Stop. Idle host shutdown waits until
-        // nothing accepted is still owned.
         let work_live = self.state.live_work().is_some() || self.work_session.is_some();
-        let direct_live = self.live.values().any(LiveSession::scope_retained);
-        if !work_live && !direct_live && since.elapsed() >= IDLE_GRACE {
+        let direct_live = self.live.values().any(|live| live.scope_retained() || live.bridge_retained());
+        // The last real client starts a bounded Closing. Accepted work is not
+        // an indefinite host lease: exact turns are interrupted, and Unknown
+        // is retained if no terminal arrives within the closing grace.
+        if since.elapsed() >= IDLE_GRACE && self.closing_since.is_none() {
+            self.begin_closing("last real client left");
+        }
+        let closing_live = self.closing_since.is_some();
+        if !closing_live && !work_live && !direct_live && since.elapsed() >= IDLE_GRACE {
+            self.shutdown = true;
+        } else if self.closing_since.is_some_and(|started| started.elapsed() >= CLOSING_GRACE) {
             self.shutdown = true;
         }
     }
@@ -912,6 +1011,35 @@ fn canonical_json(value: &serde_json::Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".into())
 }
 
+#[cfg(windows)]
+fn native_bridge_event_cost(event: &NativeBridgeEvent) -> usize {
+    serde_json::to_string(event).map(|value| value.len()).unwrap_or(1024)
+}
+
+#[cfg(windows)]
+fn bridge_input_text(params: &serde_json::Value) -> String {
+    let Some(items) = params.get("input").and_then(|value| value.as_array()) else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    for item in items {
+        if item.get("type").and_then(|value| value.as_str()) == Some("text") {
+            if let Some(text) = item.get("text").and_then(|value| value.as_str()) {
+                if !text.is_empty() {
+                    texts.push(text.to_string());
+                }
+            }
+        }
+    }
+    texts.join("\n\n")
+}
+
+#[cfg(windows)]
+fn native_bridge_upstream(endpoint: &str) -> Option<PathBuf> {
+    let path = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
+    (!path.is_empty()).then(|| PathBuf::from(path.replace('/', "\\")))
+}
+
 fn session_id_from(command: &CommandEnvelope) -> Option<String> {
     command
         .target
@@ -933,16 +1061,19 @@ impl Host {
     fn note_client_gone(&mut self, client_id: &str) {
         if let Some(generation) = self.attached_clients.remove(client_id) {
             for live in self.live.values_mut() {
-                if live.e1_client_generation == generation {
+                if live.e1_owner_client_generation == generation {
                     // The accepted ordinary input keeps its durable attempt, but
                     // its optional memo can no longer be admitted under a gone
                     // client incarnation.
                     live.e1_client_generation = 0;
+                    live.e1_owner_client_generation = 0;
                     live.e1_fence.invalidate_client();
                 }
             }
         }
-        self.no_clients_since = Some(Instant::now());
+        if !self.live.values().any(|live| live.bridge_retained()) {
+            self.no_clients_since = Some(Instant::now());
+        }
     }
 
     fn handle_command_with_client(&mut self, command: CommandEnvelope, client: Option<ClientContext>) -> WireReply {
@@ -1691,12 +1822,15 @@ impl Host {
         let Some(id)=session_id_from(command) else {return self.reject(command,"invalid_argument","session_id missing");};
         let Some(permission_id)=command.payload.get("permission_id").and_then(|v|v.as_str()) else {return self.reject(command,"invalid_argument","permission_id missing");};
         let Some(option)=command.payload.get("option_id").or_else(||command.payload.get("option")).and_then(|v|v.as_str()) else {return self.reject(command,"invalid_argument","exact option is required");};
+        if !self.current_client_valid() {return self.reject(command,"stale_client","approval belongs to another confirmed client");}
         let Some(live)=self.live.get(&id) else {return self.reject(command,"not_found","live session not found");};
+        if live.input_lease != "gui" {return self.reject(command,"lease_held","native TUI owns approval and Stop");}
         if command.payload.get("connection_epoch").and_then(|v|v.as_u64())!=Some(live.connection_epoch) {return self.reject(command,"stale_connection","permission belongs to another native epoch");}
         let Some(request)=live.permissions.iter().find(|p|p.id==permission_id).cloned() else {return self.reject(command,"not_found","permission is not current");};
         if live.permission_replies.contains(permission_id) {return self.reject(command,"possibly_sent","this reply was admitted; outcome pending/unknown, no retry");}
         let Some(offered)=request.options.iter().find(|o|o.id==option) else {return self.reject(command,"invalid_argument","native did not offer this option");};
         let grants=offered.kind.starts_with("allow");
+        let bridge_permission = live.bridge_permissions.get(permission_id).cloned();
         if grants {
             if live.cleanup_pending {return self.reject(command,"busy","unknown owned cleanup blocks new grants");}
             let others=match self.active_writers(&id){Ok(v)=>v,Err(e)=>return self.reject(command,"busy",e)};
@@ -1719,6 +1853,23 @@ impl Host {
                 if !already_restricted {self.state.native_scope_restrictions.retain(|p|p!=&provider);}
                 return self.reject(command,"storage_failed",error);
             }
+        }
+        if let Some((key, method)) = bridge_permission {
+            let result = match method.as_str() {
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    serde_json::json!({"decision": option})
+                }
+                _ => return self.reject(command, "unsupported", "bridge approval method has no exact GUI result mapping"),
+            };
+            let admitted = self.live.get(&id)
+                .and_then(|live| live.bridge.as_ref())
+                .is_some_and(|bridge| bridge.permission_result(&key, result));
+            if !admitted { return self.reject(command, "native_unavailable", "bridge permission reply was not admitted"); }
+            if grants {
+                if let Some(live) = self.live.get_mut(&id) { live.scope_expanded = true; }
+            }
+            if let Some(live) = self.live.get_mut(&id) { live.permission_replies.insert(permission_id.into()); }
+            return CommandReceipt::accepted(&command.request_id,&command.op,self.seq.saturating_add(1),"exact bridge permission submitted; native outcome pending");
         }
         let live=self.live.get_mut(&id).unwrap();
         let admitted=live.backend.as_ref().is_some_and(|b|b.send(NativeCommand::Permission{id:permission_id.into(),option:option.into()}));
@@ -1788,15 +1939,19 @@ impl Host {
                 None => return Err("actor budget is full and every actor is pinned".into()),
             }
         }
+        // A provisional empty thread has no rollout to resume. Start a fresh
+        // provisional thread lazily on the first ordinary Send instead of
+        // turning `no rollout found` into codex_resume_unconfirmed.
+        let resume = if session.native_binding_provisional { None } else { session.native_session_id.clone() };
         let warm=self.warm.remove(&session.provider).filter(|w|w.cwd==cwd&&w.executable==executable&&w.profile==profile);
         let mut warmed=None;
         let (backend,rx)=if let Some(w)=warm {
             warmed=Some((w.native_epoch,w.catalog,w.capabilities,w.created));
-            if !w.backend.send(NativeCommand::Bind{model:session.model.clone(),effort:session.effort.clone(),resume:session.native_session_id.clone()}) {return Err("prepared actor refused binding".into());}
+            if !w.backend.send(NativeCommand::Bind{model:session.model.clone(),effort:session.effort.clone(),resume:resume.clone()}) {return Err("prepared actor refused binding".into());}
             (w.backend,w.events)
         } else {
             let (tx,rx)=crate::backend::event_channel();let backend=(self.backend_factory)(self.home.clone(),tx);
-            if !backend.send(NativeCommand::Connect{provider:session.provider.clone(),cwd:normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),model:session.model.clone(),effort:session.effort.clone(),resume:session.native_session_id.clone()}) {return Err("native connect was not admitted".into());}
+            if !backend.send(NativeCommand::Connect{provider:session.provider.clone(),cwd:normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),model:session.model.clone(),effort:session.effort.clone(),resume:resume.clone()}) {return Err("native connect was not admitted".into());}
             (backend,rx)
         };
         let Some(live) = self.live.get_mut(session_id) else {
@@ -1847,6 +2002,17 @@ impl Host {
             live.binding_executable.clear();live.binding_profile.clear();live.binding_native.clear();
             live.provider_auth = None;
             live.socket_endpoint.clear();
+            #[cfg(windows)]
+            {
+                if let Some(bridge) = live.bridge.take() { bridge.close(); }
+                live.bridge_events = None;
+                live.bridge_lease = BridgeLease::new();
+                live.bridge_endpoint.clear();
+                live.bridge_active = false;
+                live.bridge_peer_generation = 0;
+                live.input_generation = 0;
+                live.bridge_permissions.clear();
+            }
             live.input_lease = "gui".into();
 
             live.memory = AutomaticMemory::new(&self.home);
@@ -1873,16 +2039,75 @@ impl Host {
         }
     }
 
+    #[cfg(windows)]
+    fn start_native_bridge(&mut self, session_id: &str, endpoint: &str) -> Result<(), String> {
+        let Some(upstream) = native_bridge_upstream(endpoint) else {
+            return Err("native socket endpoint is not a unix path".into());
+        };
+        let Some(live) = self.live.get(session_id) else {
+            return Err("live session missing".into());
+        };
+        if live.bridge.is_some() {
+            return Ok(());
+        }
+        let (events, receiver) = crate::queue::channel(
+            256,
+            64 * 1024 * 1024,
+            native_bridge_event_cost,
+            |_| NativeBridgeEvent::Closed {
+                connection_seq: 0,
+                reason: "native bridge event queue overflow".into(),
+            },
+        );
+        let lease = BridgeLease::new();
+        let mut args = BridgeStartArgs::new(
+            self.home.clone(),
+            self.epoch,
+            session_id.to_string(),
+            upstream,
+            events,
+            live.e1_fence.clone(),
+            lease.clone(),
+        );
+        args.lease = lease.clone();
+        let handle = crate::native_bridge::start(args)?;
+        let bridge_endpoint = handle.endpoint_url().to_string();
+        let Some(live) = self.live.get_mut(session_id) else {
+            handle.close();
+            return Err("live session disappeared while starting bridge".into());
+        };
+        live.bridge = Some(handle);
+        live.bridge_events = Some(receiver);
+        live.bridge_lease = lease;
+        live.bridge_endpoint = bridge_endpoint;
+        live.bridge_active = false;
+        live.bridge_peer_generation = 0;
+        Ok(())
+    }
+
     fn expire_idle_actors(&mut self, now: Instant) {
         self.warm.retain(|_,actor|now.saturating_duration_since(actor.created)<ACTOR_IDLE_TTL);
         let work = self.work_session.clone();
         let expired = self.live.iter().filter_map(|(id, live)| {
-            let pinned = actor_pinned(id, work.as_deref(), self.state.session(id).is_some_and(|s| s.is_work()), live);
+            let pinned = actor_pinned(id, work.as_deref(), self.state.session(id).is_some_and(|s| s.is_work()), live)
+                || live.bridge_retained();
             let idle = live.backend.is_some() && live.idle_since.is_some_and(|since| now.saturating_duration_since(since) >= ACTOR_IDLE_TTL);
             (idle && !pinned).then(|| id.clone())
         }).collect::<Vec<_>>();
         for id in expired {
+            let cache = self.live.get(&id).map(|live| (
+                live.catalog.clone(),
+                live.effective_model.clone(),
+                live.effective_effort.clone(),
+            ));
             self.drop_backend(&id);
+            if let (Some((catalog, model, effort)), Some(live)) = (cache, self.live.get_mut(&id)) {
+                // Idle actor release is not a provider disconnect from the
+                // logical tab: the picked connection still has its catalogue.
+                live.catalog = catalog;
+                live.effective_model = model;
+                live.effective_effort = effort;
+            }
             self.notice(format!("idle actor {id} released after its bounded lifetime"));
         }
     }
@@ -2156,15 +2381,15 @@ impl Host {
             attachment_capabilities: vec![presentation::text_attachment_capability(), presentation::binary_attachment_capability()],
             recovery, instructions,
             terminal: presentation::TerminalView {
-                endpoint: self.live.get(id).map(|live| live.socket_endpoint.clone()).unwrap_or_default(),
+                endpoint: self.live.get(id).map(|live| live.terminal_endpoint().to_string()).unwrap_or_default(),
                 thread_id: session.native_session_id.clone().unwrap_or_default(),
                 cwd: self.state.project_of_session(id).map(|project| project.path.clone())
                     .filter(|path| !path.is_empty())
                     .unwrap_or_else(|| session.scratch_path.clone()),
-                available: self.live.get(id).is_some_and(|live| !live.socket_endpoint.is_empty()),
+                available: self.live.get(id).is_some_and(|live| !live.terminal_endpoint().is_empty()),
                 lease: self.live.get(id).map(|live| live.input_lease.clone()).unwrap_or_default(),
                 history: !session.messages.is_empty(),
-                reason: self.live.get(id).filter(|live| live.socket_endpoint.is_empty())
+                reason: self.live.get(id).filter(|live| live.terminal_endpoint().is_empty())
                     .map(|_| "socket backend is not active".to_string()).unwrap_or_default(),
             },
         };
@@ -2217,16 +2442,26 @@ impl Host {
     /// native connection epoch is a separate fencing value and is used only as
     /// a local/test fallback when no command context exists.
     fn e1_client_generation(&self, session_id: &str) -> u64 {
+        #[cfg(windows)]
+        if let Some(generation) = self.live.get(session_id)
+            .map(|live| live.input_generation)
+            .filter(|generation| *generation > 0)
+        {
+            return generation;
+        }
+        self.owner_client_generation().unwrap_or_else(|| {
+            self.live
+                .get(session_id)
+                .map(|live| live.connection_epoch)
+                .unwrap_or(0)
+        })
+    }
+
+    fn owner_client_generation(&self) -> Option<u64> {
         self.client
             .as_ref()
             .map(|client| client.generation)
             .filter(|generation| *generation > 0)
-            .unwrap_or_else(|| {
-                self.live
-                    .get(session_id)
-                    .map(|live| live.connection_epoch)
-                    .unwrap_or(0)
-            })
     }
 
     /// Canonical actual cwd and explicit scope. `None` means this session has
@@ -2493,6 +2728,13 @@ impl Host {
         reply
     }
 
+    fn current_client_valid(&self) -> bool {
+        match &self.client {
+            Some(client) => self.attached_clients.get(&client.client_id) == Some(&client.generation),
+            None => true,
+        }
+    }
+
     fn command_terminal_lease(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         let Some(session_id) = session_id_from(command) else {
             return self.reject(command, "invalid_argument", "session_id missing");
@@ -2500,33 +2742,75 @@ impl Host {
         let Some(session) = self.state.session(&session_id).cloned() else {
             return self.reject(command, "not_found", "session not found");
         };
+        if !self.current_client_valid() {
+            return self.reject(command, "stale_client", "input lease belongs to another confirmed client");
+        }
         let owner = command.payload.get("owner").and_then(|value| value.as_str()).unwrap_or("");
         if !matches!(owner, "gui" | "terminal") {
             return self.reject(command, "invalid_argument", "owner must be gui or terminal");
         }
-        let Some(live) = self.live.get_mut(&session_id) else {
+        let Some(live) = self.live.get(&session_id) else {
             return self.reject(command, "native_unavailable", "live session not found");
         };
-        if owner == "terminal" {
-            if session.in_flight.is_some() {
-                return self.reject(command, "busy", "native turn is in flight; the TUI lease waits for a terminal");
+        let endpoint = command.payload.get("endpoint").and_then(|value| value.as_str()).unwrap_or("");
+        if !endpoint.is_empty() && endpoint != live.terminal_endpoint() {
+            return self.reject(command, "stale_revision", "terminal endpoint does not match the live binding");
+        }
+        if owner == "terminal" && endpoint.is_empty() {
+            return self.reject(command, "invalid_argument", "terminal endpoint is required");
+        }
+        let requested_thread = command.payload.get("thread_id").and_then(|value| value.as_str()).unwrap_or("");
+        if !requested_thread.is_empty() && session.native_session_id.as_deref() != Some(requested_thread) {
+            return self.reject(command, "stale_revision", "terminal thread does not match the confirmed native binding");
+        }
+        if owner == "terminal" && (session.in_flight.is_some() || live.busy()) {
+            return self.reject(command, "busy", "native turn or approval is still active; TUI lease waits for settlement");
+        }
+        if owner == "gui" && live.input_lease == "terminal" {
+            let settled = session.in_flight.is_none()
+                && live.turn.attempt_id.is_none()
+                && live.turn.pending_attempt.is_none()
+                && live.queued.is_none()
+                && live.permissions.is_empty()
+                && live.permission_replies.is_empty()
+                && !live.cleanup_pending
+                && !live.native_background_pending();
+            if !settled {
+                return self.reject(command, "busy", "TUI input or outcome is not settled; GUI cannot take the lease");
             }
-            let endpoint = command.payload.get("endpoint").and_then(|value| value.as_str()).unwrap_or("");
-            if endpoint.is_empty() || endpoint != live.socket_endpoint {
-                return self.reject(command, "stale_revision", "terminal endpoint does not match the live binding");
-            }
-            let requested_thread = command.payload.get("thread_id").and_then(|value| value.as_str()).unwrap_or("");
-            if !requested_thread.is_empty() && session.native_session_id.as_deref() != Some(requested_thread) {
-                return self.reject(command, "stale_revision", "terminal thread does not match the confirmed native binding");
+            if let Some(token) = command.payload.get("lease_token").and_then(|value| value.as_str()) {
+                let expected = format!("{}:{}:{}", session_id, self.epoch, live.input_generation);
+                if token != expected {
+                    return self.reject(command, "stale_token", "input lease token is stale");
+                }
             }
         }
+        self.bridge_generation = self.bridge_generation.saturating_add(1);
+        let input_generation = self.bridge_generation;
+        let Some(live) = self.live.get_mut(&session_id) else {
+            return self.reject(command, "native_unavailable", "live session disappeared");
+        };
         live.input_lease = owner.to_string();
+        live.input_generation = input_generation;
+        #[cfg(windows)]
+        if let Some(bridge) = &live.bridge {
+            bridge.set_lease(
+                if owner == "terminal" { BridgeLeaseOwner::Terminal } else { BridgeLeaseOwner::Gui },
+                input_generation,
+            );
+            if let Some(thread_id) = session.native_session_id.as_deref() {
+                bridge.set_thread(thread_id, session.context_generation);
+            }
+        }
+        let lease_token = format!("{}:{}:{}", session_id, self.epoch, input_generation);
         let mut reply = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "input lease updated");
         reply.result = serde_json::json!({
             "owner": live.input_lease,
-            "endpoint": live.socket_endpoint,
+            "endpoint": live.terminal_endpoint(),
             "thread_id": session.native_session_id,
             "history": !session.messages.is_empty(),
+            "input_generation": input_generation,
+            "lease_token": lease_token,
         });
         reply
     }
@@ -2662,6 +2946,7 @@ impl Host {
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let client_generation = self.e1_client_generation(&session_id);
+        let owner_generation = self.owner_client_generation().unwrap_or(client_generation);
         let identity = E1TurnIdentity {
             session_id: session_id.clone(),
             attempt_id: attempt_id.clone(),
@@ -2716,6 +3001,7 @@ impl Host {
         if let Some(live) = self.live.get_mut(&session_id) {
             live.e1_fence.set_identity(self.epoch, client_generation, session.context_generation);
             live.e1_client_generation = client_generation;
+            live.e1_owner_client_generation = owner_generation;
         }
         let e1 = e1_context.map(|context| E1Envelope { identity, context, packet: e1_packet });
         let (project_id_owned, project_path) = if let Some(project) = self.state.project_of_session(&session_id) {
@@ -3308,8 +3594,14 @@ impl Host {
         let Some(session_id) = session_id_from(command) else {
             return self.reject(command, "invalid_argument", "session_id missing");
         };
+        if !self.current_client_valid() {
+            return self.reject(command, "stale_client", "Stop belongs to another confirmed input client");
+        }
         if self.state.session(&session_id).map(Session::is_work).unwrap_or(false) {
             return self.stop_work(command);
+        }
+        if self.live.get(&session_id).is_some_and(|live| live.input_lease != "gui") {
+            return self.reject(command, "lease_held", "native TUI owns the exact Stop; GUI Stop does not cross the lease");
         }
         if let Some(l)=self.live.get_mut(&session_id) {
             if l.turn.attempt_id.is_none()&&l.queued.is_none()&&l.scope_retained(){
@@ -3815,6 +4107,7 @@ impl Host {
                     }
                     ServerIncoming::Connected { client_id, client_generation } => {
                         self.attached_clients.insert(client_id, client_generation);
+                        self.closing_since = None;
                     }
                     ServerIncoming::Disconnected { client_id } => self.note_client_gone(&client_id),
                 }
@@ -4305,6 +4598,433 @@ fn validate_config_fields(payload: &serde_json::Value) -> Result<(), (&'static s
 }
 
 impl Host {
+    fn poll_native_bridge(&mut self) -> bool {
+        #[cfg(not(windows))]
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let ids = self.live.keys().cloned().collect::<Vec<_>>();
+            let mut changed = false;
+            for id in ids {
+                let mut events = Vec::new();
+                if let Some(live) = self.live.get_mut(&id) {
+                    if let Some(rx) = &live.bridge_events {
+                        for _ in 0..64 {
+                            match rx.try_recv() {
+                                Ok(event) => events.push(event),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                for event in events {
+                    changed |= self.apply_native_bridge_event(&id, event);
+                }
+            }
+            changed
+        }
+    }
+
+    #[cfg(windows)]
+    fn apply_native_bridge_event(&mut self, session_id: &str, event: NativeBridgeEvent) -> bool {
+        match event {
+            NativeBridgeEvent::Attached { connection_seq } => {
+                self.bridge_generation = self.bridge_generation.saturating_add(1);
+                let generation = self.bridge_generation;
+                if let Some(live) = self.live.get_mut(session_id) {
+                    live.bridge_active = true;
+                    live.bridge_peer_generation = generation;
+                    live.input_generation = generation;
+                    if let Some(bridge) = &live.bridge {
+                        bridge.hello(generation);
+                        bridge.set_lease(BridgeLeaseOwner::Gui, generation);
+                    }
+                    live.status = format!("Native TUI attached ({connection_seq})");
+                }
+                self.no_clients_since = None;
+                self.closing_since = None;
+                self.dirty = true;
+                self.notice("Native TUI подключён к bridge");
+                true
+            }
+            NativeBridgeEvent::Closed { connection_seq, reason } => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    live.bridge_active = false;
+                    live.bridge_peer_generation = 0;
+                    live.status = format!("Native TUI closed ({connection_seq})");
+                }
+                if !self.live.values().any(|live| live.bridge_retained())
+                    && self.server.client_count() == 0
+                {
+                    self.no_clients_since = Some(Instant::now());
+                }
+                self.notice(format!("Native TUI отсоединён: {}", short_chars(&reason, 200)));
+                true
+            }
+            NativeBridgeEvent::ThreadChanged { previous_thread_id, thread_id, source } => {
+                let changed = self.apply_native(session_id, NativeEvent::SessionReady {
+                    native_id: thread_id.clone(),
+                });
+                let context_generation = self.state.session(session_id)
+                    .map(|session| session.context_generation)
+                    .unwrap_or(0);
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if let Some(bridge) = &live.bridge {
+                        bridge.set_thread(&thread_id, context_generation);
+                    }
+                }
+                crate::handoff::e1_observe(&self.home, "bridge-thread-changed", serde_json::json!({
+                    "session_id": session_id,
+                    "previous_thread_id": previous_thread_id,
+                    "thread_id": thread_id,
+                    "source": source,
+                    "context_generation": context_generation,
+                }));
+                changed
+            }
+            NativeBridgeEvent::Written {
+                request_key, method, attempt_id, thread_id, input_sha256, input_bytes,
+                components, memo_omitted, ..
+            } => {
+                self.record_prompt_stage(session_id, "written", Some(&thread_id));
+                crate::handoff::e1_observe(&self.home, "bridge-written", serde_json::json!({
+                    "session_id": session_id,
+                    "request_key": request_key,
+                    "method": method,
+                    "attempt_id": attempt_id,
+                    "thread_id": thread_id,
+                    "input_sha256": input_sha256,
+                    "input_bytes": input_bytes,
+                    "packet_id": components.memo.as_ref().map(|memo| memo.packet_id.clone()),
+                    "mark_event_id": components.mark.as_ref().map(|mark| mark.event_id.clone()),
+                    "memo_omitted": memo_omitted,
+                }));
+                true
+            }
+            NativeBridgeEvent::ExactAccepted {
+                attempt_id, thread_id, turn_id, components, input_sha256, input_bytes, ..
+            } => {
+                let _ = thread_id;
+                self.apply_native(session_id, NativeEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                });
+                self.confirm_e1_native_acceptance(session_id, &attempt_id, &turn_id, Some(&components));
+                crate::handoff::e1_observe(&self.home, "bridge-exact-accepted", serde_json::json!({
+                    "session_id": session_id,
+                    "attempt_id": attempt_id,
+                    "turn_id": turn_id,
+                    "input_sha256": input_sha256,
+                    "input_bytes": input_bytes,
+                }));
+                true
+            }
+            NativeBridgeEvent::SteerAccepted { attempt_id, turn_id, .. } => {
+                self.record_prompt_stage(session_id, "accepted", Some(&turn_id));
+                crate::handoff::e1_observe(&self.home, "bridge-steer-accepted", serde_json::json!({
+                    "session_id": session_id,
+                    "attempt_id": attempt_id,
+                    "turn_id": turn_id,
+                }));
+                true
+            }
+            NativeBridgeEvent::Unwritten { attempt_id, reason, .. } => {
+                self.finish_bridge_attempt(session_id, attempt_id.as_deref(), "not-sent", &reason);
+                true
+            }
+            NativeBridgeEvent::Unknown { attempt_id, detail, .. } => {
+                self.finish_bridge_attempt(session_id, Some(&attempt_id), "possibly-submitted", &detail);
+                true
+            }
+            NativeBridgeEvent::NativeTerminal { attempt_id, status, turn_id, detail, .. } => {
+                self.apply_native(session_id, NativeEvent::NativeTerminal {
+                    attempt_id: attempt_id.unwrap_or_default(),
+                    status,
+                    native_turn_id: (!turn_id.is_empty()).then_some(turn_id),
+                });
+                if !detail.is_empty() {
+                    self.notice(format!("Native TUI: {}", short_chars(&detail, 200)));
+                }
+                true
+            }
+            NativeBridgeEvent::Admit { request_key, method, params, .. } => {
+                self.admit_native_bridge(session_id, request_key, &method, &params)
+            }
+            NativeBridgeEvent::ServerRequest {
+                request_key, method, owner, options, ..
+            } => {
+                if owner == BridgePermissionOwner::Gui {
+                    let permission_id = format!("bridge-{request_key}");
+                    if let Some(live) = self.live.get_mut(session_id) {
+                        if !live.permissions.iter().any(|request| request.id == permission_id) {
+                            live.permissions.push_back(crate::backend::PermissionRequest {
+                                id: permission_id.clone(),
+                                title: method.clone(),
+                                detail: "Native TUI approval".into(),
+                                options,
+                            });
+                        }
+                        live.bridge_permissions.insert(permission_id, (request_key.clone(), method.clone()));
+                        live.status = "Native TUI: требуется approval".into();
+                    }
+                }
+                crate::handoff::e1_observe(&self.home, "bridge-server-request", serde_json::json!({
+                    "session_id": session_id,
+                    "request_key": request_key,
+                    "method": method,
+                    "owner": if owner == BridgePermissionOwner::Gui { "gui" } else { "terminal" },
+                }));
+                true
+            }
+            NativeBridgeEvent::ServerRequestResolved { request_key, owner, .. } => {
+                let permission_id = format!("bridge-{request_key}");
+                if let Some(live) = self.live.get_mut(session_id) {
+                    live.permissions.retain(|request| request.id != permission_id);
+                    live.permission_replies.remove(&permission_id);
+                    live.bridge_permissions.remove(&permission_id);
+                }
+                crate::handoff::e1_observe(&self.home, "bridge-server-request-resolved", serde_json::json!({
+                    "session_id": session_id,
+                    "request_key": request_key,
+                    "owner": if owner == BridgePermissionOwner::Gui { "gui" } else { "terminal" },
+                }));
+                true
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn admit_native_bridge(
+        &mut self,
+        session_id: &str,
+        request_key: u64,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> bool {
+        let reject = |host: &Host, code: i64, message: &str| {
+            if let Some(live) = host.live.get(session_id) {
+                if let Some(bridge) = &live.bridge {
+                    let _ = bridge.admit_result(request_key, BridgeAdmitDecision::Reject {
+                        code,
+                        message: message.into(),
+                    });
+                }
+            }
+            false
+        };
+        if method != "turn/start" {
+            return reject(self, -32601, "native bridge supports ordinary turn/start first");
+        }
+        let Some(session) = self.state.session(session_id).cloned() else {
+            return reject(self, -32000, "logical session is missing");
+        };
+        let Some(live) = self.live.get(session_id) else {
+            return reject(self, -32000, "native session is missing");
+        };
+        if live.bridge.is_none() {
+            return reject(self, -32000, "native bridge is not active");
+        }
+        if live.input_lease != "terminal" || live.bridge_lease.is_closing() {
+            return reject(self, -32000, "terminal input lease is not active");
+        }
+        if session.in_flight.is_some() {
+            return reject(self, -32000, "native turn is already in flight");
+        }
+        let thread_id = params.get("threadId").and_then(|value| value.as_str()).unwrap_or("");
+        if thread_id.is_empty()
+            || session.native_session_id.as_deref() != Some(thread_id)
+            || live.binding_native != thread_id
+        {
+            return reject(self, -32000, "native thread does not match the confirmed binding");
+        }
+        let capabilities = live.capabilities.clone();
+        let text = bridge_input_text(params);
+        let visible = if text.is_empty() { "[native input]" } else { &text };
+        let attempt_id = new_id("turn");
+        let origin_id = uuid::Uuid::new_v4().to_string();
+        let client_generation = self.e1_client_generation(session_id);
+        let owner_generation = self.owner_client_generation().unwrap_or(client_generation);
+        let identity = E1TurnIdentity {
+            session_id: session_id.to_string(),
+            attempt_id: attempt_id.clone(),
+            origin_id: origin_id.clone(),
+            owner_epoch: self.epoch,
+            client_generation,
+            context_generation: session.context_generation,
+        };
+        let e1_context = self.e1_context(session_id, identity);
+        let mut memo_packet = None;
+        let mut memo_admission = None;
+        let mut mark = None;
+        if let Some(context) = e1_context.as_ref() {
+            if let Some(live) = self.live.get_mut(session_id) {
+                live.e1_fence.set_identity(self.epoch, client_generation, session.context_generation);
+                live.e1_client_generation = client_generation;
+                live.e1_owner_client_generation = owner_generation;
+                if let Some(packet) = live.e1_prepare(context) {
+                    if packet.validate().is_ok() && live.e1_admit(context, &packet).is_ok() {
+                        let memory_epoch = self.e1_memory_epoch.load(std::sync::atomic::Ordering::SeqCst);
+                        memo_admission = Some(E1Admission::from_packet(
+                            &attempt_id,
+                            &origin_id,
+                            &packet,
+                            self.epoch,
+                            client_generation,
+                            session.context_generation,
+                            memory_epoch,
+                        ));
+                        memo_packet = Some(packet);
+                    }
+                }
+                if let Ok(Some(candidate)) = live.e1_withdrawal_mark(context, None) {
+                    if live.e1_stage_mark(context, &candidate).is_ok() {
+                        mark = Some(candidate);
+                    }
+                }
+            }
+        }
+        let project_path = self.state.project_of_session(session_id)
+            .map(|project| project.path.clone())
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| session.scratch_path.clone());
+        if project_path.is_empty() {
+            return reject(self, -32000, "session has no project or scratch path");
+        }
+        let model = params.get("model").and_then(|value| value.as_str()).unwrap_or(&session.model).to_string();
+        let effort = params.get("effort").and_then(|value| value.as_str()).unwrap_or(&session.effort).to_string();
+        let context_generation = session.context_generation;
+        let ctx = TurnContext {
+            schema: crate::handoff::SCHEMA,
+            at_ms: now_ms(),
+            project_id: self.state.project_of_session(session_id).map(|project| project.id.clone()).unwrap_or_default(),
+            project_path,
+            session_id: session_id.to_string(),
+            provider: session.provider.clone(),
+            native_session_id: Some(thread_id.to_string()),
+            model,
+            effort,
+            attempt_id: attempt_id.clone(),
+            user_text: text.clone(),
+            sent_text: text.clone(),
+            capabilities,
+        };
+        let Some(target) = self.state.session_mut(session_id) else {
+            return reject(self, -32000, "logical session disappeared");
+        };
+        let mut message = ChatMessage::new("you", &format!("ВЫ · {}", provider_display(&session.provider)), visible);
+        message.id = format!("user-{attempt_id}");
+        message.status = "pending".into();
+        message.meta = "direct_user".into();
+        message.origin_id = origin_id.clone();
+        target.messages.push(message);
+        target.in_flight = Some(attempt_id.clone());
+        target.recovery_state = "idle".into();
+        target.recovery_basis = target.recovery_basis.saturating_add(1);
+        target.updated_at = now_ms();
+        self.dirty = true;
+        if let Err(error) = self.save_state() {
+            if let Some(session) = self.state.session_mut(session_id) {
+                session.in_flight = None;
+                session.messages.retain(|message| message.id != format!("user-{attempt_id}"));
+            }
+            self.dirty = false;
+            return reject(self, -32000, &format!("native input intent is not durable: {error}"));
+        }
+        let Some(live) = self.live.get_mut(session_id) else {
+            return reject(self, -32000, "native session disappeared");
+        };
+        live.turn.pending_attempt = Some(attempt_id.clone());
+        live.last_attempt = Some(attempt_id.clone());
+        live.turn.attempt_id = Some(attempt_id.clone());
+        live.turn.ctx = Some(ctx);
+        live.turn.confirmed = false;
+        live.turn.assistant.clear();
+        live.turn.tools.clear();
+        live.turn.started_at = Some(Instant::now());
+        live.turn.native_command = false;
+        live.phase = "busy".into();
+        live.idle_since = None;
+        let component_mark = mark.clone();
+        if let Some(context) = e1_context {
+            if let Some(packet) = memo_packet {
+                live.e1_delivery = Some(E1Delivery {
+                    attempt_id: attempt_id.clone(),
+                    context: context.clone(),
+                    packet,
+                });
+            }
+            if let Some(mark) = mark {
+                live.e1_mark = Some(E1Mark {
+                    attempt_id: attempt_id.clone(),
+                    context,
+                    mark,
+                });
+            }
+        }
+        let decision = BridgeAdmitDecision::Write {
+            attempt_id: attempt_id.clone(),
+            origin_id,
+            context_generation,
+            components: TurnComponents {
+                memo: memo_admission,
+                mark: component_mark,
+                thread_id: thread_id.to_string(),
+                input_sha256: String::new(),
+                input_bytes: 0,
+            },
+        };
+        let accepted = live.bridge.as_ref().is_some_and(|bridge| bridge.admit_result(request_key, decision));
+        if !accepted {
+            self.finish_bridge_attempt(session_id, Some(&attempt_id), "not-sent", "bridge admission channel closed");
+        }
+        accepted
+    }
+
+    #[cfg(windows)]
+    fn finish_bridge_attempt(&mut self, session_id: &str, attempt_id: Option<&str>, stage: &str, detail: &str) {
+        let Some(attempt_id) = attempt_id else { return; };
+        let matches = self.state.session(session_id)
+            .and_then(|session| session.in_flight.as_deref()) == Some(attempt_id)
+            || self.live.get(session_id)
+                .is_some_and(|live| live.turn.attempt_id.as_deref() == Some(attempt_id));
+        if !matches { return; }
+        self.record_prompt_stage(session_id, stage, None);
+        let uncertain = stage != "not-sent";
+        if let Some(live) = self.live.get_mut(session_id) {
+            if live.turn.attempt_id.as_deref() == Some(attempt_id) {
+                if uncertain {
+                    live.turn.confirmed = false;
+                    live.turn.last_status = "unknown".into();
+                    live.cleanup_pending = true;
+                    live.cleanup_attempt = Some(attempt_id.to_string());
+                    live.cleanup_requested = live.backend.as_ref()
+                        .is_some_and(|backend| backend.send(NativeCommand::Retire { attempt_id: attempt_id.to_string() }));
+                    live.phase = "cleanup_pending".into();
+                } else {
+                    live.turn.attempt_id = None;
+                    live.turn.pending_attempt = None;
+                    live.turn.confirmed = false;
+                    if let Some(mark) = live.e1_mark.take() {
+                        let _ = live.e1_release_unwritten_mark(&mark.context, &mark.mark);
+                    }
+                    live.e1_delivery = None;
+                }
+            }
+        }
+        if let Some(session) = self.state.session_mut(session_id) {
+            if !uncertain && session.in_flight.as_deref() == Some(attempt_id) {
+                session.in_flight = None;
+            }
+            if let Some(message) = session.messages.iter_mut().find(|message| message.id == format!("user-{attempt_id}")) {
+                message.status = if stage == "not-sent" { "failed" } else { "unknown" }.into();
+            }
+        }
+        self.notice(format!("Native TUI: {stage} ({})", short_chars(detail, 180)));
+        self.dirty = true;
+    }
+
     fn poll_native(&mut self) -> bool {
         let ids = self.live.keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
@@ -4465,6 +5185,9 @@ impl Host {
         }
         sent.observed_at = now_ms();
         session.last_sent = Some(sent);
+        if matches!(stage, "written" | "possibly-submitted" | "accepted" | "terminal") {
+            session.native_binding_provisional = false;
+        }
         self.dirty = true;
     }
 
@@ -4844,7 +5567,14 @@ impl Host {
             }
             NativeEvent::Socket { endpoint } => {
                 if let Some(live) = self.live.get_mut(session_id) {
-                    live.socket_endpoint = endpoint;
+                    live.socket_endpoint = endpoint.clone();
+                }
+                #[cfg(windows)]
+                if !endpoint.is_empty() {
+                    if let Err(error) = self.start_native_bridge(session_id, &endpoint) {
+                        self.log_error("native bridge start", &error);
+                        self.notice(format!("Native bridge: {error}"));
+                    }
                 }
                 true
             }
@@ -4861,14 +5591,15 @@ impl Host {
             }
             NativeEvent::SessionReady { native_id } => {
                 let context_generation = if let Some(target) = self.state.session_mut(session_id) {
-                    // The first binding establishes the initial context; only a
-                    // replacement binding invalidates a prepared admission.
-                    if target
+                    let replaced = target
                         .native_session_id
                         .as_deref()
-                        .is_some_and(|previous| previous != native_id)
-                    {
+                        .is_some_and(|previous| previous != native_id);
+                    if replaced && !target.native_binding_provisional {
                         target.context_generation = target.context_generation.saturating_add(1);
+                    }
+                    if replaced || target.native_session_id.is_none() {
+                        target.native_binding_provisional = true;
                     }
                     target.native_session_id = Some(native_id.clone());
                     target.updated_at = now_ms();
@@ -5208,7 +5939,16 @@ impl Host {
                 let matches=self.live.get(session_id).is_some_and(|l|l.cleanup_pending&&l.cleanup_attempt.as_deref()==Some(attempt_id.as_str()));
                 if !matches {return false;}
                 if confirmed {
-                    if let Some(l)=self.live.get_mut(session_id) {l.cleanup_pending=false;l.cleanup_requested=false;l.cleanup_attempt=None;l.scope_expanded=false;l.pending_tools.clear();l.opaque_tools=false;l.native_user_started=false;l.owned_active=Some(0);}
+                    if let Some(l)=self.live.get_mut(session_id) {
+                        l.cleanup_pending=false;l.cleanup_requested=false;l.cleanup_attempt=None;
+                        if l.turn.attempt_id.as_deref()==Some(attempt_id.as_str()) || l.turn.pending_attempt.as_deref()==Some(attempt_id.as_str()) {
+                            l.turn.attempt_id=None;l.turn.pending_attempt=None;l.turn.confirmed=false;
+                        }
+                        l.scope_expanded=false;l.pending_tools.clear();l.opaque_tools=false;l.native_user_started=false;l.owned_active=Some(0);
+                    }
+                    if let Some(session)=self.state.session_mut(session_id) {
+                        if session.in_flight.as_deref()==Some(attempt_id.as_str()) { session.in_flight=None; }
+                    }
                     self.drop_backend(session_id);
                 } else if let Some(l)=self.live.get_mut(session_id) {l.phase="cleanup_unknown".into();l.status="Owned process termination was not confirmed; exact Stop may retry cleanup".into();}
                 true
@@ -5276,6 +6016,7 @@ impl Host {
             .or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone()));
         let confirmed = live.turn.confirmed;
         let status = if (!confirmed || source!=crate::model::OutcomeSource::NativeTerminal) && matches!(status.as_str(), "completed" | "done" | "end_turn") { "unknown".into() } else { status };
+        let uncertain = status == "unknown" && source != crate::model::OutcomeSource::NativeTerminal;
         live.last_attempt = attempt.clone();
         live.turn.last_status = status.clone();
         live.turn.last_detail = detail.clone();
@@ -5295,20 +6036,22 @@ impl Host {
             turn_id: attempt.clone().unwrap_or_default(),
             turn_id_source: if confirmed { "native".into() } else { "none".into() },
         };
-        let ctx = live.turn.ctx.take();
+        let ctx = if uncertain { live.turn.ctx.clone() } else { live.turn.ctx.take() };
         if let Some(ctx) = &ctx {
-            if !live.turn.native_command { live.memory.after_turn(ctx, &outcome); }
+            if !uncertain && !live.turn.native_command { live.memory.after_turn(ctx, &outcome); }
         }
         let notices = live.memory.take_notices();
-        live.turn.pending_attempt = None;
-        live.turn.attempt_id = None;
-        live.turn.confirmed = false;
-        live.turn.assistant.clear();
-        live.turn.tools.clear();
-        live.turn.started_at = None;
-        live.queued = None;
-        live.permissions.clear();
-        live.permission_replies.clear();
+        if !uncertain {
+            live.turn.pending_attempt = None;
+            live.turn.attempt_id = None;
+            live.turn.confirmed = false;
+            live.turn.assistant.clear();
+            live.turn.tools.clear();
+            live.turn.started_at = None;
+            live.queued = None;
+            live.permissions.clear();
+            live.permission_replies.clear();
+        }
         let ok = matches!(status.as_str(), "completed" | "done" | "end_turn");
         let cancelled = matches!(status.as_str(), "cancelled" | "interrupted");
         let turn_status = if ok {
@@ -5374,11 +6117,13 @@ impl Host {
             self.work_session = None;
         }
         if let Some(target) = self.state.session_mut(session_id) {
-            target.in_flight = None;
+            if !uncertain {
+                target.in_flight = None;
+            }
             target.last_outcome=Some(observed);
             target.recovery_state=if ok {"idle"}else if cancelled {"interrupted"}else{"unknown"}.into();
             target.recovery_basis=target.recovery_basis.saturating_add(1);
-            if !confirmed || (!ok && !cancelled) {
+            if !uncertain && (!confirmed || (!ok && !cancelled)) {
                 if let Some(text) = original {
                     if let Some(attempt)=&attempt {store::restore_draft(target,attempt,&text);}
                 }

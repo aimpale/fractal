@@ -141,6 +141,10 @@ pub struct Session {
     pub title: String,
     pub provider: String,
     pub native_session_id: Option<String>,
+    /// The current native thread was created provisionally and has received no
+    /// written ordinary input yet. Such a binding is never resumed blindly.
+    #[serde(default)]
+    pub native_binding_provisional: bool,
     pub model: String,
     pub effort: String,
     pub messages: Vec<ChatMessage>,
@@ -429,6 +433,7 @@ impl Session {
             title: title.to_string(),
             provider: provider.to_string(),
             native_session_id: None,
+            native_binding_provisional: false,
             model,
             effort,
             messages: Vec::new(),

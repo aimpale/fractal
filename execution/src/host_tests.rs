@@ -87,9 +87,11 @@ impl Fixture {
                 work_session: None,
                 shutdown: false,
                 no_clients_since: None,
+                closing_since: None,
                 client: None,
                 e1_memory_epoch,
                 e1_gate,
+                bridge_generation: 0,
                 provider_auth: HashMap::new(),
                 attached_clients: HashMap::new(),
             },
@@ -1110,6 +1112,251 @@ fn provider_status_is_read_only_and_distinguishes_live_from_cached_auth() {
 }
 
 #[test]
+fn native_bridge_endpoint_and_input_generation_are_host_owned() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.socket_endpoint = "unix://C:/fixture/upstream.sock".into();
+        live.bridge_endpoint = "unix://C:/fixture/bridge.sock".into();
+    }
+    assert!(f.host.apply_native_bridge_event(&session, NativeBridgeEvent::Attached {
+        connection_seq: 7,
+    }));
+    {
+        let live = f.host.live.get(&session).unwrap();
+        assert!(live.bridge_active);
+        assert_eq!(live.bridge_peer_generation, 1);
+        assert_eq!(live.input_generation, 1);
+    }
+    let terminal = f.host.handle_command(f.command(
+        "bridge-terminal",
+        OP_TERMINAL_LEASE,
+        serde_json::json!({"session_id": session}),
+        serde_json::json!({
+            "owner": "terminal",
+            "endpoint": "unix://C:/fixture/bridge.sock",
+            "thread_id": "thread-a",
+        }),
+    ));
+    assert_eq!(terminal.receipt.outcome, "accepted", "{}", terminal.receipt.message);
+    assert_eq!(terminal.receipt.result["endpoint"], "unix://C:/fixture/bridge.sock");
+    assert_eq!(terminal.receipt.result["input_generation"], 2);
+    let back = f.host.handle_command(f.command(
+        "bridge-back",
+        OP_TERMINAL_LEASE,
+        serde_json::json!({"session_id": session}),
+        serde_json::json!({
+            "owner": "gui",
+            "endpoint": "unix://C:/fixture/bridge.sock",
+        }),
+    ));
+    assert_eq!(back.receipt.result["input_generation"], 3);
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::Closed {
+        connection_seq: 7,
+        reason: "test close".into(),
+    });
+    assert!(!f.host.live.get(&session).unwrap().bridge_active);
+}
+
+#[test]
+fn tui_lease_blocks_gui_handback_and_stop_until_settled() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    let endpoint = "unix://C:/fixture/s.sock";
+    f.host.live.get_mut(&session).unwrap().socket_endpoint = endpoint.into();
+    let terminal = f.host.handle_command(f.command(
+        "tui-take", OP_TERMINAL_LEASE, serde_json::json!({"session_id":session}),
+        serde_json::json!({"owner":"terminal","endpoint":endpoint,"thread_id":"thread-a"}),
+    ));
+    assert_eq!(terminal.receipt.outcome, "accepted", "{}", terminal.receipt.message);
+    let token = terminal.receipt.result["lease_token"].as_str().unwrap().to_string();
+    let approval = f.host.handle_command(f.command(
+        "tui-approval", OP_CHAT_PERMISSION, serde_json::json!({"session_id":session}),
+        serde_json::json!({"permission_id":"p","option_id":"allow"}),
+    ));
+    assert_eq!(approval.receipt.code, "lease_held");
+    f.host.live.get_mut(&session).unwrap().turn.attempt_id = Some("exact".into());
+    f.host.state.session_mut(&session).unwrap().in_flight = Some("exact".into());
+    let back = f.host.handle_command(f.command(
+        "tui-back-busy", OP_TERMINAL_LEASE, serde_json::json!({"session_id":session}),
+        serde_json::json!({"owner":"gui","endpoint":endpoint}),
+    ));
+    assert_eq!(back.receipt.code, "busy");
+    let stop = f.host.handle_command(f.command(
+        "tui-stop", OP_CHAT_STOP, serde_json::json!({"session_id":session}),
+        serde_json::json!({"attempt_id":"exact"}),
+    ));
+    assert_eq!(stop.receipt.code, "lease_held");
+    f.host.live.get_mut(&session).unwrap().turn.attempt_id = None;
+    f.host.state.session_mut(&session).unwrap().in_flight = None;
+    let stale = f.host.handle_command(f.command(
+        "tui-back-stale", OP_TERMINAL_LEASE, serde_json::json!({"session_id":session}),
+        serde_json::json!({"owner":"gui","endpoint":endpoint,"lease_token":"stale"}),
+    ));
+    assert_eq!(stale.receipt.code, "stale_token");
+    let back = f.host.handle_command(f.command(
+        "tui-back", OP_TERMINAL_LEASE, serde_json::json!({"session_id":session}),
+        serde_json::json!({"owner":"gui","endpoint":endpoint,"lease_token":token}),
+    ));
+    assert_eq!(back.receipt.outcome, "accepted", "{}", back.receipt.message);
+    assert!(back.receipt.result["input_generation"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn unknown_gui_outcome_keeps_exact_attempt_busy() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    f.host.state.session_mut(&session).unwrap().in_flight = Some("exact".into());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some("exact".into());
+        live.turn.pending_attempt = Some("exact".into());
+    }
+    f.host.finish_direct_turn_observed(
+        &session,
+        "unknown".into(),
+        "transport closed".into(),
+        crate::model::OutcomeSource::TransportFailure,
+        None,
+    );
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.turn.attempt_id.as_deref(), Some("exact"));
+    assert!(live.cleanup_pending);
+    assert_eq!(f.host.state.session(&session).unwrap().in_flight.as_deref(), Some("exact"));
+}
+
+#[test]
+fn unknown_bridge_outcome_keeps_exact_attempt_busy() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    f.host.state.session_mut(&session).unwrap().in_flight = Some("exact".into());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some("exact".into());
+        live.turn.pending_attempt = Some("exact".into());
+    }
+    f.host.finish_bridge_attempt(&session, Some("exact"), "possibly-submitted", "transport closed");
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.turn.attempt_id.as_deref(), Some("exact"));
+    assert!(live.cleanup_pending);
+    assert_eq!(f.host.state.session(&session).unwrap().in_flight.as_deref(), Some("exact"));
+}
+
+#[test]
+fn provisional_thread_is_not_resumed_blindly() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.backend = None;
+        live.backend_started = false;
+        live.connected = false;
+    }
+    {
+        let state = f.host.state.session_mut(&session).unwrap();
+        state.native_session_id = Some("thread-provisional".into());
+        state.native_binding_provisional = true;
+    }
+    f.host.ensure_backend(&session).unwrap();
+    let receiver = f.spawned.lock().unwrap().pop().expect("spawned backend");
+    let command = receiver.try_recv().expect("connect command");
+    assert!(matches!(command, crate::backend::Command::Connect { resume: None, .. }));
+    f.host.drop_backend(&session);
+    {
+        let state = f.host.state.session_mut(&session).unwrap();
+        state.native_binding_provisional = false;
+        state.native_session_id = Some("thread-known".into());
+    }
+    f.host.ensure_backend(&session).unwrap();
+    let receiver = f.spawned.lock().unwrap().pop().expect("spawned backend");
+    let command = receiver.try_recv().expect("connect command");
+    assert!(matches!(command, crate::backend::Command::Connect { resume: Some(thread), .. } if thread == "thread-known"));
+}
+
+#[test]
+fn idle_actor_release_keeps_the_selected_catalog() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.catalog.current_model = "fixture-model".into();
+        live.effective_model = "fixture-model".into();
+        live.effective_effort = "low".into();
+        live.idle_since = Some(Instant::now() - Duration::from_secs(46));
+    }
+    f.host.expire_idle_actors(Instant::now());
+    let live = f.host.live.get(&session).unwrap();
+    assert!(live.backend.is_none());
+    assert_eq!(live.catalog.current_model, "fixture-model");
+    assert_eq!(live.effective_model, "fixture-model");
+    assert_eq!(live.effective_effort, "low");
+}
+
+#[test]
+fn clear_thread_changed_preserves_old_attempt_and_history() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    {
+        let state = f.host.state.session_mut(&session).unwrap();
+        state.native_session_id = Some("thread-a".into());
+        state.native_binding_provisional = false;
+        state.in_flight = Some("old-attempt".into());
+        state.messages.push(crate::model::ChatMessage::new("you", "ВЫ", "old history"));
+        state.context_generation = 4;
+    }
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some("old-attempt".into());
+        live.binding_native = "thread-a".into();
+    }
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::ThreadChanged {
+        previous_thread_id: "thread-a".into(),
+        thread_id: "thread-b".into(),
+        source: "notification".into(),
+    });
+    let state = f.host.state.session(&session).unwrap();
+    assert_eq!(state.native_session_id.as_deref(), Some("thread-b"));
+    assert_eq!(state.in_flight.as_deref(), Some("old-attempt"));
+    assert!(state.messages.iter().any(|message| message.body == "old history"));
+    assert!(state.context_generation > 4);
+    assert_eq!(f.host.live.get(&session).unwrap().turn.attempt_id.as_deref(), Some("old-attempt"));
+}
+
+#[test]
+fn last_client_closing_addresses_the_exact_attempt() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    f.host.live.get_mut(&session).unwrap().turn.attempt_id = Some("exact".into());
+    f.host.begin_closing("last client");
+    assert!(f.host.closing_since.is_some());
+    let command = f.native.try_recv().expect("closing command");
+    assert!(matches!(command, crate::backend::Command::Cancel { attempt_id } if attempt_id == "exact"));
+}
+
+#[test]
+fn native_bridge_input_and_upstream_helpers_are_bounded() {
+    let params = serde_json::json!({
+        "input": [
+            {"type": "text", "text": "первая"},
+            {"type": "text", "text": "вторая"},
+            {"type": "image", "text": "not text"}
+        ]
+    });
+    assert_eq!(bridge_input_text(&params), "первая\n\nвторая");
+    assert_eq!(native_bridge_upstream("unix://C:/fixture/s.sock"), Some(std::path::PathBuf::from(r"C:\fixture\s.sock")));
+    assert!(native_bridge_upstream("").is_none());
+}
+
+#[test]
 fn e1_empty_model_efforts_are_not_filled_from_the_provider_aggregate() {
     let mut f = Fixture::new();
     let session = f.attached_primary();
@@ -2086,7 +2333,7 @@ fn missing_journal_on_initialized_home_refuses_before_mutation() {
 }
 
 #[test]
-fn closing_the_viewer_does_not_cancel_a_busy_attempt_or_permission() {
+fn closing_starts_without_erasing_a_busy_attempt_or_permission() {
     let mut f = Fixture::new();
     let session = f.session();
     let live = f.host.live.get_mut(&session).unwrap();
@@ -2100,7 +2347,9 @@ fn closing_the_viewer_does_not_cancel_a_busy_attempt_or_permission() {
     assert!(f.host.live.get(&session).unwrap().busy());
     assert_eq!(f.host.live.get(&session).unwrap().permissions.len(), 1);
     assert_eq!(f.host.state.session(&session).unwrap().in_flight.as_deref(), Some("attempt-live"));
-    assert!(!f.host.shutdown);
+    assert!(f.host.closing_since.is_some(), "last client starts Closing");
+    assert!(!f.host.shutdown, "Closing grace retains the exact attempt/unknown");
+    assert!(matches!(f.native.try_recv().unwrap(), NativeCommand::Cancel { attempt_id } if attempt_id == "attempt-live"));
     let select = f.command("reopen", OP_SESSION_SELECT, serde_json::json!({"session_id": session}), serde_json::Value::Null);
     assert_eq!(f.host.handle_command(select).receipt.outcome, "accepted");
     f.no_effect();
@@ -2922,7 +3171,7 @@ fn b03_changed_binding_retires_old_receiver_and_connects_new_identity_without_pr
             NativeCommand::Connect { provider, cwd, resume, .. } => {
                 assert_eq!(provider, expected.provider);
                 assert_eq!(cwd, expected_cwd);
-                assert_eq!(resume, expected.native_session_id);
+                assert_eq!(resume, if expected.native_binding_provisional { None } else { expected.native_session_id.clone() });
             }
             command => panic!("{changed} produced {command:?}, expected a new Connect"),
         }
