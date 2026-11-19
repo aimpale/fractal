@@ -1736,6 +1736,170 @@ fn crash_grace_reattaches_same_pty_then_expires_orphan() {
 
 #[cfg(windows)]
 #[test]
+fn closed_close_handback_survives_idle_tick_and_is_idempotent() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let (backend, commands) = crate::backend::Backend::test_channel();
+    f.host.attached_clients.insert("client-1".into(), 46);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 46;
+        live.input_lease = "terminal".into();
+        live.input_generation = 3;
+        live.bridge_endpoint = "unix:///fixture-return".into();
+        live.binding_native = "thread-B".into();
+        live.bridge_active = true;
+        live.idle_since = Some(Instant::now() - Duration::from_secs(46));
+        live.backend = Some(backend);
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-return".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-return".into(),
+            renderer_owner: Some(("client-1".into(), 46)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    f.host.state.session_mut(&session).unwrap().native_session_id = Some("thread-B".into());
+    let client = ClientContext { client_id: "client-1".into(), generation: 46, owner_client_id: None, owner_generation: None };
+    let close = |f: &mut Fixture, id: &str, token: &str| f.host.handle_command_with_client(f.command(
+        id, OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-return","renderer_token":token}),
+    ), Some(client.clone()));
+    let wrong = close(&mut f, "close-wrong", "wrong");
+    assert_eq!(wrong.receipt.code, "stale_client");
+    assert!(f.host.live.get(&session).unwrap().hosted_retained(), "rejected token stopped the PTY");
+    let first = close(&mut f, "close-first", "token-return");
+    assert_eq!(first.receipt.outcome, "accepted", "{}", first.receipt.message);
+    let generation = first.receipt.result["input_generation"].as_u64().unwrap();
+    assert_eq!(first.receipt.result["endpoint"], "unix:///fixture-return");
+    assert_eq!(first.receipt.result["thread_id"], "thread-B");
+    assert!(f.host.live.get(&session).unwrap().backend.is_some());
+    f.host.live.get_mut(&session).unwrap().bridge_active = false;
+    f.host.expire_idle_actors(Instant::now());
+    assert!(f.host.live.get(&session).unwrap().backend.is_some(), "idle tick during handback dropped backend");
+    assert_eq!(f.host.live.get(&session).unwrap().terminal_endpoint(), "unix:///fixture-return");
+    assert_eq!(f.host.live.get(&session).unwrap().binding_native, "thread-B");
+    assert_eq!(f.host.state.session(&session).unwrap().native_session_id.as_deref(), Some("thread-B"));
+    let repeated = close(&mut f, "close-repeat", "token-return");
+    assert_eq!(repeated.receipt.outcome, "accepted", "{}", repeated.receipt.message);
+    assert_eq!(repeated.receipt.result["input_generation"], generation);
+    assert_eq!(repeated.receipt.result["endpoint"], "unix:///fixture-return");
+    assert_eq!(repeated.receipt.result["thread_id"], "thread-B");
+    assert!(commands.try_recv().is_err(), "close handback sent a native command");
+    let lease = f.host.handle_command_with_client(f.command(
+        "new-terminal-lease", OP_TERMINAL_LEASE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"owner":"terminal","endpoint":"unix:///fixture-return","thread_id":"thread-B"}),
+    ), Some(client.clone()));
+    assert_eq!(lease.receipt.outcome, "accepted", "{}", lease.receipt.message);
+    let new_generation = lease.receipt.result["input_generation"].as_u64().unwrap();
+    assert_ne!(new_generation, generation);
+    let stale_handback = close(&mut f, "close-stale-after-lease", "token-return");
+    assert_eq!(stale_handback.receipt.code, "stale_revision");
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.input_lease, "terminal");
+    assert_eq!(live.input_generation, new_generation);
+    f.host.live.get_mut(&session).unwrap().idle_since = Some(Instant::now() - Duration::from_secs(46));
+    f.host.expire_idle_actors(Instant::now());
+    assert!(f.host.live.get(&session).unwrap().backend.is_none(), "bounded idle cleanup did not release closed actor");
+}
+
+#[cfg(windows)]
+#[test]
+fn thread_changed_return_handoff_keeps_b_and_next_send_addresses_b() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.ready_codex(&session);
+    f.host.attached_clients.insert("client-1".into(), 47);
+    f.host.apply_native_bridge_event(&session, NativeBridgeEvent::ThreadChanged {
+        previous_thread_id: "thread-a".into(),
+        thread_id: "thread-B".into(),
+        source: "notification".into(),
+    });
+    assert_eq!(f.host.state.session(&session).unwrap().native_session_id.as_deref(), Some("thread-B"));
+    let (backend, commands) = crate::backend::Backend::test_channel();
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 47;
+        live.input_lease = "terminal".into();
+        live.input_generation = 3;
+        live.binding_native = "thread-B".into();
+        live.bridge_endpoint = "unix:///fixture-return-B".into();
+        live.bridge_active = true;
+        live.idle_since = Some(Instant::now() - Duration::from_secs(46));
+        live.backend = Some(backend);
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-return-B".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-return-B".into(),
+            renderer_owner: Some(("client-1".into(), 47)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let client = ClientContext { client_id: "client-1".into(), generation: 47, owner_client_id: None, owner_generation: None };
+    let close = f.host.handle_command_with_client(f.command(
+        "return-B-close", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-return-B","renderer_token":"token-return-B"}),
+    ), Some(client.clone()));
+    assert_eq!(close.receipt.outcome, "accepted", "{}", close.receipt.message);
+    assert_eq!(close.receipt.result["thread_id"], "thread-B");
+    assert_eq!(close.receipt.result["endpoint"], "unix:///fixture-return-B");
+    let generation = close.receipt.result["input_generation"].as_u64().unwrap();
+    f.host.live.get_mut(&session).unwrap().bridge_active = false;
+    f.host.expire_idle_actors(Instant::now());
+    let live = f.host.live.get(&session).unwrap();
+    assert!(live.backend.is_some(), "handback dropped backend");
+    assert_eq!(live.binding_native, "thread-B");
+    assert_eq!(live.terminal_endpoint(), "unix:///fixture-return-B");
+    let lease = f.host.handle_command_with_client(f.command(
+        "return-B-lease", OP_TERMINAL_LEASE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"owner":"gui","endpoint":"unix:///fixture-return-B","thread_id":"thread-B"}),
+    ), Some(client.clone()));
+    assert_eq!(lease.receipt.outcome, "accepted", "{}", lease.receipt.message);
+    assert_eq!(lease.receipt.result["input_generation"], generation);
+    let view = f.host.handle_command_with_client(f.command(
+        "return-B-view", OP_SESSION_INSPECT,
+        serde_json::json!({"session_id":session}), serde_json::Value::Null,
+    ), Some(client.clone()));
+    assert_eq!(view.receipt.result["terminal"]["endpoint"], "unix:///fixture-return-B");
+    assert_eq!(view.receipt.result["terminal"]["thread_id"], "thread-B");
+    assert_eq!(view.receipt.result["terminal"]["input_generation"], generation);
+    assert!(commands.try_recv().is_err(), "close handback sent a native command");
+    let send = f.host.handle_command_with_client(f.command(
+        "return-B-send", OP_CHAT_SEND,
+        serde_json::json!({"session_id":session}), send_payload("ordinary B"),
+    ), Some(client));
+    assert_eq!(send.receipt.outcome, "accepted", "{}", send.receipt.message);
+    assert_eq!(f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap().native_thread_id, "thread-B");
+}
+
+#[cfg(windows)]
+#[test]
 fn rejected_terminate_authority_never_sends_native_cancel() {
     let mut f = Fixture::new();
     let session = f.attached_primary();

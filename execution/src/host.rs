@@ -211,6 +211,20 @@ struct HostedTerminal {
     alive: bool,
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+struct TerminalCloseHandback {
+    terminal_id: String,
+    renderer_token: String,
+    owner_client_id: String,
+    owner_generation: u64,
+    epoch: u64,
+    input_generation: u64,
+    endpoint: String,
+    thread_id: String,
+    result: serde_json::Value,
+}
+
 struct LiveSession {
     native_user_started: bool,
     owned_active: Option<u32>,
@@ -306,6 +320,8 @@ struct LiveSession {
     hosted_background: bool,
     #[cfg(windows)]
     hosted_recovery_deadline: Option<Instant>,
+    #[cfg(windows)]
+    close_handback: Option<TerminalCloseHandback>,
     #[cfg(windows)]
     input_generation: u64,
     /// GUI-visible bridge approvals: permission id -> (bridge key, native method).
@@ -509,6 +525,8 @@ impl LiveSession {
             hosted_background: false,
             #[cfg(windows)]
             hosted_recovery_deadline: None,
+            #[cfg(windows)]
+            close_handback: None,
             #[cfg(windows)]
             input_generation: 0,
             #[cfg(windows)]
@@ -2252,6 +2270,7 @@ impl Host {
                 live.bridge_peer_generation = 0;
                 live.input_generation = 0;
                 live.bridge_permissions.clear();
+                live.close_handback = None;
             }
             live.input_lease = "gui".into();
 
@@ -3259,6 +3278,7 @@ impl Host {
             });
             live.hosted_background = false;
             live.hosted_recovery_deadline = None;
+            live.close_handback = None;
         }
         if let Some(state) = self.state.session_mut(&session_id) {
             state.terminal_id = terminal_id.clone();
@@ -3388,8 +3408,47 @@ impl Host {
         let Some(token) = command.payload.get("renderer_token").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "renderer_token missing"); };
         if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted close requires the current confirmed GUI"); }
         let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
+        if let Some(live) = self.live.get(&session_id) {
+            if let Some(handback) = live.close_handback.as_ref() {
+                if handback.terminal_id != terminal_id { return self.reject(command, "not_found", "hosted terminal is not open"); }
+                if handback.renderer_token != token {
+                    return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+                }
+                let current_view = self.state.session(&session_id)
+                    .and_then(|session| session.native_session_id.clone())
+                    .unwrap_or_default();
+                let same_closed_incarnation = handback.owner_client_id == current.0
+                    && handback.owner_generation == current.1
+                    && handback.epoch == self.epoch
+                    && live.input_lease == "gui"
+                    && live.input_generation == handback.input_generation
+                    && live.terminal_endpoint() == handback.endpoint
+                    && current_view == handback.thread_id
+                    && live.hosted.as_ref().is_some_and(|hosted| hosted.terminal_id == terminal_id && !hosted.alive);
+                if !same_closed_incarnation {
+                    return self.reject(
+                        command,
+                        "stale_revision",
+                        "closed terminal handback is not current for this lease/owner/endpoint/thread; re-inspect before retrying",
+                    );
+                }
+                let mut receipt = CommandReceipt::accepted(
+                    &command.request_id,
+                    &command.op,
+                    self.seq.saturating_add(1),
+                    "hosted terminal already closed; canonical handback returned without a new generation",
+                );
+                receipt.result = handback.result.clone();
+                return receipt;
+            }
+        }
         if self.live.get(&session_id).is_some_and(|live| !live.permissions.is_empty() || live.scope_retained()) {
             return self.reject(command, "busy", "settle the pending native question or active turn before closing the hosted terminal");
+        }
+        if self.live.get(&session_id).is_some_and(|live| live.close_handback.is_none()
+            && live.hosted.as_ref().is_some_and(|hosted| hosted.terminal_id == terminal_id && !hosted.alive))
+        {
+            return self.reject(command, "stale_revision", "closed terminal handback expired or was reconciled; re-inspect before retrying");
         }
         let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session not found"); };
         if let Some(live) = self.live.get_mut(&session_id) {
@@ -3431,16 +3490,34 @@ impl Host {
                 let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
                 live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
             }
+            // The handback window is bounded by the ordinary actor idle TTL,
+            // but starts now rather than at the pre-close idle tick.
+            live.idle_since = Some(Instant::now());
         }
+        let endpoint = self.live.get(&session_id).map(|live| live.terminal_endpoint().to_string()).unwrap_or_default();
+        let thread_id = session.native_session_id.clone().unwrap_or_default();
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal closed; GUI lease restored");
         receipt.result = serde_json::json!({
             "terminal_id": terminal_id,
             "closed": true,
             "owner": "gui",
-            "endpoint": self.live.get(&session_id).map(|live| live.terminal_endpoint().to_string()).unwrap_or_default(),
-            "thread_id": session.native_session_id,
+            "endpoint": endpoint,
+            "thread_id": thread_id,
             "input_generation": generation,
         });
+        if let Some(live) = self.live.get_mut(&session_id) {
+            live.close_handback = Some(TerminalCloseHandback {
+                terminal_id: terminal_id.to_string(),
+                renderer_token: token.to_string(),
+                owner_client_id: current.0.to_string(),
+                owner_generation: current.1,
+                epoch: self.epoch,
+                input_generation: generation,
+                endpoint: endpoint.clone(),
+                thread_id: thread_id.clone(),
+                result: receipt.result.clone(),
+            });
+        }
         receipt
     }
 
@@ -3587,6 +3664,7 @@ impl Host {
         hosted.renderer_owner = None;
         live.hosted_background = false;
         live.hosted_recovery_deadline = None;
+        live.close_handback = None;
         if let Some(state) = self.state.session_mut(&session_id) {
             state.terminal_alive = false;
             state.terminal_background = false;
@@ -3658,6 +3736,7 @@ impl Host {
             hosted.renderer_owner = None;
             live.hosted_background = false;
             live.hosted_recovery_deadline = None;
+            live.close_handback = None;
             closed.push(hosted.terminal_id.clone());
             if let Some(state) = self.state.session_mut(&id) {
                 state.terminal_alive = false;
@@ -5509,9 +5588,13 @@ impl Host {
         let Some(live) = self.live.get_mut(session_id) else { return false; };
         let Some(hosted) = live.hosted.as_mut() else { return false; };
         if !hosted.alive { return false; }
+        let terminal_id = hosted.terminal_id.clone();
+        let handback_terminal_id = terminal_id.clone();
+        let renderer_token = hosted.renderer_token.clone();
         hosted.alive = false;
         live.hosted_background = false;
         live.hosted_recovery_deadline = None;
+        live.close_handback = None;
         if let Some(state) = self.state.session_mut(session_id) {
             state.terminal_alive = false;
             state.terminal_background = false;
@@ -5530,6 +5613,28 @@ impl Host {
                 live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
             }
         }
+        let endpoint = live.terminal_endpoint().to_string();
+        let thread_id = session.native_session_id.clone().unwrap_or_default();
+        let generation = live.input_generation;
+        live.close_handback = Some(TerminalCloseHandback {
+            terminal_id,
+            renderer_token,
+            owner_client_id: live.gui_owner_client_id.clone(),
+            owner_generation: live.gui_owner_generation,
+            epoch: self.epoch,
+            input_generation: generation,
+            endpoint: endpoint.clone(),
+            thread_id: thread_id.clone(),
+            result: serde_json::json!({
+                "terminal_id": handback_terminal_id,
+                "closed": true,
+                "owner": "gui",
+                "endpoint": endpoint,
+                "thread_id": thread_id,
+                "input_generation": generation,
+            }),
+        });
+        live.idle_since = Some(Instant::now());
         self.dirty = true;
         true
     }
@@ -5546,6 +5651,7 @@ impl Host {
         hosted.renderer_owner = None;
         live.hosted_background = false;
         live.hosted_recovery_deadline = None;
+        live.close_handback = None;
         if let Some(state) = self.state.session_mut(session_id) {
             state.terminal_alive = false;
             state.terminal_background = false;
