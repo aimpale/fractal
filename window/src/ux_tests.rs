@@ -162,6 +162,51 @@ fn history_page_answer_replaces_the_empty_conversation_surface() {
     assert!(ui.get_live_page1().iter().any(|row| row.body.as_str() == "Answer"));
 }
 
+#[test]
+fn journal_merges_current_headers_with_the_loaded_paged_catalogue() {
+    let mut f = ViewerFixture::new();
+    f.ui.state = AppState::fresh();
+    let first = f.ui.state.new_unbound_session("codex");
+    f.ui.desk.accept_session_page(&serde_json::json!({
+        "items":[{"id":first,"project_id":null,"title":"Stale title","provider":"stale-provider"}],
+        "complete":false,"revision":1,"next":"older-page"
+    }), false).unwrap();
+    assert!(f.ui.desk.session_catalogue_loaded());
+    f.ui.desk.accept_session_page(&serde_json::json!({
+        "items":[{"id":"catalogue-only","project_id":null,"title":"Older history","provider":"codex"}],
+        "complete":true,"revision":1,"next":null
+    }), true).unwrap();
+
+    // A later authoritative snapshot moves/renames the first session and adds
+    // a second one without reloading the catalogue or older transcripts.
+    let mut snapshot = f.ui.snapshot.clone();
+    snapshot.seq += 1;
+    snapshot.state = f.ui.state.clone();
+    let mut updated = snapshot.state.unbound_sessions.remove(0);
+    updated.title = "Current title".into();
+    updated.provider = "grok".into();
+    snapshot.state.ensure_project(std::path::Path::new("C:\\journal-project"));
+    snapshot.state.projects[0].sessions.push(updated);
+    let second = snapshot.state.new_unbound_session("codex");
+    snapshot.state.session_mut(&second).unwrap().title = "New conversation".into();
+    assert!(f.ui.apply_snapshot(snapshot));
+
+    let rows = f.ui.navigation_rows("");
+    let conversations: Vec<_> = rows.iter().filter(|row| row.kind == "session").collect();
+    assert_eq!(conversations.len(), 3, "new and catalogue-only sessions survive without duplicate IDs");
+    let first_index = rows.iter().position(|row| row.id == first).unwrap();
+    assert_eq!(rows[first_index].title, "Current title");
+    assert_eq!(rows[first_index].detail, "grok");
+    let group = rows[..first_index].iter().rev().find(|row| row.kind == "project").unwrap();
+    assert_eq!(group.id, "C:\\journal-project", "current project ownership wins over the cached header");
+    assert!(conversations.iter().any(|row| row.id == second && row.title == "New conversation"));
+    assert!(conversations.iter().any(|row| row.id == "catalogue-only" && row.title == "Older history"));
+    let matches = f.ui.navigation_rows("current title grok");
+    assert_eq!(matches.iter().filter(|row| row.kind == "session").count(), 1);
+    assert!(matches.iter().any(|row| row.id == first));
+    assert!(!f.ui.navigation_rows("stale title").iter().any(|row| row.kind == "session"));
+}
+
 struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
 struct FixtureHome(PathBuf);
 struct FixtureServer(Option<fractal_execution::ipc::ServerHandle>);

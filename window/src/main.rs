@@ -3290,11 +3290,23 @@ impl Ui {
         } else {
             self.state.projects.iter().map(|p| (p.id.clone(), p.path.clone(), p.name.clone())).collect()
         };
-        let sessions: Vec<(String, Option<String>, String, String)> = if self.desk.session_catalogue_loaded() {
+        let mut sessions: Vec<(String, Option<String>, String, String)> = if self.desk.session_catalogue_loaded() {
             self.desk.sessions.iter().map(|s| (s.id.clone(), s.project_id.clone(), s.title.clone(), s.provider.clone())).collect()
         } else {
-            self.state.iter_sessions().map(|s| (s.id.clone(), self.state.project_of_session(&s.id).map(|p| p.id.clone()), s.display_title(), s.provider.clone())).collect()
+            Vec::new()
         };
+        // Keep paged catalogue-only history, but prefer current loaded headers
+        // and include conversations created since the catalogue was requested.
+        let mut positions: HashMap<String, usize> = sessions.iter().enumerate().map(|(index, row)| (row.0.clone(), index)).collect();
+        for session in self.state.iter_sessions() {
+            let row = (session.id.clone(), self.state.project_of_session(&session.id).map(|p| p.id.clone()), session.display_title(), session.provider.clone());
+            if let Some(&index) = positions.get(&session.id) {
+                sessions[index] = row;
+            } else {
+                positions.insert(session.id.clone(), sessions.len());
+                sessions.push(row);
+            }
+        }
         let mut rows = Vec::new();
         let groups = std::iter::once((None, String::new(), "Без проекта".to_string()))
             .chain(projects.iter().map(|(id,path,name)| (Some(id.clone()), path.clone(), name.clone())));
