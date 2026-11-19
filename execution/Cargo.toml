@@ -25,6 +25,7 @@ sha2 = "=0.10.9"
 uuid = { version = "=1.25.0", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+alacritty_terminal = "=0.26.0"
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 uds_windows = "=1.2.1"
 windows-sys = { version = "=0.61.2", features = [
