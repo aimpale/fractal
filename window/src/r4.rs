@@ -2,8 +2,9 @@
 //! existing bridge. `main.rs` keeps writing/reading the adapter facade on
 //! `AppWindow`; this module projects the facade into the r4 globals and turns
 //! r4 callbacks back into facade callbacks. No host logic lives here.
-use crate::{AppWindow, ChatState, Choice, ChoiceEntry, DiffRow, EventExample, FeedItem, NavItem, Palette, ProviderRow, SettingRow, Shell, SideState, TabInfo, WorkItem};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use crate::terminal::{PtyCell, PtyColor, RemoteSnapshot};
+use crate::{AppWindow, ChatState, Choice, ChoiceEntry, DiffRow, EventExample, FeedItem, NavItem, Palette, ProviderRow, SettingRow, Shell, SideState, TabInfo, TermSpan, WorkItem};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -24,6 +25,10 @@ struct R4 {
     returning: bool,
     statics_done: bool,
     choices: String,
+    /// Raw owner-scoped snapshot handed over by the bridge for projection.
+    terminal_projection: Option<RemoteSnapshot>,
+    /// Snapshot currently shown in the terminal grid (dedupes model rebuilds).
+    terminal_displayed: Option<RemoteSnapshot>,
 }
 
 thread_local! { static ST: RefCell<R4> = RefCell::new(R4::default()); }
@@ -51,6 +56,295 @@ pub fn provider_label(p: &str) -> &'static str {
 fn tab_label(p: &str) -> &'static str { match p { "grok" => "Grok", "dsh" => "DeepSeek", _ => "Codex" } }
 fn provider_short(p: &str) -> &'static str {
     match p { "grok" => "grok", "dsh" => "deepseek", _ => "codex" }
+}
+
+// Exact alacritty Flags bit positions. The producer sends the original u16
+// bitmask; the renderer maps every visible style instead of inventing emphasis.
+const FLAG_INVERSE: u16 = 0x0001;
+const FLAG_BOLD: u16 = 0x0002;
+const FLAG_ITALIC: u16 = 0x0004;
+const FLAG_UNDERLINE: u16 = 0x0008;
+const FLAG_WIDE_SPACER: u16 = 0x0040;
+const FLAG_DIM: u16 = 0x0080;
+const FLAG_HIDDEN: u16 = 0x0100;
+const FLAG_STRIKEOUT: u16 = 0x0200;
+const FLAG_LEADING_SPACER: u16 = 0x0400;
+const FLAG_DOUBLE_UNDERLINE: u16 = 0x0800;
+const FLAG_UNDERCURL: u16 = 0x1000;
+const FLAG_DOTTED_UNDERLINE: u16 = 0x2000;
+const FLAG_DASHED_UNDERLINE: u16 = 0x4000;
+const FLAG_ALL_UNDERLINES: u16 = FLAG_UNDERLINE | FLAG_DOUBLE_UNDERLINE | FLAG_UNDERCURL
+    | FLAG_DOTTED_UNDERLINE | FLAG_DASHED_UNDERLINE;
+
+/// One contiguous row-major run with the same resolved style. A whole ordinary
+/// terminal row is usually one run, so a 240x80 screen is a small number of
+/// render objects rather than one object per cell. Every cell still contributes
+/// its real text and its exact column span.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplaySpan {
+    pub row: i32,
+    pub column: i32,
+    pub cell_count: i32,
+    pub text: String,
+    pub fg: Color,
+    pub bg: Color,
+    pub fg_default: bool,
+    pub bg_default: bool,
+    /// Native reverse video. Slint applies it after resolving default theme
+    /// colours, so an inverted default cell is a real highlight, not a no-op.
+    pub inverse: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub double_underline: bool,
+    pub strikeout: bool,
+    pub dim: bool,
+    pub hidden: bool,
+    pub selected: bool,
+    pub underline_color: Color,
+    pub underline_color_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayGrid {
+    pub cols: usize,
+    pub rows: usize,
+    pub spans: Vec<DisplaySpan>,
+    pub cursor_line: i32,
+    pub cursor_column: i32,
+    pub cursor_visible: bool,
+    pub cursor_shape: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedColor {
+    color: Color,
+    default: bool,
+}
+
+fn default_color() -> ResolvedColor {
+    ResolvedColor { color: Color::from_rgb_u8(0, 0, 0), default: true }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Color { Color::from_rgb_u8(r, g, b) }
+
+fn dim_color(color: Color) -> Color {
+    let scale = |value: u8| ((u32::from(value) * 3) / 5).min(255) as u8;
+    Color::from_rgb_u8(scale(color.red()), scale(color.green()), scale(color.blue()))
+}
+
+fn ansi16(index: u16) -> Color {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0),
+        (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229),
+        (127, 127, 127), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+        (92, 92, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+    ];
+    let (r, g, b) = ANSI[usize::from(index & 0x0f)];
+    rgb(r, g, b)
+}
+
+fn indexed_color(index: u8) -> Color {
+    if index < 16 {
+        return ansi16(u16::from(index));
+    }
+    if index < 232 {
+        let value = index - 16;
+        let steps = [0u8, 95, 135, 175, 215, 255];
+        let r = steps[usize::from(value / 36) % 6];
+        let g = steps[usize::from((value / 6) % 6)];
+        let b = steps[usize::from(value % 6)];
+        return rgb(r, g, b);
+    }
+    let level = 8u8.saturating_add((index - 232).saturating_mul(10));
+    rgb(level, level, level)
+}
+
+fn resolve_color(color: &PtyColor) -> ResolvedColor {
+    match *color {
+        PtyColor::Rgb { r, g, b } => ResolvedColor { color: rgb(r, g, b), default: false },
+        PtyColor::Indexed { index } => ResolvedColor { color: indexed_color(index), default: false },
+        PtyColor::Named { index } => match index {
+            // NamedColor::Foreground / Background. The Slint theme owns these,
+            // so a theme switch keeps native default text readable.
+            256 | 267 => default_color(),
+            257 => ResolvedColor { color: rgb(0, 0, 0), default: true },
+            258 => ResolvedColor { color: rgb(159, 227, 211), default: false },
+            // Dim/bright foreground aliases and dim basic colours.
+            259..=266 => ResolvedColor { color: dim_color(ansi16(index - 259)), default: false },
+            268 => ResolvedColor { color: dim_color(rgb(230, 241, 240)), default: false },
+            0..=255 => ResolvedColor { color: indexed_color(index as u8), default: false },
+            _ => default_color(),
+        },
+    }
+}
+
+fn is_wide_spacer(flags: u16) -> bool {
+    flags & (FLAG_WIDE_SPACER | FLAG_LEADING_SPACER) != 0
+}
+
+fn same_style(a: &DisplaySpan, b: &DisplaySpan) -> bool {
+    a.fg == b.fg && a.bg == b.bg
+        && a.fg_default == b.fg_default && a.bg_default == b.bg_default
+        && a.inverse == b.inverse
+        && a.bold == b.bold && a.italic == b.italic
+        && a.underline == b.underline && a.double_underline == b.double_underline
+        && a.strikeout == b.strikeout && a.dim == b.dim && a.hidden == b.hidden
+        && a.selected == b.selected
+        && a.underline_color == b.underline_color
+        && a.underline_color_default == b.underline_color_default
+}
+
+fn cell_span(snapshot: &RemoteSnapshot, row: usize, column: usize, cell: &PtyCell) -> DisplaySpan {
+    let flags = cell.flags;
+    let inverse = flags & FLAG_INVERSE != 0;
+    let fg = resolve_color(&cell.fg);
+    let bg = resolve_color(&cell.bg);
+    let underline_flag = flags & FLAG_ALL_UNDERLINES != 0;
+    let double_underline = flags & FLAG_DOUBLE_UNDERLINE != 0;
+    let underline_color = cell.underline_color.as_ref().map(resolve_color);
+    let selected = snapshot.selection.as_ref()
+        .is_some_and(|selection| crate::terminal::selection_contains(selection, row, column));
+    DisplaySpan {
+        row: row as i32,
+        column: column as i32,
+        cell_count: 1,
+        text: cell.text.clone(),
+        fg: fg.color,
+        bg: bg.color,
+        fg_default: fg.default,
+        bg_default: bg.default,
+        inverse,
+        bold: flags & FLAG_BOLD != 0,
+        italic: flags & FLAG_ITALIC != 0,
+        underline: underline_flag && !double_underline,
+        double_underline,
+        strikeout: flags & FLAG_STRIKEOUT != 0,
+        dim: flags & FLAG_DIM != 0,
+        hidden: flags & FLAG_HIDDEN != 0,
+        selected,
+        underline_color: underline_color.map(|color| color.color).unwrap_or(fg.color),
+        underline_color_default: underline_color.map(|color| color.default).unwrap_or(fg.default),
+    }
+}
+
+fn span_is_visible(span: &DisplaySpan) -> bool {
+    span.selected || !span.text.is_empty() || !span.bg_default
+        || span.underline || span.double_underline || span.strikeout
+}
+
+/// Compose the real row-major grid into style runs. This function consumes all
+/// cells (including empty, wide-spacer, combining and hidden ones) and never
+/// adds a cell that the host did not send.
+pub fn compose_spans(snapshot: &RemoteSnapshot) -> Option<Vec<DisplaySpan>> {
+    let grid = snapshot.complete_grid()?;
+    let mut spans: Vec<DisplaySpan> = Vec::new();
+    for row in 0..grid.rows {
+        let mut current: Option<DisplaySpan> = None;
+        for column in 0..grid.cols {
+            let Some(cell) = grid.cell(row, column) else { continue; };
+            let mut next = cell_span(snapshot, row, column, cell);
+            // A wide character's spacer belongs to the glyph's run even if the
+            // spacer reports its own sentinel style. It is not a new symbol.
+            if is_wide_spacer(cell.flags) {
+                if let Some(span) = current.as_mut().filter(|span| span.column + span.cell_count == column as i32) {
+                    span.cell_count += 1;
+                    continue;
+                }
+            }
+            if let Some(mut span) = current.take() {
+                if span.column + span.cell_count == column as i32 && same_style(&span, &next) {
+                    span.cell_count += 1;
+                    span.text.push_str(&next.text);
+                    current = Some(span);
+                    continue;
+                }
+                if span_is_visible(&span) { spans.push(span); }
+            }
+            next.cell_count = 1;
+            current = Some(next);
+        }
+        if let Some(span) = current.take() {
+            if span_is_visible(&span) { spans.push(span); }
+        }
+    }
+    Some(spans)
+}
+
+pub fn display_grid(snapshot: &RemoteSnapshot) -> Option<DisplayGrid> {
+    let grid = snapshot.complete_grid()?;
+    let (cursor_line, cursor_column, cursor_visible, cursor_shape) = match snapshot.cursor.as_ref() {
+        Some(cursor) if snapshot.cursor_visible && cursor.visible && cursor.shape.as_str() != "hidden"
+            && (cursor.line as usize) < grid.rows && (cursor.column as usize) < grid.cols =>
+        {
+            (cursor.line as i32, cursor.column as i32, true, cursor.shape.clone())
+        }
+        _ => (0, 0, false, String::new()),
+    };
+    Some(DisplayGrid {
+        cols: grid.cols,
+        rows: grid.rows,
+        spans: compose_spans(snapshot)?,
+        cursor_line,
+        cursor_column,
+        cursor_visible,
+        cursor_shape,
+    })
+}
+
+impl From<DisplaySpan> for TermSpan {
+    fn from(span: DisplaySpan) -> Self {
+        Self {
+            row: span.row,
+            column: span.column,
+            cell_count: span.cell_count,
+            text: span.text.into(),
+            fg: span.fg,
+            bg: span.bg,
+            fg_default: span.fg_default,
+            bg_default: span.bg_default,
+            inverse: span.inverse,
+            bold: span.bold,
+            italic: span.italic,
+            underline: span.underline,
+            double_underline: span.double_underline,
+            strikeout: span.strikeout,
+            dim: span.dim,
+            hidden: span.hidden,
+            selected: span.selected,
+            underline_color: span.underline_color,
+            underline_color_default: span.underline_color_default,
+        }
+    }
+}
+
+/// Bridge -> projection input. Only the active owner of this terminal publishes
+/// its snapshot here; a foreign tab's snapshot never reaches the grid.
+pub fn set_terminal_projection(snapshot: Option<RemoteSnapshot>) {
+    ST.with(|cell| cell.borrow_mut().terminal_projection = snapshot);
+}
+
+fn apply_terminal_projection(cs: &ChatState, snapshot: Option<&RemoteSnapshot>) {
+    if let Some(snapshot) = snapshot {
+        if let Some(grid) = display_grid(snapshot) {
+            let spans: Vec<TermSpan> = grid.spans.into_iter().map(TermSpan::from).collect();
+            cs.set_term_spans(ModelRc::from(Rc::new(VecModel::from(spans))));
+            cs.set_term_grid(true);
+            cs.set_term_cursor_line(grid.cursor_line);
+            cs.set_term_cursor_column(grid.cursor_column);
+            cs.set_term_cursor_visible(grid.cursor_visible);
+            cs.set_term_cursor_shape(ss(&grid.cursor_shape));
+            cs.set_term_cols(grid.cols as i32);
+            cs.set_term_rows(grid.rows as i32);
+            return;
+        }
+    }
+    cs.set_term_spans(ModelRc::from(Rc::new(VecModel::from(Vec::<TermSpan>::new()))));
+    cs.set_term_grid(false);
+    cs.set_term_cursor_visible(false);
+    cs.set_term_cursor_shape(ss(""));
+    cs.set_term_cols(0);
+    cs.set_term_rows(0);
 }
 
 /// Emergency external terminal (r4 "Открыть в терминале (аварийно)").
@@ -195,6 +489,19 @@ pub fn project(ui: &AppWindow) {
             let text = ui.get_terminal_text();
             if cs.get_term_text() != text { cs.set_term_text(text); }
             cs.set_term_status(ui.get_terminal_status());
+        }
+        // ---- terminal projection: only the active owner's real grid ----
+        let projected = st.terminal_projection.clone();
+        if term_in_window {
+            if st.terminal_displayed.as_ref() != projected.as_ref() {
+                st.terminal_displayed = projected.clone();
+                apply_terminal_projection(&cs, projected.as_ref());
+            }
+        } else if st.terminal_displayed.is_some() {
+            // Keep the snapshot for a tab switch back, but never leak one tab's
+            // grid into another tab's view.
+            st.terminal_displayed = None;
+            apply_terminal_projection(&cs, None);
         }
         let status = ui.get_status();
         cs.set_status_live(ss(&match mode {
@@ -521,10 +828,116 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); cs.on_term_input(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_send(t); } }); }
     { let w = ui.as_weak(); cs.on_term_raw(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_raw(t); } }); }
     { let w = ui.as_weak(); cs.on_terminal_key(move |t, ctrl, alt, shift, meta| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_key(t, ctrl, alt, shift, meta); } }); }
+    { let w = ui.as_weak(); cs.on_terminal_key_name(move |t, ctrl, alt, shift, meta| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_key_name(t, ctrl, alt, shift, meta); } }); }
     { let w = ui.as_weak(); cs.on_term_enter(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_enter(); } }); }
     { let w = ui.as_weak(); cs.on_terminal_background(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_background(); } }); }
 
     // ---- right rail ----
     { let w = ui.as_weak(); sd.on_open_work(move |id| { if let Some(ui) = w.upgrade() { ui.invoke_activity_picked(id); } }); }
     { let w = ui.as_weak(); sd.on_assistant_send(move |_| { if let Some(ui) = w.upgrade() { toast(&ui, "Ассистент не подключён к backend"); } }); }
+}
+
+#[cfg(test)]
+mod terminal_projection_tests {
+    use super::*;
+    use crate::terminal::{PtyCursor, PtySelection};
+
+    fn cell(text: &str, fg: PtyColor, bg: PtyColor, flags: u16) -> PtyCell {
+        PtyCell { text: text.into(), fg, bg, flags, underline_color: None }
+    }
+
+    fn snapshot() -> RemoteSnapshot {
+        let default_fg = PtyColor::Named { index: 256 };
+        let default_bg = PtyColor::Named { index: 257 };
+        RemoteSnapshot {
+            terminal_id: "terminal-real".into(),
+            text: "ab你\ne\u{301} x".into(),
+            cursor_visible: true,
+            finished: false,
+            pid: Some(7),
+            revision: 4,
+            cols: 4,
+            rows: 2,
+            cells: vec![
+                cell("a", default_fg.clone(), default_bg.clone(), 0),
+                cell("b", PtyColor::Rgb { r: 10, g: 20, b: 30 }, default_bg.clone(), FLAG_BOLD | FLAG_UNDERLINE),
+                cell("你", PtyColor::Rgb { r: 1, g: 2, b: 3 }, PtyColor::Rgb { r: 4, g: 5, b: 6 }, 0x0020 | FLAG_INVERSE),
+                cell("", default_fg.clone(), default_bg.clone(), FLAG_WIDE_SPACER),
+                cell("e\u{301}", default_fg.clone(), default_bg.clone(), 0),
+                cell(" ", default_fg.clone(), default_bg.clone(), 0),
+                cell("", default_fg.clone(), default_bg.clone(), 0),
+                cell("x", default_fg, default_bg, FLAG_STRIKEOUT),
+            ],
+            cursor: Some(PtyCursor { line: 1, column: 2, visible: true, shape: "beam".into() }),
+            selection: Some(PtySelection { start_line: 0, start_column: 1, end_line: 0, end_column: 1, is_block: false }),
+        }
+    }
+
+    #[test]
+    fn display_projection_consumes_every_real_cell_and_never_pads() {
+        let snapshot = snapshot();
+        let grid = display_grid(&snapshot).expect("complete real grid");
+        assert_eq!((grid.cols, grid.rows), (4, 2));
+        // Every one of the eight cells is accounted for, including the wide
+        // spacer and empty cells; no cell was synthesized or dropped.
+        assert_eq!(grid.spans.iter().map(|span| span.cell_count as usize).sum::<usize>(), 8);
+        assert_eq!(grid.spans.iter().map(|span| span.row).max(), Some(1));
+        assert!(grid.spans.iter().any(|span| span.text == "a"));
+        assert!(grid.spans.iter().any(|span| span.text == "b"));
+        assert!(grid.spans.iter().any(|span| span.text == "你"));
+        let all_text: String = grid.spans.iter().map(|span| span.text.clone()).collect();
+        assert!(all_text.contains("e\u{301}"));
+        assert!(all_text.contains('x'));
+        let wide = grid.spans.iter().find(|span| span.text == "你").expect("wide span");
+        assert_eq!(wide.cell_count, 2, "wide glyph owns its real spacer column");
+        let bold = grid.spans.iter().find(|span| span.text == "b").expect("bold span");
+        assert!(bold.bold && bold.underline && !bold.double_underline);
+        assert_eq!(bold.fg, rgb(10, 20, 30));
+        assert!(bold.selected, "the native selection must be shown on its real cell");
+        // Inverse is real style, not a fake highlight. The projection keeps the
+        // native fg/bg and the inverse flag; Slint applies reverse video after
+        // resolving default theme colours.
+        assert!(wide.inverse);
+        assert_eq!(wide.fg, rgb(1, 2, 3));
+        assert_eq!(wide.bg, rgb(4, 5, 6));
+        let strike = grid.spans.iter().find(|span| span.text == "x").expect("strike span");
+        assert!(strike.strikeout);
+
+        // The common native-menu highlight is inverse video on the default
+        // fg/bg. Keep both default sentinels and the inverse flag so the view
+        // can swap the theme colours instead of losing the highlight.
+        let mut defaults = snapshot;
+        defaults.cells[0] = cell("a", PtyColor::Named { index: 256 }, PtyColor::Named { index: 257 }, FLAG_INVERSE);
+        let grid = display_grid(&defaults).expect("grid");
+        let a = grid.spans.iter().find(|span| span.text == "a").expect("default inverse span");
+        assert!(a.inverse && a.fg_default && a.bg_default);
+    }
+
+    #[test]
+    fn cursor_shape_and_visibility_come_from_the_snapshot() {
+        let mut snapshot = snapshot();
+        let grid = display_grid(&snapshot).expect("grid");
+        assert!(grid.cursor_visible);
+        assert_eq!((grid.cursor_line, grid.cursor_column, grid.cursor_shape.as_str()), (1, 2, "beam"));
+        snapshot.cursor.as_mut().unwrap().shape = "hollowblock".into();
+        let grid = display_grid(&snapshot).expect("grid");
+        assert_eq!(grid.cursor_shape, "hollowblock");
+        snapshot.cursor_visible = false;
+        let grid = display_grid(&snapshot).expect("grid");
+        assert!(!grid.cursor_visible);
+        snapshot.cursor_visible = true;
+        snapshot.cursor.as_mut().unwrap().line = 99;
+        let grid = display_grid(&snapshot).expect("grid");
+        assert!(!grid.cursor_visible, "an out-of-grid cursor is not invented");
+    }
+
+    #[test]
+    fn legacy_text_never_becomes_a_grid_and_all_cell_symbols_survive() {
+        let legacy = RemoteSnapshot { terminal_id: "legacy".into(), text: "plain".into(), revision: 1, ..Default::default() };
+        assert!(display_grid(&legacy).is_none());
+        assert!(compose_spans(&legacy).is_none());
+        let snapshot = snapshot();
+        let text: String = display_grid(&snapshot).unwrap().spans.iter().map(|span| span.text.clone()).collect();
+        assert!(text.contains("a") && text.contains("b") && text.contains("你") && text.contains("e\u{301}") && text.contains("x"));
+    }
 }

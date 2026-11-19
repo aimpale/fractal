@@ -25,6 +25,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 const OP_TERMINAL_OPEN: &str = "terminal.open";
 const OP_TERMINAL_ATTACH: &str = "terminal.attach";
 const OP_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
+const OP_TERMINAL_RESIZE: &str = "terminal.resize";
 const OP_TERMINAL_WRITE: &str = "terminal.write";
 const OP_TERMINAL_CLOSE: &str = "terminal.close";
 const OP_TERMINAL_BACKGROUND: &str = "terminal.background";
@@ -519,6 +520,36 @@ struct RemotePending {
     draft_before: String,
 }
 
+#[derive(Clone, Debug)]
+struct TerminalResizePending {
+    request_id: String,
+    terminal_id: String,
+    cols: u16,
+    rows: u16,
+}
+
+/// One view-geometry proposal for the owned PTY. The same bounds as the packed
+/// wire are enforced locally; an oversized window never asks the host for an
+/// illegal grid and never becomes an accepted empty frame.
+fn bounded_terminal_size(cols: i32, rows: i32) -> Option<(u16, u16)> {
+    if cols < 1 || rows < 1 { return None; }
+    let mut cols = u32::try_from(cols).ok()?.min(terminal::MAX_COLS as u32);
+    let mut rows = u32::try_from(rows).ok()?.min(terminal::MAX_ROWS as u32);
+    while cols.saturating_mul(rows) > terminal::MAX_VISIBLE_CELLS as u32 {
+        if rows > 1 { rows -= 1; }
+        else if cols > 1 { cols -= 1; }
+        else { break; }
+    }
+    Some((cols as u16, rows as u16))
+}
+
+/// A resize is emitted only for a distinct, valid size. Keeping this decision
+/// pure makes "no resize on an unchanged poll" testable without a window.
+fn terminal_resize_target(current: (u16, u16), cols: i32, rows: i32) -> Option<(u16, u16)> {
+    let target = bounded_terminal_size(cols, rows)?;
+    (target != current).then_some(target)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalMutationKind {
     Background,
@@ -900,6 +931,10 @@ struct Ui {
     pending_terminal_retry: Option<TerminalReturnRetry>,
     terminal_snapshot_request: Option<String>,
     terminal_snapshot_at: Instant,
+    terminal_resize_pending: Option<TerminalResizePending>,
+    /// Last geometry proposed/accepted for this owned PTY. It is not derived
+    /// from display labels, so an unchanged poll never resends resize.
+    terminal_size: (u16, u16),
     pending_terminal_writes: HashSet<String>,
     pending_stop_requests: HashMap<String, StopNotice>,
     stop_notice: Option<StopNotice>,
@@ -1036,33 +1071,41 @@ fn snapshot_requires_close(snapshot: &terminal::RemoteSnapshot) -> bool {
     snapshot.finished
 }
 
-/// One terminal key event. Multi-character input (a paste or IME commit) is
-/// wrapped in bracketed paste so embedded newlines cannot submit early. Control
-/// and meta modifiers become the bytes a native terminal expects; unknown
-/// non-printable events are dropped rather than guessed.
+/// Multi-character input (a paste or IME commit) is wrapped exactly once in
+/// bracketed paste. Normalizing CRLF/LF avoids turning one pasted line break
+/// into two, and no extra Enter is appended.
+fn terminal_paste_sequence(text: &str) -> Option<String> {
+    if text.is_empty() { return None; }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    Some(format!("\x1b[200~{normalized}\x1b[201~"))
+}
+
+fn terminal_control_byte(ch: char) -> Option<u8> {
+    match ch {
+        'a'..='z' => Some(ch as u8 & 0x1f),
+        'A'..='Z' => Some(ch as u8 & 0x1f),
+        '[' => Some(0x1b), '\\' => Some(0x1c), ']' => Some(0x1d),
+        '^' => Some(0x1e), '_' => Some(0x1f), '?' => Some(0x7f),
+        _ => None,
+    }
+}
+
+/// One terminal text event. Physical Control and Alt/Meta become the bytes a
+/// native terminal expects. Shift is already reflected in the committed text,
+/// so it is not guessed again. A Control combination with no ASCII control
+/// byte still sends its printable character instead of silently swallowing a
+/// command outside the app's shortcuts.
 fn terminal_key_sequence(text: &str, control: bool, alt: bool, _shift: bool, meta: bool) -> Option<String> {
     if text.is_empty() { return None; }
     if text.chars().count() > 1 || text.contains('\n') || text.contains('\r') {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        return Some(format!("\x1b[200~{normalized}\x1b[201~"));
+        return terminal_paste_sequence(text);
     }
     let ch = text.chars().next()?;
-    let control_byte = |ch: char| -> Option<u8> {
-        match ch {
-            'a'..='z' => Some(ch as u8 & 0x1f),
-            'A'..='Z' => Some(ch as u8 & 0x1f),
-            '[' => Some(0x1b), '\\' => Some(0x1c), ']' => Some(0x1d),
-            '^' => Some(0x1e), '_' => Some(0x1f), '?' => Some(0x7f),
-            _ => None,
-        }
-    };
     let mut bytes = Vec::new();
-    if control || alt || meta {
-        if alt || meta { bytes.push(0x1b); }
-        if control {
-            if let Some(byte) = control_byte(ch) { bytes.push(byte); }
-            else { return None; }
-        } else {
+    if alt || meta { bytes.push(0x1b); }
+    if control {
+        if let Some(byte) = terminal_control_byte(ch) { bytes.push(byte); }
+        else {
             let mut buffer = [0u8; 4];
             bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
         }
@@ -1071,6 +1114,115 @@ fn terminal_key_sequence(text: &str, control: bool, alt: bool, _shift: bool, met
         bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
     }
     String::from_utf8(bytes).ok()
+}
+
+fn terminal_xterm_modifier(control: bool, alt: bool, shift: bool, meta: bool) -> u8 {
+    1 + u8::from(shift) + u8::from(alt) * 2 + u8::from(control) * 4 + u8::from(meta) * 8
+}
+
+fn terminal_csi_letter(letter: char, modifier: u8) -> String {
+    if modifier <= 1 { format!("\x1b[{letter}") } else { format!("\x1b[1;{modifier}{letter}") }
+}
+
+fn terminal_csi_tilde(code: u8, modifier: u8) -> String {
+    if modifier <= 1 { format!("\x1b[{code}~") } else { format!("\x1b[{code};{modifier}~") }
+}
+
+/// Named keys carry the full physical modifier bitmap to exactly one xterm
+/// sequence. This keeps Alt+Left/back-navigation, Ctrl+Shift+Arrow and friends
+/// distinguishable instead of collapsing to a single modifier.
+fn terminal_named_key_sequence(name: &str, control: bool, alt: bool, shift: bool, meta: bool) -> Option<String> {
+    let modifier = terminal_xterm_modifier(control, alt, shift, meta);
+    match name {
+        "up" => Some(terminal_csi_letter('A', modifier)),
+        "down" => Some(terminal_csi_letter('B', modifier)),
+        "right" => Some(terminal_csi_letter('C', modifier)),
+        "left" => Some(terminal_csi_letter('D', modifier)),
+        "home" => Some(terminal_csi_letter('H', modifier)),
+        "end" => Some(terminal_csi_letter('F', modifier)),
+        "insert" => Some(terminal_csi_tilde(2, modifier)),
+        "delete" => Some(terminal_csi_tilde(3, modifier)),
+        "pageup" => Some(terminal_csi_tilde(5, modifier)),
+        "pagedown" => Some(terminal_csi_tilde(6, modifier)),
+        "escape" => Some("\x1b".into()),
+        "enter" => Some(if alt || meta { "\x1b\r".into() } else { "\r".into() }),
+        "tab" => Some(if shift { "\x1b[Z".into() } else if alt || meta { "\x1b\t".into() } else { "\t".into() }),
+        "backspace" => {
+            let mut out = String::new();
+            if alt || meta { out.push('\x1b'); }
+            out.push(if control { '\x17' } else { '\x7f' });
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+mod clipboard {
+    use std::ffi::c_void;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+        fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(memory: *mut c_void) -> i32;
+    }
+
+    pub fn read_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() { CloseClipboard(); return None; }
+            let raw = GlobalLock(handle) as *const u16;
+            if raw.is_null() { CloseClipboard(); return None; }
+            let mut len = 0usize;
+            while len < 1_048_576 && *raw.add(len) != 0 { len += 1; }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+            GlobalUnlock(handle);
+            CloseClipboard();
+            Some(text)
+        }
+    }
+
+    pub fn write_text(text: &str) -> bool {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>());
+            if handle.is_null() { return false; }
+            let raw = GlobalLock(handle) as *mut u16;
+            if raw.is_null() { GlobalFree(handle); return false; }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len());
+            GlobalUnlock(handle);
+            if OpenClipboard(std::ptr::null_mut()) == 0 { GlobalFree(handle); return false; }
+            if EmptyClipboard() == 0 { CloseClipboard(); GlobalFree(handle); return false; }
+            if SetClipboardData(CF_UNICODETEXT, handle).is_null() {
+                CloseClipboard();
+                GlobalFree(handle);
+                return false;
+            }
+            CloseClipboard();
+            true
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod clipboard {
+    pub fn read_text() -> Option<String> { None }
+    pub fn write_text(_text: &str) -> bool { false }
 }
 
 fn attachment_state_label(state: &str) -> &'static str {
@@ -1102,6 +1254,18 @@ fn terminal_lifecycle_payload(terminal_id: &str, renderer_token: &str) -> Value 
     serde_json::json!({
         "terminal_id": terminal_id,
         "renderer_token": renderer_token,
+    })
+}
+
+/// Exact resize request for the owned terminal. The host re-checks the current
+/// GUI owner/window, terminal id, renderer token, terminal lease and context;
+/// the window only proposes the view's real grid.
+fn terminal_resize_payload(terminal_id: &str, renderer_token: &str, cols: u16, rows: u16) -> Value {
+    serde_json::json!({
+        "terminal_id": terminal_id,
+        "renderer_token": renderer_token,
+        "cols": cols,
+        "rows": rows,
     })
 }
 
@@ -1371,7 +1535,49 @@ mod terminal_state_tests {
         assert_eq!(terminal_key_sequence("я", false, false, false, false).as_deref(), Some("я"));
         assert_eq!(terminal_key_sequence("a\r\nb", false, false, false, false).as_deref(),
             Some("\u{1b}[200~a\nb\u{1b}[201~"));
-        assert_eq!(terminal_key_sequence("1", true, false, false, false), None);
+        // Ctrl+digit has no ASCII control byte, but it is still a real command
+        // outside the app shortcuts and must not be swallowed.
+        assert_eq!(terminal_key_sequence("1", true, false, false, false).as_deref(), Some("1"));
+        assert_eq!(terminal_key_sequence("V", true, false, true, false).as_deref(), Some("\u{16}"));
+    }
+
+    #[test]
+    fn named_keys_keep_the_full_physical_modifier_bitmap() {
+        assert_eq!(terminal_named_key_sequence("up", false, false, false, false).as_deref(), Some("\u{1b}[A"));
+        assert_eq!(terminal_named_key_sequence("up", false, false, true, false).as_deref(), Some("\u{1b}[1;2A"));
+        assert_eq!(terminal_named_key_sequence("up", true, false, true, false).as_deref(), Some("\u{1b}[1;6A"));
+        // Alt+Left is native back navigation, not a plain Left.
+        assert_eq!(terminal_named_key_sequence("left", false, true, false, false).as_deref(), Some("\u{1b}[1;3D"));
+        assert_eq!(terminal_named_key_sequence("delete", true, false, false, false).as_deref(), Some("\u{1b}[3;5~"));
+        assert_eq!(terminal_named_key_sequence("home", false, true, false, false).as_deref(), Some("\u{1b}[1;3H"));
+        assert_eq!(terminal_named_key_sequence("tab", false, false, true, false).as_deref(), Some("\u{1b}[Z"));
+        assert_eq!(terminal_named_key_sequence("backspace", true, false, false, false).as_deref(), Some("\u{17}"));
+        assert_eq!(terminal_named_key_sequence("enter", false, true, false, false).as_deref(), Some("\u{1b}\r"));
+    }
+
+    #[test]
+    fn clipboard_paste_is_one_bracketed_paste_without_an_extra_enter() {
+        assert_eq!(terminal_paste_sequence("line one\nline two").as_deref(),
+            Some("\u{1b}[200~line one\nline two\u{1b}[201~"));
+        assert_eq!(terminal_paste_sequence("a\r\nb\rc").as_deref(),
+            Some("\u{1b}[200~a\nb\nc\u{1b}[201~"));
+        assert_eq!(terminal_paste_sequence(""), None);
+        let pasted = terminal_paste_sequence("cmd\n").expect("paste");
+        assert!(pasted.ends_with("\u{1b}[201~"));
+        assert!(!pasted.ends_with("\r\u{1b}[201~"));
+        assert_eq!(pasted.matches("\u{1b}[201~").count(), 1);
+    }
+
+    #[test]
+    fn terminal_geometry_is_bounded_and_deduped_by_distinct_size() {
+        assert_eq!(bounded_terminal_size(120, 36), Some((120, 36)));
+        assert_eq!(bounded_terminal_size(0, 36), None);
+        assert_eq!(bounded_terminal_size(900, 400), Some((512, 64)));
+        let (cols, rows) = bounded_terminal_size(512, 256).expect("bounded");
+        assert!(usize::from(cols) * usize::from(rows) <= terminal::MAX_VISIBLE_CELLS);
+        assert_eq!(terminal_resize_target((120, 36), 120, 36), None, "unchanged poll must not resize");
+        assert_eq!(terminal_resize_target((120, 36), 110, 40), Some((110, 40)));
+        assert_eq!(terminal_resize_target((0, 0), 0, 0), None);
     }
 
     #[test]
@@ -1490,6 +1696,9 @@ mod terminal_state_tests {
         let payload = terminal_lifecycle_payload("terminal-A", "renderer-7");
         assert_eq!(payload, serde_json::json!({
             "terminal_id": "terminal-A", "renderer_token": "renderer-7"
+        }));
+        assert_eq!(terminal_resize_payload("terminal-A", "renderer-7", 120, 36), serde_json::json!({
+            "terminal_id": "terminal-A", "renderer_token": "renderer-7", "cols": 120, "rows": 36
         }));
         assert!(!window_close_budget_expired(Duration::from_millis(2999)));
         assert!(window_close_budget_expired(WINDOW_CLOSE_GRACE));
@@ -1767,6 +1976,8 @@ impl Ui {
     pending_terminal_retry: None,
     terminal_snapshot_request: None,
     terminal_snapshot_at: Instant::now(),
+    terminal_resize_pending: None,
+    terminal_size: (0, 0),
     pending_terminal_writes: HashSet::new(),
     pending_stop_requests: HashMap::new(),
     stop_notice: None,
@@ -2330,6 +2541,7 @@ impl Ui {
             OP_TERMINAL_OPEN => self.on_terminal_remote_open(command, &host, RemoteKind::Open),
             OP_TERMINAL_ATTACH => self.on_terminal_remote_open(command, &host, RemoteKind::Attach),
             OP_TERMINAL_SNAPSHOT => self.on_terminal_snapshot_reply(command, &host),
+            OP_TERMINAL_RESIZE => self.on_terminal_resize_reply(command, &host),
             OP_TERMINAL_WRITE => self.on_terminal_write_reply(command, &host),
             OP_TERMINAL_CLOSE => self.on_terminal_close_reply(command, &host),
             OP_TERMINAL_BACKGROUND | OP_TERMINAL_TERMINATE => self.on_terminal_mutation_reply(command, &host),
@@ -3260,6 +3472,8 @@ impl Ui {
             }
         }
         self.terminal_open = false;
+        self.terminal_resize_pending = None;
+        self.terminal_size = (0, 0);
         self.terminal_status.clear();
         self.status = reason.into();
     }
@@ -3466,15 +3680,19 @@ impl Ui {
             return;
         };
         let attach = terminal_should_attach(hosted);
+        // Opt in to the complete bounded cell transport. A legacy host simply
+        // ignores the field and returns its legacy snapshot, which is still
+        // rendered from its real text/cells.
+        let cell_encoding = serde_json::json!({"cell_encoding": "packed-v1"});
         let (op, payload, terminal_id, kind) = if attach {
             (
                 OP_TERMINAL_ATTACH,
-                serde_json::json!({"terminal_id": hosted.terminal_id}),
+                serde_json::json!({"terminal_id": hosted.terminal_id, "cell_encoding": "packed-v1"}),
                 hosted.terminal_id.clone(),
                 RemoteKind::Attach,
             )
         } else {
-            let mut payload = serde_json::json!({});
+            let mut payload = cell_encoding;
             if let Some(initial) = pending.initial_input.as_ref() {
                 payload["initial_input"] = Value::String(initial.clone());
             }
@@ -3519,6 +3737,8 @@ impl Ui {
             }
         }
         self.terminal_open = false;
+        self.terminal_resize_pending = None;
+        self.terminal_size = (0, 0);
         self.terminal_status.clear();
         self.status = reason;
     }
@@ -3628,6 +3848,8 @@ impl Ui {
             self.pending_journal_terminal = None;
         }
         self.terminal_open = false;
+        self.terminal_resize_pending = None;
+        self.terminal_size = (0, 0);
         self.terminal_status.clear();
         self.status = reason;
     }
@@ -3726,6 +3948,8 @@ impl Ui {
         self.terminal_contract = contract;
         self.terminal_snapshot_request = None;
         self.terminal_snapshot_at = Instant::now();
+        self.terminal_resize_pending = None;
+        self.terminal_size = (snapshot.cols, snapshot.rows);
         self.terminal_status = format!(
             "Hosted terminal {} · {} · revision {}",
             if kind == RemoteKind::Attach { "attach" } else { "open" },
@@ -4032,6 +4256,8 @@ impl Ui {
         self.terminal_host_epoch = 0;
         self.terminal_contract = TerminalContract::default();
         self.terminal_snapshot_request = None;
+        self.terminal_resize_pending = None;
+        self.terminal_size = (0, 0);
         self.pending_terminal_remote = None;
         self.pending_terminal_writes.clear();
         self.terminal_background = false;
@@ -4066,7 +4292,77 @@ impl Ui {
         }
     }
 
-    fn poll_terminal(&mut self) {
+    /// Propose the view's real grid to the owned PTY exactly once per distinct
+    /// size. A poll at the same size does not send another resize.
+    fn maybe_resize_terminal(&mut self, ui: &AppWindow) {
+        if self.terminal.is_none()
+            || self.pending_terminal_return.is_some()
+            || self.pending_terminal_remote.is_some()
+            || self.terminal_resize_pending.is_some()
+        {
+            return;
+        }
+        let Some(terminal) = self.terminal.as_ref() else { return; };
+        if self.state.active_session.as_deref() != Some(terminal.session_id.as_str()) || terminal.renderer_token.is_empty() {
+            return;
+        }
+        let cs = ui.global::<crate::ChatState>();
+        let Some((cols, rows)) = terminal_resize_target(
+            self.terminal_size,
+            cs.get_term_geometry_cols(),
+            cs.get_term_geometry_rows(),
+        ) else {
+            return;
+        };
+        let terminal_id = terminal.terminal_id.clone();
+        let renderer_token = terminal.renderer_token.clone();
+        let session = terminal.session_id.clone();
+        let payload = terminal_resize_payload(&terminal_id, &renderer_token, cols, rows);
+        match self.command(OP_TERMINAL_RESIZE, serde_json::json!({"session_id": session}), payload) {
+            Ok(request_id) => {
+                self.terminal_resize_pending = Some(TerminalResizePending {
+                    request_id,
+                    terminal_id,
+                    cols,
+                    rows,
+                });
+            }
+            Err(error) => {
+                // Suppress a tight retry loop at the same geometry; a later
+                // window size change or a new terminal can try again.
+                self.terminal_size = (cols, rows);
+                self.terminal_status = format!("Hosted terminal resize не отправлен: {}", short_chars(&error, 300));
+            }
+        }
+    }
+
+    fn on_terminal_resize_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let matches = self.terminal_resize_pending.as_ref().is_some_and(|pending|
+            pending.request_id == command.request_id);
+        if !matches { return; }
+        let Some(pending) = self.terminal_resize_pending.take() else { return; };
+        if self.terminal.as_ref().is_none_or(|terminal| terminal.terminal_id != pending.terminal_id) {
+            return;
+        }
+        if host.outcome != "accepted" {
+            self.terminal_size = (pending.cols, pending.rows);
+            self.terminal_status = format!("Hosted terminal resize отклонён ({}): {}", host.code, host.message);
+            return;
+        }
+        let cols = host.result.get("cols").and_then(Value::as_u64);
+        let rows = host.result.get("rows").and_then(Value::as_u64);
+        if cols == Some(u64::from(pending.cols)) && rows == Some(u64::from(pending.rows)) {
+            self.terminal_size = (pending.cols, pending.rows);
+            self.terminal_status = format!("Hosted terminal · сетка {}×{}", pending.cols, pending.rows);
+        } else {
+            // Do not repeat an accepted size the receipt did not confirm.
+            self.terminal_size = (pending.cols, pending.rows);
+            self.terminal_status = "Hosted terminal resize receipt не подтвердил запрошенную сетку".into();
+        }
+    }
+
+    fn poll_terminal(&mut self, ui: &AppWindow) {
+        self.maybe_resize_terminal(ui);
         if self.terminal.is_none()
             || self.pending_terminal_return.is_some()
             || self.pending_terminal_remote.is_some()
@@ -4083,7 +4379,7 @@ impl Ui {
         match self.command(
             OP_TERMINAL_SNAPSHOT,
             serde_json::json!({"session_id": session}),
-            serde_json::json!({"terminal_id": terminal_id}),
+            serde_json::json!({"terminal_id": terminal_id, "cell_encoding": "packed-v1"}),
         ) {
             Ok(request_id) => self.terminal_snapshot_request = Some(request_id),
             Err(error) => self.terminal_status = format!("Hosted terminal snapshot не отправлен: {}", short_chars(&error, 300)),
@@ -4251,8 +4547,61 @@ impl Ui {
     }
 
     fn terminal_key(&mut self, text: &str, control: bool, alt: bool, shift: bool, meta: bool) {
+        let lower = text.to_lowercase();
+        if control && shift && (lower == "v" || lower == "м") {
+            self.terminal_paste();
+            return;
+        }
+        if control && shift && (lower == "c" || lower == "с") {
+            self.terminal_copy();
+            return;
+        }
+        if shift && text == "\u{f727}" {
+            self.terminal_paste();
+            return;
+        }
         if let Some(sequence) = terminal_key_sequence(text, control, alt, shift, meta) {
             self.terminal_send(&sequence);
+        }
+    }
+
+    fn terminal_key_name(&mut self, name: &str, control: bool, alt: bool, shift: bool, meta: bool) {
+        if name == "insert" && shift {
+            self.terminal_paste();
+            return;
+        }
+        if let Some(sequence) = terminal_named_key_sequence(name, control, alt, shift, meta) {
+            self.terminal_send(&sequence);
+        }
+    }
+
+    fn terminal_paste(&mut self) {
+        if self.pending_terminal_return.is_some() || self.terminal.is_none() {
+            self.terminal_send("");
+            return;
+        }
+        let Some(text) = clipboard::read_text() else {
+            self.terminal_status = "Буфер обмена недоступен или пуст".into();
+            return;
+        };
+        match terminal_paste_sequence(&text) {
+            Some(sequence) => { let _ = self.terminal_send(&sequence); }
+            None => { self.terminal_status = "Буфер обмена пуст".into(); }
+        }
+    }
+
+    fn terminal_copy(&mut self) {
+        let text = self.terminal.as_ref()
+            .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
+            .and_then(|terminal| terminal.snapshot.selection_text());
+        let Some(text) = text else {
+            self.terminal_status = "В терминале нет выделения".into();
+            return;
+        };
+        if clipboard::write_text(&text) {
+            self.terminal_status = format!("Выделение скопировано · {} символов", text.chars().count());
+        } else {
+            self.terminal_status = "Буфер обмена недоступен для записи".into();
         }
     }
 
@@ -5495,21 +5844,41 @@ impl Ui {
     }
 
     fn sync(&mut self, ui: &AppWindow) {
-        self.poll_terminal();
+        self.poll_terminal(ui);
         self.poll_emergency();
         self.sync_bridge(ui);
-        ui.set_terminal_status(self.terminal_status.clone().into());
+        let owned = self.terminal_owned_by_active();
+        ui.set_terminal_status(if owned { self.terminal_status.clone() } else { String::new() }.into());
+        let projection = self.terminal.as_ref()
+            .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
+            .map(|terminal| terminal.snapshot.clone());
+        r4::set_terminal_projection(projection);
         r4::project(ui);
     }
 
+    /// The owned PTY survives tab changes, but its view/input belongs only to
+    /// the active owner. Another tab must never show another session's grid or
+    /// accept its input.
+    fn terminal_owned_by_active(&self) -> bool {
+        if !self.terminal_open { return false; }
+        let active = self.state.active_session.as_deref();
+        if let Some(terminal) = self.terminal.as_ref() {
+            return active == Some(terminal.session_id.as_str());
+        }
+        self.pending_terminal_open.as_ref().is_some_and(|pending| active == Some(pending.session_id.as_str()))
+            || self.pending_terminal_remote.as_ref().is_some_and(|pending| active == Some(pending.session_id.as_str()))
+            || self.pending_terminal_return.as_ref().is_some_and(|pending| active == Some(pending.session_id.as_str()))
+    }
+
     fn sync_bridge(&mut self, ui: &AppWindow) {
+        let owned = self.terminal_owned_by_active();
         let text = self.terminal.as_ref()
             .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
             .map(|terminal| terminal.snapshot.text.clone())
             .unwrap_or_default();
         ui.set_terminal_text(text.into());
-        ui.set_terminal_open(self.terminal_open);
-        ui.set_terminal_status(self.terminal_status.clone().into());
+        ui.set_terminal_open(owned);
+        ui.set_terminal_status(if owned { self.terminal_status.clone() } else { String::new() }.into());
         let nav_rows = self.navigation_rows(ui.get_search_query().as_str());
         let current = ui.get_navigation_entries();
         if current.row_count() != nav_rows.len() || current.iter().zip(nav_rows.iter()).any(|(a,b)| a != *b) {
@@ -6147,6 +6516,15 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         ui.on_terminal_key(move |text, control, alt, shift, meta| { if let Some(ui) = weak.upgrade() {
             let mut st = state.borrow_mut();
             st.terminal_key(&text, control, alt, shift, meta);
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_terminal_key_name(move |text, control, alt, shift, meta| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_key_name(&text, control, alt, shift, meta);
             st.sync(&ui);
         }});
     }

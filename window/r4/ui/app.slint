@@ -3,13 +3,13 @@ import "../assets/JetBrainsMono.ttf";
 import { Palette, Motion, Ambient, Grain, Filaments, Opal, Copy, Caption, Mono, Glyph, Label, Icon, Hair } from "theme.slint";
 import { Btn, IconBtn, Picker, Menu, WinBtn, Choice, Switch } from "widgets.slint";
 import { Feed, FeedItem, DiffRow } from "feed.slint";
-import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow } from "state.slint";
+import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan } from "state.slint";
 import { LeftRail, RightRail, SidePanel } from "rails.slint";
 import { JournalPage, SettingsPage, DiffPage, WebPage } from "pages.slint";
 import { MascotFrames } from "mascot-frames.slint";
 import { Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample } from "facade.slint";
 
-export { Palette, Motion, Ambient, ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, Choice, FeedItem, DiffRow, MascotFrames, Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample }
+export { Palette, Motion, Ambient, ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan, Choice, FeedItem, DiffRow, MascotFrames, Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample }
 
 // Browser-form tab: no icons, "provider: subject", active tab merges with the page grain.
 component Tab inherits Rectangle {
@@ -187,6 +187,18 @@ component Composer inherits Rectangle {
 component TermView inherits Rectangle {
     background: Palette.term-bg; border-radius: 8px; border-width: 1px; border-color: Palette.term-line; clip: true;
     accessible-role: groupbox; accessible-label: "Родной терминал " + ChatState.provider-label;
+    // Monospace metrics are measured once from the real bundled font. The grid
+    // and the resize proposal use the same advance, so the owned PTY geometry
+    // matches what is actually painted.
+    metrics := Text { x: -10000px; y: 0; text: "MMMMMMMMMM"; font-family: "JetBrains Mono"; font-size: ChatState.term-font-size; opacity: 0; }
+    property <length> cell-w: Math.max(1px, metrics.preferred-width / 10);
+    property <length> cell-h: Math.max(1px, metrics.preferred-height);
+    property <length> grid-w: Math.max(1px, self.width - 28px);
+    property <length> grid-h: Math.max(1px, self.height - 50px);
+    property <int> want-cols: Math.max(1, Math.floor(grid-w / cell-w));
+    property <int> want-rows: Math.max(1, Math.floor(grid-h / cell-h));
+    changed want-cols => { if ChatState.term-geometry-cols != self.want-cols { ChatState.term-geometry-cols = self.want-cols; } }
+    changed want-rows => { if ChatState.term-geometry-rows != self.want-rows { ChatState.term-geometry-rows = self.want-rows; } }
     Rectangle { x: 0; y: 0; width: parent.width; height: 32px; background: Palette.term-head;
         HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 10px;
             Mono { text: ChatState.provider-id + " · родной TUI"; font-size: 11.5px; color: Palette.fg; horizontal-stretch: 0; vertical-alignment: center; }
@@ -194,75 +206,99 @@ component TermView inherits Rectangle {
         }
     }
     Rectangle { x: 0; y: 32px; width: parent.width; height: 1px; background: Palette.term-line.transparentize(0.5); }
-    tf := Flickable { x: 12px; y: 40px; width: parent.width - 24px; height: parent.height - 48px;
-        content-width: max(self.width, tt.preferred-width); content-height: max(self.height, tt.preferred-height);
-        content-y: min(0px, self.height - max(self.height, tt.preferred-height));
-        tt := Text { x: 0; y: 0; text: ChatState.term-text; font-family: "JetBrains Mono"; font-size: 12.5px; color: Palette.fg; wrap: no-wrap; vertical-alignment: top; }
+    if ChatState.term-grid: Flickable { x: 8px; y: 38px; width: parent.width - 16px; height: parent.height - 46px;
+        content-width: Math.max(self.width, ChatState.term-cols * cell-w + 8px);
+        content-height: Math.max(self.height, ChatState.term-rows * cell-h + 8px);
+        content-x: min(0px, self.width - self.content-width);
+        content-y: min(0px, self.height - self.content-height);
+        Rectangle {
+            width: Math.max(parent.width, ChatState.term-cols * cell-w + 8px);
+            height: Math.max(parent.height, ChatState.term-rows * cell-h + 8px);
+            background: Palette.term-bg;
+            // One Rectangle+Text per style run, not per cell. A whole ordinary
+            // row is a single run; dense/selected runs stay exact.
+            for span in ChatState.term-spans: Rectangle {
+                x: span.column * cell-w; y: span.row * cell-h;
+                width: Math.max(1px, span.cell-count * cell-w); height: cell-h;
+                property <color> normal-fg: span.fg-default ? Palette.term-fg : span.fg;
+                property <color> normal-bg: span.bg-default ? transparent : span.bg;
+                // Reverse video is applied after default theme colours are
+                // resolved, so an inverted default native menu item is a real
+                // highlight rather than two "default" no-ops.
+                property <color> run-fg: span.inverse
+                    ? (span.bg-default ? Palette.term-bg : span.bg)
+                    : self.normal-fg;
+                property <color> run-bg: span.inverse
+                    ? (span.fg-default ? Palette.term-fg : span.fg)
+                    : self.normal-bg;
+                property <color> run-line: span.underline-color-default ? self.run-fg : span.underline-color;
+                background: span.selected
+                    ? ((span.inverse ? span.fg-default : span.bg-default)
+                        ? Palette.term-sel
+                        : self.run-bg.mix(Palette.term-sel, 0.65))
+                    : self.run-bg;
+                Text {
+                    x: 0; y: 0; width: parent.width; height: parent.height;
+                    text: span.text; color: span.hidden ? transparent : parent.run-fg;
+                    font-family: "JetBrains Mono"; font-size: ChatState.term-font-size;
+                    font-weight: span.bold ? 700 : 400; font-italic: span.italic;
+                    opacity: span.dim ? 0.55 : 1;
+                    wrap: no-wrap; overflow: clip; vertical-alignment: top;
+                }
+                if span.underline: Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+                if span.double-underline: Rectangle { x: 0; y: parent.height - 3px; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+                if span.double-underline: Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+                if span.strikeout: Rectangle { x: 0; y: parent.height / 2; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+            }
+            // Cursor is taken verbatim from the snapshot; no synthetic cell.
+            if ChatState.term-cursor-visible: Rectangle {
+                x: ChatState.term-cursor-column * cell-w;
+                y: ChatState.term-cursor-line * cell-h + (ChatState.term-cursor-shape == "underline" ? cell-h - 2px : 0px);
+                width: ChatState.term-cursor-shape == "beam" ? 2px : cell-w;
+                height: ChatState.term-cursor-shape == "underline" ? 2px : cell-h;
+                background: ChatState.term-cursor-shape == "hollowblock" ? transparent : Palette.term-cursor.transparentize(0.6);
+                border-width: ChatState.term-cursor-shape == "hollowblock" ? 1px : 0px;
+                border-color: Palette.term-cursor;
+            }
+        }
+    }
+    // Legacy host without negotiated cells: show its real text, never an empty
+    // synthetic grid.
+    if !ChatState.term-grid: Flickable { x: 12px; y: 40px; width: parent.width - 24px; height: parent.height - 48px;
+        content-width: Math.max(self.width, tt.preferred-width); content-height: Math.max(self.height, tt.preferred-height);
+        content-y: min(0px, self.height - Math.max(self.height, tt.preferred-height));
+        tt := Text { x: 0; y: 0; text: ChatState.term-text; font-family: "JetBrains Mono"; font-size: ChatState.term-font-size; color: Palette.term-fg; wrap: no-wrap; vertical-alignment: top; }
     }
     fs := FocusScope { x: 0; y: 0; width: parent.width; height: parent.height;
         key-pressed(e) => {
             if e.text == Key.Return {
-                if e.modifiers.alt || e.modifiers.meta { ChatState.term-raw("\u{1b}\u{d}"); }
-                else { ChatState.term-enter(); }
+                if e.modifiers.control || e.modifiers.alt || e.modifiers.meta || e.modifiers.shift {
+                    ChatState.terminal-key-name("enter", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                } else { ChatState.term-enter(); }
                 return accept;
             }
-            if e.text == Key.UpArrow {
-                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5A"); }
-                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3A"); }
-                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2A"); }
-                else { ChatState.term-raw("\u{1b}[A"); }
-                return accept;
-            }
-            if e.text == Key.DownArrow {
-                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5B"); }
-                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3B"); }
-                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2B"); }
-                else { ChatState.term-raw("\u{1b}[B"); }
-                return accept;
-            }
-            if e.text == Key.RightArrow {
-                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5C"); }
-                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3C"); }
-                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2C"); }
-                else { ChatState.term-raw("\u{1b}[C"); }
-                return accept;
-            }
-            if e.text == Key.LeftArrow {
-                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5D"); }
-                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3D"); }
-                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2D"); }
-                else { ChatState.term-raw("\u{1b}[D"); }
-                return accept;
-            }
-            if e.text == Key.Backspace {
-                if e.modifiers.control { ChatState.term-raw("\u{17}"); }
-                else if e.modifiers.alt { ChatState.term-raw("\u{1b}\u{7f}"); }
-                else { ChatState.term-raw("\u{7f}"); }
-                return accept;
-            }
-            if e.text == Key.Delete { ChatState.term-raw("\u{1b}[3~"); return accept; }
-            if e.text == Key.Home { ChatState.term-raw("\u{1b}[H"); return accept; }
-            if e.text == Key.End { ChatState.term-raw("\u{1b}[F"); return accept; }
-            if e.text == Key.PageUp { ChatState.term-raw("\u{1b}[5~"); return accept; }
-            if e.text == Key.PageDown { ChatState.term-raw("\u{1b}[6~"); return accept; }
-            if e.text == Key.Escape { ChatState.term-raw("\u{1b}"); return accept; }
-            if e.text == Key.Tab {
-                if e.modifiers.shift { ChatState.term-raw("\u{1b}[Z"); }
-                else { ChatState.term-raw("\u{9}"); }
-                return accept;
-            }
-            if e.modifiers.control || e.modifiers.alt || e.modifiers.meta {
-                ChatState.terminal-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
-                return accept;
-            }
-            ChatState.terminal-key(e.text, false, false, false, false); return accept;
+            if e.text == Key.UpArrow { ChatState.terminal-key-name("up", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.DownArrow { ChatState.terminal-key-name("down", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.RightArrow { ChatState.terminal-key-name("right", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.LeftArrow { ChatState.terminal-key-name("left", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Backspace { ChatState.terminal-key-name("backspace", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Delete { ChatState.terminal-key-name("delete", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Insert { ChatState.terminal-key-name("insert", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Home { ChatState.terminal-key-name("home", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.End { ChatState.terminal-key-name("end", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.PageUp { ChatState.terminal-key-name("pageup", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.PageDown { ChatState.terminal-key-name("pagedown", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Escape { ChatState.terminal-key-name("escape", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Tab { ChatState.terminal-key-name("tab", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            ChatState.terminal-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+            return accept;
         }
         TouchArea { clicked => { fs.focus(); } }
     }
     if ChatState.term-returning: Rectangle { background: Palette.term-bg.transparentize(0.2);
         Caption { text: "возвращаю управление…"; font-size: 12.5px; color: Palette.secondary; }
     }
-    init => { fs.focus(); }
+    init => { fs.focus(); ChatState.term-geometry-cols = self.want-cols; ChatState.term-geometry-rows = self.want-rows; }
 }
 
 component ChatPane inherits Rectangle {
@@ -493,6 +529,7 @@ export component AppWindow inherits Window {
     callback terminal-send(string);
     callback terminal-raw(string);
     callback terminal-key(string, bool, bool, bool, bool);
+    callback terminal-key-name(string, bool, bool, bool, bool);
     callback terminal-enter();
     callback terminal-close();
     callback terminal-background();

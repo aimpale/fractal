@@ -96,7 +96,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         binding: binding_a.clone(), host_epoch: 1, contract: live_tui_contract.clone(),
         snapshot: terminal::RemoteSnapshot {
             terminal_id: "T-A".into(), text: String::new(), cursor_visible: false,
-            finished: true, pid: None, revision: 1,
+            finished: true, pid: None, revision: 1, ..Default::default()
         },
         background: false,
     });

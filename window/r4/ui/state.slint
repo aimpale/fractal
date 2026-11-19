@@ -10,6 +10,30 @@ export struct SideMsg { author: string, body: string, mine: bool }
 export struct SettingRow { id: string, section: string, group: string, title: string, detail: string, on: bool, enabled: bool }
 // One quiet provider line: name · status dot · status text · actions.
 export struct ProviderRow { id: string, title: string, detail: string, state: string, status: string }
+// One contiguous run of real terminal cells with the same resolved style.
+// `cell-count` is the exact column span, so wide glyphs and empty cells keep
+// their real position instead of being re-spaced by the text renderer.
+export struct TermSpan {
+    row: int,
+    column: int,
+    cell-count: int,
+    text: string,
+    fg: color,
+    bg: color,
+    fg-default: bool,
+    bg-default: bool,
+    inverse: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    double-underline: bool,
+    strikeout: bool,
+    dim: bool,
+    hidden: bool,
+    selected: bool,
+    underline-color: color,
+    underline-color-default: bool,
+}
 
 // Everything that belongs to the active chat tab. Rust swaps it on tab change.
 export global ChatState {
@@ -48,6 +72,7 @@ export global ChatState {
     callback attach();
     callback attach-remove(string);
     callback terminal-key(string, bool, bool, bool, bool);
+    callback terminal-key-name(string, bool, bool, bool, bool);
     callback context-action(string);
     callback session-action(string);
     callback feed-toggle(int);
@@ -56,9 +81,23 @@ export global ChatState {
     callback configure-models();
     // grokbot (Sol 18.11): standard E1 terminal view = existing ConPTY + real Codex TUI inside the tab.
     in-out property <bool> term-inline;       // the TUI owns this tab's input
-    in-out property <string> term-text;       // VT snapshot from the adapter
+    in-out property <string> term-text;       // legacy VT text from the adapter
     in-out property <string> term-status;
     in-out property <bool> term-returning;    // "Вернуть управление" pressed, waiting for the bridge
+    // Real row-major grid projected from the owned terminal snapshot. The view
+    // computes the desired geometry from its actual pixel area; Rust owns the
+    // terminal.resize decision and dedupes it.
+    in-out property <int> term-cols: 0;
+    in-out property <int> term-rows: 0;
+    in-out property <int> term-geometry-cols: 0;
+    in-out property <int> term-geometry-rows: 0;
+    in-out property <[TermSpan]> term-spans;
+    in-out property <bool> term-grid: false;
+    in-out property <int> term-cursor-line: 0;
+    in-out property <int> term-cursor-column: 0;
+    in-out property <bool> term-cursor-visible: false;
+    in-out property <string> term-cursor-shape: "";
+    in-out property <length> term-font-size: 12.5px;
     callback term-input(string);
     callback term-raw(string);
     callback term-enter();

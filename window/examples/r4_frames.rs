@@ -4,6 +4,10 @@
 //! every value below is synthetic scene data written into the adapter facade.
 //! Usage: cargo run --release --offline --example r4_frames -- <out-dir>
 slint::include_modules!();
+// Projection types used by the shared r4 terminal section. The example never
+// opens a terminal; this only keeps the same projector compiling offscreen.
+#[path = "../src/terminal.rs"]
+mod terminal;
 #[path = "../src/r4.rs"]
 mod r4;
 
