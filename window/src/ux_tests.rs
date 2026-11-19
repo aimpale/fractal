@@ -55,6 +55,40 @@ fn multiple_memory_rules_never_silently_use_the_first_revision() {
 }
 
 #[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic composer test"]
+fn whole_fractal_withdraw_selects_unique_content_target_via_composer() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let ui = AppWindow::new().unwrap();
+    let commands = fixture.commands.clone();
+    let snapshot = fixture.ui.snapshot.clone();
+    let worker = fixture.respond_sequence(
+        vec![OP_MEMORY_STATE, OP_MEMORY_RULE, OP_MEMORY_STATE],
+        snapshot,
+    );
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui, state.clone());
+    state.borrow_mut().sync(&ui);
+    ui.invoke_submit("/fractal withdraw Format B".into());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        state.borrow_mut().poll_host();
+        let seen = commands.lock().unwrap();
+        let states = seen.iter().filter(|command| command.op == OP_MEMORY_STATE).count();
+        let rules = seen.iter().filter(|command| command.op == OP_MEMORY_RULE).count();
+        if states >= 2 && rules >= 1 { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    let seen = commands.lock().unwrap();
+    let withdraw = seen.iter().find(|command| command.op == OP_MEMORY_RULE).expect("withdraw command");
+    assert_eq!(withdraw.payload["change"]["target"]["memory_id"], "b");
+    assert_eq!(withdraw.payload["change"]["target"]["revision"], 4);
+    assert_eq!(withdraw.payload["user_text"], "/fractal withdraw Format B");
+    assert!(!withdraw.payload["user_text"].as_str().unwrap().contains("source/"));
+}
+
+#[test]
 fn correction_mode_is_bound_to_the_exact_session() {
     let target = fractal_execution::handoff::E1Revision {
         source_id:"source".into(), memory_id:"rule".into(), revision:1,
@@ -326,6 +360,43 @@ impl ViewerFixture {
                                 cleared,
                             },
                         }).unwrap()
+                    }
+                    OP_MEMORY_STATE => {
+                        let rule = |memory_id: &str, revision: i64| serde_json::json!({
+                            "revision": {"source_id":"source","memory_id":memory_id,"revision":revision},
+                            "instruction": format!("Format {memory_id}"),
+                            "condition": format!("cond {memory_id}"),
+                            "exceptions": []
+                        });
+                        let content = command.payload.get("content").and_then(Value::as_str).unwrap_or("");
+                        let (matched, target) = if content.is_empty() {
+                            ("none", Value::Null)
+                        } else if content == "Format B" {
+                            ("unique", serde_json::json!({"source_id":"source","memory_id":"b","revision":4}))
+                        } else if content == "Format" {
+                            ("ambiguous", Value::Null)
+                        } else {
+                            ("none", Value::Null)
+                        };
+                        serde_json::json!({
+                            "kind":"rule", "candidates_complete":true,
+                            "candidates":[rule("a", 3), rule("b", 4)],
+                            "revisions":[
+                                {"source_id":"source","memory_id":"a","revision":3},
+                                {"source_id":"source","memory_id":"b","revision":4}
+                            ],
+                            "withdraw_match":matched, "withdraw_target":target
+                        })
+                    }
+                    OP_MEMORY_RULE => {
+                        let change = &command.payload["change"];
+                        assert_eq!(change["kind"], "withdraw", "test exercises explicit withdrawal");
+                        serde_json::json!({
+                            "event_id":"owned-withdraw",
+                            "revision":change["target"].clone(),
+                            "status":"withdrawn",
+                            "previous":null
+                        })
                     }
                     OP_SESSION_SELECT => {
                         assert!(snapshot.state.select_session(id));

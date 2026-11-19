@@ -239,6 +239,138 @@ fn single_rule_revision(revisions: &[fractal_execution::handoff::E1Revision]) ->
     (revisions.len() == 1).then(|| revisions[0].clone())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemoryCandidateView {
+    revision: fractal_execution::handoff::E1Revision,
+    instruction: String,
+    condition: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MemoryStateView {
+    complete: Option<bool>,
+    candidates: Option<Vec<MemoryCandidateView>>,
+    withdraw_match: Option<String>,
+    withdraw_target: Option<fractal_execution::handoff::E1Revision>,
+}
+
+fn parse_memory_state(value: &Value) -> Result<MemoryStateView, String> {
+    let complete = value.get("candidates_complete").and_then(Value::as_bool);
+    let candidates = match value.get("candidates") {
+        Some(Value::Array(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let revision = item.get("revision")
+                    .cloned()
+                    .ok_or_else(|| "memory.state candidate без revision".to_string())
+                    .and_then(|revision| serde_json::from_value::<fractal_execution::handoff::E1Revision>(revision)
+                        .map_err(|error| format!("memory.state candidate revision: {error}")))?;
+                parsed.push(MemoryCandidateView {
+                    revision,
+                    instruction: item.get("instruction").and_then(Value::as_str).unwrap_or("").to_string(),
+                    condition: item.get("condition").and_then(Value::as_str).unwrap_or("").to_string(),
+                });
+            }
+            Some(parsed)
+        }
+        Some(Value::Null) => Some(Vec::new()),
+        Some(_) => return Err("memory.state candidates имеет неверный формат".into()),
+        None if value.get("kind").and_then(Value::as_str) == Some("none") && complete == Some(true) => Some(Vec::new()),
+        None => None,
+    };
+    let withdraw_target = match value.get("withdraw_target") {
+        Some(Value::Null) | None => None,
+        Some(target) => Some(serde_json::from_value::<fractal_execution::handoff::E1Revision>(target.clone())
+            .map_err(|error| format!("memory.state withdraw_target: {error}"))?),
+    };
+    Ok(MemoryStateView {
+        complete,
+        candidates,
+        withdraw_match: value.get("withdraw_match").and_then(Value::as_str).map(str::to_string),
+        withdraw_target,
+    })
+}
+
+fn same_revision(left: &fractal_execution::handoff::E1Revision, right: &fractal_execution::handoff::E1Revision) -> bool {
+    left.source_id == right.source_id && left.memory_id == right.memory_id && left.revision == right.revision
+}
+
+fn forget_memory_target(state: &MemoryStateView) -> Result<MemoryCandidateView, String> {
+    if state.complete != Some(true) || state.withdraw_match.as_deref() == Some("truncated") {
+        return Err("Host не подтвердил полный список правил или вернул truncated; /fractal forget не отправлен.".into());
+    }
+    let Some(candidates) = state.candidates.as_ref() else {
+        return Err("Host не вернул candidates; /fractal forget не отправлен, first-row fallback запрещён.".into());
+    };
+    match candidates.len() {
+        0 => Err("В этой истории нет активных правил для отзыва.".into()),
+        1 => Ok(candidates[0].clone()),
+        count => Err(format!(
+            "В истории {count} активных правила; first-row/cached target запрещён. Уточните: /fractal withdraw <фрагмент instruction или condition>."
+        )),
+    }
+}
+
+fn withdraw_memory_target(state: &MemoryStateView) -> Result<MemoryCandidateView, String> {
+    let Some(matched) = state.withdraw_match.as_deref() else {
+        return Err("Host не вернул withdraw_match; /fractal withdraw не отправлен.".into());
+    };
+    if matched == "truncated" || state.complete != Some(true) {
+        return Err("Список активных правил не помещается в текущий E1 envelope (truncated); /fractal withdraw не отправлен. Уточните фрагмент.".into());
+    }
+    let Some(candidates) = state.candidates.as_ref() else {
+        return Err("Host не вернул candidates; /fractal withdraw не отправлен, угадывание target запрещено.".into());
+    };
+    match matched {
+        "unique" => {
+            let Some(target) = state.withdraw_target.as_ref() else {
+                return Err("Unique без withdraw_target; /fractal withdraw не отправлен.".into());
+            };
+            candidates.iter().find(|candidate| same_revision(&candidate.revision, target)).cloned()
+                .ok_or_else(|| "withdraw_target отсутствует среди candidates; отзыв не отправлен.".into())
+        }
+        "none" => Err("Ни одно активное правило не содержит этот фрагмент; уточните instruction/condition.".into()),
+        "ambiguous" => Err("Фрагмент совпадает с несколькими активными правилами; уточните instruction/condition.".into()),
+        _ => Err(format!("Неизвестный withdraw_match {matched:?}; отзыв не отправлен.")),
+    }
+}
+
+fn memory_candidate_label(candidate: &MemoryCandidateView) -> String {
+    let text = if !candidate.instruction.trim().is_empty() {
+        candidate.instruction.as_str()
+    } else {
+        candidate.condition.as_str()
+    };
+    short_chars(text.trim(), 120)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryTargetKind {
+    Forget,
+    Withdraw,
+}
+
+#[derive(Clone, Debug)]
+struct PendingMemoryTarget {
+    session_id: String,
+    request_id: String,
+    host_epoch: u64,
+    kind: MemoryTargetKind,
+    command_text: String,
+    query: String,
+}
+
+fn memory_target_reply_matches(
+    pending: &PendingMemoryTarget,
+    request_id: &str,
+    session_id: Option<&str>,
+    host_epoch: u64,
+) -> bool {
+    request_id == pending.request_id
+        && session_id == Some(pending.session_id.as_str())
+        && host_epoch == pending.host_epoch
+}
+
 fn efforts_for_model(all: &[ModelChoice], model: &str) -> Vec<ChoiceEntryModel> {
     all.iter().find(|choice| choice.id == model).map(|choice| {
         choice.efforts.iter().map(|effort| ChoiceEntryModel {
@@ -613,8 +745,9 @@ struct Ui {
     last_history_refresh: Instant,
     last_feed_sig: u64,
     /// Last committed E1 rule revision per logical session. It addresses the
-    /// next explicit correction/withdraw from the same history.
+    /// next explicit correction; withdrawal always re-reads content candidates.
     last_rule: HashMap<String, fractal_execution::handoff::E1Revision>,
+    pending_memory_target: Option<PendingMemoryTarget>,
     /// A correction whose ordinary Send is not yet confirmed. The typed rule
     /// operation is emitted only after that exact request is accepted and its
     /// origin/attempt are known.
@@ -1016,6 +1149,90 @@ mod terminal_state_tests {
     }
 
     #[test]
+    fn memory_forget_requires_complete_single_candidate_and_no_old_shape_fallback() {
+        let rev = |id: &str, revision: i64| serde_json::json!({
+            "source_id": "source", "memory_id": id, "revision": revision
+        });
+        let one = parse_memory_state(&serde_json::json!({
+            "kind": "rule", "candidates_complete": true,
+            "candidates": [{"revision": rev("a", 3), "instruction": "A", "condition": "cond A"}]
+        })).expect("one candidate");
+        assert_eq!(forget_memory_target(&one).unwrap().revision.revision, 3);
+
+        let two = parse_memory_state(&serde_json::json!({
+            "kind": "rule", "candidates_complete": true,
+            "candidates": [
+                {"revision": rev("a", 3), "instruction": "A", "condition": "cond A"},
+                {"revision": rev("b", 4), "instruction": "B", "condition": "cond B"}
+            ]
+        })).expect("two candidates");
+        let error = forget_memory_target(&two).unwrap_err();
+        assert!(error.contains("2 активных"), "{error}");
+        assert!(error.contains("/fractal withdraw"), "{error}");
+
+        let truncated = parse_memory_state(&serde_json::json!({
+            "kind": "rule", "candidates_complete": false, "candidates": []
+        })).expect("truncated");
+        assert!(forget_memory_target(&truncated).is_err());
+
+        let old_shape = parse_memory_state(&serde_json::json!({
+            "kind": "rule", "revisions": [rev("a", 3)]
+        })).expect("old shape parses");
+        assert!(forget_memory_target(&old_shape).is_err(), "old revisions shape is not a candidate fallback");
+    }
+
+    #[test]
+    fn memory_target_reply_rejects_other_session_or_epoch() {
+        let pending = PendingMemoryTarget {
+            session_id: "session-a".into(),
+            request_id: "request-a".into(),
+            host_epoch: 7,
+            kind: MemoryTargetKind::Withdraw,
+            command_text: "/fractal withdraw A".into(),
+            query: "A".into(),
+        };
+        assert!(memory_target_reply_matches(&pending, "request-a", Some("session-a"), 7));
+        assert!(!memory_target_reply_matches(&pending, "request-a", Some("session-b"), 7));
+        assert!(!memory_target_reply_matches(&pending, "request-a", Some("session-a"), 8));
+        assert!(!memory_target_reply_matches(&pending, "request-b", Some("session-a"), 7));
+    }
+
+    #[test]
+    fn memory_withdraw_uses_unique_target_and_rejects_ambiguous_none_truncated() {
+        let rev = |id: &str, revision: i64| serde_json::json!({
+            "source_id": "source", "memory_id": id, "revision": revision
+        });
+        let unique = parse_memory_state(&serde_json::json!({
+            "kind": "rule", "candidates_complete": true,
+            "candidates": [
+                {"revision": rev("a", 3), "instruction": "Format A", "condition": "cond A"},
+                {"revision": rev("b", 4), "instruction": "Format B", "condition": "cond B"}
+            ],
+            "withdraw_match": "unique", "withdraw_target": rev("b", 4)
+        })).expect("unique");
+        let selected = withdraw_memory_target(&unique).expect("second rule by content");
+        assert_eq!(selected.revision.memory_id, "b");
+        assert_eq!(selected.revision.revision, 4);
+
+        let mismatch = parse_memory_state(&serde_json::json!({
+            "kind": "rule", "candidates_complete": true,
+            "candidates": [{"revision": rev("a", 3), "instruction": "A", "condition": "cond"}],
+            "withdraw_match": "unique", "withdraw_target": rev("missing", 9)
+        })).expect("mismatch");
+        assert!(withdraw_memory_target(&mismatch).is_err());
+
+        for (matched, needle) in [("none", "не содержит"), ("ambiguous", "несколькими"), ("truncated", "envelope")] {
+            let state = parse_memory_state(&serde_json::json!({
+                "kind": "rule", "candidates_complete": matched != "truncated",
+                "candidates": [{"revision": rev("a", 3), "instruction": "A", "condition": "cond"}],
+                "withdraw_match": matched
+            })).expect("match state");
+            let error = withdraw_memory_target(&state).unwrap_err();
+            assert!(error.contains(needle), "{matched}: {error}");
+        }
+    }
+
+    #[test]
     fn stop_notice_clears_only_for_native_terminal_of_its_exact_attempt() {
         let notice = StopNotice {
             session_id: "session-a".into(),
@@ -1134,6 +1351,7 @@ impl Ui {
             last_history_refresh: Instant::now(),
             last_feed_sig: 0,
     last_rule: HashMap::new(),
+    pending_memory_target: None,
     pending_corrections: HashMap::new(),
     correction_mode: None,
     terminal: None,
@@ -1214,6 +1432,7 @@ impl Ui {
         if snapshot.host_epoch != self.snapshot.host_epoch {
             self.stop_notice = None;
             self.pending_stop_requests.clear();
+            self.pending_memory_target = None;
             self.status = "Host epoch сменился; viewer reattach без native replay".into();
             self.connected = false;
             return false;
@@ -1728,6 +1947,13 @@ impl Ui {
                 }
             }
             OP_MEMORY_STATE => {
+                if self.pending_memory_target.as_ref().is_some_and(|pending| pending.request_id == command.request_id) {
+                    self.on_memory_target_state(command, &host);
+                    return;
+                }
+                if command.expected_epoch.is_some_and(|epoch| epoch != self.client.host_epoch) {
+                    return;
+                }
                 if host.outcome == "accepted" {
                     if host.result.get("kind").and_then(Value::as_str) == Some("rule") {
                         let revisions: Vec<fractal_execution::handoff::E1Revision> = host.result
@@ -1736,10 +1962,7 @@ impl Ui {
                             }).unwrap_or_default();
                         self.last_rule.remove(session);
                         if let Some(revision) = single_rule_revision(&revisions) {
-                            self.status = format!(
-                                "Правило доступно: r{} · {}/{}",
-                                revision.revision, revision.memory_id, revision.source_id
-                            );
+                            self.status = format!("Правило доступно: r{}", revision.revision);
                             self.last_rule.insert(session.to_string(), revision);
                         } else if revisions.is_empty() {
                             self.status = "Правило в памяти не найдено; /remember <инструкция> | <условие> | <исключения>".into();
@@ -1763,9 +1986,8 @@ impl Ui {
                 if host.outcome == "accepted" {
                     if let Ok(receipt) = serde_json::from_value::<fractal_execution::handoff::E1RuleReceipt>(host.result.clone()) {
                         self.status = format!(
-                            "Память: {} · r{} · {}/{}",
-                            receipt.status, receipt.revision.revision,
-                            receipt.revision.memory_id, receipt.revision.source_id
+                            "Память: {} · r{}",
+                            receipt.status, receipt.revision.revision
                         );
                         // The receipt names the changed revision, not how many
                         // other active rules exist. Re-read the exact packet
@@ -1773,6 +1995,8 @@ impl Ui {
                         self.last_rule.remove(session);
                         let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
                     }
+                } else {
+                    self.status = format!("Память: {} ({}); повтор не инициирован", host.message, host.code);
                 }
             }
             OP_CHAT_CONFIG => self.desk.observe_config(session, &host),
@@ -2265,6 +2489,7 @@ impl Ui {
             "/remember" => self.memory_remember(&rest),
             "/correct" => self.memory_correct(&rest),
             "/forget" => self.memory_forget(),
+            "/withdraw" => self.memory_withdraw(&rest),
             "/memory" => self.memory_view(),
             "/tui" => self.open_terminal(),
             _ => self.status = format!("Команда {command} не из списка Fractal и не подтверждена native-каталогом; ввод сохранён"),
@@ -2396,21 +2621,104 @@ impl Ui {
     }
 
     fn memory_forget(&mut self) {
+        self.request_memory_target(MemoryTargetKind::Forget, "", "Отзываю правило памяти");
+    }
+
+    fn memory_withdraw(&mut self, rest: &str) {
+        let query = rest.trim();
+        if query.is_empty() {
+            self.status = "Использование: /fractal withdraw <фрагмент instruction или condition>".into();
+            return;
+        }
+        let command_text = format!("/fractal withdraw {query}");
+        self.request_memory_target(MemoryTargetKind::Withdraw, query, &command_text);
+    }
+
+    fn request_memory_target(&mut self, kind: MemoryTargetKind, query: &str, command_text: &str) {
+        if self.pending_memory_target.is_some() {
+            self.status = "Уже ожидаю свежий memory.state; дождитесь ответа host".into();
+            return;
+        }
         let Some(session_id) = self.state.active_session.clone() else {
             self.status = "Сначала откройте сессию".into();
             return;
         };
-        let Some(target) = self.last_rule.get(&session_id).cloned() else {
-            self.status = "Нет подтверждённого правила для отзыва".into();
+        let payload = if query.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({"content": query})
+        };
+        let request_id = match self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session_id.clone()}), payload) {
+            Ok(request_id) => request_id,
+            Err(error) => {
+                self.status = format!("memory.state не отправлен: {}", short_chars(&error, 300));
+                return;
+            }
+        };
+        self.pending_memory_target = Some(PendingMemoryTarget {
+            session_id,
+            request_id,
+            host_epoch: self.client.host_epoch,
+            kind,
+            command_text: command_text.to_string(),
+            query: query.to_string(),
+        });
+        self.status = match kind {
+            MemoryTargetKind::Forget => "Запрашиваю свежий полный список правил для /fractal forget…".into(),
+            MemoryTargetKind::Withdraw => "Запрашиваю точный target по content для /fractal withdraw…".into(),
+        };
+    }
+
+    fn on_memory_target_state(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let Some(pending) = self.pending_memory_target.take() else { return; };
+        let reply_session = command.target.get("session_id").and_then(Value::as_str);
+        if !memory_target_reply_matches(&pending, &command.request_id, reply_session, self.client.host_epoch) {
+            self.status = "Ответ memory.state устарел или относится к другой сессии/epoch; отзыв не отправлен".into();
             return;
+        }
+        if host.outcome != "accepted" {
+            self.status = format!("memory.state не принят ({}): {}", host.code, host.message);
+            return;
+        }
+        let state = match parse_memory_state(&host.result) {
+            Ok(state) => state,
+            Err(reason) => {
+                self.status = reason;
+                return;
+            }
+        };
+        let selected = match pending.kind {
+            MemoryTargetKind::Forget => forget_memory_target(&state),
+            MemoryTargetKind::Withdraw => withdraw_memory_target(&state),
+        };
+        let candidate = match selected {
+            Ok(candidate) => candidate,
+            Err(reason) => {
+                self.status = reason;
+                return;
+            }
         };
         let payload = serde_json::json!({
-            "user_text": "Отзываю правило памяти",
-            "change": {"kind": "withdraw", "target": target},
+            "user_text": pending.command_text,
+            "change": {"kind": "withdraw", "target": candidate.revision.clone()},
         });
-        match self.command(OP_MEMORY_RULE, serde_json::json!({"session_id": session_id}), payload) {
-            Ok(_) => self.status = format!("Отзыв r{} отправлен; новые допуски закрываются", target.revision),
-            Err(error) => self.status = format!("Отзыв не отправлен: {}", short_chars(&error, 300)),
+        match self.command(OP_MEMORY_RULE, serde_json::json!({"session_id": pending.session_id}), payload) {
+            Ok(_) => {
+                let fragment = if pending.query.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · фрагмент «{}»", short_chars(&pending.query, 80))
+                };
+                self.status = format!(
+                    "Отзыв правила r{} отправлен: {}{} (host CAS проверит текущую редакцию)",
+                    candidate.revision.revision,
+                    memory_candidate_label(&candidate),
+                    fragment
+                );
+            }
+            Err(error) => {
+                self.status = format!("Отзыв не отправлен: {}", short_chars(&error, 300));
+            }
         }
     }
 
