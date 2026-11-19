@@ -137,7 +137,9 @@ component Composer inherits Rectangle {
             }
             Caption { text: "/"; horizontal-stretch: 0; width: 12px; horizontal-alignment: center; color: Palette.tertiary; }
             mw := Rectangle { width: min(mp.preferred-width, root.narrow ? 150px : 260px); horizontal-stretch: 0;
-                mp := Picker { width: parent.width; caption: "Модель"; label: ChatState.model-label; enabled: !root.locked && !root.busy; hint: root.locked ? "Модель заблокированной сессии меняется в терминале" : root.busy ? "Дождитесь конца хода" : "Модель из активного набора этого источника";
+                // GUI labels are the next GUI-turn choice, not observed native settings.
+                mp := Picker { width: parent.width; caption: "Модель"; label: root.locked ? "Выбор в родном CLI" : ChatState.model-label; enabled: !root.locked && !root.busy;
+                    hint: root.locked ? "Модель текущего TUI выбирается в родном CLI: /model. После возврата здесь снова показан выбор следующего GUI-хода." : root.busy ? "Дождитесь конца хода" : "Модель из активного набора этого источника";
                     activated => { model-popup.show(); } open: model-popup.is-open; }
                 model-popup := PopupWindow { x: 0; y: -self.height - 6px; width: 300px; height: mm.height;
                     mm := Menu { heading: "МОДЕЛЬ · АКТИВНЫЙ НАБОР"; entries: ChatState.models; selected: ChatState.model-id; footer: "Настроить список в настройках…";
@@ -146,8 +148,8 @@ component Composer inherits Rectangle {
             }
             Caption { text: "/"; horizontal-stretch: 0; width: 12px; horizontal-alignment: center; color: Palette.tertiary; }
             Rectangle { width: ep.preferred-width; horizontal-stretch: 0;
-                ep := Picker { width: parent.width; caption: "Усилие"; label: ChatState.effort-label; enabled: !root.locked && !root.busy && ChatState.efforts.length > 0;
-                    hint: ChatState.efforts.length == 0 ? "Этот источник не принимает выбор усилия" : "Усилие рассуждения, которое поддерживает модель"; activated => { effort-popup.show(); } open: effort-popup.is-open; }
+                ep := Picker { width: parent.width; caption: "Усилие"; label: root.locked ? "Выбор в родном CLI" : ChatState.effort-label; enabled: !root.locked && !root.busy && ChatState.efforts.length > 0;
+                    hint: root.locked ? "Усилие текущего TUI выбирается в родном CLI: /model. После возврата здесь снова показан выбор следующего GUI-хода." : ChatState.efforts.length == 0 ? "Этот источник не принимает выбор усилия" : "Усилие рассуждения, которое поддерживает модель"; activated => { effort-popup.show(); } open: effort-popup.is-open; }
                 effort-popup := PopupWindow { x: 0; y: -self.height - 6px; width: 260px; height: fm.height;
                     fm := Menu { width: 260px; heading: "УСИЛИЕ"; entries: ChatState.efforts; selected: ChatState.effort-id; picked(id) => { effort-popup.close(); ChatState.effort-picked(id); } }
                 }
