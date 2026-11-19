@@ -902,6 +902,7 @@ struct Ui {
     /// next explicit correction; withdrawal always re-reads content candidates.
     last_rule: HashMap<String, fractal_execution::handoff::E1Revision>,
     pending_memory_target: Option<PendingMemoryTarget>,
+    optional_memory_requests: HashSet<String>,
     /// A correction whose ordinary Send is not yet confirmed. The typed rule
     /// operation is emitted only after that exact request is accepted and its
     /// origin/attempt are known.
@@ -1972,6 +1973,7 @@ impl Ui {
             last_feed_sig: 0,
     last_rule: HashMap::new(),
     pending_memory_target: None,
+    optional_memory_requests: HashSet::new(),
     pending_corrections: HashMap::new(),
     correction_mode: None,
     terminal: None,
@@ -2064,6 +2066,7 @@ impl Ui {
             self.stop_notice = None;
             self.pending_stop_requests.clear();
             self.pending_memory_target = None;
+            self.optional_memory_requests.clear();
             self.pending_terminal_mutation = None;
             self.pending_terminal_verify = None;
             self.pending_terminal_retry = None;
@@ -2229,6 +2232,9 @@ impl Ui {
     fn poll_host(&mut self) -> bool {
         let mut changed = false;
         for event in self.client.replies() {
+            let optional_memory = self.optional_memory_requests.contains(&event.command.request_id);
+            let inactive_attachment = event.command.op == desk::OP_ATTACHMENT_PREPARE
+                && event.command.target.get("session_id").and_then(Value::as_str) != self.active_id().as_deref();
             if self.view_commands.remove(&event.command.request_id) {
                 if let Ok(reply) = &event.result { self.view_barrier_seq = self.view_barrier_seq.max(reply.receipt.seq); }
             }
@@ -2253,16 +2259,21 @@ impl Ui {
                         && self.status.starts_with("Ожидаю подтверждение host;") {
                         self.status.clear();
                     }
-                    if reply.receipt.outcome == "unknown" {
+                    if reply.receipt.outcome == "unknown" && !optional_memory && !inactive_attachment {
                         self.status = format!("Исход неизвестен ({}); повтора нет", reply.receipt.code);
                     }
                     let _ = source;
                     if let Some(snapshot) = reply.snapshot { self.apply_snapshot(snapshot); }
+                    if optional_memory || inactive_attachment {
+                        self.optional_memory_requests.remove(&event.command.request_id);
+                        changed = true;
+                        continue;
+                    }
                     if !self.desk.last_notice.is_empty() {
                         self.status = self.desk.last_notice.clone();
                         self.desk.last_notice.clear();
                     } else if !accepted {
-                        self.status = format!("{}: {}; ввод сохранён", reply.receipt.code, reply.receipt.message);
+                        self.status = format!("{}: {}", reply.receipt.code, reply.receipt.message);
                     } else if self.status.is_empty() {
                         self.status = reply.receipt.message.clone();
                     }
@@ -2284,12 +2295,18 @@ impl Ui {
                     } else {
                         self.route_contract(&event.command, &reply);
                     }
+                    if optional_memory || inactive_attachment {
+                        self.optional_memory_requests.remove(&event.command.request_id);
+                        changed = true;
+                        continue;
+                    }
                     self.status = format!("IPC исход неизвестен; автоматического повтора эффекта нет: {}", short_chars(&error, 260));
                 }
             }
             if self.startup_session_request.as_deref() == Some(event.command.request_id.as_str()) {
                 self.startup_session_request = None;
             }
+            self.optional_memory_requests.remove(&event.command.request_id);
             changed = true;
         }
         if let Some(snapshot) = self.client.snapshot() {
@@ -2489,7 +2506,23 @@ impl Ui {
                 self.activity_inflight = false;
                 self.take_list("activity", &command.request_id, &host);
             }
-            desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(&host),
+            desk::OP_ATTACHMENT_PREPARE => {
+                self.desk.observe_attachment(&host);
+                if self.active_id().as_deref() == Some(session)
+                    && command.expected_epoch.is_none_or(|epoch| epoch == self.client.host_epoch)
+                {
+                    let id = host.result.get("id").and_then(Value::as_str).unwrap_or("");
+                    if let Some(chip) = self.desk.attachments.get(session).and_then(|chips|
+                        chips.iter().find(|chip| !id.is_empty() && chip.id == id))
+                    {
+                        self.status = if chip.state == "staged" {
+                            format!("Файл готов: {} · {} байт", chip.name, chip.size_bytes)
+                        } else { chip.note.clone() };
+                    } else if host.outcome != "accepted" {
+                        self.status = format!("Файл не подготовлен: {}", host.message);
+                    }
+                }
+            },
             desk::OP_ATTACHMENT_REMOVE => self.desk.observe_remove(&host),
             desk::OP_SESSION_INSPECT => {
                 if self.pending_terminal_retry.as_ref().is_some_and(|retry| retry.request_id == command.request_id) {
@@ -2605,7 +2638,7 @@ impl Ui {
                     // Refresh the rule address after each accepted ordinary
                     // reply. The correction transition must address a rule this
                     // history actually received, not a guessed prior row.
-                    let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
+                    self.refresh_optional_memory_state(session);
                 }
             }
             OP_MEMORY_STATE => {
@@ -2616,6 +2649,8 @@ impl Ui {
                 if command.expected_epoch.is_some_and(|epoch| epoch != self.client.host_epoch) {
                     return;
                 }
+                let prior_status = self.optional_memory_requests.contains(&command.request_id).then(|| self.status.clone());
+                if prior_status.is_some() && host.outcome != "accepted" { self.last_rule.remove(session); }
                 if host.outcome == "accepted" {
                     if host.result.get("kind").and_then(Value::as_str) == Some("rule") {
                         let revisions: Vec<fractal_execution::handoff::E1Revision> = host.result
@@ -2643,6 +2678,7 @@ impl Ui {
                         self.status = "Правило в памяти не найдено; /remember <инструкция> | <условие> | <исключения>".into();
                     }
                 }
+                if let Some(status) = prior_status { self.status = status; }
             }
             OP_MEMORY_RULE => {
                 if host.outcome == "accepted" {
@@ -2655,7 +2691,7 @@ impl Ui {
                         // other active rules exist. Re-read the exact packet
                         // state before enabling a correction target.
                         self.last_rule.remove(session);
-                        let _ = self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null);
+                        self.refresh_optional_memory_state(session);
                     }
                 } else {
                     self.status = format!("Память: {} ({}); повтор не инициирован", host.message, host.code);
@@ -5006,6 +5042,16 @@ impl Ui {
         });
         self.select_session(session_id);
         self.open_terminal_with_input(None);
+    }
+
+    fn refresh_optional_memory_state(&mut self, session: &str) {
+        match self.command(OP_MEMORY_STATE, serde_json::json!({"session_id": session}), Value::Null) {
+            Ok(request) => { self.optional_memory_requests.insert(request); }
+            Err(error) => {
+                self.last_rule.remove(session);
+                eprintln!("fractal-window optional memory refresh unavailable: {error}");
+            }
+        }
     }
 
     fn memory_view(&mut self) {

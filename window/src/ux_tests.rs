@@ -6,6 +6,60 @@
 //! r4 AppWindow uses Shell/ChatState instead of the old workbench geometry API.
 
 use super::*;
+
+#[test]
+fn optional_memory_error_keeps_completed_status_but_explicit_read_reports_error() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    fixture.ui.status = "Готово".into();
+    fixture.ui.last_rule.insert(session.clone(), fractal_execution::handoff::E1Revision {
+        source_id: "source".into(), memory_id: "rule".into(), revision: 1,
+    });
+
+    fn reject_memory(fixture: &mut ViewerFixture) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "memory request did not reach actual fixture peer");
+            let Ok(event) = fixture.server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue; };
+            let memory = command.op == OP_MEMORY_STATE;
+            let receipt = if memory {
+                fractal_execution::CommandReceipt::rejected(&command.request_id, &command.op, 2,
+                    "memory_unavailable", "memory store is not ready")
+            } else {
+                fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, 2, "fixture read")
+            };
+            let snapshot = (command.op == "snapshot").then(|| fixture.ui.snapshot.clone());
+            reply.send(fractal_execution::protocol::WireReply {
+                protocol: PROTOCOL, kind: "reply".into(), receipt, snapshot_seq: 2, snapshot,
+            }).unwrap();
+            if memory { return command.request_id; }
+        }
+    }
+
+    fixture.ui.refresh_optional_memory_state(&session);
+    let optional = reject_memory(&mut fixture);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.ui.optional_memory_requests.contains(&optional) {
+        fixture.ui.poll_host();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fixture.ui.status, "Готово", "auxiliary failure cannot claim the sent task was withheld");
+    assert!(!fixture.ui.last_rule.contains_key(&session), "an unavailable refresh must invalidate a stale correction address");
+
+    fixture.ui.memory_view();
+    let explicit = reject_memory(&mut fixture);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.ui.pending.contains_key(&explicit) {
+        fixture.ui.poll_host();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fixture.ui.status.contains("memory_unavailable"), "explicit user read keeps its real error");
+    assert!(!fixture.ui.status.contains("ввод сохранён"));
+}
 use std::cell::RefCell;
 use std::rc::Rc;
 
