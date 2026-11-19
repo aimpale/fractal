@@ -1363,6 +1363,262 @@ fn last_client_closing_addresses_the_exact_attempt() {
 
 #[cfg(windows)]
 #[test]
+fn hosted_natural_exit_is_polled_and_close_is_idempotent() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.state.session_mut(&session).unwrap().native_session_id = Some("thread-hosted".into());
+    f.host.attached_clients.insert("client-1".into(), 31);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.binding_native = "thread-hosted".into();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 31;
+        live.input_lease = "terminal".into();
+        live.input_generation = 5;
+        live.socket_endpoint = "unix://C:/fixture/native.sock".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-exit".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "exit 0".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-exit".into(),
+            renderer_owner: Some(("client-1".into(), 31)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().alive {
+        assert!(Instant::now() < deadline, "natural exit was not polled");
+        f.host.poll_hosted();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.host.live.get(&session).unwrap().input_lease, "gui");
+    let owner = ClientContext { client_id: "client-1".into(), generation: 31, owner_client_id: None, owner_generation: None };
+    let close = f.host.handle_command_with_client(f.command(
+        "natural-close", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-exit","renderer_token":"token-exit"}),
+    ), Some(owner));
+    assert_eq!(close.receipt.outcome, "accepted", "{}", close.receipt.message);
+    assert_eq!(close.receipt.result["closed"], true);
+    assert_eq!(close.receipt.result["owner"], "gui");
+    assert!(!close.receipt.result["endpoint"].as_str().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn hosted_write_requires_current_terminal_lease_and_binding() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 33);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 33;
+        live.input_lease = "gui".into();
+        live.binding_native = "thread-a".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-write".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-write".into(),
+            renderer_owner: Some(("client-1".into(), 33)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let owner = ClientContext { client_id: "client-1".into(), generation: 33, owner_client_id: None, owner_generation: None };
+    let denied = f.host.handle_command_with_client(f.command(
+        "write-gui-lease", OP_TERMINAL_WRITE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-write","renderer_token":"token-write","data":"x"}),
+    ), Some(owner.clone()));
+    assert_eq!(denied.receipt.code, "lease_held");
+    f.host.live.get_mut(&session).unwrap().input_lease = "terminal".into();
+    let accepted = f.host.handle_command_with_client(f.command(
+        "write-terminal-lease", OP_TERMINAL_WRITE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-write","renderer_token":"token-write","data":"x"}),
+    ), Some(owner));
+    assert_eq!(accepted.receipt.outcome, "accepted", "{}", accepted.receipt.message);
+    let _ = f.host.handle_command_with_client(f.command(
+        "write-close", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-write","renderer_token":"token-write"}),
+    ), Some(ClientContext { client_id: "client-1".into(), generation: 33, owner_client_id: None, owner_generation: None }));
+}
+
+#[test]
+fn independently_authorized_work_retains_host_past_idle_grace() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.client = None;
+    f.host.attached_clients.clear();
+    f.host.no_clients_since = Some(Instant::now() - Duration::from_secs(31 * 60));
+    f.host.work_session = Some(session);
+    f.host.update_idle_grace();
+    assert!(f.host.closing_since.is_none(), "independent work must retain host");
+    assert!(!f.host.shutdown);
+}
+
+#[cfg(windows)]
+#[test]
+fn hosted_natural_exit_without_gui_releases_retainer_for_closing() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.client = None;
+    f.host.attached_clients.clear();
+    f.host.state.session_mut(&session).unwrap().native_session_id = Some("thread-hosted".into());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.input_lease = "terminal".into();
+        live.binding_native = "thread-hosted".into();
+        live.socket_endpoint = "unix://C:/fixture/native.sock".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-no-gui".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "exit 0".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-no-gui".into(),
+            renderer_owner: None,
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().alive {
+        assert!(Instant::now() < deadline, "natural exit was not polled");
+        f.host.poll_hosted();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!f.host.live.get(&session).unwrap().hosted_retained());
+    f.host.no_clients_since = Some(Instant::now() - Duration::from_secs(31 * 60));
+    f.host.update_idle_grace();
+    assert!(f.host.closing_since.is_some(), "natural exit without GUI did not release cleanup");
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_hosted_terminal_attaches_while_pending_native_question() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 34);
+    f.host.state.session_mut(&session).unwrap().in_flight = Some("attempt-pending".into());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 34;
+        live.input_lease = "terminal".into();
+        live.permissions.push_back(crate::backend::PermissionRequest {
+            id: "pending-question".into(),
+            title: "Trust".into(),
+            detail: "native pending".into(),
+            options: vec![],
+        });
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-pending".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-pending".into(),
+            renderer_owner: None,
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let attach = f.host.handle_command_with_client(f.command(
+        "attach-pending", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-pending"}),
+    ), Some(ClientContext { client_id: "client-1".into(), generation: 34, owner_client_id: None, owner_generation: None }));
+    assert_eq!(attach.receipt.outcome, "accepted", "{}", attach.receipt.message);
+    let close = f.host.handle_command_with_client(f.command(
+        "close-pending", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-pending","renderer_token":attach.receipt.result["renderer_token"]}),
+    ), Some(ClientContext { client_id: "client-1".into(), generation: 34, owner_client_id: None, owner_generation: None }));
+    assert_eq!(close.receipt.code, "busy");
+}
+
+#[cfg(windows)]
+#[test]
+fn terminal_snapshot_is_ephemeral_and_attach_redacts_token_in_journal() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    f.host.attached_clients.insert("client-1".into(), 32);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 32;
+        live.input_lease = "terminal".into();
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-ephemeral".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-secret".into(),
+            renderer_owner: Some(("client-1".into(), 32)),
+            revision: 1,
+            initial_input: Some(b"/".to_vec()),
+            initial_sent: false,
+            alive: true,
+        });
+    }
+    let owner = ClientContext { client_id: "client-1".into(), generation: 32, owner_client_id: None, owner_generation: None };
+    let snapshot = f.host.handle_command_with_client(f.command(
+        "ephemeral-snapshot", OP_TERMINAL_SNAPSHOT,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-ephemeral"}),
+    ), Some(owner.clone()));
+    assert_eq!(snapshot.receipt.outcome, "accepted");
+    assert!(f.host.journal.lookup("ephemeral-snapshot").is_none(), "snapshot entered durable journal");
+    let hosted = f.host.live.get(&session).unwrap().hosted.as_ref().unwrap();
+    assert!(!hosted.initial_sent);
+    assert_eq!(hosted.initial_input.as_deref(), Some(b"/".as_slice()));
+    let attach = f.host.handle_command_with_client(f.command(
+        "ephemeral-attach", OP_TERMINAL_ATTACH,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-ephemeral"}),
+    ), Some(owner));
+    assert_eq!(attach.receipt.outcome, "accepted");
+    let stored = f.host.journal.lookup("ephemeral-attach").expect("attach metadata receipt");
+    assert!(!stored.result_json.contains("token-secret"));
+    assert!(!stored.result_json.contains("renderer_token"));
+    let _ = f.host.handle_command_with_client(f.command(
+        "ephemeral-close", OP_TERMINAL_CLOSE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"terminal_id":"terminal-ephemeral","renderer_token":attach.receipt.result["renderer_token"]}),
+    ), Some(ClientContext { client_id: "client-1".into(), generation: 32, owner_client_id: None, owner_generation: None }));
+}
+
+#[cfg(windows)]
+#[test]
 fn hosted_terminal_reattach_keeps_same_terminal_and_fences_other_renderer() {
     let mut f = Fixture::new();
     let session = f.attached_primary();

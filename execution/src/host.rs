@@ -771,7 +771,7 @@ impl Host {
                     }
                 }
             }
-            let changed = self.poll_native() | self.poll_native_bridge() | self.poll_warm() | self.poll_bridge() | self.poll_work() | self.drive_addressed_return() | self.diagnostics.poll();
+            let changed = self.poll_native() | self.poll_native_bridge() | self.poll_hosted() | self.poll_warm() | self.poll_bridge() | self.poll_work() | self.drive_addressed_return() | self.diagnostics.poll();
             if changed { self.seq = self.seq.saturating_add(1); }
             if self.dirty && self.last_save.elapsed() >= SAVE_INTERVAL {
                 self.save_state()?;
@@ -1064,6 +1064,11 @@ impl Host {
         // The last real client starts a bounded Closing. Accepted work is not
         // an indefinite host lease: exact turns are interrupted, and Unknown
         // is retained if no terminal arrives within the closing grace.
+        if work_live {
+            // Independently authorized work is a real retainer until its
+            // terminal/revoke; ordinary GUI-only turns do not enter this set.
+            return;
+        }
         if since.elapsed() >= IDLE_GRACE && self.closing_since.is_none() {
             self.begin_closing("last real client left");
         }
@@ -1149,6 +1154,19 @@ fn session_id_from(command: &CommandEnvelope) -> Option<String> {
         .or_else(|| command.payload.get("session_id").and_then(|v| v.as_str()).map(str::to_string))
 }
 
+fn sanitized_terminal_receipt(op: &str, receipt: &CommandReceipt) -> CommandReceipt {
+    let mut stored = receipt.clone();
+    if matches!(op, OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH) {
+        if let Some(object) = stored.result.as_object_mut() {
+            object.remove("renderer_token");
+            if let Some(snapshot) = object.get_mut("snapshot").and_then(serde_json::Value::as_object_mut) {
+                snapshot.remove("text");
+            }
+        }
+    }
+    stored
+}
+
 fn target_hash(command: &CommandEnvelope) -> String {
     sha256(&canonical_json(&command.target))
 }
@@ -1221,6 +1239,10 @@ impl Host {
             let snapshot = self.snapshot(Some(self.seq));
             return self.reply(receipt, Some(snapshot));
         }
+        if command.op == OP_TERMINAL_SNAPSHOT {
+            let receipt = self.command_terminal_snapshot(&command);
+            return self.reply(receipt, None);
+        }
         if command.op == OP_HISTORY {
             let receipt = crate::history::handle(&self.state, &command, self.seq);
             return self.reply(receipt, None);
@@ -1234,28 +1256,31 @@ impl Host {
         if let Some(existing) = self.journal.lookup(&request_id).cloned()
         {
             if existing.op == op && existing.target_hash == th && existing.payload_hash == ph {
-                let result = serde_json::from_str(&existing.result_json)
-                    .unwrap_or(serde_json::Value::Null);
-                let receipt = CommandReceipt {
-                    request_id: existing.request_id,
-                    op: existing.op,
-                    outcome: existing.outcome,
-                    code: existing.code,
-                    message: existing.message,
-                    seq: existing.seq,
-                    at_ms: existing.at_ms,
-                    result,
-                };
+                if !matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE) {
+                    let result = serde_json::from_str(&existing.result_json)
+                        .unwrap_or(serde_json::Value::Null);
+                    let receipt = CommandReceipt {
+                        request_id: existing.request_id,
+                        op: existing.op,
+                        outcome: existing.outcome,
+                        code: existing.code,
+                        message: existing.message,
+                        seq: existing.seq,
+                        at_ms: existing.at_ms,
+                        result,
+                    };
+                    return self.reply(receipt, None);
+                }
+            } else {
+                let receipt = CommandReceipt::rejected(
+                    &request_id,
+                    &op,
+                    self.seq.saturating_add(1),
+                    "request_id_conflict",
+                    "same request_id with different op/target/payload was refused before effect",
+                );
                 return self.reply(receipt, None);
             }
-            let receipt = CommandReceipt::rejected(
-                &request_id,
-                &op,
-                self.seq.saturating_add(1),
-                "request_id_conflict",
-                "same request_id with different op/target/payload was refused before effect",
-            );
-            return self.reply(receipt, None);
         }
         if let Some(expected) = command.expected_seq {
             if expected != self.seq {
@@ -1344,7 +1369,8 @@ impl Host {
         let header_after=header_target.as_deref().and_then(|id|self.session_summary(id)).and_then(|v|serde_json::to_value(v).ok());
         if header_before!=header_after {self.state.index_revision=self.state.index_revision.saturating_add(1);self.dirty=true;}
         if durable {
-            if let Err(error) = self.persist_receipt(&receipt, &th, &ph) {
+            let stored = sanitized_terminal_receipt(&op, &receipt);
+            if let Err(error) = self.persist_receipt(&stored, &th, &ph) {
                 receipt.outcome = "unknown".into();
                 receipt.code = "receipt_not_durable".into();
                 receipt.message = format!("effect may have occurred; final receipt not durable; no retry: {error}");
@@ -2945,8 +2971,8 @@ impl Host {
         if live.e1_fence.is_closing() {
             return self.reject(command, "closing", "input ownership is Closing; no new lease");
         }
-        if owner == "terminal" && (session.in_flight.is_some() || live.busy()) {
-            return self.reject(command, "busy", "native turn or approval is still active; TUI lease waits for settlement");
+        if owner == "terminal" && live.input_lease != "terminal" && (session.in_flight.is_some() || live.busy()) {
+            return self.reject(command, "busy", "native turn or approval is still active; new TUI ownership waits for settlement");
         }
         if owner == "gui" && live.input_lease == "terminal" {
             let settled = session.in_flight.is_none()
@@ -3020,18 +3046,21 @@ impl Host {
         if program.is_empty() || !Path::new(&program).is_file() {
             return Err("selected native executable is not available".into());
         }
-        let mut args = vec!["resume".into(), "--remote".into(), endpoint];
-        if let (Some(thread), false) = (session.native_session_id.clone(), session.native_binding_provisional) {
-            if !thread.is_empty() {
-                args.push(thread);
-            }
-        }
+        let materialized = !session.native_binding_provisional
+            && session.native_session_id.as_deref().is_some_and(|thread| !thread.is_empty());
+        let args = if materialized {
+            vec!["resume".into(), "--remote".into(), endpoint, session.native_session_id.clone().unwrap_or_default()]
+        } else {
+            vec!["--remote".into(), endpoint]
+        };
         let cwd = self.state.project_of_session(session_id)
             .map(|project| project.path.clone())
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| session.scratch_path.clone());
         let mut env = Vec::new();
-        if !profile.is_empty() && Path::new(&profile).is_dir() {
+        if !profile.is_empty() && profile != "default" {
+            // Exact selected profile, including an explicitly missing directory:
+            // never silently fall back to another inherited CODEX_HOME.
             env.push(("CODEX_HOME".into(), profile));
         }
         Ok(PtySpec { program, args, cwd, env, cols: 120, rows: 36 })
@@ -3081,6 +3110,9 @@ impl Host {
         }
         if let Err(error) = self.bind_gui_owner(&session_id) {
             return self.reject(command, "stale_client", error);
+        }
+        if self.live.get(&session_id).is_some_and(|live| live.input_lease != "terminal") {
+            return self.reject(command, "lease_held", "hosted terminal open requires the terminal input lease");
         }
         let initial = command.payload.get("initial_input").and_then(serde_json::Value::as_str).map(|text| text.as_bytes().to_vec());
         if let Some(live) = self.live.get_mut(&session_id) {
@@ -3184,15 +3216,7 @@ impl Host {
         if let Some(live) = self.live.get_mut(&session_id) {
             let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
             let current = hosted.terminal.snapshot();
-            if !hosted.initial_sent && current.cursor_visible && !current.text.is_empty() {
-                if let Some(initial) = hosted.initial_input.take() {
-                    if hosted.terminal.write(&initial).is_ok() {
-                        hosted.initial_sent = true;
-                    }
-                }
-            }
             hosted.revision = hosted.revision.saturating_add(1);
-            if current.finished { hosted.alive = false; hosted.renderer_owner = None; }
             snapshot = Some(current);
         }
         let Some(snapshot) = snapshot else { return self.reject(command, "not_found", "hosted terminal is not open"); };
@@ -3215,8 +3239,19 @@ impl Host {
         let Some(token) = command.payload.get("renderer_token").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "renderer_token missing"); };
         let Some(data) = command.payload.get("data").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "data missing"); };
         if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted write requires the current confirmed GUI"); }
+        let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session missing"); };
         let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
         let Some(live) = self.live.get_mut(&session_id) else { return self.reject(command, "not_found", "live session missing"); };
+        let gate = live.e1_fence.gate();
+        let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+        if live.input_lease != "terminal" || live.e1_fence.is_closing() {
+            return self.reject(command, "lease_held", "hosted raw write requires the current terminal lease");
+        }
+        if session.native_session_id.as_deref() != Some(live.binding_native.as_str())
+            || session.context_generation != live.e1_fence.context_generation()
+        {
+            return self.reject(command, "stale_revision", "hosted raw write binding changed after admission");
+        }
         let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id && hosted.alive) else { return self.reject(command, "not_found", "hosted terminal is not live"); };
         if hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1)) {
             return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
@@ -3239,11 +3274,15 @@ impl Host {
         }
         let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session not found"); };
         if let Some(live) = self.live.get_mut(&session_id) {
-            let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id && hosted.alive) else { return self.reject(command, "not_found", "hosted terminal is not live"); };
-            if hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1)) {
-                return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+            let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
+            if hosted.renderer_owner.is_some() {
+                if hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1)) {
+                    return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+                }
             }
-            hosted.terminal.stop();
+            if hosted.alive {
+                hosted.terminal.stop();
+            }
             hosted.alive = false;
             hosted.renderer_owner = None;
         }
@@ -5064,6 +5103,86 @@ fn validate_config_fields(payload: &serde_json::Value) -> Result<(), (&'static s
 }
 
 impl Host {
+    #[cfg(windows)]
+    fn settle_hosted_exit(&mut self, session_id: &str) -> bool {
+        let Some(session) = self.state.session(session_id).cloned() else { return false; };
+        let Some(live) = self.live.get_mut(session_id) else { return false; };
+        let Some(hosted) = live.hosted.as_mut() else { return false; };
+        if !hosted.alive { return false; }
+        hosted.alive = false;
+        if live.input_lease == "terminal" {
+            self.bridge_generation = self.bridge_generation.saturating_add(1);
+            let generation = self.bridge_generation;
+            live.input_lease = "gui".into();
+            live.input_generation = generation;
+            let gate = live.e1_fence.gate();
+            let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+            live.e1_fence.set_identity(self.epoch, generation, session.context_generation);
+            if let Some(bridge) = &live.bridge {
+                bridge.set_lease(BridgeLeaseOwner::Gui, generation);
+                if let Some(thread_id) = session.native_session_id.as_deref() {
+                    bridge.set_thread(thread_id, session.context_generation);
+                }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    #[cfg(windows)]
+    fn poll_hosted(&mut self) -> bool {
+        let ids: Vec<String> = self.live.iter().filter(|(_, live)| live.hosted.is_some()).map(|(id, _)| id.clone()).collect();
+        let mut changed = false;
+        for id in ids {
+            let mut finished = false;
+            let mut initial_ready = false;
+            let mut initial = None;
+            if let Some(live) = self.live.get_mut(&id) {
+                let Some(hosted) = live.hosted.as_mut() else { continue; };
+                if hosted.alive && hosted.terminal.is_finished() {
+                    finished = true;
+                }
+                if hosted.alive && !hosted.initial_sent && live.input_lease == "terminal" && live.bridge_active {
+                    let session_ready = self.state.session(&id).is_some_and(|session| {
+                        session.native_session_id.as_deref() == Some(live.binding_native.as_str())
+                            && session.context_lost_reason.is_empty()
+                    });
+                    if session_ready {
+                        let snapshot = hosted.terminal.snapshot();
+                        if snapshot.cursor_visible && !snapshot.text.is_empty() {
+                            initial = hosted.initial_input.clone();
+                            initial_ready = initial.is_some();
+                        }
+                    }
+                }
+            }
+            if finished && self.settle_hosted_exit(&id) {
+                changed = true;
+            }
+            if initial_ready {
+                if let Some(live) = self.live.get_mut(&id) {
+                    let gate = live.e1_fence.gate();
+                    let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+                    if live.e1_fence.is_closing() || live.input_lease != "terminal" {
+                        continue;
+                    }
+                    if let Some(hosted) = live.hosted.as_mut() {
+                        if !hosted.initial_sent {
+                            if let Some(bytes) = initial.as_ref() {
+                                if hosted.terminal.write(bytes).is_ok() {
+                                    hosted.initial_sent = true;
+                                    hosted.initial_input = None;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     fn poll_native_bridge(&mut self) -> bool {
         #[cfg(not(windows))]
         {
