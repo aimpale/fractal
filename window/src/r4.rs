@@ -400,6 +400,14 @@ pub fn bind(ui: &AppWindow) {
     } }); }
     { let w = ui.as_weak(); cs.on_stop(move || { if let Some(ui) = w.upgrade() { ui.invoke_stop(); } }); }
     { let w = ui.as_weak(); cs.on_draft_edited(move |t| { if let Some(ui) = w.upgrade() {
+        if t.as_str() == "/" {
+            let cs = ui.global::<ChatState>();
+            cs.set_slash_open(false);
+            ST.with(|s| s.borrow_mut().pushed_draft = Some(String::new()));
+            ui.set_draft(ss("")); ui.invoke_draft_changed(ss("")); ui.invoke_set_draft(ss(""));
+            if !ui.get_terminal_open() { ui.invoke_submit(ss("/")); }
+            return;
+        }
         ST.with(|s| s.borrow_mut().pushed_draft = Some(t.to_string()));
         ui.set_draft(t.clone());
         ui.invoke_draft_changed(t.clone());
@@ -420,9 +428,10 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); cs.on_slash_pick(move |id| { if let Some(ui) = w.upgrade() {
         ui.global::<ChatState>().set_slash_open(false);
         if id.as_str() == "fractal:tui" {
-            // Passing the typed slash into the TUI after the owner ACK is Sol's lease work (CURRENT.md).
+            ST.with(|s| s.borrow_mut().pushed_draft = Some(String::new()));
             ui.invoke_draft_changed(ss("")); ui.set_draft(ss(""));
-            ui.invoke_terminal_open_native();
+            ui.invoke_set_draft(ss(""));
+            if !ui.get_terminal_open() { ui.invoke_submit(ss("/")); }
             return;
         }
         ui.invoke_native_insert(id); ui.invoke_focus_composer();
