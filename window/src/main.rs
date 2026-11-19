@@ -757,6 +757,7 @@ mod terminal_state_tests {
             lease: "terminal".into(),
             history: false,
             reason: String::new(),
+            ..Default::default()
         };
         assert!(terminal_view_lease_matches(&view, "terminal", &binding));
         view.lease = "gui".into();
@@ -3791,6 +3792,7 @@ impl Ui {
                 id: entry.message_id, role: entry.role, author: entry.author, body: entry.body,
                 status: if entry.complete { entry.status } else { format!("{} · фрагмент", entry.status) },
                 meta: String::new(), updated_at: 0,
+                display_mode: String::new(), display_raw: None,
                 origin_id: String::new(),
             };
             page1.push(self.message_card(&session.id, &message));
