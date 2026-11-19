@@ -1095,12 +1095,27 @@ fn terminal_control_byte(ch: char) -> Option<u8> {
 /// so it is not guessed again. A Control combination with no ASCII control
 /// byte still sends its printable character instead of silently swallowing a
 /// command outside the app's shortcuts.
-fn terminal_key_sequence(text: &str, control: bool, alt: bool, _shift: bool, meta: bool) -> Option<String> {
+fn terminal_key_sequence(text: &str, control: bool, alt: bool, shift: bool, meta: bool) -> Option<String> {
     if text.is_empty() { return None; }
     if text.chars().count() > 1 || text.contains('\n') || text.contains('\r') {
         return terminal_paste_sequence(text);
     }
     let ch = text.chars().next()?;
+    // Slint sends its own key identifiers for physical modifier and function keys.
+    // A bare modifier contributes to the next key event and emits no PTY bytes.
+    if ('\u{10}'..='\u{18}').contains(&ch) { return None; }
+    if ch == '\u{19}' { return Some("\x1b[Z".into()); }
+    if ('\u{f704}'..='\u{f71b}').contains(&ch) {
+        let index = ch as usize - 0xf704;
+        // xterm-256color advertises F13–F24 as the shifted F1–F12 group.
+        let modifier = terminal_xterm_modifier(control, alt, shift || index >= 12, meta);
+        let key = index % 12;
+        if key < 4 {
+            let suffix = char::from(b'P' + key as u8);
+            return Some(if modifier == 1 { format!("\x1bO{suffix}") } else { terminal_csi_letter(suffix, modifier) });
+        }
+        return Some(terminal_csi_tilde([15, 17, 18, 19, 20, 21, 23, 24][key - 4], modifier));
+    }
     let mut bytes = Vec::new();
     if alt || meta { bytes.push(0x1b); }
     if control {
@@ -1543,6 +1558,11 @@ mod terminal_state_tests {
 
     #[test]
     fn named_keys_keep_the_full_physical_modifier_bitmap() {
+        assert_eq!(terminal_key_sequence("\u{f704}", false, false, false, false).as_deref(), Some("\x1bOP"));
+        assert_eq!(terminal_key_sequence("\u{f70f}", true, false, false, false).as_deref(), Some("\x1b[24;5~"));
+        assert_eq!(terminal_key_sequence("\u{f710}", false, false, false, false).as_deref(), Some("\x1b[1;2P"));
+        assert_eq!(terminal_key_sequence("\u{19}", false, false, true, false).as_deref(), Some("\x1b[Z"));
+        assert_eq!(terminal_key_sequence("\u{11}", true, false, false, false), None);
         assert_eq!(terminal_named_key_sequence("up", false, false, false, false).as_deref(), Some("\u{1b}[A"));
         assert_eq!(terminal_named_key_sequence("up", false, false, true, false).as_deref(), Some("\u{1b}[1;2A"));
         assert_eq!(terminal_named_key_sequence("up", true, false, true, false).as_deref(), Some("\u{1b}[1;6A"));

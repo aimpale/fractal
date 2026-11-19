@@ -554,6 +554,8 @@ export component AppWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(e) => {
+            // A native terminal receives its shortcuts before window accelerators.
+            if ChatState.term-inline && Shell.active-kind == "chat" && Shell.overlay == "" && Shell.confirm-kind == "" { return reject; }
             // grokbot: Ctrl+I theme toggle removed with the light theme.
             if e.modifiers.control && (e.text == "m" || e.text == "M" || e.text == "ь" || e.text == "Ь") { Shell.motion = !Shell.motion; Shell.persist(); return accept; }
             if e.modifiers.control && (e.text == "l" || e.text == "L" || e.text == "д" || e.text == "Д") { root.focus-composer(); return accept; }
