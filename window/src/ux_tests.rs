@@ -55,6 +55,186 @@ fn multiple_memory_rules_never_silently_use_the_first_revision() {
 }
 
 #[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic return sequence"]
+fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let binding_a = TerminalBinding { endpoint: "endpoint-A".into(), thread_id: "thread-A".into() };
+    let binding_b = TerminalBinding { endpoint: "endpoint-B".into(), thread_id: "thread-B".into() };
+    fixture.ui.state.active_session = Some("A".into());
+    fixture.ui.terminal = Some(RemoteTerminal {
+        session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
+        binding: binding_a.clone(), host_epoch: 1, contract: TerminalContract::default(),
+        snapshot: terminal::RemoteSnapshot {
+            terminal_id: "T-A".into(), text: String::new(), cursor_visible: false,
+            finished: true, pid: None, revision: 1,
+        },
+        background: false,
+    });
+    fixture.ui.terminal_open = true;
+    fixture.ui.terminal_session = "A".into();
+    fixture.ui.terminal_endpoint = binding_a.endpoint.clone();
+    fixture.ui.terminal_thread = binding_a.thread_id.clone();
+    fixture.ui.terminal_host_epoch = 1;
+    fixture.ui.pending_terminal_return = Some(TerminalReturn {
+        session_id: "A".into(), step: TerminalStep::Close, request_id: "close-1".into(),
+        host_epoch: 1, terminal_id: "T-A".into(), binding: binding_a,
+        contract: TerminalContract::default(), open_failure: None,
+    });
+    let commands = fixture.commands.clone();
+    let close_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: "close-1".into(),
+        op: OP_TERMINAL_CLOSE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let close_reply = desk::HostReply {
+        request_id: "close-1".into(), op: OP_TERMINAL_CLOSE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B"}),
+    };
+    fixture.ui.on_terminal_close_reply(&close_cmd, &close_reply);
+    assert_eq!(fixture.ui.terminal.as_ref().unwrap().binding, binding_b, "canonical close thread/endpoint must replace local A");
+    let lease_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
+    let lease_reject = desk::HostReply {
+        request_id: lease_req.clone(), op: OP_TERMINAL_LEASE.into(), outcome: "rejected".into(),
+        code: "stale_revision".into(), message: "endpoint changed".into(), result: serde_json::json!({}),
+    };
+    let lease_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: lease_req,
+        op: OP_TERMINAL_LEASE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    fixture.ui.on_terminal_lease(&lease_cmd, &lease_reject);
+    let failure = fixture.ui.terminal_return_failure.as_ref().expect("failed lease latches exact B");
+    assert_eq!(failure.binding, binding_b);
+    assert!(fixture.ui.terminal_open);
+    let after_reject = commands.lock().unwrap().len();
+
+    for revision in 2..102u64 {
+        let request_id = format!("finished-{revision}");
+        fixture.ui.terminal_snapshot_request = Some(request_id.clone());
+        let command = CommandEnvelope {
+            protocol: PROTOCOL, kind: "command".into(), request_id: request_id.clone(),
+            op: OP_TERMINAL_SNAPSHOT.into(), target: serde_json::json!({"session_id":"A"}),
+            payload: serde_json::json!({"terminal_id":"T-A"}), expected_seq: None, expected_epoch: Some(1),
+        };
+        let reply = desk::HostReply {
+            request_id, op: OP_TERMINAL_SNAPSHOT.into(), outcome: "accepted".into(),
+            code: "ok".into(), message: String::new(),
+            result: serde_json::json!({
+                "terminal_id":"T-A","text":"","cursor_visible":false,"finished":true,
+                "pid":null,"revision":revision
+            }),
+        };
+        fixture.ui.on_terminal_snapshot_reply(&command, &reply);
+    }
+    assert_eq!(commands.lock().unwrap().len(), after_reject, "finished snapshots must not send close/lease");
+    assert!(fixture.ui.terminal_open, "composer remains blocked after rejected handback");
+    assert!(fixture.ui.terminal.is_some());
+
+    fixture.ui.terminal_close();
+    assert!(fixture.ui.pending_terminal_retry.is_some(), "explicit Return starts one read-only reconcile");
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 1, "explicit Return sends only one inspect");
+    let retry_req = fixture.ui.pending_terminal_retry.as_ref().unwrap().request_id.clone();
+    fixture.ui.terminal_close();
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 1, "second click during reconcile adds no request");
+
+    let mut retry_view = inspect_value("A", None);
+    retry_view["terminal"] = serde_json::json!({
+        "managed_terminal_id":"T-A","hosted_alive":true,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"terminal",
+        "input_generation":2,"lease_token":"term-token"
+    });
+    let retry_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: retry_req.clone(),
+        op: OP_SESSION_INSPECT.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let retry_reply = desk::HostReply {
+        request_id: retry_req, op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(), result: retry_view,
+    };
+    fixture.ui.on_terminal_return_retry(&retry_cmd, &retry_reply);
+    assert_eq!(fixture.ui.pending_terminal_return.as_ref().unwrap().step, TerminalStep::Close);
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 2, "reconcile sends exactly one close");
+    let close2 = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
+    let close2_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: close2,
+        op: OP_TERMINAL_CLOSE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let close2_reply = desk::HostReply {
+        request_id: "close-2".into(), op: OP_TERMINAL_CLOSE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B"}),
+    };
+    // Use the actual request id emitted by the explicit close.
+    let close2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..close2_cmd };
+    fixture.ui.on_terminal_close_reply(&close2_cmd, &close2_reply);
+    let lease2_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
+    let lease2_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: lease2_req,
+        op: OP_TERMINAL_LEASE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let lease2_reply = desk::HostReply {
+        request_id: "lease-2".into(), op: OP_TERMINAL_LEASE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"owner":"gui","endpoint":"endpoint-B","thread_id":"thread-B",
+            "input_generation":3,"lease_token":"gui-token"}),
+    };
+    let lease2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..lease2_cmd };
+    fixture.ui.on_terminal_lease(&lease2_cmd, &lease2_reply);
+    assert!(fixture.ui.terminal.is_some(), "accepted close/lease without matching SessionView must not unlock");
+    assert!(fixture.ui.terminal_open);
+    let mut confirm_view = inspect_value("A", None);
+    confirm_view["terminal"] = serde_json::json!({
+        "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui",
+        "input_generation":3,"lease_token":"gui-token"
+    });
+    let confirm_reply = desk::HostReply {
+        request_id: "confirm".into(), op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(), result: confirm_view.clone(),
+    };
+    let confirm_view = serde_json::from_value::<fractal_execution::presentation::SessionView>(confirm_view).unwrap();
+    fixture.ui.handle_return_confirm("A", &confirm_reply, Some(confirm_view));
+    assert!(fixture.ui.terminal.is_none(), "matching canonical view completes handback");
+    assert!(!fixture.ui.terminal_open);
+    assert!(fixture.ui.terminal_return_failure.is_none());
+
+    // A delayed older receipt must fail before overwriting the newer B binding.
+    fixture.ui.terminal = Some(RemoteTerminal {
+        session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
+        binding: binding_b.clone(), host_epoch: 1,
+        contract: TerminalContract { input_generation: Some(5), ..TerminalContract::default() },
+        snapshot: terminal::RemoteSnapshot::default(), background: false,
+    });
+    fixture.ui.terminal_open = true;
+    fixture.ui.terminal_endpoint = binding_b.endpoint.clone();
+    fixture.ui.terminal_thread = binding_b.thread_id.clone();
+    fixture.ui.pending_terminal_return = Some(TerminalReturn {
+        session_id: "A".into(), step: TerminalStep::Close, request_id: "stale-close".into(),
+        host_epoch: 1, terminal_id: "T-A".into(), binding: binding_b.clone(),
+        contract: TerminalContract { input_generation: Some(5), ..TerminalContract::default() },
+        open_failure: None,
+    });
+    let mut stale_command = close_cmd;
+    stale_command.request_id = "stale-close".into();
+    let mut stale_reply = close_reply;
+    stale_reply.request_id = "stale-close".into();
+    stale_reply.result = serde_json::json!({
+        "terminal_id":"T-A", "endpoint":"endpoint-A", "thread_id":"thread-A", "input_generation":4
+    });
+    fixture.ui.on_terminal_close_reply(&stale_command, &stale_reply);
+    assert_eq!(fixture.ui.terminal.as_ref().unwrap().binding, binding_b);
+    assert_eq!(fixture.ui.terminal_endpoint, "endpoint-B");
+    assert_eq!(fixture.ui.terminal_thread, "thread-B");
+    assert!(fixture.ui.terminal_open);
+    assert!(fixture.ui.pending_terminal_return.is_none());
+}
+
+#[test]
 #[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic lifecycle sequence"]
 fn late_a_verify_and_accepted_only_terminate_do_not_mutate_b() {
     Headless::install();

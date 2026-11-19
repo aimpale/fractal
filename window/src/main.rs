@@ -770,6 +770,37 @@ struct TerminalReturn {
     open_failure: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct TerminalReturnFailure {
+    session_id: String,
+    terminal_id: String,
+    host_epoch: u64,
+    binding: TerminalBinding,
+}
+
+#[derive(Clone, Debug)]
+struct TerminalReturnRetry {
+    session_id: String,
+    request_id: String,
+    host_epoch: u64,
+    terminal_id: String,
+    binding: TerminalBinding,
+    contract: TerminalContract,
+}
+
+fn return_failure_matches(
+    failure: &TerminalReturnFailure,
+    session_id: &str,
+    terminal_id: &str,
+    host_epoch: u64,
+    binding: &TerminalBinding,
+) -> bool {
+    failure.session_id == session_id
+        && failure.terminal_id == terminal_id
+        && failure.host_epoch == host_epoch
+        && failure.binding == *binding
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StopNotice {
     session_id: String,
@@ -860,6 +891,8 @@ struct Ui {
     pending_terminal_open: Option<TerminalOpen>,
     pending_terminal_remote: Option<RemotePending>,
     pending_terminal_return: Option<TerminalReturn>,
+    terminal_return_failure: Option<TerminalReturnFailure>,
+    pending_terminal_retry: Option<TerminalReturnRetry>,
     terminal_snapshot_request: Option<String>,
     terminal_snapshot_at: Instant,
     pending_terminal_writes: HashSet<String>,
@@ -1241,6 +1274,21 @@ mod terminal_state_tests {
     }
 
     #[test]
+    fn return_failure_latch_is_scoped_to_exact_terminal_identity() {
+        let binding = binding();
+        let failure = TerminalReturnFailure {
+            session_id: "A".into(), terminal_id: "T-A".into(), host_epoch: 1,
+            binding: binding.clone(),
+        };
+        assert!(return_failure_matches(&failure, "A", "T-A", 1, &binding));
+        assert!(!return_failure_matches(&failure, "B", "T-A", 1, &binding));
+        assert!(!return_failure_matches(&failure, "A", "T-B", 1, &binding));
+        assert!(!return_failure_matches(&failure, "A", "T-A", 2, &binding));
+        let other = TerminalBinding { endpoint: "other".into(), thread_id: "thread".into() };
+        assert!(!return_failure_matches(&failure, "A", "T-A", 1, &other));
+    }
+
+    #[test]
     fn lifecycle_freeze_rejects_a_delayed_terminal_and_absent_closed_is_not_false() {
         let binding = binding();
         let terminal = |session: &str, id: &str| RemoteTerminal {
@@ -1552,6 +1600,8 @@ impl Ui {
     pending_terminal_open: None,
     pending_terminal_remote: None,
     pending_terminal_return: None,
+    terminal_return_failure: None,
+    pending_terminal_retry: None,
     terminal_snapshot_request: None,
     terminal_snapshot_at: Instant::now(),
     pending_terminal_writes: HashSet::new(),
@@ -1622,6 +1672,7 @@ impl Ui {
             self.pending_memory_target = None;
             self.pending_terminal_mutation = None;
             self.pending_terminal_verify = None;
+            self.pending_terminal_retry = None;
             self.journal_refresh_inflight.clear();
             self.pending_journal_terminal = None;
             if self.pending_window_close.take().is_some() {
@@ -2047,6 +2098,10 @@ impl Ui {
             desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(&host),
             desk::OP_ATTACHMENT_REMOVE => self.desk.observe_remove(&host),
             desk::OP_SESSION_INSPECT => {
+                if self.pending_terminal_retry.as_ref().is_some_and(|retry| retry.request_id == command.request_id) {
+                    self.on_terminal_return_retry(command, &host);
+                    return;
+                }
                 let journal_refresh = self.journal_refresh_inflight.remove(&command.request_id);
                 if self.pending_terminal_verify.as_ref().is_some_and(|pending| pending.request_id == command.request_id) {
                     self.on_terminal_verify_reply(command, &host);
@@ -3321,8 +3376,29 @@ impl Ui {
         binding: &TerminalBinding,
         contract: &TerminalContract,
         open_failure: Option<String>,
+        explicit_retry: bool,
     ) {
         if self.pending_terminal_return.is_some() { return; }
+        let current = self.terminal.as_ref();
+        if let Some(failure) = self.terminal_return_failure.as_ref() {
+            let same = current.is_some_and(|terminal|
+                return_failure_matches(
+                    failure,
+                    session_id,
+                    &terminal.terminal_id,
+                    self.client.host_epoch,
+                    binding,
+                ));
+            if same && !explicit_retry {
+                self.terminal_open = true;
+                self.terminal_status = "Возврат ввода не подтверждён".into();
+                self.status = "Возврат ввода не подтверждён".into();
+                return;
+            }
+            if !same || explicit_retry {
+                self.terminal_return_failure = None;
+            }
+        }
         let Some(terminal) = self.terminal.as_ref() else {
             self.send_gui_lease_best_effort(session_id, binding, contract);
             self.terminal_open = false;
@@ -3355,17 +3431,20 @@ impl Ui {
                     open_failure,
                 });
                 self.terminal_open = true;
-                self.terminal_status = if failure_status.is_some() {
-                    "Hosted terminal завершается после сбоя; жду close receipt и matching SessionView".into()
-                } else {
-                    "Закрываю hosted terminal; жду accepted close receipt и SessionView lease gui".into()
-                };
+                self.terminal_status = "Возвращаю ввод в чат…".into();
             }
             Err(error) => {
                 let reason = failure_status.unwrap_or_else(|| "Hosted terminal close не отправлен".into());
-                self.status = format!("{reason}: {}", short_chars(&error, 300));
+                self.terminal_return_failure = Some(TerminalReturnFailure {
+                    session_id: session_id.to_string(),
+                    terminal_id: terminal_id.clone(),
+                    host_epoch: epoch,
+                    binding: binding.clone(),
+                });
                 self.terminal_open = true;
-                self.terminal_status = format!("Close не отправлен: {}", short_chars(&error, 300));
+                self.terminal_status = "Возврат ввода не подтверждён".into();
+                self.status = "Возврат ввода не подтверждён".into();
+                eprintln!("fractal-window native return close not sent ({reason}): {}", short_chars(&error, 300));
             }
         }
     }
@@ -3468,6 +3547,8 @@ impl Ui {
             background: false,
         });
         self.terminal_open = true;
+        self.terminal_return_failure = None;
+        self.pending_terminal_retry = None;
         let was_background = self.desk.sessions.iter().find(|row| row.id == pending.session_id)
             .is_some_and(|row| row.terminal_background);
         self.terminal_background = was_background;
@@ -3521,7 +3602,7 @@ impl Ui {
         if snapshot.finished {
             let binding = pending.binding;
             let contract = pending.contract;
-            self.begin_terminal_release(&pending.session_id, &binding, &contract, None);
+            self.begin_terminal_release(&pending.session_id, &binding, &contract, None, false);
         }
     }
 
@@ -3552,7 +3633,7 @@ impl Ui {
         let contract = terminal.contract.clone();
         if finished && self.pending_terminal_return.is_none() {
             self.terminal_status = "Hosted terminal завершился; возвращаю GUI через close/lease/SessionView".into();
-            self.begin_terminal_release(&session, &binding, &contract, None);
+            self.begin_terminal_release(&session, &binding, &contract, None, false);
         }
     }
 
@@ -3575,7 +3656,7 @@ impl Ui {
                     pending.request_id = request_id;
                     pending.host_epoch = epoch;
                 }
-                self.terminal_status = "Lifecycle receipt принят; возвращаю terminal.lease owner gui".into();
+                self.terminal_status = "Возвращаю ввод в чат…".into();
             }
             Err(error) => self.fail_terminal_return(format!("terminal.lease gui после lifecycle receipt не отправлен: {}", short_chars(&error, 300))),
         }
@@ -3599,14 +3680,31 @@ impl Ui {
             self.fail_terminal_return("Close receipt относится к другому terminal_id".into());
             return;
         }
-        let actual_thread = host.result.get("thread_id").and_then(Value::as_str).unwrap_or("").to_string();
-        if !actual_thread.is_empty() {
-            pending.binding.thread_id = actual_thread;
-        }
+        // Validate authority before adopting a canonical local binding.
         let receipt_contract = TerminalContract::from_lease(&host.result);
         if !receipt_contract.is_not_older_than(&pending.contract) {
             self.fail_terminal_return("Close receipt откатывает generation".into());
             return;
+        }
+        let actual_thread = host.result.get("thread_id").and_then(Value::as_str).unwrap_or("").to_string();
+        if !actual_thread.is_empty() {
+            pending.binding.thread_id = actual_thread.clone();
+            self.terminal_thread = actual_thread.clone();
+            if let Some(terminal) = self.terminal.as_mut().filter(|terminal|
+                terminal.session_id == pending.session_id && terminal.terminal_id == pending.terminal_id)
+            {
+                terminal.binding.thread_id = actual_thread;
+            }
+        }
+        let actual_endpoint = host.result.get("endpoint").and_then(Value::as_str).unwrap_or("").to_string();
+        if !actual_endpoint.is_empty() {
+            pending.binding.endpoint = actual_endpoint.clone();
+            self.terminal_endpoint = actual_endpoint.clone();
+            if let Some(terminal) = self.terminal.as_mut().filter(|terminal|
+                terminal.session_id == pending.session_id && terminal.terminal_id == pending.terminal_id)
+            {
+                terminal.binding.endpoint = actual_endpoint;
+            }
         }
         pending.contract.merge(&receipt_contract);
         pending.step = TerminalStep::Lease;
@@ -3705,7 +3803,7 @@ impl Ui {
                     pending.request_id = request_id;
                     pending.host_epoch = epoch;
                 }
-                self.terminal_status = "Lease gui принят; подтверждаю SessionView перед возвратом ввода".into();
+                self.terminal_status = "Возвращаю ввод в чат…".into();
             }
             Err(error) => self.fail_terminal_return(format!("SessionView возврата не запрошен: {}", short_chars(&error, 300))),
         }
@@ -3742,15 +3840,19 @@ impl Ui {
     }
 
     fn fail_terminal_return(&mut self, reason: String) {
+        if let Some(pending) = self.pending_terminal_return.as_ref() {
+            self.terminal_return_failure = Some(TerminalReturnFailure {
+                session_id: pending.session_id.clone(),
+                terminal_id: pending.terminal_id.clone(),
+                host_epoch: pending.host_epoch,
+                binding: pending.binding.clone(),
+            });
+        }
         self.pending_terminal_return = None;
         self.terminal_open = true;
-        let suffix = if self.terminal.is_some() {
-            "hosted terminal остаётся открыт, ввод удерживается"
-        } else {
-            "hosted terminal не открыт; lease не подтверждён"
-        };
-        self.terminal_status = format!("{reason}; {suffix}");
-        self.status = reason;
+        self.terminal_status = "Возврат ввода не подтверждён".into();
+        self.status = "Возврат ввода не подтверждён".into();
+        eprintln!("fractal-window native return: {reason}");
     }
 
     fn finish_terminal_return(&mut self) {
@@ -3767,10 +3869,10 @@ impl Ui {
         self.pending_terminal_remote = None;
         self.pending_terminal_writes.clear();
         self.terminal_background = false;
+        self.terminal_return_failure = None;
+        self.pending_terminal_retry = None;
         self.desk.set_terminal_state(&pending.session_id, "", false, false);
-        self.status = pending.open_failure.unwrap_or_else(|| {
-            "Ввод возвращён GUI; hosted native history остаётся в host".into()
-        });
+        self.status = pending.open_failure.unwrap_or_else(|| "Ввод возвращён в чат".into());
     }
 
     fn terminal_send_input(&mut self, text: &str) -> bool {
@@ -4011,6 +4113,7 @@ impl Ui {
                         &launch.binding(),
                         &pending.contract,
                         Some("Открытие native TUI отменено; draft сохранён".into()),
+                        true,
                     );
                     return;
                 }
@@ -4031,7 +4134,95 @@ impl Ui {
             thread_id: self.terminal_thread.clone(),
         };
         let contract = self.terminal_contract.clone();
-        self.begin_terminal_release(&session_id, &binding, &contract, None);
+        let terminal_id = self.terminal.as_ref().expect("checked terminal").terminal_id.clone();
+        let failed = self.terminal_return_failure.as_ref().is_some_and(|failure|
+            return_failure_matches(failure, &session_id, &terminal_id, self.client.host_epoch, &binding));
+        if failed {
+            if self.pending_terminal_retry.is_some() {
+                self.terminal_status = "Проверяю возврат ввода…".into();
+                return;
+            }
+            match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), Value::Null) {
+                Ok(request_id) => {
+                    self.pending_terminal_retry = Some(TerminalReturnRetry {
+                        session_id,
+                        request_id,
+                        host_epoch: self.client.host_epoch,
+                        terminal_id: terminal_id.clone(),
+                        binding,
+                        contract,
+                    });
+                    self.terminal_open = true;
+                    self.terminal_status = "Проверяю возврат ввода…".into();
+                }
+                Err(error) => {
+                    self.terminal_open = true;
+                    self.terminal_status = "Возврат ввода не подтверждён".into();
+                    eprintln!("fractal-window native return reconcile not sent: {}", short_chars(&error, 300));
+                }
+            }
+            return;
+        }
+        self.begin_terminal_release(&session_id, &binding, &contract, None, true);
+    }
+
+    fn on_terminal_return_retry(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let Some(retry) = self.pending_terminal_retry.take() else { return; };
+        if self.client.host_epoch != retry.host_epoch
+            || command.target.get("session_id").and_then(Value::as_str) != Some(retry.session_id.as_str())
+            || self.state.active_session.as_deref() != Some(retry.session_id.as_str())
+        {
+            self.terminal_status = "Проверка возврата устарела".into();
+            return;
+        }
+        let Some(current) = self.terminal.as_ref() else {
+            self.terminal_status = "Возврат ввода не подтверждён".into();
+            return;
+        };
+        if current.session_id != retry.session_id || current.terminal_id != retry.terminal_id {
+            self.terminal_return_failure = None;
+            self.terminal_status = "Возврат ввода не подтверждён".into();
+            return;
+        }
+        if host.outcome != "accepted" {
+            self.terminal_status = "Возврат ввода не подтверждён".into();
+            return;
+        }
+        let view = match serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()) {
+            Ok(view) if view.summary.id == retry.session_id => view,
+            _ => {
+                self.terminal_status = "Возврат ввода не подтверждён".into();
+                return;
+            }
+        };
+        let hosted = HostedView::from_value(&host.result);
+        if hosted.terminal_id != retry.terminal_id
+            || view.terminal.endpoint.is_empty()
+            || normalized_terminal_thread(Some(view.terminal.thread_id.as_str()))
+                != normalized_terminal_thread(Some(retry.binding.thread_id.as_str()))
+        {
+            self.terminal_status = "Возврат ввода не подтверждён".into();
+            return;
+        }
+        let view_contract = TerminalContract::from_view(&host.result);
+        if !view_contract.is_not_older_than(&retry.contract) {
+            self.terminal_status = "Возврат ввода не подтверждён".into();
+            return;
+        }
+        let binding = TerminalBinding {
+            endpoint: view.terminal.endpoint.clone(),
+            thread_id: view.terminal.thread_id.clone(),
+        };
+        let mut contract = retry.contract.clone();
+        contract.merge(&view_contract);
+        self.terminal_endpoint = binding.endpoint.clone();
+        self.terminal_thread = binding.thread_id.clone();
+        self.terminal_contract.merge(&view_contract);
+        if let Some(current) = self.terminal.as_mut() {
+            current.binding = binding.clone();
+            current.contract.merge(&view_contract);
+        }
+        self.begin_terminal_release(&retry.session_id, &binding, &contract, None, true);
     }
 
     fn terminal_background_action(&mut self) {
