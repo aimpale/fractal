@@ -152,6 +152,8 @@ struct TurnState {
     confirmed: bool,
     assistant: String,
     assistant_id: Option<String>,
+    writer_thread: Option<String>,
+    writer_components: Option<TurnComponents>,
     tools: Vec<ToolRecord>,
     started_at: Option<Instant>,
     last_status: String,
@@ -170,6 +172,8 @@ impl Default for TurnState {
             confirmed: false,
             assistant: String::new(),
             assistant_id: None,
+            writer_thread: None,
+            writer_components: None,
             tools: Vec::new(),
             started_at: None,
             last_status: String::new(),
@@ -708,6 +712,9 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     let _lease = store::claim_home(&home).map_err(|e| format!("cannot claim state writer lease: {e}"))?;
     let loaded = store::load_writer(&home, &default_cwd).map_err(|e| format!("state load refused: {e}"))?;
     let mut state = loaded.state;
+    // A new host epoch has no Live.hosted object. Durable terminal_alive is
+    // historical intent/metadata until this host reconciles an actual PTY.
+    reconcile_durable_terminal_liveness(&mut state);
     let journal = crate::journal::Journal::open(&home, authority_initialized(&state))
         .map_err(|e| format!("command journal refused: {e}"))?;
     let recovered = if state.clean_shutdown { 0 } else { store::recover_interrupted(&mut state) };
@@ -1143,6 +1150,17 @@ impl Host {
     }
 }
 
+fn reconcile_durable_terminal_liveness(state: &mut AppState) {
+    for project in &mut state.projects {
+        for session in &mut project.sessions {
+            session.terminal_alive = false;
+        }
+    }
+    for session in &mut state.unbound_sessions {
+        session.terminal_alive = false;
+    }
+}
+
 fn short_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -1218,7 +1236,7 @@ fn session_id_from(command: &CommandEnvelope) -> Option<String> {
 
 fn sanitized_terminal_receipt(op: &str, receipt: &CommandReceipt) -> CommandReceipt {
     let mut stored = receipt.clone();
-    if matches!(op, OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH) {
+    if matches!(op, OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_BACKGROUND) {
         if let Some(object) = stored.result.as_object_mut() {
             object.remove("renderer_token");
             if let Some(snapshot) = object.get_mut("snapshot").and_then(serde_json::Value::as_object_mut) {
@@ -3525,7 +3543,16 @@ impl Host {
         live.hosted_recovery_deadline = None;
         if let Some(state) = self.state.session_mut(&session_id) { state.terminal_background = true; }
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal retained in background");
-        receipt.result = self.hosted_json(&session_id, false);
+        receipt.result = serde_json::json!({
+            "session_id": session_id,
+            "terminal_id": terminal_id,
+            "hosted_alive": true,
+            "background": true,
+            "renderer_available": true,
+            "endpoint": self.live.get(&session_id).map(|live| live.terminal_endpoint().to_string()).unwrap_or_default(),
+            "thread_id": self.state.session(&session_id).and_then(|session| session.native_session_id.clone()).unwrap_or_default(),
+            "owner": "gui",
+        });
         receipt
     }
 
@@ -3538,6 +3565,16 @@ impl Host {
         let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
         let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session not found"); };
         let Some(live) = self.live.get_mut(&session_id) else { return self.reject(command, "not_found", "live session missing"); };
+        let settlement = if !live.permissions.is_empty() {
+            "unknown_pending"
+        } else if let Some(attempt) = live.turn.attempt_id.clone().or_else(|| session.in_flight.clone()) {
+            if let Some(backend) = &live.backend {
+                let _ = backend.send(NativeCommand::Cancel { attempt_id: attempt });
+            }
+            "unknown_pending"
+        } else {
+            "settled"
+        };
         let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
         if hosted.renderer_owner.is_some() && (hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1))) {
             return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
@@ -3567,6 +3604,8 @@ impl Host {
             "endpoint": live.terminal_endpoint(),
             "thread_id": thread_id,
             "input_generation": generation,
+            "native_settlement": settlement,
+            "native_terminal": false,
         });
         receipt
     }
@@ -3586,6 +3625,7 @@ impl Host {
         }
         let mut closed = Vec::new();
         let mut background = Vec::new();
+        let mut settlements = Vec::new();
         for id in ids {
             let Some(live) = self.live.get_mut(&id) else { continue; };
             let Some(hosted) = live.hosted.as_mut() else { continue; };
@@ -3594,6 +3634,22 @@ impl Host {
                 background.push(hosted.terminal_id.clone());
                 continue;
             }
+            let settlement = if !live.permissions.is_empty() {
+                "unknown_pending"
+            } else if let Some(attempt) = live.turn.attempt_id.clone() {
+                if let Some(backend) = &live.backend {
+                    let _ = backend.send(NativeCommand::Cancel { attempt_id: attempt });
+                }
+                "unknown_pending"
+            } else {
+                "settled"
+            };
+            settlements.push(serde_json::json!({
+                "terminal_id": hosted.terminal_id.clone(),
+                "pty_stopped": true,
+                "native_settlement": settlement,
+                "native_terminal": false,
+            }));
             hosted.terminal.stop();
             hosted.alive = false;
             hosted.renderer_owner = None;
@@ -3610,6 +3666,7 @@ impl Host {
             "owner": owner.0,
             "closed_terminal_ids": closed,
             "background_terminal_ids": background,
+            "settlements": settlements,
         });
         receipt
     }
@@ -3937,6 +3994,8 @@ impl Host {
         live.turn.attempt_id = Some(attempt_id.clone());
         live.turn.ctx = Some(ctx.clone());
         live.turn.confirmed = false;
+        live.turn.writer_thread = None;
+        live.turn.writer_components = None;
         live.turn.assistant.clear();
         live.turn.tools.clear();
         live.turn.started_at = Some(Instant::now());
@@ -5980,6 +6039,8 @@ impl Host {
         live.turn.attempt_id = Some(attempt_id.clone());
         live.turn.ctx = Some(ctx);
         live.turn.confirmed = false;
+        live.turn.writer_thread = None;
+        live.turn.writer_components = None;
         live.turn.assistant.clear();
         live.turn.tools.clear();
         live.turn.started_at = Some(Instant::now());
@@ -6498,9 +6559,28 @@ impl Host {
                 }
                 true
             }
+            NativeEvent::WriterObserved { attempt_id, thread_id, components } => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    let matches = live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
+                        || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str());
+                    if matches {
+                        if !thread_id.is_empty() {
+                            if let Some(ctx) = live.turn.ctx.as_mut() {
+                                if ctx.attempt_id == attempt_id {
+                                    ctx.native_session_id = Some(thread_id.clone());
+                                }
+                            }
+                            live.turn.writer_thread = Some(thread_id);
+                        }
+                        live.turn.writer_components = components;
+                    }
+                }
+                self.record_prompt_stage(session_id, "written", None);
+                true
+            }
             NativeEvent::Status(text) => {
-                // The adapter emits this only after its prompt write. Keep that
-                // fact distinct from its later native TurnStarted confirmation.
+                // Fallback for adapters whose write path predates the typed
+                // writer observation; it never supplies a newer address.
                 if text == "Ход отправлен" {
                     self.record_prompt_stage(session_id, "written", None);
                 }
@@ -6934,6 +7014,28 @@ impl Host {
                 true
             }
             NativeEvent::TurnAccepted { turn_id, attempt_id, components } => {
+                let exact_thread = components.as_ref().map(|components| components.thread_id.clone())
+                    .filter(|thread| !thread.is_empty());
+                if let Some(thread) = exact_thread {
+                    if let Some(live) = self.live.get_mut(session_id) {
+                        let matches = live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
+                            || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str());
+                        if matches {
+                            if let Some(ctx) = live.turn.ctx.as_mut() {
+                                ctx.native_session_id = Some(thread.clone());
+                            }
+                            live.turn.writer_thread = Some(thread.clone());
+                        }
+                    }
+                    if let Some(session) = self.state.session_mut(session_id) {
+                        if let Some(sent) = session.last_sent.as_mut().filter(|sent| sent.attempt_id == attempt_id) {
+                            sent.native_thread_id = thread;
+                            if !turn_id.is_empty() {
+                                sent.native_turn_id = turn_id.clone();
+                            }
+                        }
+                    }
+                }
                 if !turn_id.is_empty() {
                     self.confirm_e1_native_acceptance(
                         session_id,
@@ -6955,6 +7057,22 @@ impl Host {
                     .unwrap_or(false);
                 if !matches {
                     return false;
+                }
+                let exact_thread = self.live.get(session_id).and_then(|live| {
+                    live.turn.writer_components.as_ref().map(|components| components.thread_id.clone())
+                        .or_else(|| live.turn.writer_thread.clone())
+                }).filter(|thread| !thread.is_empty());
+                if let Some(thread) = exact_thread {
+                    if let Some(live) = self.live.get_mut(session_id) {
+                        if let Some(ctx) = live.turn.ctx.as_mut() {
+                            ctx.native_session_id = Some(thread.clone());
+                        }
+                    }
+                    if let Some(session) = self.state.session_mut(session_id) {
+                        if let Some(sent) = session.last_sent.as_mut().filter(|sent| sent.attempt_id == attempt_id) {
+                            sent.native_thread_id = thread;
+                        }
+                    }
                 }
                 self.record_prompt_stage(session_id, "accepted", Some(turn_id.as_str()));
                 crate::handoff::e1_observe(

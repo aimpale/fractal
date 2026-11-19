@@ -166,6 +166,13 @@ pub enum Event {
     },
     Notice(String),
     Error(String),
+    /// Exact writer observation emitted at the successful ordinary serialization
+    /// point, before any later native status/ACK can be confused with it.
+    WriterObserved {
+        attempt_id: String,
+        thread_id: String,
+        components: Option<TurnComponents>,
+    },
     TurnStarted {
         turn_id: String,
         attempt_id: String,
@@ -2510,6 +2517,11 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 let _ = tx.send(Event::TurnDone { attempt_id:attempt_id.clone(), status:"unknown".into(), detail:format!("turn/start possibly sent; no retry: {e}") });
             } else {
                 c.timing.turn_at = Some(sent_at);
+                let _ = tx.send(Event::WriterObserved {
+                    attempt_id: attempt_id.clone(),
+                    thread_id: c.thread_id.clone().unwrap_or_default(),
+                    components: c.turn_components.clone(),
+                });
                 let _ = tx.send(Event::Status("Ход отправлен".into()));
             }
         }
@@ -2860,6 +2872,11 @@ fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagE
                     }
                 }
             }
+            let _ = tx.send(Event::WriterObserved {
+                attempt_id: a.current_attempt.clone().unwrap_or_default(),
+                thread_id: a.session_id.clone().unwrap_or_default(),
+                components: None,
+            });
             let _ = tx.send(Event::Status("Ход отправлен".into()));
         }
         Err(e) => {

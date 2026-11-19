@@ -1240,6 +1240,84 @@ fn hosted_spec_sets_term_and_uses_remote_before_materialized_resume() {
 }
 
 #[test]
+fn new_host_epoch_does_not_report_stale_terminal_alive_as_running() {
+    let mut state = AppState::default_for(Path::new(r"C:\fixture"));
+    let session = state.new_session("codex").unwrap();
+    {
+        let record = state.session_mut(&session).unwrap();
+        record.terminal_id = "terminal-persisted".into();
+        record.terminal_alive = true;
+        record.terminal_background = true;
+    }
+    reconcile_durable_terminal_liveness(&mut state);
+    let record = state.session(&session).unwrap();
+    assert_eq!(record.terminal_id, "terminal-persisted");
+    assert!(!record.terminal_alive);
+    assert!(record.terminal_background, "historical background intent is preserved");
+}
+
+#[test]
+fn gui_writer_observation_repairs_exact_thread_before_ack() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let attempt = "attempt-gui-ledger";
+    f.host.state.session_mut(&session).unwrap().in_flight = Some(attempt.into());
+    f.host.apply_native(&session, NativeEvent::SessionReady { native_id: "thread-new".into() });
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some(attempt.into());
+        live.turn.pending_attempt = Some(attempt.into());
+        live.binding_native = "thread-new".into();
+        live.turn.ctx = Some(TurnContext {
+            schema: "fractal.turn.v1",
+            at_ms: now_ms(),
+            project_id: "p".into(),
+            project_path: f.host.home.to_string_lossy().into_owned(),
+            session_id: session.clone(),
+            provider: "codex".into(),
+            native_session_id: Some("thread-old".into()),
+            model: "m".into(),
+            effort: "low".into(),
+            attempt_id: attempt.into(),
+            user_text: "task".into(),
+            sent_text: "task".into(),
+            capabilities: serde_json::Value::Null,
+        });
+    }
+    let components = TurnComponents { memo: None, mark: None, thread_id: "thread-new".into(), input_sha256: String::new(), input_bytes: 0 };
+    f.host.apply_native(&session, NativeEvent::WriterObserved {
+        attempt_id: attempt.into(),
+        thread_id: "thread-new".into(),
+        components: Some(components.clone()),
+    });
+    let written = f.host.state.session(&session).unwrap().last_sent.clone().unwrap();
+    assert_eq!(written.stage, "written");
+    assert_eq!(written.native_thread_id, "thread-new");
+    f.host.apply_native(&session, NativeEvent::TurnStarted {
+        turn_id: "turn-new".into(),
+        attempt_id: attempt.into(),
+    });
+    f.host.apply_native(&session, NativeEvent::TurnAccepted {
+        turn_id: "turn-new".into(),
+        attempt_id: attempt.into(),
+        components: Some(components),
+    });
+    let accepted = f.host.state.session(&session).unwrap().last_sent.clone().unwrap();
+    assert_eq!(accepted.stage, "accepted");
+    assert_eq!(accepted.native_thread_id, "thread-new");
+    assert_eq!(accepted.native_turn_id, "turn-new");
+    f.host.apply_native(&session, NativeEvent::NativeTerminal {
+        attempt_id: attempt.into(),
+        status: "completed".into(),
+        native_turn_id: Some("turn-new".into()),
+    });
+    let outcome = f.host.state.session(&session).unwrap().last_outcome.clone().unwrap();
+    assert_eq!(outcome.attempt_id, attempt);
+    assert_eq!(outcome.native_session_id.as_deref(), Some("thread-new"));
+    assert_eq!(outcome.native_turn_id.as_deref(), Some("turn-new"));
+}
+
+#[test]
 fn exact_writer_thread_survives_reprepare_for_same_attempt() {
     let mut f = Fixture::new();
     let session = f.attached_primary();
@@ -1541,6 +1619,9 @@ fn explicit_background_survives_window_close_and_terminate_finishes_it() {
     assert_eq!(background.receipt.outcome, "accepted", "{}", background.receipt.message);
     assert_eq!(background.receipt.result["background"], true);
     assert!(f.host.state.session(&session).unwrap().terminal_background);
+    let stored = f.host.journal.lookup("background-exact").expect("background metadata receipt");
+    assert!(!stored.result_json.contains("token-bg"), "renderer token persisted in journal");
+    assert!(!stored.result_json.contains("\"text\""), "VT text persisted in journal");
     let close = f.host.handle_command_with_client(f.command(
         "window-close-bg", OP_WINDOW_CLOSE, serde_json::Value::Null, serde_json::Value::Null,
     ), Some(owner.clone()));
@@ -1612,6 +1693,10 @@ fn window_close_finishes_owned_non_background_terminal() {
         live.gui_owner_client_id = "client-1".into();
         live.gui_owner_generation = 42;
         live.input_lease = "terminal".into();
+        live.turn.attempt_id = Some("attempt-close".into());
+        live.permissions.push_back(crate::backend::PermissionRequest {
+            id: "perm-close".into(), title: "Allow".into(), detail: "fixture".into(), options: vec![],
+        });
         live.hosted = Some(HostedTerminal {
             terminal_id: "terminal-close".into(),
             terminal: ManagedTerminal::start(PtySpec {
@@ -1635,6 +1720,9 @@ fn window_close_finishes_owned_non_background_terminal() {
     ), Some(ClientContext { client_id: "client-1".into(), generation: 42, owner_client_id: None, owner_generation: None }));
     assert_eq!(close.receipt.outcome, "accepted", "{}", close.receipt.message);
     assert_eq!(close.receipt.result["closed_terminal_ids"][0], "terminal-close");
+    assert_eq!(close.receipt.result["settlements"][0]["native_settlement"], "unknown_pending");
+    assert_eq!(close.receipt.result["settlements"][0]["native_terminal"], false);
+    assert_eq!(f.host.live.get(&session).unwrap().permissions.len(), 1, "pending approval was not auto-answered");
     assert!(!f.host.live.get(&session).unwrap().hosted_retained());
 }
 
