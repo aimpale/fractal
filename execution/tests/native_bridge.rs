@@ -958,13 +958,15 @@ fn valid_thread_start_notification_and_ack_still_rebind() {
         "method": "thread/started",
         "params": {"thread": {"id": "thread-b"}}
     }).to_string().into())).unwrap();
+    let _ = read(&mut tui).expect("thread/started forwarded");
+    assert_no_thread_changed(&receiver, Duration::from_millis(150));
+    assert_eq!(handle.current_thread(), "thread-1");
+    send(&mut upstream, json!({"id": "s1", "result": {"thread": {"id": "thread-b"}}}));
     let changed = wait_event(&receiver, |event| matches!(event, BridgeEvent::ThreadChanged { .. }), Duration::from_secs(2));
     let BridgeEvent::ThreadChanged { previous_thread_id, thread_id, .. } = changed else { unreachable!() };
     assert_eq!(previous_thread_id, "thread-1");
     assert_eq!(thread_id, "thread-b");
     assert_eq!(handle.current_thread(), "thread-b");
-    let _ = read(&mut tui).expect("thread/started forwarded");
-    send(&mut upstream, json!({"id": "s1", "result": {"thread": {"id": "thread-b"}}}));
     let _ = read(&mut tui).expect("thread ACK forwarded");
     assert_no_thread_changed(&receiver, Duration::from_millis(150));
 
@@ -977,6 +979,41 @@ fn valid_thread_start_notification_and_ack_still_rebind() {
     assert_eq!(thread_id, "thread-d");
     assert_eq!(handle.current_thread(), "thread-d");
     let _ = read(&mut tui).expect("second ACK forwarded");
+    handle.close();
+}
+
+#[test]
+fn unrelated_thread_started_does_not_steal_pending_start_authority() {
+    let (_fixture, handle, receiver, _fence, mut tui, mut upstream) = setup("unrelated-notify", LeaseOwner::Terminal);
+    send(&mut tui, thread_request("s1", "thread/start", "thread-b"));
+    assert_eq!(read(&mut upstream).expect("thread/start")["method"], "thread/start");
+
+    upstream.send(Message::Text(json!({
+        "method": "thread/started",
+        "params": {"thread": {"id": "thread-z"}}
+    }).to_string().into())).unwrap();
+    let _ = read(&mut tui).expect("unrelated notification forwarded as history");
+    assert_no_thread_changed(&receiver, Duration::from_millis(200));
+    assert_eq!(handle.current_thread(), "thread-1", "unrelated Z must not steal pending S");
+
+    send(&mut upstream, json!({"id": "s1", "result": {"thread": {"id": "thread-b"}}}));
+    let changed = wait_event(&receiver, |event| matches!(event, BridgeEvent::ThreadChanged { .. }), Duration::from_secs(2));
+    let BridgeEvent::ThreadChanged { previous_thread_id, thread_id, .. } = changed else { unreachable!() };
+    assert_eq!(previous_thread_id, "thread-1");
+    assert_eq!(thread_id, "thread-b");
+    assert_eq!(handle.current_thread(), "thread-b");
+    let _ = read(&mut tui).expect("exact ACK forwarded");
+    assert_no_thread_changed(&receiver, Duration::from_millis(150));
+
+    // A late Z notification after the exact ACK is history only and cannot
+    // roll the final binding back.
+    upstream.send(Message::Text(json!({
+        "method": "thread/started",
+        "params": {"thread": {"id": "thread-z"}}
+    }).to_string().into())).unwrap();
+    let _ = read(&mut tui).expect("late notification forwarded");
+    assert_no_thread_changed(&receiver, Duration::from_millis(150));
+    assert_eq!(handle.current_thread(), "thread-b");
     handle.close();
 }
 

@@ -1842,42 +1842,12 @@ impl Connection {
                 }
             }
             "thread/started" => {
-                let id = params
-                    .pointer("/thread/id")
-                    .and_then(Value::as_str)
-                    .or_else(|| params.get("threadId").and_then(Value::as_str))
-                    .filter(|value| !value.is_empty());
-                if let Some(id) = id {
-                    let settlement = self
-                        .settlement
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if !self.closed.load(Ordering::SeqCst) {
-                        // A thread/started notification has current authority
-                        // only while the exact authorized thread/start is
-                        // still pending. An arbitrary notification, or one
-                        // arriving after GUI handback / host rebind, is
-                        // forwarded to the TUI as history but does not mutate
-                        // the shared lease.
-                        let authority = self
-                            .pending_client
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .values()
-                            .find_map(|pending| match pending {
-                                PendingClient::Thread { method, authority, .. }
-                                    if method == "thread/start" =>
-                                {
-                                    Some(authority.clone())
-                                }
-                                _ => None,
-                            });
-                        if let Some(authority) = authority {
-                            self.apply_thread_authorized(&authority, id, "notification");
-                        }
-                    }
-                    drop(settlement);
-                }
+                // Native history only. A thread/started notification does not
+                // carry the request id of the operation that created it, so it
+                // cannot establish current binding authority. The exact
+                // thread/start response ACK is the only path that rebinds the
+                // shared lease; an unrelated/late notification therefore
+                // cannot borrow a pending start authority.
             }
             "serverRequest/resolved" => {
                 let request_id = params.get("requestId").cloned().unwrap_or(Value::Null);
