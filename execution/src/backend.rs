@@ -169,6 +169,7 @@ pub enum Event {
     /// Exact writer observation emitted at the successful ordinary serialization
     /// point, before any later native status/ACK can be confused with it.
     WriterObserved {
+        stage: String,
         attempt_id: String,
         thread_id: String,
         components: Option<TurnComponents>,
@@ -2488,6 +2489,10 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 input_bytes,
             });
             let sent_at = Instant::now();
+            // send_codex_request consumes turn_components; keep the immutable
+            // actual address/composition for both success and uncertain write.
+            let writer_thread = thread_id.clone();
+            let writer_components = c.turn_components.clone();
             let sent = send_codex_request(c, "turn/start", params, Pending::CodexTurn);
             drop(gate_guard);
             if let Some((admission, fence)) = &admitted {
@@ -2512,15 +2517,22 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             }
             if let Err(e) = sent {
                 c.current_attempt = None;
+                let _ = tx.send(Event::WriterObserved {
+                    stage: "possibly-submitted".into(),
+                    attempt_id: attempt_id.clone(),
+                    thread_id: writer_thread,
+                    components: writer_components,
+                });
                 emit_write_failed(tx, diag, "codex", c.proc.epoch, DiagStage::Turn,
                     Some(attempt_id.clone()));
                 let _ = tx.send(Event::TurnDone { attempt_id:attempt_id.clone(), status:"unknown".into(), detail:format!("turn/start possibly sent; no retry: {e}") });
             } else {
                 c.timing.turn_at = Some(sent_at);
                 let _ = tx.send(Event::WriterObserved {
+                    stage: "written".into(),
                     attempt_id: attempt_id.clone(),
-                    thread_id: c.thread_id.clone().unwrap_or_default(),
-                    components: c.turn_components.clone(),
+                    thread_id: writer_thread,
+                    components: writer_components,
                 });
                 let _ = tx.send(Event::Status("Ход отправлен".into()));
             }
@@ -2873,6 +2885,7 @@ fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagE
                 }
             }
             let _ = tx.send(Event::WriterObserved {
+                stage: "written".into(),
                 attempt_id: a.current_attempt.clone().unwrap_or_default(),
                 thread_id: a.session_id.clone().unwrap_or_default(),
                 components: None,
@@ -4987,6 +5000,39 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_uncertain_write_observes_actual_writer_address_not_old_context() {
+        use fractal_control::transport::FaultKind;
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.thread_id = Some("thread-actual".into());
+        c.selected_model = "m".into();
+        c.selected_effort = "low".into();
+        c.actual_model = "m".into();
+        c.actual_effort = "low".into();
+        c.proc.stdin.fault.fail(FaultKind::WriteFailed, 0);
+        let (tx, rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut Live::Codex(c), Command::Prompt {
+            attempt_id: "attempt-writer".into(),
+            text: "task".into(),
+            model: "m".into(),
+            effort: "low".into(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        let observed = events.iter().find_map(|event| match event {
+            Event::WriterObserved { stage, attempt_id, thread_id, components } => Some((stage, attempt_id, thread_id, components)),
+            _ => None,
+        }).expect("uncertain write did not emit writer observation");
+        assert_eq!(observed.0, "possibly-submitted");
+        assert_eq!(observed.1, "attempt-writer");
+        assert_eq!(observed.2, "thread-actual");
+        assert_eq!(observed.3.as_ref().map(|components| components.thread_id.as_str()), Some("thread-actual"));
+        assert!(events.iter().any(|event| matches!(event, Event::TurnDone { status, .. } if status == "unknown")));
+        assert!(!events.iter().any(|event| matches!(event, Event::TurnStarted { .. } | Event::TurnAccepted { .. })));
+        assert!(!events.iter().any(|event| matches!(event, Event::Status(text) if text == "Ход отправлен")));
+    }
 
     #[test]
     fn codex_approval_uses_only_reported_supported_decisions_and_rejects_unoffered_reply() {

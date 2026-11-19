@@ -1286,6 +1286,7 @@ fn gui_writer_observation_repairs_exact_thread_before_ack() {
     }
     let components = TurnComponents { memo: None, mark: None, thread_id: "thread-new".into(), input_sha256: String::new(), input_bytes: 0 };
     f.host.apply_native(&session, NativeEvent::WriterObserved {
+        stage: "written".into(),
         attempt_id: attempt.into(),
         thread_id: "thread-new".into(),
         components: Some(components.clone()),
@@ -1315,6 +1316,57 @@ fn gui_writer_observation_repairs_exact_thread_before_ack() {
     assert_eq!(outcome.attempt_id, attempt);
     assert_eq!(outcome.native_session_id.as_deref(), Some("thread-new"));
     assert_eq!(outcome.native_turn_id.as_deref(), Some("turn-new"));
+}
+
+#[test]
+fn uncertain_gui_write_keeps_actual_new_thread_in_unknown_outcome() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let attempt = "attempt-uncertain";
+    f.host.state.session_mut(&session).unwrap().in_flight = Some(attempt.into());
+    f.host.apply_native(&session, NativeEvent::SessionReady { native_id: "thread-new".into() });
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.turn.attempt_id = Some(attempt.into());
+        live.turn.pending_attempt = Some(attempt.into());
+        let mut ctx = live.turn.ctx.clone().unwrap_or_else(|| TurnContext {
+            schema: "fractal.turn.v1",
+            at_ms: now_ms(),
+            project_id: "p".into(),
+            project_path: f.host.home.to_string_lossy().into_owned(),
+            session_id: session.clone(),
+            provider: "codex".into(),
+            native_session_id: Some("thread-old".into()),
+            model: "m".into(),
+            effort: "low".into(),
+            attempt_id: attempt.into(),
+            user_text: "task".into(),
+            sent_text: "task".into(),
+            capabilities: serde_json::Value::Null,
+        });
+        ctx.attempt_id = attempt.into();
+        ctx.native_session_id = Some("thread-old".into());
+        live.turn.ctx = Some(ctx);
+    }
+    let components = TurnComponents { memo: None, mark: None, thread_id: "thread-new".into(), input_sha256: String::new(), input_bytes: 0 };
+    f.host.apply_native(&session, NativeEvent::WriterObserved {
+        stage: "possibly-submitted".into(),
+        attempt_id: attempt.into(),
+        thread_id: "thread-new".into(),
+        components: Some(components),
+    });
+    let written = f.host.state.session(&session).unwrap().last_sent.clone().unwrap();
+    assert_eq!(written.stage, "possibly-submitted");
+    assert_eq!(written.native_thread_id, "thread-new");
+    f.host.apply_native(&session, NativeEvent::TurnDone {
+        attempt_id: attempt.into(),
+        status: "unknown".into(),
+        detail: "turn/start possibly sent; no retry".into(),
+    });
+    let outcome = f.host.state.session(&session).unwrap().last_outcome.clone().unwrap();
+    assert_eq!(outcome.attempt_id, attempt);
+    assert_eq!(outcome.state, "unknown");
+    assert_eq!(outcome.native_session_id.as_deref(), Some("thread-new"));
 }
 
 #[test]
@@ -1679,6 +1731,64 @@ fn crash_grace_reattaches_same_pty_then_expires_orphan() {
     f.host.note_client_gone("client-2");
     f.host.live.get_mut(&session).unwrap().hosted_recovery_deadline = Some(Instant::now() - Duration::from_secs(1));
     f.host.poll_hosted();
+    assert!(!f.host.live.get(&session).unwrap().hosted_retained());
+}
+
+#[cfg(windows)]
+#[test]
+fn rejected_terminate_authority_never_sends_native_cancel() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let (backend, commands) = crate::backend::Backend::test_channel();
+    f.host.attached_clients.insert("client-1".into(), 45);
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.gui_owner_client_id = "client-1".into();
+        live.gui_owner_generation = 45;
+        live.turn.attempt_id = Some("attempt-guard".into());
+        live.backend = Some(backend);
+        live.hosted = Some(HostedTerminal {
+            terminal_id: "terminal-guard".into(),
+            terminal: ManagedTerminal::start(PtySpec {
+                program: "cmd.exe".into(),
+                args: vec!["/c".into(), "timeout /t 30 /nobreak > nul".into()],
+                cwd: f.host.home.to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            }).unwrap(),
+            renderer_token: "token-guard".into(),
+            renderer_owner: Some(("client-1".into(), 45)),
+            revision: 1,
+            initial_input: None,
+            initial_sent: true,
+            alive: true,
+        });
+    }
+    let client = ClientContext { client_id: "client-1".into(), generation: 45, owner_client_id: None, owner_generation: None };
+    let wrong_token = f.host.handle_command_with_client(f.command(
+        "terminate-wrong-token", OP_TERMINAL_TERMINATE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-guard","renderer_token":"wrong"}),
+    ), Some(client.clone()));
+    assert_eq!(wrong_token.receipt.code, "stale_client");
+    assert!(commands.try_recv().is_err(), "rejected token enqueued a native command");
+    assert!(f.host.live.get(&session).unwrap().hosted_retained());
+    let wrong_id = f.host.handle_command_with_client(f.command(
+        "terminate-wrong-id", OP_TERMINAL_TERMINATE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"other","renderer_token":"token-guard"}),
+    ), Some(client.clone()));
+    assert_eq!(wrong_id.receipt.code, "not_found");
+    assert!(commands.try_recv().is_err(), "rejected terminal ID enqueued a native command");
+    assert!(f.host.live.get(&session).unwrap().hosted_retained());
+    let valid = f.host.handle_command_with_client(f.command(
+        "terminate-valid", OP_TERMINAL_TERMINATE,
+        serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-guard","renderer_token":"token-guard"}),
+    ), Some(client));
+    assert_eq!(valid.receipt.outcome, "accepted", "{}", valid.receipt.message);
+    assert!(matches!(commands.try_recv(), Ok(NativeCommand::Cancel { attempt_id }) if attempt_id == "attempt-guard"));
     assert!(!f.host.live.get(&session).unwrap().hosted_retained());
 }
 

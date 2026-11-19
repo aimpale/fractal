@@ -3565,6 +3565,12 @@ impl Host {
         let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
         let Some(session) = self.state.session(&session_id).cloned() else { return self.reject(command, "not_found", "session not found"); };
         let Some(live) = self.live.get_mut(&session_id) else { return self.reject(command, "not_found", "live session missing"); };
+        // Exact terminal and current-renderer authority comes before any
+        // settlement, Cancel, or PTY effect.
+        let Some(hosted) = live.hosted.as_ref().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
+        if hosted.renderer_owner.is_some() && (hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1))) {
+            return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
+        }
         let settlement = if !live.permissions.is_empty() {
             "unknown_pending"
         } else if let Some(attempt) = live.turn.attempt_id.clone().or_else(|| session.in_flight.clone()) {
@@ -3576,9 +3582,6 @@ impl Host {
             "settled"
         };
         let Some(hosted) = live.hosted.as_mut().filter(|hosted| hosted.terminal_id == terminal_id) else { return self.reject(command, "not_found", "hosted terminal is not open"); };
-        if hosted.renderer_owner.is_some() && (hosted.renderer_token != token || hosted.renderer_owner.as_ref() != Some(&(current.0.to_string(), current.1))) {
-            return self.reject(command, "stale_client", "renderer token does not own this hosted terminal");
-        }
         if hosted.alive { hosted.terminal.stop(); }
         hosted.alive = false;
         hosted.renderer_owner = None;
@@ -6559,7 +6562,7 @@ impl Host {
                 }
                 true
             }
-            NativeEvent::WriterObserved { attempt_id, thread_id, components } => {
+            NativeEvent::WriterObserved { stage, attempt_id, thread_id, components } => {
                 if let Some(live) = self.live.get_mut(session_id) {
                     let matches = live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
                         || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str());
@@ -6575,7 +6578,8 @@ impl Host {
                         live.turn.writer_components = components;
                     }
                 }
-                self.record_prompt_stage(session_id, "written", None);
+                let truthful_stage = if stage == "written" { "written" } else { "possibly-submitted" };
+                self.record_prompt_stage(session_id, truthful_stage, None);
                 true
             }
             NativeEvent::Status(text) => {
