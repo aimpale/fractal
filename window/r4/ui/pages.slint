@@ -16,7 +16,7 @@ component PageHead inherits HorizontalLayout {
 
 export component JournalPage inherits Rectangle {
     // r4: top-level page enters with a short fade (Fluent 2 "top level" transition).
-    opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
+    opacity: 0; init => { self.opacity = 1; Shell.journal-refresh(); } animate opacity { duration: Motion.base; easing: ease-out; }
     property <length> colw: min(root.width - 56px, 820px);
     VerticalLayout { x: (root.width - root.colw) / 2; width: root.colw; spacing: 8px; padding-bottom: 16px;
         PageHead { title: "Журнал сессий"; note: "История закрытых вкладок остаётся здесь. Удаление — отдельное действие."; }

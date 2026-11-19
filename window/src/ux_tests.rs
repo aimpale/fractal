@@ -55,6 +55,62 @@ fn multiple_memory_rules_never_silently_use_the_first_revision() {
 }
 
 #[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic lifecycle sequence"]
+fn late_a_verify_and_accepted_only_terminate_do_not_mutate_b() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let binding_a = TerminalBinding { endpoint: "endpoint-a".into(), thread_id: "thread-a".into() };
+    let binding_b = TerminalBinding { endpoint: "endpoint-b".into(), thread_id: "thread-b".into() };
+    let terminal = |session: &str, id: &str, binding: &TerminalBinding| RemoteTerminal {
+        session_id: session.into(), terminal_id: id.into(), renderer_token: format!("token-{id}"),
+        binding: binding.clone(), host_epoch: 1, contract: TerminalContract::default(),
+        snapshot: terminal::RemoteSnapshot::default(), background: false,
+    };
+    fixture.ui.terminal = Some(terminal("B", "T-B", &binding_b));
+    fixture.ui.terminal_session = "B".into();
+    fixture.ui.terminal_endpoint = binding_b.endpoint.clone();
+    fixture.ui.terminal_thread = binding_b.thread_id.clone();
+    fixture.ui.terminal_host_epoch = 1;
+    fixture.ui.pending_terminal_verify = Some(PendingTerminalVerify {
+        session_id: "A".into(), request_id: "verify-a".into(), host_epoch: 1,
+        kind: TerminalMutationKind::Background, terminal_id: "T-A".into(),
+        binding: binding_a.clone(), contract: TerminalContract::default(),
+    });
+    let verify = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: "verify-a".into(),
+        op: OP_SESSION_INSPECT.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let verify_reply = desk::HostReply {
+        request_id: "verify-a".into(), op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"summary":{"id":"A"},"terminal":{"managed_terminal_id":"T-A","hosted_alive":false,"background":true}}),
+    };
+    fixture.ui.on_terminal_verify_reply(&verify, &verify_reply);
+    assert_eq!(fixture.ui.terminal.as_ref().unwrap().terminal_id, "T-B", "late A verification must not mutate B");
+    assert_eq!(fixture.ui.terminal_session, "B");
+
+    fixture.ui.pending_terminal_mutation = Some(TerminalMutation {
+        session_id: "B".into(), terminal_id: "T-B".into(), request_id: "terminate-b".into(),
+        host_epoch: 1, kind: TerminalMutationKind::Terminate,
+        binding: binding_b.clone(), contract: TerminalContract::default(),
+    });
+    let terminate = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: "terminate-b".into(),
+        op: OP_TERMINAL_TERMINATE.into(), target: serde_json::json!({"session_id":"B"}),
+        payload: terminal_lifecycle_payload("T-B", "token-T-B"), expected_seq: None, expected_epoch: Some(1),
+    };
+    let terminate_reply = desk::HostReply {
+        request_id: "terminate-b".into(), op: OP_TERMINAL_TERMINATE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"terminal_id":"T-B","closed":true}),
+    };
+    fixture.ui.on_terminal_mutation_reply(&terminate, &terminate_reply);
+    assert_eq!(fixture.ui.terminal.as_ref().unwrap().terminal_id, "T-B", "accepted-only receipt must not unlock or hide B");
+    assert!(fixture.ui.pending_terminal_return.is_none());
+}
+
+#[test]
 #[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic composer test"]
 fn whole_fractal_withdraw_selects_unique_content_target_via_composer() {
     Headless::install();

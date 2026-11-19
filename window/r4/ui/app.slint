@@ -450,6 +450,7 @@ export component AppWindow inherits Window {
     callback terminal-close();
     callback terminal-background();
     callback journal-terminal(string, string);
+    callback journal-refresh();
     callback terminal-open-native(); // standard E1: ConPTY + Codex TUI inside the tab (Sol 18.11)
     callback terminal-emergency();   // r4 session menu "Открыть в терминале (аварийно)"
     callback terminal-reclaim();     // r4 "Вернуть управление"

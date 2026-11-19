@@ -125,8 +125,8 @@ pub fn project(ui: &AppWindow) {
             if e.kind.as_str() != "session" { continue; }
             let is_open = open.contains(e.id.as_str());
             let p = provider_label(e.detail.as_str());
-            let state = if e.terminal_background { "background" } else if e.busy { "running" } else if is_open { "open" } else { "closed" };
-            let journal_detail = if e.terminal_background {
+            let state = if e.terminal_background && e.terminal_alive { "background" } else if e.busy { "running" } else if is_open { "open" } else { "closed" };
+            let journal_detail = if e.terminal_background && e.terminal_alive {
                 format!("{} · фон · фактически работает", p)
             } else if e.terminal_alive {
                 format!("{} · терминал работает", p)
@@ -134,7 +134,7 @@ pub fn project(ui: &AppWindow) {
                 format!("{} · {}", p, group)
             };
             nav.push(NavItem { id: e.id.clone(), title: e.title.clone(),
-                detail: ss(&format!("{} · {}", p, if e.terminal_background { "фон · работает" } else if e.busy { "идёт ход" } else if is_open { "открыта" } else { "в журнале" })),
+                detail: ss(&format!("{} · {}", p, if e.terminal_background && e.terminal_alive { "фон · работает" } else if e.busy { "идёт ход" } else if is_open { "открыта" } else { "в журнале" })),
                 kind: ss("session"), active: e.id.as_str() == selected, state: ss(state) });
             journal.push(NavItem { id: e.id.clone(), title: e.title.clone(), detail: ss(&journal_detail),
                 kind: ss("session"), active: false, state: ss(state) });
@@ -378,6 +378,7 @@ pub fn bind(ui: &AppWindow) {
         if kind.as_str() == "chat" { ui.invoke_new_session(); } else { toast(&ui, "Вкладки браузера и медиа не подключены к backend в этой сдаче"); }
     } }); }
     { let w = ui.as_weak(); sh.on_nav_open(move |id| { if let Some(ui) = w.upgrade() { if !id.is_empty() { ui.invoke_navigation_picked(ss("session"), id); } } }); }
+    { let w = ui.as_weak(); sh.on_journal_refresh(move || { if let Some(ui) = w.upgrade() { ui.invoke_journal_refresh(); } }); }
     { let w = ui.as_weak(); sh.on_journal_action(move |id, act| { if let Some(ui) = w.upgrade() {
         match act.as_str() {
             "open" => { ui.global::<Shell>().set_overlay(ss("")); ui.invoke_navigation_picked(ss("session"), id); }

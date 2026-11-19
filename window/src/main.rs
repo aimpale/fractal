@@ -528,6 +528,58 @@ struct TerminalMutation {
     request_id: String,
     host_epoch: u64,
     kind: TerminalMutationKind,
+    binding: TerminalBinding,
+    contract: TerminalContract,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTerminalVerify {
+    session_id: String,
+    request_id: String,
+    host_epoch: u64,
+    kind: TerminalMutationKind,
+    terminal_id: String,
+    binding: TerminalBinding,
+    contract: TerminalContract,
+}
+
+fn mutation_reply_matches(
+    pending: &TerminalMutation,
+    command: &CommandEnvelope,
+    current: Option<&RemoteTerminal>,
+    host_epoch: u64,
+) -> bool {
+    command.target.get("session_id").and_then(Value::as_str) == Some(pending.session_id.as_str())
+        && host_epoch == pending.host_epoch
+        && current.is_some_and(|terminal|
+            terminal.session_id == pending.session_id
+                && terminal.terminal_id == pending.terminal_id
+                && terminal.binding == pending.binding
+                && terminal.host_epoch == pending.host_epoch
+                && terminal.contract.is_not_older_than(&pending.contract)
+                && terminal.contract.agrees_with(&pending.contract))
+}
+
+fn explicit_hosted_alive_false(raw: &Value) -> bool {
+    let terminal = raw.get("terminal").unwrap_or(raw);
+    terminal.get("hosted_alive").and_then(Value::as_bool) == Some(false)
+}
+
+fn verify_reply_matches(
+    pending: &PendingTerminalVerify,
+    command: &CommandEnvelope,
+    current: Option<&RemoteTerminal>,
+    host_epoch: u64,
+) -> bool {
+    command.target.get("session_id").and_then(Value::as_str) == Some(pending.session_id.as_str())
+        && host_epoch == pending.host_epoch
+        && current.is_some_and(|terminal|
+            terminal.session_id == pending.session_id
+                && terminal.terminal_id == pending.terminal_id
+                && terminal.binding == pending.binding
+                && terminal.host_epoch == pending.host_epoch
+                && terminal.contract.is_not_older_than(&pending.contract)
+                && terminal.contract.agrees_with(&pending.contract))
 }
 
 #[derive(Clone, Debug)]
@@ -794,7 +846,8 @@ struct Ui {
     terminal_open: bool,
     terminal_background: bool,
     pending_terminal_mutation: Option<TerminalMutation>,
-    pending_terminal_verify: Option<(String, TerminalMutationKind, String)>,
+    pending_terminal_verify: Option<PendingTerminalVerify>,
+    journal_refresh_inflight: HashMap<String, String>,
     pending_journal_terminal: Option<JournalTerminalAction>,
     pending_window_close: Option<WindowClosePending>,
     window_close_acked: bool,
@@ -1173,6 +1226,54 @@ mod terminal_state_tests {
     }
 
     #[test]
+    fn journal_terminal_liveness_is_replaced_by_fresh_false_not_ored() {
+        let mut desk = desk::Desk::new();
+        desk.accept_session_page(&serde_json::json!({
+            "items": [{"id":"A","title":"A","provider":"codex","terminal_id":"T-A",
+                "terminal_alive":true,"terminal_background":true}],
+            "complete": true, "revision": 1
+        }), false).unwrap();
+        assert!(desk.sessions[0].terminal_alive && desk.sessions[0].terminal_background);
+        desk.set_terminal_state("A", "T-A", false, false);
+        assert!(!desk.sessions[0].terminal_alive);
+        assert!(!desk.sessions[0].terminal_background);
+    }
+
+    #[test]
+    fn lifecycle_freeze_rejects_a_delayed_terminal_and_absent_closed_is_not_false() {
+        let binding = binding();
+        let terminal = |session: &str, id: &str| RemoteTerminal {
+            session_id: session.into(), terminal_id: id.into(), renderer_token: "token".into(),
+            binding: binding.clone(), host_epoch: 1, contract: TerminalContract::default(),
+            snapshot: terminal::RemoteSnapshot::default(), background: false,
+        };
+        let a = terminal("A", "T-A");
+        let b = terminal("B", "T-B");
+        let command = CommandEnvelope {
+            protocol: PROTOCOL, kind: "command".into(), request_id: "req".into(),
+            op: OP_TERMINAL_BACKGROUND.into(), target: serde_json::json!({"session_id":"A"}),
+            payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+        };
+        let mutation = TerminalMutation {
+            session_id: "A".into(), terminal_id: "T-A".into(), request_id: "req".into(),
+            host_epoch: 1, kind: TerminalMutationKind::Background,
+            binding: binding.clone(), contract: TerminalContract::default(),
+        };
+        assert!(mutation_reply_matches(&mutation, &command, Some(&a), 1));
+        assert!(!mutation_reply_matches(&mutation, &command, Some(&b), 1));
+        let verify = PendingTerminalVerify {
+            session_id: "A".into(), request_id: "req".into(), host_epoch: 1,
+            kind: TerminalMutationKind::Background, terminal_id: "T-A".into(),
+            binding: binding.clone(), contract: TerminalContract::default(),
+        };
+        assert!(verify_reply_matches(&verify, &command, Some(&a), 1));
+        assert!(!verify_reply_matches(&verify, &command, Some(&b), 1));
+        assert!(!explicit_hosted_alive_false(&serde_json::json!({"terminal_id":"T-A"})));
+        assert!(!explicit_hosted_alive_false(&serde_json::json!({"terminal":{"hosted_alive":true}})));
+        assert!(explicit_hosted_alive_false(&serde_json::json!({"terminal":{"hosted_alive":false}})));
+    }
+
+    #[test]
     fn lifetime_payloads_and_bounded_close_are_exact() {
         let payload = terminal_lifecycle_payload("terminal-A", "renderer-7");
         assert_eq!(payload, serde_json::json!({
@@ -1433,6 +1534,7 @@ impl Ui {
     terminal_background: false,
     pending_terminal_mutation: None,
     pending_terminal_verify: None,
+    journal_refresh_inflight: HashMap::new(),
     pending_journal_terminal: None,
     pending_window_close: None,
     window_close_acked: false,
@@ -1515,6 +1617,7 @@ impl Ui {
             self.pending_memory_target = None;
             self.pending_terminal_mutation = None;
             self.pending_terminal_verify = None;
+            self.journal_refresh_inflight.clear();
             self.pending_journal_terminal = None;
             if self.pending_window_close.take().is_some() {
                 self.window_close_acked = true;
@@ -1939,7 +2042,8 @@ impl Ui {
             desk::OP_ATTACHMENT_PREPARE => self.desk.observe_attachment(&host),
             desk::OP_ATTACHMENT_REMOVE => self.desk.observe_remove(&host),
             desk::OP_SESSION_INSPECT => {
-                if self.pending_terminal_verify.as_ref().is_some_and(|(request_id, _, _)| request_id == &command.request_id) {
+                let journal_refresh = self.journal_refresh_inflight.remove(&command.request_id);
+                if self.pending_terminal_verify.as_ref().is_some_and(|pending| pending.request_id == command.request_id) {
                     self.on_terminal_verify_reply(command, &host);
                     return;
                 }
@@ -1949,6 +2053,17 @@ impl Ui {
                 let view = if host.outcome == "accepted" {
                     serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()).ok()
                 } else { None };
+                if let Some(refresh_session) = journal_refresh {
+                    let summary = host.result.get("summary").unwrap_or(&host.result);
+                    let alive = summary.get("terminal_alive").and_then(Value::as_bool);
+                    let background = summary.get("terminal_background").and_then(Value::as_bool).unwrap_or(false);
+                    let terminal_id = summary.get("terminal_id").and_then(Value::as_str).unwrap_or("");
+                    if host.outcome == "accepted" {
+                        self.desk.set_terminal_state(&refresh_session, terminal_id, alive.unwrap_or(false), background);
+                    } else {
+                        self.desk.set_terminal_state(&refresh_session, "", false, false);
+                    }
+                }
                 if let Some(view) = &view {
                     // The owned terminal contract has its own session/epoch/
                     // endpoint/generation fence; update it even if the desk
@@ -3455,9 +3570,9 @@ impl Ui {
                     pending.request_id = request_id;
                     pending.host_epoch = epoch;
                 }
-                self.terminal_status = "Close receipt принят; возвращаю terminal.lease owner gui".into();
+                self.terminal_status = "Lifecycle receipt принят; возвращаю terminal.lease owner gui".into();
             }
-            Err(error) => self.fail_terminal_return(format!("terminal.lease gui после close не отправлен: {}", short_chars(&error, 300))),
+            Err(error) => self.fail_terminal_return(format!("terminal.lease gui после lifecycle receipt не отправлен: {}", short_chars(&error, 300))),
         }
     }
 
@@ -3646,6 +3761,8 @@ impl Ui {
         self.terminal_snapshot_request = None;
         self.pending_terminal_remote = None;
         self.pending_terminal_writes.clear();
+        self.terminal_background = false;
+        self.desk.set_terminal_state(&pending.session_id, "", false, false);
         self.status = pending.open_failure.unwrap_or_else(|| {
             "Ввод возвращён GUI; hosted native history остаётся в host".into()
         });
@@ -3924,6 +4041,8 @@ impl Ui {
         let payload = terminal_lifecycle_payload(&terminal.terminal_id, &terminal.renderer_token);
         let session_id = terminal.session_id.clone();
         let terminal_id = terminal.terminal_id.clone();
+        let binding = terminal.binding.clone();
+        let contract = terminal.contract.clone();
         let epoch = self.client.host_epoch;
         match self.command(OP_TERMINAL_BACKGROUND, serde_json::json!({"session_id": session_id.clone()}), payload) {
             Ok(request_id) => {
@@ -3933,6 +4052,8 @@ impl Ui {
                     request_id,
                     host_epoch: epoch,
                     kind: TerminalMutationKind::Background,
+                    binding,
+                    contract,
                 });
                 self.terminal_status = "Оставляю точный hosted terminal в фоне; жду canonical view".into();
             }
@@ -3952,6 +4073,8 @@ impl Ui {
         let payload = terminal_lifecycle_payload(&terminal.terminal_id, &terminal.renderer_token);
         let session_id = terminal.session_id.clone();
         let terminal_id = terminal.terminal_id.clone();
+        let binding = terminal.binding.clone();
+        let contract = terminal.contract.clone();
         let epoch = self.client.host_epoch;
         match self.command(OP_TERMINAL_TERMINATE, serde_json::json!({"session_id": session_id.clone()}), payload) {
             Ok(request_id) => {
@@ -3961,6 +4084,8 @@ impl Ui {
                     request_id,
                     host_epoch: epoch,
                     kind: TerminalMutationKind::Terminate,
+                    binding,
+                    contract,
                 });
                 self.terminal_status = "Завершаю точный hosted terminal; жду actual closed".into();
             }
@@ -3968,10 +4093,18 @@ impl Ui {
         }
     }
 
-    fn request_terminal_verify(&mut self, session_id: &str, kind: TerminalMutationKind, terminal_id: &str) {
-        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id}), Value::Null) {
+    fn request_terminal_verify(&mut self, pending: &TerminalMutation) {
+        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": pending.session_id}), Value::Null) {
             Ok(request_id) => {
-                self.pending_terminal_verify = Some((request_id, kind, terminal_id.to_string()));
+                self.pending_terminal_verify = Some(PendingTerminalVerify {
+                    session_id: pending.session_id.clone(),
+                    request_id,
+                    host_epoch: pending.host_epoch,
+                    kind: pending.kind,
+                    terminal_id: pending.terminal_id.clone(),
+                    binding: pending.binding.clone(),
+                    contract: pending.contract.clone(),
+                });
                 self.terminal_status = "Wait actual SessionView lifecycle state before success".into();
             }
             Err(error) => self.terminal_status = format!("Lifecycle view не запрошен: {}", short_chars(&error, 300)),
@@ -3982,91 +4115,123 @@ impl Ui {
         let matches = self.pending_terminal_mutation.as_ref().is_some_and(|pending|
             pending.request_id == command.request_id);
         if !matches { return; }
-        let Some(pending) = self.pending_terminal_mutation.take() else { return; };
-        if pending.host_epoch != self.client.host_epoch {
-            self.terminal_status = "Ответ terminal lifecycle относится к другому host epoch".into();
+        let Some(mut pending) = self.pending_terminal_mutation.take() else { return; };
+        if !mutation_reply_matches(&pending, command, self.terminal.as_ref(), self.client.host_epoch) {
+            self.terminal_status = "Lifecycle reply не совпадает с frozen session/terminal/epoch/binding; current view не изменён".into();
             return;
         }
         if host.outcome != "accepted" {
             self.terminal_status = format!("Host lifecycle action отклонён ({}): {}", host.code, host.message);
             return;
         }
-        let view = HostedView::from_value(&host.result);
+        let receipt_contract = TerminalContract::from_lease(&host.result);
+        pending.contract.merge(&receipt_contract);
+        if let Some(terminal) = self.terminal.as_mut() { terminal.contract.merge(&receipt_contract); }
+        self.terminal_contract.merge(&receipt_contract);
         match pending.kind {
             TerminalMutationKind::Background => {
-                if view.background {
-                    self.apply_terminal_background(&pending.session_id, &pending.terminal_id, true);
-                    self.terminal_status = "Терминал оставлен в фоне; input lease не передан другому GUI".into();
-                } else {
-                    self.request_terminal_verify(&pending.session_id, pending.kind, &pending.terminal_id);
-                }
+                // Receipt alone is not success: require canonical SessionView
+                // with the same terminal, background=true and terminal owner.
+                self.request_terminal_verify(&pending);
             }
             TerminalMutationKind::Terminate => {
-                let closed = host.result.get("closed").and_then(Value::as_bool).unwrap_or(false);
-                if closed || !view.hosted_alive {
-                    self.finish_terminal_terminate(&pending.session_id);
-                } else {
-                    self.request_terminal_verify(&pending.session_id, pending.kind, &pending.terminal_id);
-                }
+                // An accepted or closing-only receipt is not completion. Wait
+                // for an explicit canonical hosted_alive=false, then reuse the
+                // existing GUI-lease/SessionView handback guard.
+                self.request_terminal_verify(&pending);
             }
         }
     }
 
     fn on_terminal_verify_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
-        let matches = self.pending_terminal_verify.as_ref().is_some_and(|(request_id, _, _)| request_id == &command.request_id);
+        let matches = self.pending_terminal_verify.as_ref().is_some_and(|pending|
+            pending.request_id == command.request_id);
         if !matches { return; }
-        let Some((_, kind, terminal_id)) = self.pending_terminal_verify.take() else { return; };
+        let Some(pending) = self.pending_terminal_verify.take() else { return; };
+        if !verify_reply_matches(&pending, command, self.terminal.as_ref(), self.client.host_epoch) {
+            self.terminal_status = "Lifecycle verify reply устарел и не изменяет current view".into();
+            return;
+        }
         if host.outcome != "accepted" {
             self.terminal_status = format!("Lifecycle view не принят ({}): {}", host.code, host.message);
             return;
         }
-        let view = HostedView::from_value(&host.result);
-        match kind {
+        let view = match serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()) {
+            Ok(view) => view,
+            Err(_) => {
+                self.terminal_status = "Lifecycle SessionView не разобран; current view не изменён".into();
+                return;
+            }
+        };
+        let hosted = HostedView::from_value(&host.result);
+        let view_contract = TerminalContract::from_view(&host.result);
+        if view.summary.id != pending.session_id
+            || hosted.terminal_id != pending.terminal_id
+            || view.terminal.endpoint != pending.binding.endpoint
+            || normalized_terminal_thread(Some(view.terminal.thread_id.as_str()))
+                != normalized_terminal_thread(Some(pending.binding.thread_id.as_str()))
+            || !view_contract.is_not_older_than(&pending.contract)
+            || !view_contract.agrees_with(&pending.contract)
+        {
+            self.terminal_status = "Lifecycle view не совпадает с frozen session/terminal/binding/contract; current view не изменён".into();
+            return;
+        }
+        match pending.kind {
             TerminalMutationKind::Background => {
-                if view.background {
-                    let session = self.terminal.as_ref().map(|terminal| terminal.session_id.clone()).unwrap_or_default();
-                    self.apply_terminal_background(&session, &terminal_id, true);
-                    self.terminal_status = "Терминал оставлен в фоне; input lease не передан другому GUI".into();
+                if hosted.hosted_alive && hosted.background && view.terminal.lease == "terminal" {
+                    self.apply_terminal_background(&pending.session_id, &pending.terminal_id, &pending.binding, true);
                 } else {
-                    self.terminal_status = "Host не подтвердил background=true; фон не показан как успех".into();
+                    self.terminal_status = "Host не подтвердил canonical background=true с текущим input ownership; фон не показан как успех".into();
                 }
             }
             TerminalMutationKind::Terminate => {
-                if !view.hosted_alive {
-                    let session = self.terminal.as_ref().map(|terminal| terminal.session_id.clone()).unwrap_or_default();
-                    self.finish_terminal_terminate(&session);
-                } else {
-                    self.terminal_status = "Терминал ещё жив после receipt; завершение не показано как closed".into();
+                if !explicit_hosted_alive_false(&host.result) {
+                    self.terminal_status = "Terminate receipt не содержит observed hosted_alive=false; композер остаётся заблокирован".into();
+                    return;
                 }
+                let mut contract = pending.contract.clone();
+                contract.merge(&view_contract);
+                self.begin_terminate_handback(&pending, contract);
             }
         }
     }
 
-    fn apply_terminal_background(&mut self, session_id: &str, terminal_id: &str, background: bool) {
-        if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.session_id == session_id) {
-            terminal.background = background;
-        }
-        if self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == session_id) {
-            self.terminal_background = background;
-        }
-        self.desk.set_terminal_state(session_id, terminal_id, background || self.terminal.is_some(), background);
+    fn apply_terminal_background(
+        &mut self,
+        session_id: &str,
+        terminal_id: &str,
+        binding: &TerminalBinding,
+        background: bool,
+    ) {
+        let Some(terminal) = self.terminal.as_mut().filter(|terminal|
+            terminal.session_id == session_id
+                && terminal.terminal_id == terminal_id
+                && terminal.binding == *binding)
+        else { return; };
+        terminal.background = background;
+        self.terminal_background = background;
+        self.desk.set_terminal_state(session_id, terminal_id, true, background);
+        self.terminal_status = "Терминал оставлен в фоне; input lease не передан другому GUI".into();
     }
 
-    fn finish_terminal_terminate(&mut self, session_id: &str) {
-        if self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == session_id) {
-            self.terminal = None;
-            self.terminal_open = false;
-            self.terminal_background = false;
-            self.terminal_session.clear();
-            self.terminal_endpoint.clear();
-            self.terminal_thread.clear();
-            self.terminal_status.clear();
+    fn begin_terminate_handback(&mut self, pending: &PendingTerminalVerify, contract: TerminalContract) {
+        if self.pending_terminal_return.is_some() {
+            self.terminal_status = "Уже ожидаю existing GUI handback; новый terminate lease не отправлен".into();
+            return;
         }
-        self.desk.set_terminal_state(session_id, "", false, false);
-        if self.pending_journal_terminal.as_ref().is_some_and(|action| action.session_id == session_id) {
-            self.pending_journal_terminal = None;
-        }
-        self.status = "Hosted terminal завершён; история в этой вкладке сохранена".into();
+        self.pending_terminal_return = Some(TerminalReturn {
+            session_id: pending.session_id.clone(),
+            step: TerminalStep::Lease,
+            request_id: String::new(),
+            host_epoch: pending.host_epoch,
+            terminal_id: pending.terminal_id.clone(),
+            binding: pending.binding.clone(),
+            contract,
+            open_failure: None,
+        });
+        self.terminal_open = true;
+        self.terminal_status = "Actual terminal closed; подтверждаю matching GUI lease/SessionView".into();
+        self.send_gui_lease_for_return();
     }
 
     fn journal_terminal_action(&mut self, session_id: &str, action: &str) {
@@ -4898,11 +5063,16 @@ impl Ui {
             if expanded {
                 rows.extend(children.into_iter().map(|(id,_,title,provider)| {
                     let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
-                    let current = self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == *id);
+                    let current = self.terminal.as_ref().filter(|terminal| terminal.session_id == *id);
+                    let (alive, background) = if current.is_some() {
+                        (true, self.terminal_background)
+                    } else {
+                        (terminal.is_some_and(|row| row.terminal_alive), terminal.is_some_and(|row| row.terminal_background))
+                    };
                     NavigationEntry {
                         id:id.clone().into(),title:if title.is_empty(){"Без названия".into()}else{title.clone().into()},detail:provider.clone().into(),kind:"session".into(),depth:1,expanded:false,busy:self.session_is_busy(id),
-                        terminal_alive: current || terminal.is_some_and(|row| row.terminal_alive),
-                        terminal_background: current && self.terminal_background || terminal.is_some_and(|row| row.terminal_background),
+                        terminal_alive: alive,
+                        terminal_background: background,
                     }
                 }));
             }
@@ -4913,14 +5083,37 @@ impl Ui {
             && (query.is_empty() || format!("{title} {provider}").to_lowercase().contains(&query)))
             .map(|(id,_,title,provider)| {
                 let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
-                let current = self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == *id);
+                let current = self.terminal.as_ref().filter(|terminal| terminal.session_id == *id);
+                let (alive, background) = if current.is_some() {
+                    (true, self.terminal_background)
+                } else {
+                    (terminal.is_some_and(|row| row.terminal_alive), terminal.is_some_and(|row| row.terminal_background))
+                };
                 NavigationEntry {
                     id:id.clone().into(),title:title.clone().into(),detail:provider.clone().into(),kind:"session".into(),depth:0,expanded:false,busy:self.session_is_busy(id),
-                    terminal_alive: current || terminal.is_some_and(|row| row.terminal_alive),
-                    terminal_background: current && self.terminal_background || terminal.is_some_and(|row| row.terminal_background),
+                    terminal_alive: alive,
+                    terminal_background: background,
                 }
             }));
         rows
+    }
+
+    fn refresh_journal_liveness(&mut self) {
+        let sessions: Vec<String> = self.desk.sessions.iter()
+            .filter(|row| row.terminal_alive || row.terminal_background)
+            .map(|row| row.id.clone())
+            .collect();
+        for session in sessions {
+            if self.journal_refresh_inflight.values().any(|known| known == &session) { continue; }
+            // Cached catalogue flags are not actual running truth. Invalidate
+            // first, then let the existing inspect response restore only a
+            // current canonical true.
+            self.desk.set_terminal_state(&session, "", false, false);
+            match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session}), Value::Null) {
+                Ok(request_id) => { self.journal_refresh_inflight.insert(request_id, session); }
+                Err(_) => {}
+            }
+        }
     }
 
     fn sync(&mut self, ui: &AppWindow) {
@@ -5601,6 +5794,15 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         ui.on_journal_terminal(move |session, action| { if let Some(ui) = weak.upgrade() {
             let mut st = state.borrow_mut();
             st.journal_terminal_action(session.as_str(), action.as_str());
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_journal_refresh(move || { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.refresh_journal_liveness();
             st.sync(&ui);
         }});
     }
