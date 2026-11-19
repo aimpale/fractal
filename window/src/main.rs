@@ -1124,7 +1124,7 @@ struct Ui {
     /// Explicit correction mode: the next ordinary text in this exact session
     /// is the correction reply. It never carries a `/correct` prefix.
     correction_mode: Option<(String, fractal_execution::handoff::E1Revision)>,
-    terminal: Option<RemoteTerminal>,
+    terminals: HashMap<String, RemoteTerminal>,
     terminal_open: bool,
     terminal_background: bool,
     pending_terminal_mutation: Option<TerminalMutation>,
@@ -2500,7 +2500,7 @@ impl Ui {
     optional_memory_requests: HashSet::new(),
     pending_corrections: HashMap::new(),
     correction_mode: None,
-    terminal: None,
+    terminals: HashMap::new(),
     terminal_open: false,
     terminal_background: false,
     pending_terminal_mutation: None,
@@ -4016,12 +4016,18 @@ impl Ui {
     }
 
     fn open_terminal_with_input(&mut self, initial_input: Option<String>) {
-        if self.pending_terminal_return.is_some() {
+        // A return in progress for another tab must not block opening this
+        // tab's own terminal.
+        if self.pending_terminal_return.as_ref().is_some_and(|pending|
+            self.state.active_session.as_deref() == Some(pending.session_id.as_str()))
+        {
             self.terminal_open = true;
             self.terminal_status = "Ожидаю accepted terminal.lease owner gui; ввод удерживается".into();
             return;
         }
-        if self.terminal.is_some() {
+        // Only this exact session's terminal is reused. A terminal owned by
+        // another tab is not a reason to skip B's own inspect/lease/open.
+        if self.terminal().is_some() {
             self.terminal_open = true;
             if let Some(input) = initial_input {
                 let _ = self.terminal_send_input(&input);
@@ -4193,7 +4199,7 @@ impl Ui {
             self.fail_terminal_open("Native TUI ждёт завершения текущего хода".into());
             return;
         }
-        if self.terminal.is_some() {
+        if self.terminal().is_some() {
             self.fail_terminal_open("Hosted terminal уже открыт; второй PTY не создаётся".into());
             return;
         }
@@ -4470,7 +4476,7 @@ impl Ui {
             self.fail_terminal_open("Native TUI ждёт завершения текущего хода".into());
             return;
         }
-        if self.terminal.is_some() {
+        if self.terminal().is_some() {
             self.fail_terminal_open("Hosted terminal уже открыт; второй PTY не создаётся".into());
             return;
         }
@@ -4583,7 +4589,7 @@ impl Ui {
         explicit_retry: bool,
     ) {
         if self.pending_terminal_return.is_some() { return; }
-        let current = self.terminal.as_ref();
+        let current = self.terminals.get(session_id);
         if let Some(failure) = self.terminal_return_failure.as_ref() {
             let same = current.is_some_and(|terminal|
                 return_failure_matches(
@@ -4603,7 +4609,7 @@ impl Ui {
                 self.terminal_return_failure = None;
             }
         }
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.terminals.get(session_id) else {
             self.send_gui_lease_best_effort(session_id, binding, contract);
             self.terminal_open = false;
             self.terminal_status.clear();
@@ -4725,7 +4731,7 @@ impl Ui {
             self.fail_remote_open("Attach вернул другой terminal_id; current terminal не заменён".into());
             return;
         }
-        if self.terminal.is_some() {
+        if self.terminal().is_some() {
             self.fail_remote_open("Hosted terminal уже захвачен этим renderer".into());
             return;
         }
@@ -4742,7 +4748,7 @@ impl Ui {
         }
         let mut contract = pending.contract.clone();
         contract.merge(&TerminalContract::from_lease(&host.result));
-        self.terminal = Some(RemoteTerminal {
+        self.terminals.insert(pending.session_id.clone(), RemoteTerminal {
             session_id: pending.session_id.clone(),
             terminal_id: open.terminal_id.clone(),
             renderer_token: open.renderer_token.clone(),
@@ -4758,7 +4764,7 @@ impl Ui {
         let was_background = self.desk.sessions.iter().find(|row| row.id == pending.session_id)
             .is_some_and(|row| row.terminal_background);
         self.terminal_background = was_background;
-        if let Some(terminal) = self.terminal.as_mut() {
+        if let Some(terminal) = self.terminal_mut() {
             terminal.background = was_background;
         }
         self.desk.set_terminal_state(&pending.session_id, &open.terminal_id, true, was_background);
@@ -4826,7 +4832,7 @@ impl Ui {
             Err(error) => { self.terminal_status = error; return; }
         };
         let session = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
-        let Some(terminal) = self.terminal.as_mut() else { return; };
+        let Some(terminal) = self.terminals.get_mut(session) else { return; };
         if terminal.session_id != session
             || self.state.active_session.as_deref() != Some(terminal.session_id.as_str())
             || terminal.host_epoch != self.client.host_epoch
@@ -4898,7 +4904,7 @@ impl Ui {
         if !actual_thread.is_empty() {
             pending.binding.thread_id = actual_thread.clone();
             self.terminal_thread = actual_thread.clone();
-            if let Some(terminal) = self.terminal.as_mut().filter(|terminal|
+            if let Some(terminal) = self.terminals.get_mut(&pending.session_id).filter(|terminal|
                 terminal.session_id == pending.session_id && terminal.terminal_id == pending.terminal_id)
             {
                 terminal.binding.thread_id = actual_thread;
@@ -4908,7 +4914,7 @@ impl Ui {
         if !actual_endpoint.is_empty() {
             pending.binding.endpoint = actual_endpoint.clone();
             self.terminal_endpoint = actual_endpoint.clone();
-            if let Some(terminal) = self.terminal.as_mut().filter(|terminal|
+            if let Some(terminal) = self.terminals.get_mut(&pending.session_id).filter(|terminal|
                 terminal.session_id == pending.session_id && terminal.terminal_id == pending.terminal_id)
             {
                 terminal.binding.endpoint = actual_endpoint;
@@ -5068,29 +5074,27 @@ impl Ui {
 
     fn finish_terminal_return(&mut self) {
         let Some(pending) = self.pending_terminal_return.take() else { return; };
-        self.terminal = None;
-        self.terminal_open = false;
-        self.terminal_status.clear();
-        self.terminal_session.clear();
-        self.terminal_endpoint.clear();
-        self.terminal_thread.clear();
-        self.terminal_host_epoch = 0;
-        self.terminal_contract = TerminalContract::default();
-        self.terminal_snapshot_request = None;
-        self.terminal_resize_pending = None;
-        self.terminal_size = (0, 0);
-        self.pending_terminal_remote = None;
-        self.pending_terminal_writes.clear();
-        self.terminal_background = false;
-        self.terminal_return_failure = None;
-        self.pending_terminal_retry = None;
+        self.terminals.remove(&pending.session_id);
+        // A return belongs to its exact session. A late return of another tab
+        // must not close or mark the active tab's terminal.
+        if self.state.active_session.as_deref() == Some(pending.session_id.as_str()) {
+            self.sync_terminal_view_for_active();
+            self.pending_terminal_remote = None;
+            self.pending_terminal_writes.clear();
+            self.terminal_return_failure = None;
+            self.pending_terminal_retry = None;
+        }
         self.desk.set_terminal_state(&pending.session_id, "", false, false);
         self.status = pending.open_failure.unwrap_or_else(|| "Ввод возвращён в чат".into());
     }
 
     fn terminal_send_input(&mut self, text: &str) -> bool {
-        if self.pending_terminal_return.is_some() { return false; }
-        let Some(terminal) = self.terminal.as_ref() else { return false; };
+        if self.pending_terminal_return.as_ref().is_some_and(|pending|
+            self.state.active_session.as_deref() == Some(pending.session_id.as_str()))
+        {
+            return false;
+        }
+        let Some(terminal) = self.terminal() else { return false; };
         if self.state.active_session.as_deref() != Some(terminal.session_id.as_str()) {
             self.terminal_status = "Hosted terminal принадлежит другой вкладке: ввод удерживается".into();
             return false;
@@ -5116,14 +5120,14 @@ impl Ui {
     /// Propose the view's real grid to the owned PTY exactly once per distinct
     /// size. A poll at the same size does not send another resize.
     fn maybe_resize_terminal(&mut self, ui: &AppWindow) {
-        if self.terminal.is_none()
+        if self.terminal().is_none()
             || self.pending_terminal_return.is_some()
             || self.pending_terminal_remote.is_some()
             || self.terminal_resize_pending.is_some()
         {
             return;
         }
-        let Some(terminal) = self.terminal.as_ref() else { return; };
+        let Some(terminal) = self.terminal() else { return; };
         if self.state.active_session.as_deref() != Some(terminal.session_id.as_str()) || terminal.renderer_token.is_empty() {
             return;
         }
@@ -5162,7 +5166,7 @@ impl Ui {
             pending.request_id == command.request_id);
         if !matches { return; }
         let Some(pending) = self.terminal_resize_pending.take() else { return; };
-        if self.terminal.as_ref().is_none_or(|terminal| terminal.terminal_id != pending.terminal_id) {
+        if self.terminal().is_none_or(|terminal| terminal.terminal_id != pending.terminal_id) {
             return;
         }
         if host.outcome != "accepted" {
@@ -5185,7 +5189,7 @@ impl Ui {
     fn poll_terminal(&mut self, ui: &AppWindow) {
         self.pump_terminal_open();
         self.maybe_resize_terminal(ui);
-        if self.terminal.is_none()
+        if self.terminal().is_none()
             || self.pending_terminal_return.is_some()
             || self.pending_terminal_remote.is_some()
             || self.terminal_snapshot_request.is_some()
@@ -5193,7 +5197,7 @@ impl Ui {
         {
             return;
         }
-        let Some(terminal) = self.terminal.as_ref() else { return; };
+        let Some(terminal) = self.terminal() else { return; };
         if self.state.active_session.as_deref() != Some(terminal.session_id.as_str()) { return; }
         let terminal_id = terminal.terminal_id.clone();
         let session = terminal.session_id.clone();
@@ -5216,7 +5220,7 @@ impl Ui {
         view: &fractal_execution::presentation::SessionView,
         raw: &Value,
     ) {
-        if self.terminal.is_none()
+        if self.terminal().is_none()
             || view.summary.id != self.terminal_session
             || self.client.host_epoch != self.terminal_host_epoch
             || view.terminal.lease != "terminal"
@@ -5225,12 +5229,12 @@ impl Ui {
             return;
         }
         let hosted = HostedView::from_value(raw);
-        if let Some(terminal) = self.terminal.as_ref() {
+        if let Some(terminal) = self.terminal() {
             if !hosted.terminal_id.is_empty() && hosted.terminal_id != terminal.terminal_id {
                 return;
             }
         }
-        if let Some(terminal) = self.terminal.as_mut() {
+        if let Some(terminal) = self.terminal_mut() {
             terminal.background = hosted.background;
         }
         self.terminal_background = hosted.background;
@@ -5273,7 +5277,7 @@ impl Ui {
             return;
         };
         if self.emergency.is_some() { self.status = "Аварийный терминал уже открыт".into(); return; }
-        if self.terminal.is_some() || self.pending_terminal_open.is_some()
+        if self.terminal().is_some() || self.pending_terminal_open.is_some()
             || self.pending_terminal_remote.is_some() || self.pending_terminal_return.is_some()
         {
             self.status = "Сначала завершите переход hosted terminal".into();
@@ -5353,7 +5357,7 @@ impl Ui {
 
     fn terminal_reclaim(&mut self) {
         if self.emergency.is_some() || !self.emergency_endpoint.is_empty() { self.reclaim_emergency(); }
-        else if self.terminal_open || self.terminal.is_some() { self.terminal_close(); }
+        else if self.terminal_open || self.terminal().is_some() { self.terminal_close(); }
     }
 
     fn terminal_send(&mut self, text: &str) {
@@ -5361,7 +5365,7 @@ impl Ui {
             self.terminal_status = "Ввод удерживается до accepted terminal.lease owner gui".into();
             return;
         }
-        if self.terminal.is_none() {
+        if self.terminal().is_none() {
             self.terminal_status = "Ввод удерживается: hosted terminal ещё не привязан".into();
             return;
         }
@@ -5398,7 +5402,7 @@ impl Ui {
     }
 
     fn terminal_paste(&mut self) {
-        if self.pending_terminal_return.is_some() || self.terminal.is_none() {
+        if self.pending_terminal_return.is_some() || self.terminal().is_none() {
             self.terminal_send("");
             return;
         }
@@ -5413,7 +5417,7 @@ impl Ui {
     }
 
     fn terminal_copy(&mut self) {
-        let text = self.terminal.as_ref()
+        let text = self.terminal()
             .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
             .and_then(|terminal| r4::selected_terminal_text(&terminal.terminal_id)
                 .or_else(|| terminal.snapshot.selection_text()));
@@ -5433,7 +5437,7 @@ impl Ui {
             self.terminal_status = "Ввод удерживается до accepted terminal.lease owner gui".into();
             return;
         }
-        if self.terminal.is_none() {
+        if self.terminal().is_none() {
             self.terminal_status = "Enter удерживается: hosted terminal ещё не привязан".into();
             return;
         }
@@ -5467,7 +5471,7 @@ impl Ui {
             self.status = "Открытие native TUI отменено; draft сохранён".into();
             return;
         }
-        if self.terminal.is_none() {
+        if self.terminal().is_none() {
             self.terminal_open = false;
             self.terminal_status.clear();
             return;
@@ -5478,7 +5482,7 @@ impl Ui {
             thread_id: self.terminal_thread.clone(),
         };
         let contract = self.terminal_contract.clone();
-        let terminal_id = self.terminal.as_ref().expect("checked terminal").terminal_id.clone();
+        let terminal_id = self.terminal().expect("checked terminal").terminal_id.clone();
         let failed = self.terminal_return_failure.as_ref().is_some_and(|failure|
             return_failure_matches(failure, &session_id, &terminal_id, self.client.host_epoch, &binding));
         if failed {
@@ -5519,7 +5523,7 @@ impl Ui {
             self.terminal_status = "Проверка возврата устарела".into();
             return;
         }
-        let Some(current) = self.terminal.as_ref() else {
+        let Some(current) = self.terminal() else {
             self.terminal_status = "Возврат ввода не подтверждён".into();
             return;
         };
@@ -5562,7 +5566,7 @@ impl Ui {
         self.terminal_endpoint = binding.endpoint.clone();
         self.terminal_thread = binding.thread_id.clone();
         self.terminal_contract.merge(&view_contract);
-        if let Some(current) = self.terminal.as_mut() {
+        if let Some(current) = self.terminal_mut() {
             current.binding = binding.clone();
             current.contract.merge(&view_contract);
         }
@@ -5574,7 +5578,7 @@ impl Ui {
             self.terminal_status = "Ожидаю ответ host по предыдущему terminal lifecycle action".into();
             return;
         }
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.terminal() else {
             self.terminal_status = "Нет текущего hosted terminal для фона".into();
             return;
         };
@@ -5606,7 +5610,7 @@ impl Ui {
             self.terminal_status = "Ожидаю ответ host по предыдущему terminal lifecycle action".into();
             return;
         }
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.terminal() else {
             self.terminal_status = "Нет текущего hosted terminal для завершения".into();
             return;
         };
@@ -5656,7 +5660,7 @@ impl Ui {
             pending.request_id == command.request_id);
         if !matches { return; }
         let Some(mut pending) = self.pending_terminal_mutation.take() else { return; };
-        if !mutation_reply_matches(&pending, command, self.terminal.as_ref(), self.client.host_epoch) {
+        if !mutation_reply_matches(&pending, command, self.terminal(), self.client.host_epoch) {
             self.terminal_status = "Lifecycle reply не совпадает с frozen session/terminal/epoch/binding; current view не изменён".into();
             return;
         }
@@ -5666,7 +5670,7 @@ impl Ui {
         }
         let receipt_contract = TerminalContract::from_lease(&host.result);
         pending.contract.merge(&receipt_contract);
-        if let Some(terminal) = self.terminal.as_mut() { terminal.contract.merge(&receipt_contract); }
+        if let Some(terminal) = self.terminal_mut() { terminal.contract.merge(&receipt_contract); }
         self.terminal_contract.merge(&receipt_contract);
         match pending.kind {
             TerminalMutationKind::Background => {
@@ -5688,7 +5692,7 @@ impl Ui {
             pending.request_id == command.request_id);
         if !matches { return; }
         let Some(pending) = self.pending_terminal_verify.take() else { return; };
-        if !verify_reply_matches(&pending, command, self.terminal.as_ref(), self.client.host_epoch) {
+        if !verify_reply_matches(&pending, command, self.terminal(), self.client.host_epoch) {
             self.terminal_status = "Lifecycle verify reply устарел и не изменяет current view".into();
             return;
         }
@@ -5731,7 +5735,7 @@ impl Ui {
                 }
                 // A confirmed dead terminal cannot become live again under
                 // the same ID. Keep its renderer only for guarded handback.
-                if let Some(terminal) = self.terminal.as_mut() {
+                if let Some(terminal) = self.terminal_mut() {
                     terminal.snapshot.finished = true;
                 }
                 self.desk.set_terminal_state(&pending.session_id, &pending.terminal_id, false, false);
@@ -5749,7 +5753,7 @@ impl Ui {
         binding: &TerminalBinding,
         background: bool,
     ) {
-        let Some(terminal) = self.terminal.as_mut().filter(|terminal|
+        let Some(terminal) = self.terminals.get_mut(session_id).filter(|terminal|
             terminal.session_id == session_id
                 && terminal.terminal_id == terminal_id
                 && terminal.binding == *binding)
@@ -5785,7 +5789,7 @@ impl Ui {
             self.status = "Неизвестное действие терминала в журнале".into();
             return;
         }
-        if self.terminal.as_ref().is_some_and(|terminal| terminal.session_id == session_id) {
+        if self.terminals.contains_key(session_id) {
             if action == "finish" {
                 self.terminal_terminate_action();
             } else {
@@ -5793,7 +5797,7 @@ impl Ui {
             }
             return;
         }
-        if self.terminal.is_some() {
+        if self.terminal().is_some() {
             self.status = "Сначала верните управление текущему hosted terminal; чужой renderer не перехватывается".into();
             return;
         }
@@ -6036,6 +6040,10 @@ impl Ui {
         }
         self.save_view();
         self.reconcile_selected();
+        // Show this exact tab's own terminal and pending question, or none.
+        // Another tab's live PTY/question is not adopted and is not closed here.
+        self.sync_terminal_view_for_active();
+        self.refresh_permissions_for_active();
     }
 
     fn ensure_selected_header(&mut self) {
@@ -6711,9 +6719,9 @@ impl Ui {
             if expanded {
                 rows.extend(children.into_iter().map(|(id,_,title,provider)| {
                     let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
-                    let current = self.terminal.as_ref().filter(|terminal| terminal.session_id == *id);
+                    let current = self.terminals.get(id);
                     let (alive, background) = if let Some(current) = current {
-                        (!current.snapshot.finished, !current.snapshot.finished && self.terminal_background)
+                        (!current.snapshot.finished, !current.snapshot.finished && current.background)
                     } else {
                         (terminal.is_some_and(|row| row.terminal_alive), terminal.is_some_and(|row| row.terminal_background))
                     };
@@ -6731,9 +6739,9 @@ impl Ui {
             && (query.is_empty() || format!("{title} {provider}").to_lowercase().contains(&query)))
             .map(|(id,_,title,provider)| {
                 let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
-                let current = self.terminal.as_ref().filter(|terminal| terminal.session_id == *id);
+                let current = self.terminals.get(id);
                 let (alive, background) = if let Some(current) = current {
-                    (!current.snapshot.finished, !current.snapshot.finished && self.terminal_background)
+                    (!current.snapshot.finished, !current.snapshot.finished && current.background)
                 } else {
                     (terminal.is_some_and(|row| row.terminal_alive), terminal.is_some_and(|row| row.terminal_background))
                 };
@@ -6770,7 +6778,7 @@ impl Ui {
         self.sync_bridge(ui);
         let owned = self.terminal_owned_by_active();
         ui.set_terminal_status(if owned { self.terminal_status.clone() } else { String::new() }.into());
-        let projection = self.terminal.as_ref()
+        let projection = self.terminal()
             .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
             .map(|terminal| terminal.snapshot.clone());
         r4::set_terminal_projection(projection);
@@ -6780,12 +6788,79 @@ impl Ui {
     /// The owned PTY survives tab changes, but its view/input belongs only to
     /// the active owner. Another tab must never show another session's grid or
     /// accept its input.
+    /// The hosted terminal owned by the exact active session, if any. A
+    /// terminal of another tab stays in `terminals` and is never reused for
+    /// this tab: renderer token, binding and pending state are per session.
+    fn terminal(&self) -> Option<&RemoteTerminal> {
+        let active = self.state.active_session.as_deref()?;
+        self.terminals.get(active)
+    }
+
+    fn terminal_mut(&mut self) -> Option<&mut RemoteTerminal> {
+        let active = self.state.active_session.clone()?;
+        self.terminals.get_mut(&active)
+    }
+
+    /// Test-only way to install an exact hosted terminal for a session without
+    /// a host round trip; it records the same per-session state as an open.
+    #[cfg(test)]
+    fn set_terminal_for_test(&mut self, terminal: RemoteTerminal) {
+        self.terminals.insert(terminal.session_id.clone(), terminal);
+        self.sync_terminal_view_for_active();
+    }
+
+    /// Project only this tab's addressed questions. Returning to a tab shows
+    /// its still-pending question at once; another tab never inherits it.
+    fn refresh_permissions_for_active(&mut self) {
+        let active = self.state.active_session.clone();
+        self.permissions = self.snapshot.permissions.iter()
+            .filter(|permission| active.as_ref() == Some(&permission.session_id))
+            .cloned()
+            .collect();
+    }
+    /// Refresh the active-tab terminal view mirrors from the per-session
+    /// store. A tab without its own entry is closed here even when another
+    /// tab owns a live PTY. This is a local view switch: no host close, no
+    /// lease change, no automatic background.
+    fn sync_terminal_view_for_active(&mut self) {
+        let active = self.state.active_session.clone();
+        if let Some(terminal) = active.as_deref().and_then(|id| self.terminals.get(id)) {
+            self.terminal_open = true;
+            self.terminal_background = terminal.background;
+            self.terminal_session = terminal.session_id.clone();
+            self.terminal_endpoint = terminal.binding.endpoint.clone();
+            self.terminal_thread = terminal.binding.thread_id.clone();
+            self.terminal_host_epoch = terminal.host_epoch;
+            self.terminal_contract = terminal.contract.clone();
+            self.terminal_size = (terminal.snapshot.cols, terminal.snapshot.rows);
+            self.terminal_snapshot_at = Instant::now();
+            self.terminal_snapshot_request = None;
+            self.terminal_resize_pending = None;
+            self.terminal_status = format!("Hosted terminal {} · возобновлён", terminal.terminal_id);
+            return;
+        }
+        let opening = self.pending_terminal_open.as_ref().is_some_and(|pending|
+                Some(pending.session_id.as_str()) == active.as_deref())
+            || self.pending_terminal_remote.as_ref().is_some_and(|pending|
+                Some(pending.session_id.as_str()) == active.as_deref());
+        if opening { return; }
+        self.terminal_open = false;
+        self.terminal_background = false;
+        self.terminal_status.clear();
+        self.terminal_session.clear();
+        self.terminal_endpoint.clear();
+        self.terminal_thread.clear();
+        self.terminal_host_epoch = 0;
+        self.terminal_contract = TerminalContract::default();
+        self.terminal_snapshot_request = None;
+        self.terminal_resize_pending = None;
+        self.terminal_size = (0, 0);
+    }
+
     fn terminal_owned_by_active(&self) -> bool {
         if !self.terminal_open { return false; }
         let active = self.state.active_session.as_deref();
-        if let Some(terminal) = self.terminal.as_ref() {
-            return active == Some(terminal.session_id.as_str());
-        }
+        if self.terminal().is_some() { return true; }
         self.pending_terminal_open.as_ref().is_some_and(|pending| active == Some(pending.session_id.as_str()))
             || self.pending_terminal_remote.as_ref().is_some_and(|pending| active == Some(pending.session_id.as_str()))
             || self.pending_terminal_return.as_ref().is_some_and(|pending| active == Some(pending.session_id.as_str()))
@@ -6793,7 +6868,7 @@ impl Ui {
 
     fn sync_bridge(&mut self, ui: &AppWindow) {
         let owned = self.terminal_owned_by_active();
-        let text = self.terminal.as_ref()
+        let text = self.terminal()
             .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
             .map(|terminal| terminal.snapshot.text.clone())
             .unwrap_or_default();
@@ -6924,7 +6999,7 @@ impl Ui {
         ui.set_provider(provider.clone().into());
         // The inline terminal's own CLI identity. It may differ from the
         // currently shown composer choice; the terminal text must use this one.
-        let terminal_provider = self.terminal.as_ref().and_then(|terminal| {
+        let terminal_provider = self.terminal().and_then(|terminal| {
             self.state.session(&terminal.session_id).map(|session| session.provider.clone())
                 .or_else(|| self.desk.sessions.iter().find(|row| row.id == terminal.session_id).map(|row| row.provider.clone()))
         }).map(|provider| provider_display(provider.as_str()).to_string()).unwrap_or_default();
@@ -7867,7 +7942,7 @@ fn main() -> Result<(), slint::PlatformError> {
     terminal_timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
         if let Some(ui) = weak_terminal.upgrade() {
             let mut st = state_terminal.borrow_mut();
-            if st.terminal.is_some() || st.terminal_open { st.sync(&ui); }
+            if st.terminal().is_some() || st.terminal_open { st.sync(&ui); }
         }
     });
 
@@ -7894,4 +7969,294 @@ fn main() -> Result<(), slint::PlatformError> {
     let code = EXIT_CODE.load(Ordering::SeqCst);
     if code != 0 { std::process::exit(code); }
     Ok(())
+}
+
+// POST-AUDIT-20261119-r9 · behavioural A/B terminal-ownership regression.
+// Drives the production Ui handlers (open_terminal_with_input, select_session,
+// on_terminal_* reply handlers, terminal_send_input) through the real Viewer
+// lanes over an in-memory recording transport. No named pipe, no GUI input.
+#[cfg(test)]
+mod ab_tab_terminal_tests {
+    use super::*;
+    use fractal_execution::protocol::WireReply;
+    use fractal_execution::model::CommandReceipt;
+    use fractal_execution::viewer::ViewerTransport;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const EPOCH: u64 = 7;
+
+    #[derive(Clone)]
+    struct FakeHost {
+        sent: Arc<Mutex<Vec<CommandEnvelope>>>,
+    }
+
+    impl FakeHost {
+        fn new() -> Self { Self { sent: Arc::new(Mutex::new(Vec::new())) } }
+        fn sent(&self) -> Vec<CommandEnvelope> { self.sent.lock().unwrap().clone() }
+        fn count(&self, op: &str, session: &str) -> usize {
+            self.sent().iter().filter(|c| c.op == op && session_of(c) == session).count()
+        }
+    }
+
+    fn session_of(command: &CommandEnvelope) -> &str {
+        command.target.get("session_id").and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn terminal_view(session: &str) -> Value {
+        serde_json::json!({
+            "endpoint": format!("ep-{session}"),
+            "thread_id": format!("th-{session}"),
+            "cwd": "C:/tmp/ab-project",
+            "available": true,
+            "lease": "terminal",
+            "input_generation": 3,
+            "peer_generation": 1,
+            "connection_seq": 1,
+            "lease_token": format!("tok-{session}"),
+            "peer_connected": true,
+            "managed_terminal_id": format!("term-{session}"),
+            "hosted_alive": true,
+            "renderer_available": false,
+            "background": false,
+            "history": true,
+            "reason": ""
+        })
+    }
+
+    fn session_view(session: &str) -> Value {
+        serde_json::json!({
+            "summary": {
+                "id": session, "project_id": "proj", "title": session, "provider": "codex",
+                "updated_at": 1, "message_count": 1, "draft_revision": 0, "config_revision": 0,
+                "mode": "chat", "work_id": null, "recovery_state": "idle", "terminal_id": "",
+                "terminal_alive": false, "terminal_background": false
+            },
+            "draft": "", "draft_revision": 0, "attachment_refs": [],
+            "config": {
+                "revision": 0, "requested_model": "m", "requested_effort": "high",
+                "requested_mode": null, "effective_model": null, "effective_effort": null,
+                "effective_mode": null, "pending": false, "models": [], "modes": [], "session_trust": true
+            },
+            "runtime": {
+                "outcome": null, "native_background_pending": false, "actor_pinned": null,
+                "scope_hold_reason": null, "owned_active_processes": null, "owned_baseline_processes": null,
+                "session_id": session, "actor_id": null, "attempt_id": null, "connection_epoch": null,
+                "host_epoch": EPOCH, "phase": "ready", "busy": false, "ready": true,
+                "observed_at": 1, "cause": null, "timings": []
+            },
+            "permissions": [], "commands_status": "", "commands": [], "attachment_capabilities": [],
+            "recovery": {
+                "state": "idle", "reason": null, "can_reattach": false, "can_continue": false,
+                "continuation_kind": null, "basis_revision": 0, "outcome": "", "linked_id": "",
+                "source_attempt": ""
+            },
+            "instructions": [],
+            "terminal": terminal_view(session)
+        })
+    }
+
+    impl ViewerTransport for FakeHost {
+        fn call(&self, command: CommandEnvelope, _timeout: Duration) -> std::io::Result<WireReply> {
+            self.sent.lock().unwrap().push(command.clone());
+            let session = session_of(&command).to_string();
+            let result = match command.op.as_str() {
+                OP_SESSION_INSPECT => session_view(&session),
+                OP_TERMINAL_ATTACH | OP_TERMINAL_OPEN => serde_json::json!({
+                    "terminal_id": format!("term-{session}"),
+                    "renderer_token": format!("tok-{session}")
+                }),
+                _ => serde_json::json!({}),
+            };
+            Ok(WireReply {
+                protocol: PROTOCOL,
+                kind: "reply".into(),
+                receipt: CommandReceipt {
+                    request_id: command.request_id.clone(),
+                    op: command.op.clone(),
+                    outcome: "accepted".into(),
+                    code: String::new(),
+                    message: String::new(),
+                    seq: 1,
+                    at_ms: 1,
+                    result,
+                },
+                snapshot_seq: 1,
+                snapshot: None,
+            })
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        let mut a = fractal_execution::Session::new("codex", "A");
+        a.id = "A".into();
+        a.draft = "draft-A".into();
+        a.messages = vec![ChatMessage { id: "msg-a1".into(), role: "assistant".into(), body: "A history head".into(), ..Default::default() }];
+        let mut b = fractal_execution::Session::new("codex", "B");
+        b.id = "B".into();
+        b.draft = "draft-B".into();
+        b.messages = vec![ChatMessage { id: "msg-b1".into(), role: "assistant".into(), body: "B history head".into(), ..Default::default() }];
+        let mut project = fractal_execution::Project::default();
+        project.id = "proj".into();
+        project.name = "AB".into();
+        project.path = "C:/tmp/ab-project".into();
+        project.sessions = vec![a, b];
+        project.active_session = Some("A".into());
+        let mut state = AppState::default();
+        state.projects = vec![project];
+        state.active_project = Some("proj".into());
+        state.active_session = Some("A".into());
+        Snapshot {
+            protocol: PROTOCOL,
+            kind: "snapshot".into(),
+            home: "C:/tmp/ab-home".into(),
+            host_epoch: EPOCH,
+            seq: 1,
+            state,
+            catalogs: Default::default(),
+            contexts: Default::default(),
+            connected_sessions: Vec::new(),
+            permissions: vec![PermissionView {
+                session_id: "A".into(),
+                connection_epoch: 0,
+                request: PermissionRequest {
+                    id: "ask-A".into(),
+                    title: "A asks: allow the exact tool?".into(),
+                    detail: "Only tab A may answer this question.".into(),
+                    options: Vec::new(),
+                },
+            }],
+            status_line: String::new(),
+            process_label: String::new(),
+            process_text: String::new(),
+            notices: Vec::new(),
+            history_truncated: false,
+            runtime: Default::default(),
+            runtime_truncated: false,
+        }
+    }
+
+    fn attach_count(fake: &FakeHost, session: &str) -> usize {
+        fake.sent().iter().filter(|c| {
+            matches!(c.op.as_str(), OP_TERMINAL_ATTACH | OP_TERMINAL_OPEN) && session_of(c) == session
+        }).count()
+    }
+
+    fn pump(ui: &mut Ui, fake: &FakeHost, want: impl Fn(&Ui, &FakeHost) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ui.poll_host();
+            if want(ui, fake) { return true; }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Poll until this exact tab's terminal is ready enough to accept input,
+    /// then send one write. Handles the asynchronous attach round trip.
+    fn send_when_ready(ui: &mut Ui, text: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ui.poll_host();
+            if ui.terminal_send_input(text) { return true; }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Wait until the transport has recorded a command, without draining its
+    /// reply. This is how a reply is made to arrive after a later tab switch.
+    fn wait_sent(fake: &FakeHost, op: &str, session: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if fake.count(op, session) >= 1 { return true; }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn wait_last_write(fake: &FakeHost, session: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if last_write(fake).is_some_and(|c| session_of(&c) == session) { return true; }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn last_write(fake: &FakeHost) -> Option<CommandEnvelope> {
+        fake.sent().into_iter().rev().find(|c| c.op == OP_TERMINAL_WRITE)
+    }
+
+    fn trace(fake: &FakeHost) -> Vec<(String, String)> {
+        fake.sent().iter().map(|c| (c.op.clone(), session_of(c).to_string())).collect()
+    }
+
+    #[test]
+    fn ab_tab_terminal_is_owned_and_routed_per_session() {
+        let fake = FakeHost::new();
+        let viewer = Viewer::over_transport(EPOCH, Box::new(fake.clone()), Box::new(fake.clone()))
+            .expect("in-memory viewer lanes");
+        let mut ui = Ui::from_snapshot(PathBuf::from("C:/tmp/ab-home"), viewer, snapshot(), None);
+        // The user is on tab A in the same project.
+        ui.select_session("A");
+        assert_eq!(ui.state.active_session.as_deref(), Some("A"));
+
+        // A opens its own hosted terminal through the production handler path.
+        ui.open_terminal_with_input(None);
+        // A already has a queued write; its reply is drained only after B is
+        // active (we deliberately do not poll again here).
+        assert!(send_when_ready(&mut ui, "late-a"), "A did not become writable: {:?}", trace(&fake));
+        assert!(wait_sent(&fake, OP_TERMINAL_WRITE, "A"), "A write was not recorded");
+        let write_a_late = last_write(&fake).expect("queued A write");
+
+        // The user selects B in the same project and opens B.
+        ui.select_session("B");
+        ui.open_terminal_with_input(None);
+        // B must get its OWN hosted terminal while A stays live. A header
+        // inspect alone is not an open: the distinguishing fact is B's own
+        // terminal.attach/open, which the old single-terminal UI never sent.
+        let opened_b = pump(&mut ui, &fake, |ui, fake| {
+            attach_count(fake, "B") >= 1 && ui.terminal_owned_by_active()
+        });
+        assert!(opened_b,
+            "B did not get its own hosted terminal while A's terminal stayed open: {:?}",
+            trace(&fake));
+        // This drains A's late write reply before B's own write.
+        assert!(send_when_ready(&mut ui, "echo b"), "B did not become writable: {:?}", trace(&fake));
+        assert!(wait_last_write(&fake, "B"), "B write was not recorded");
+        let write_b = last_write(&fake).expect("B terminal.write");
+        assert_eq!(write_b.payload.get("terminal_id").and_then(Value::as_str), Some("term-B"));
+        assert_eq!(write_b.payload.get("renderer_token").and_then(Value::as_str), Some("tok-B"));
+        assert_eq!(write_a_late.payload.get("terminal_id").and_then(Value::as_str), Some("term-A"));
+
+        // A's draft, pending question and history head survive B's open and
+        // are not swapped with B's.
+        assert_eq!(ui.state.session("A").map(|s| s.draft.as_str()), Some("draft-A"));
+        assert_eq!(ui.state.session("A").and_then(|s| s.messages.first()).map(|m| m.id.as_str()), Some("msg-a1"));
+        assert_eq!(ui.state.session("B").and_then(|s| s.messages.first()).map(|m| m.id.as_str()), Some("msg-b1"));
+        assert!(ui.snapshot.permissions.iter().any(|p| p.session_id == "A" && p.request.id == "ask-A"),
+            "A's addressed question was dropped when B opened");
+        assert!(!ui.permissions.iter().any(|p| p.request.id == "ask-A"),
+            "A's question must not be projected onto B");
+
+        // Switching back reuses A's exact PTY/token; it is not reopened.
+        let inspect_a_before = fake.count(OP_SESSION_INSPECT, "A");
+        ui.select_session("A");
+        assert!(ui.terminal_owned_by_active(), "A's terminal view was not restored");
+        assert!(send_when_ready(&mut ui, "echo a"), "A terminal was not writable after return");
+        assert!(wait_last_write(&fake, "A"), "returned A write was not recorded");
+        let write_a = last_write(&fake).expect("A terminal.write");
+        assert_eq!(write_a.payload.get("terminal_id").and_then(Value::as_str), Some("term-A"));
+        assert_eq!(write_a.payload.get("renderer_token").and_then(Value::as_str), Some("tok-A"));
+        assert_eq!(fake.count(OP_SESSION_INSPECT, "A"), inspect_a_before,
+            "A was inspected/reopened instead of reusing its live PTY");
+        assert_eq!(ui.state.session("A").map(|s| s.draft.as_str()), Some("draft-A"));
+        assert_eq!(ui.state.session("A").and_then(|s| s.messages.first()).map(|m| m.id.as_str()), Some("msg-a1"));
+        assert!(ui.permissions.iter().any(|p| p.session_id == "A" && p.request.id == "ask-A"));
+
+        // A tab switch must not close, background or terminate the other tab.
+        for op in [OP_TERMINAL_CLOSE, OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE] {
+            assert_eq!(fake.sent().iter().filter(|c| c.op == op).count(), 0,
+                "{op} was sent by a tab switch");
+        }
+    }
 }

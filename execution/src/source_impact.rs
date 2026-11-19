@@ -149,6 +149,26 @@ pub fn relate_envelope(envelope: &serde_json::Value, links: &[BasisLink]) -> Res
     Ok(relate(&fragment_from_value(envelope)?, links))
 }
 
+/// Consumer seam for the shipped `fgraph impact ... --json` producer.
+///
+/// The whole stdout is one versioned envelope. Anything that is not a JSON
+/// object (a human line, an error banner, empty output) is refused before any
+/// work is classified, so a failed graph call cannot be read as "no related
+/// work". This does not start a graph process, open a database, or grant
+/// authority.
+pub fn relate_cli_stdout(stdout: &str, links: &[BasisLink]) -> Result<SourceImpact, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("fgraph produced no output".to_string());
+    }
+    let envelope: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("fgraph stdout is not one JSON envelope: {err}"))?;
+    if !envelope.is_object() {
+        return Err("fgraph stdout is not one JSON envelope".to_string());
+    }
+    relate_envelope(&envelope, links)
+}
+
 fn classify(link: &BasisLink, fragment: &FragmentInput, hash_ok: bool) -> Result<(), &'static str> {
     if link.work_id.trim().is_empty() || link.basis_id.trim().is_empty() {
         return Err("missing_basis");
@@ -217,3 +237,48 @@ fn req_bool(value: &serde_json::Value, key: &str) -> Result<bool, String> {
         .and_then(|item| item.as_bool())
         .ok_or_else(|| format!("fragment.{key} is required"))
 }
+
+#[cfg(test)]
+mod stdout_tests {
+    use super::*;
+
+    fn fresh_stdout() -> (String, String) {
+        let bytes = b"pub fn alpha() {}\n";
+        let sha = format!("{:x}", Sha256::digest(bytes));
+        let envelope = format!(
+            r#"{{"schema":"fgraph.envelope.v1","fragment":{{"schema":"fgraph.fragment.v1","path":"src/a.rs","line_start":1,"line_end":1,"file_sha256":"{sha}","excerpt_sha256":"{sha}","excerpt":"pub fn alpha() {{}}\n","coverage":"known","freshness":"FRESH","addressed":true,"usable_as_known":true,"excerpt_truncated":false}}}}"#
+        );
+        (envelope, sha)
+    }
+
+    #[test]
+    fn one_json_envelope_is_classified_as_a_basis() {
+        let (stdout, sha) = fresh_stdout();
+        let link = BasisLink {
+            work_id: "w1".into(),
+            basis_id: "b1".into(),
+            kind: "basis".into(),
+            source_path: "src/a.rs".into(),
+            source_sha256: sha,
+            independent: false,
+        };
+        let impact = relate_cli_stdout(&stdout, &[link]).expect("envelope");
+        assert_eq!(impact.related_works.len(), 1);
+        assert!(impact.not_causal.is_empty());
+    }
+
+    #[test]
+    fn human_or_empty_stdout_is_refused_not_read_as_no_related_work() {
+        let link = BasisLink {
+            work_id: "w1".into(),
+            basis_id: "b1".into(),
+            kind: "basis".into(),
+            source_path: "src/a.rs".into(),
+            source_sha256: "00".into(),
+            independent: false,
+        };
+        assert!(relate_cli_stdout("fgraph impact: ok\nfragment: ...", &[link.clone()]).is_err());
+        assert!(relate_cli_stdout("   ", &[link]).is_err());
+    }
+}
+

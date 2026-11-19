@@ -11,7 +11,7 @@
 //! the existing owner-lock inspection before any copy starts.
 
 use crate::error::{ReleaseError, Result};
-use crate::hash::{copy_tree, fingerprint_tree, sha256_file, FileFingerprint};
+use crate::hash::{copy_tree, fingerprint_tree, sha256_bytes, sha256_file, FileFingerprint};
 use crate::manifest::now_ms;
 use crate::restore::{run_restore_case, RestoreCaseReport};
 use fractal_execution::bounded::{normal_text, scratch_paths, scratch_shape_ok, LEGACY_NOPROJECT_DIR, NOPROJECT_DIR};
@@ -27,6 +27,50 @@ use std::path::{Path, PathBuf};
 
 const BACKUP_MANIFEST: &str = "backup-manifest.json";
 const LOCK_NAMES: &[&str] = &["owner.lock", "window.instance.lock"];
+
+/// Native host-owned Workbench identity. Packaging never writes this file; it
+/// carries the exact bytes and records their provenance in the backup manifest.
+pub const OWNER_FILE: &str = "owner.json";
+pub const OWNER_SCHEMA: &str = "fractal.workbench.owner.v1";
+pub const PROVENANCE_CONFIRMED: &str = "confirmed";
+pub const PROVENANCE_LEGACY: &str = "legacy";
+pub const PROVENANCE_ABSENT: &str = "absent";
+const MAX_OWNER_BYTES: u64 = 64 * 1024;
+
+/// Confirmed origin of one backup. `owner_id` is copied from the native
+/// `owner.json`; it is never derived from memory rows or a path at restore time.
+/// The native module is the single validator of the record.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Provenance {
+    pub rel: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub owner_id: String,
+    pub schema: String,
+    /// Opaque identity of this backup, recorded so a restored origin can be
+    /// checked against the provenance that produced it.
+    pub backup_id: String,
+    /// `new` or `restored` (native `OwnerOrigin` tag).
+    pub origin: String,
+    pub origin_source_owner_id: String,
+    pub origin_backup_id: String,
+    /// For a legacy archive only: the pre-owner path-derived identity recorded
+    /// from the verified source home, named for the explicit native restore
+    /// route. Empty for a confirmed archive.
+    pub legacy_owner_id: String,
+    pub source_home: String,
+    pub source_home_key: String,
+    pub state: String,
+    /// True when the source home passed the existing backup trust preflight
+    /// (current state, offline owner, journal and control). A legacy archive is
+    /// migrated automatically only from such a trusted origin.
+    #[serde(default)]
+    pub trusted: bool,
+    /// True only when an explicit legacy restore wrote a new restored-origin
+    /// `owner.json` into the staged home. A confirmed archive is always false.
+    #[serde(default)]
+    pub written: bool,
+}
 
 /// One no-project conversation whose working files are carried by the backup.
 /// `source` is `workbench` for `<home>/noproject/<id>` and `legacy` for the one
@@ -51,6 +95,8 @@ pub struct BackupManifest {
     pub files: Vec<FileFingerprint>,
     #[serde(default)]
     pub scratch: Vec<ScratchEntry>,
+    #[serde(default)]
+    pub provenance: Provenance,
     pub excluded: Vec<String>,
 }
 
@@ -65,6 +111,7 @@ pub struct HomeBackupReport {
     pub mem_present: bool,
     pub files: Vec<FileFingerprint>,
     pub scratch: Vec<ScratchEntry>,
+    pub provenance: Provenance,
     pub manifest_sha256: String,
     pub created_at_ms: u64,
 }
@@ -82,6 +129,7 @@ pub struct HomeRestoreReport {
     pub mem_present: bool,
     pub mem_restore: Option<RestoreCaseReport>,
     pub scratch: Vec<ScratchEntry>,
+    pub provenance: Provenance,
     pub files: Vec<FileFingerprint>,
     pub published: bool,
     pub checked_at_ms: u64,
@@ -299,6 +347,301 @@ fn scratch_entry(session_id: &str, stored: &str, source: &str, dir: &Path) -> Re
     })
 }
 
+fn canonical_source_key(home: &Path) -> String {
+    let canonical = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    fractal_execution::ipc::home_key(&canonical)
+}
+
+fn owner_err(error: fractal_execution::workbench_owner::OwnerError) -> ReleaseError {
+    ReleaseError::new(error.code(), error.to_string())
+}
+
+/// Refuse links/reparse points and oversized owner metadata before reading it.
+fn owner_file_metadata(path: &Path, code: &str) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(ReleaseError::new(
+                    code,
+                    format!("{} is not a regular file", path.display()),
+                ));
+            }
+            if metadata.len() > MAX_OWNER_BYTES {
+                return Err(ReleaseError::new(
+                    code,
+                    format!("{} is larger than {MAX_OWNER_BYTES} bytes", path.display()),
+                ));
+            }
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ReleaseError::new(code, format!("{}: {error}", path.display()))),
+    }
+}
+
+/// Read the native-published owner record of the source home. No owner is ever
+/// derived here: a missing file is recorded as a legacy origin, not invented.
+fn inspect_provenance(home: &Path, backup_id: &str, trusted: bool) -> Result<Provenance> {
+    let source_home = home.display().to_string();
+    let source_home_key = canonical_source_key(home);
+    let path = home.join(OWNER_FILE);
+    if owner_file_metadata(&path, "owner_metadata_invalid")?.is_none() {
+        return Ok(Provenance {
+            rel: OWNER_FILE.into(),
+            backup_id: backup_id.into(),
+            legacy_owner_id: format!("local:{source_home_key}"),
+            source_home,
+            source_home_key,
+            state: PROVENANCE_LEGACY.into(),
+            trusted,
+            ..Default::default()
+        });
+    }
+    let bytes = fs::read(&path)?;
+    let record = fractal_execution::workbench_owner::read_record(home)
+        .map_err(owner_err)?
+        .ok_or_else(|| {
+            ReleaseError::new(
+                "owner_provenance_missing",
+                "workbench owner metadata is missing; restore must supply verified provenance",
+            )
+        })?;
+    let mut provenance = Provenance {
+        rel: OWNER_FILE.into(),
+        bytes: bytes.len() as u64,
+        sha256: sha256_bytes(&bytes),
+        owner_id: record.owner_id.clone(),
+        schema: record.schema.clone(),
+        backup_id: backup_id.into(),
+        source_home,
+        source_home_key,
+        state: PROVENANCE_CONFIRMED.into(),
+        trusted: true,
+        ..Default::default()
+    };
+    match &record.origin {
+        fractal_execution::workbench_owner::OwnerOrigin::New => provenance.origin = "new".into(),
+        fractal_execution::workbench_owner::OwnerOrigin::Restored {
+            source_owner_id,
+            backup_id: origin_backup_id,
+        } => {
+            if source_owner_id != &record.owner_id {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    format!(
+                        "workbench owner metadata does not match the verified source: restored origin names {source_owner_id} but keeps {}",
+                        record.owner_id
+                    ),
+                ));
+            }
+            provenance.origin = "restored".into();
+            provenance.origin_source_owner_id = source_owner_id.clone();
+            provenance.origin_backup_id = origin_backup_id.clone();
+        }
+        fractal_execution::workbench_owner::OwnerOrigin::RestoredLegacy {
+            source_owner_id,
+            backup_id: origin_backup_id,
+        } => {
+            if source_owner_id != &record.owner_id {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    format!(
+                        "workbench owner metadata does not match the verified source: restored_legacy origin names {source_owner_id} but keeps {}",
+                        record.owner_id
+                    ),
+                ));
+            }
+            provenance.origin = "restored_legacy".into();
+            provenance.origin_source_owner_id = source_owner_id.clone();
+            provenance.origin_backup_id = origin_backup_id.clone();
+        }
+    }
+    Ok(provenance)
+}
+
+fn owner_staging_path(staging: &Path) -> PathBuf {
+    staging.join(OWNER_FILE)
+}
+
+/// Verify the archive's owner evidence without writing or selecting any owner.
+/// A confirmed record must be byte-identical to the manifest; an archive without
+/// one cannot be published by the standard route.
+fn verify_provenance(
+    staging: &Path,
+    manifest: &BackupManifest,
+    legacy_owner: Option<&str>,
+) -> Result<Provenance> {
+    let recorded = &manifest.provenance;
+    let state = if recorded.state.is_empty() {
+        PROVENANCE_LEGACY
+    } else {
+        recorded.state.as_str()
+    };
+    let path = owner_staging_path(staging);
+    match state {
+        PROVENANCE_CONFIRMED => {
+            if legacy_owner.is_some() {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    "workbench owner metadata does not match the verified source: --legacy-owner is only valid for a legacy archive",
+                ));
+            }
+            if owner_file_metadata(&path, "owner_provenance_mismatch")?.is_none() {
+                return Err(ReleaseError::new(
+                    "owner_provenance_missing",
+                    "workbench owner metadata is missing; restore must supply verified provenance",
+                ));
+            }
+            let bytes = fs::read(&path)?;
+            if bytes.len() as u64 != recorded.bytes || sha256_bytes(&bytes) != recorded.sha256 {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    format!(
+                        "workbench owner metadata does not match the verified source: archived owner.json is {} bytes/{} but the manifest records {} bytes/{}",
+                        bytes.len(),
+                        sha256_bytes(&bytes),
+                        recorded.bytes,
+                        recorded.sha256
+                    ),
+                ));
+            }
+            let record = fractal_execution::workbench_owner::read_record(staging)
+                .map_err(|error| {
+                    ReleaseError::new(
+                        "owner_provenance_mismatch",
+                        format!(
+                            "workbench owner metadata does not match the verified source: {error}"
+                        ),
+                    )
+                })?
+                .ok_or_else(|| {
+                    ReleaseError::new(
+                        "owner_provenance_missing",
+                        "workbench owner metadata is missing; restore must supply verified provenance",
+                    )
+                })?;
+            if record.schema != recorded.schema || record.owner_id != recorded.owner_id {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    format!(
+                        "workbench owner metadata does not match the verified source: archived {} / {}, manifest {} / {}",
+                        record.schema, record.owner_id, recorded.schema, recorded.owner_id
+                    ),
+                ));
+            }
+            let (origin, source_owner_id, origin_backup_id) = match &record.origin {
+                fractal_execution::workbench_owner::OwnerOrigin::New => ("new", "", ""),
+                fractal_execution::workbench_owner::OwnerOrigin::Restored {
+                    source_owner_id,
+                    backup_id,
+                } => ("restored", source_owner_id.as_str(), backup_id.as_str()),
+                fractal_execution::workbench_owner::OwnerOrigin::RestoredLegacy {
+                    source_owner_id,
+                    backup_id,
+                } => ("restored_legacy", source_owner_id.as_str(), backup_id.as_str()),
+            };
+            if origin != recorded.origin
+                || source_owner_id != recorded.origin_source_owner_id
+                || origin_backup_id != recorded.origin_backup_id
+            {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    format!(
+                        "workbench owner metadata does not match the verified source: origin {origin} ({source_owner_id}, {origin_backup_id}) vs manifest {} ({}, {})",
+                        recorded.origin, recorded.origin_source_owner_id, recorded.origin_backup_id
+                    ),
+                ));
+            }
+            if (origin == "restored" || origin == "restored_legacy")
+                && recorded.origin_source_owner_id != record.owner_id
+            {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    "workbench owner metadata does not match the verified source: restored origin must keep the verified owner id",
+                ));
+            }
+            Ok(recorded.clone())
+        }
+        PROVENANCE_LEGACY | PROVENANCE_ABSENT => {
+            if path.exists() {
+                return Err(ReleaseError::new(
+                    "owner_provenance_mismatch",
+                    format!(
+                        "workbench owner metadata does not match the verified source: archive contains {} but the manifest provenance state is {state}",
+                        path.display()
+                    ),
+                ));
+            }
+            if !recorded.trusted {
+                return Err(ReleaseError::new(
+                    "owner_provenance_missing",
+                    format!(
+                        "workbench owner metadata is missing; archive {} has no trustworthy source-home provenance for source key {}",
+                        manifest.source_home, recorded.source_home_key
+                    ),
+                ));
+            }
+            let expected = format!("local:{}", recorded.source_home_key);
+            if recorded.legacy_owner_id.is_empty() || recorded.legacy_owner_id != expected {
+                return Err(ReleaseError::new(
+                    "owner_provenance_missing",
+                    format!(
+                        "workbench owner metadata is missing; the legacy archive has no verified legacy owner id (manifest {}) for source key {}",
+                        recorded.legacy_owner_id, recorded.source_home_key
+                    ),
+                ));
+            }
+            // `--legacy-owner` is an optional assertion/override, never the
+            // normal path: a trusted legacy archive migrates automatically and
+            // the supplied value (if any) must be the verified identity.
+            if let Some(requested) = legacy_owner {
+                if requested != recorded.legacy_owner_id {
+                    return Err(ReleaseError::new(
+                        "owner_provenance_mismatch",
+                        format!(
+                            "workbench owner metadata does not match the verified source: --legacy-owner {requested} is not the verified legacy owner {}",
+                            recorded.legacy_owner_id
+                        ),
+                    ));
+                }
+            }
+            let requested = recorded.legacy_owner_id.as_str();
+            // Ordinary migration of a trusted legacy origin: keep the historical
+            // `local:<hex>` identity verbatim and mark it `restored_legacy`. The
+            // source DB rows are not touched or adopted.
+            use fractal_execution::workbench_owner::{
+                verify_restored, OwnerOrigin, OwnerRecord, SCHEMA,
+            };
+            let record = OwnerRecord {
+                schema: SCHEMA.into(),
+                owner_id: requested.to_string(),
+                created_at_ms: now_ms().min(i64::MAX as u64) as i64,
+                origin: OwnerOrigin::RestoredLegacy {
+                    source_owner_id: requested.to_string(),
+                    backup_id: recorded.backup_id.clone(),
+                },
+            };
+            verify_restored(&record, requested, &recorded.backup_id).map_err(owner_err)?;
+            let bytes = serde_json::to_vec_pretty(&record)?;
+            fs::write(&path, &bytes)?;
+            let mut migrated = recorded.clone();
+            migrated.owner_id = record.owner_id;
+            migrated.schema = record.schema;
+            migrated.bytes = bytes.len() as u64;
+            migrated.sha256 = sha256_bytes(&bytes);
+            migrated.origin = "restored_legacy".into();
+            migrated.origin_source_owner_id = requested.to_string();
+            migrated.origin_backup_id = recorded.backup_id.clone();
+            migrated.written = true;
+            Ok(migrated)
+        }
+        other => Err(ReleaseError::new(
+            "owner_provenance_mismatch",
+            format!("workbench owner metadata does not match the verified source: unknown provenance state {other:?}"),
+        )),
+    }
+}
+
 struct ScratchPlan {
     session_id: String,
     stored: String,
@@ -498,6 +841,8 @@ pub fn backup_home(source: &Path, backup: &Path) -> Result<HomeBackupReport> {
     // "corrupt state", and no archive byte is written before that check.
     let source_state = state_value(&source)?;
     let scratch_plans = plan_scratch(&source, &source_state)?;
+    let created_at_ms = now_ms();
+    let backup_id = format!("{}-{}", canonical_source_key(&source), created_at_ms);
     let class = classify(&source);
     if !matches!(class, StateClass::Current) {
         return Err(ReleaseError::new(
@@ -517,6 +862,11 @@ pub fn backup_home(source: &Path, backup: &Path) -> Result<HomeBackupReport> {
     fractal_control::Store::preflight(&source).map_err(|e| {
         ReleaseError::new("source_control", format!("control preflight failed: {e}"))
     })?;
+    // The source home passed the existing current/offline/journal/control
+    // checks. Only then does a missing owner.json become trusted legacy
+    // provenance; the historical identity is derived with the real
+    // `ipc::home_key` of this confirmed source home, never from DB rows.
+    let provenance = inspect_provenance(&source, &backup_id, true)?;
 
     copy_filtered(&source, &backup, false)?;
     let scratch = materialize_scratch(&backup, &scratch_plans)?;
@@ -524,9 +874,8 @@ pub fn backup_home(source: &Path, backup: &Path) -> Result<HomeBackupReport> {
     let control_present = backup.join("control.db").is_file();
     let journal_present = backup.join("command-journal-v1.jsonl").is_file();
     let mem_present = backup.join("mem").join("store.db").is_file();
-    let created_at_ms = now_ms();
     let manifest = BackupManifest {
-        schema: "fractal-home-backup/2".into(),
+        schema: "fractal-home-backup/3".into(),
         source_home: source.display().to_string(),
         created_at_ms,
         state_version: STATE_VERSION,
@@ -535,6 +884,7 @@ pub fn backup_home(source: &Path, backup: &Path) -> Result<HomeBackupReport> {
         mem_present,
         files: files.clone(),
         scratch: scratch.clone(),
+        provenance: provenance.clone(),
         excluded: LOCK_NAMES.iter().map(|s| (*s).to_string()).collect(),
     };
     let bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -549,19 +899,32 @@ pub fn backup_home(source: &Path, backup: &Path) -> Result<HomeBackupReport> {
         mem_present,
         files,
         scratch,
+        provenance,
         manifest_sha256: crate::hash::sha256_bytes(&bytes),
         created_at_ms,
     })
 }
 
-/// Restore a backup into a new home directory. The staging directory is
-/// complete and verified before one rename publishes it; a failure leaves the
-/// requested target absent.
+/// Restore with the standard route only (no legacy migration).
 pub fn restore_home(
     backup: &Path,
     authority: &Path,
     target: &Path,
     expected: &[String],
+) -> Result<HomeRestoreReport> {
+    restore_home_with_legacy(backup, authority, target, expected, None)
+}
+
+/// Restore a backup into a new home directory. The staging directory is
+/// complete and verified before one rename publishes it; a failure leaves the
+/// requested target absent. `legacy_owner` is the explicit legacy route: it must
+/// equal the verified legacy owner id recorded in the manifest.
+pub fn restore_home_with_legacy(
+    backup: &Path,
+    authority: &Path,
+    target: &Path,
+    expected: &[String],
+    legacy_owner: Option<&str>,
 ) -> Result<HomeRestoreReport> {
     let backup = absolute(backup)?;
     let authority = absolute(authority)?;
@@ -594,6 +957,7 @@ pub fn restore_home(
     copy_filtered(&backup, &staging, true)?;
 
     let result = (|| -> Result<HomeRestoreReport> {
+        let provenance = verify_provenance(&staging, &manifest, legacy_owner)?;
         let scratch = bind_restored_scratch(&staging, Path::new(&manifest.source_home))?;
         let mem_present = staging.join("mem").join("store.db").is_file();
         let mut mem_restore = None;
@@ -704,6 +1068,7 @@ pub fn restore_home(
             mem_present,
             mem_restore,
             scratch,
+            provenance,
             files,
             published: true,
             checked_at_ms: now_ms(),

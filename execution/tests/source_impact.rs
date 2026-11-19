@@ -1,7 +1,7 @@
 #[path = "../src/source_impact.rs"]
 mod source_impact;
 
-use source_impact::{fragment_from_value, relate, relate_envelope, BasisLink, FragmentInput, FRAGMENT_SCHEMA};
+use source_impact::{fragment_from_value, relate, relate_cli_stdout, relate_envelope, BasisLink, FragmentInput, FRAGMENT_SCHEMA};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -135,3 +135,68 @@ fn envelope_fragment_is_the_caller_seam() {
     assert_eq!(impact.related_works.len(), 1);
     assert!(fragment_from_value(&serde_json::json!({"schema": "other"})).is_err());
 }
+
+/// Dev regression over the real producer: one actual source change, classified by
+/// the shipped `fgraph impact --json` bytes. Runs only when the dev binary is
+/// available (`FGRAPH_BIN`, else `../target/post-audit/debug/fgraph.exe`); the
+/// shipped product has no fgraph producer today, so this is not a release gate.
+#[test]
+fn real_fgraph_source_change_is_not_a_related_work() {
+    let bin = std::env::var_os("FGRAPH_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/post-audit/debug/fgraph.exe"));
+    if !bin.is_file() {
+        eprintln!("skipping real fgraph regression: {} is absent", bin.display());
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+    let policy = tmp.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        serde_json::json!({"schema":"fgraph.policy.v1","allowed_roots":[root],"deny_globs":[]}).to_string(),
+    )
+    .unwrap();
+    let run = |command: &str, target: Option<&str>| -> String {
+        let mut args: Vec<String> = vec![command.into(), "--root".into(), root.display().to_string(), "--data".into(), data.display().to_string(), "--policy".into(), policy.display().to_string()];
+        if let Some(target) = target {
+            args.push("--target".into());
+            args.push(target.into());
+            args.push("--json".into());
+        }
+        let out = std::process::Command::new(&bin).args(&args).output().expect("run fgraph");
+        assert!(out.status.success(), "fgraph {} failed: {}", command, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+    run("index", None);
+    let before = run("impact", Some("src/a.rs"));
+    let value: serde_json::Value = serde_json::from_str(before.trim()).expect("one json envelope");
+    let sha = value["fragment"]["file_sha256"].as_str().unwrap().to_string();
+    let impact = relate_cli_stdout(
+        &before,
+        &[
+            basis("work-causal", "basis-1", "src/a.rs", &sha, "basis", false),
+            basis("work-mention", "doc-1", "src/a.rs", &sha, "doc_link", false),
+        ],
+    )
+    .unwrap();
+    assert_eq!(impact.related_works.len(), 1, "fresh basis is related");
+    assert!(impact.not_causal.iter().any(|item| item.work_id == "work-mention" && item.reason == "mention"));
+
+    std::fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 { 2 }\n").unwrap();
+    let after = run("impact", Some("src/a.rs"));
+    let impact = relate_cli_stdout(
+        &after,
+        &[basis("work-causal", "basis-1", "src/a.rs", &sha, "basis", false)],
+    )
+    .unwrap();
+    assert!(impact.related_works.is_empty(), "a changed source is not a fresh basis");
+    assert_eq!(impact.not_causal[0].reason, "other_source");
+    assert_eq!(impact.freshness, "STALE");
+}
+

@@ -1,7 +1,7 @@
-//! Fractal common execution authority.
+﻿//! Fractal common execution authority.
 //!
 //! The library owns the single per-home host: logical state, native adapter
-//! sessions, the demand-host IPC door, and the coordinated Codex(read-only) →
+//! sessions, the demand-host IPC door, and the coordinated Codex(read-only) в†’
 //! official dsh(workspace-write) work path. Slint stays in the window crate.
 
 pub mod admission;
@@ -40,6 +40,7 @@ pub mod protocol;
 pub mod source_impact;
 pub mod store;
 pub mod work;
+pub mod workbench_owner;
 
 pub use presentation::{
     ActivityView, AttachmentRef, CapabilityView, ChatSendResult, ConfigView, DraftAck,

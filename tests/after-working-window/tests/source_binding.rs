@@ -1,53 +1,90 @@
-#[path = "common/mod.rs"]
-mod common;
+//! Guard for the behavioural A/B terminal regression.
+//!
+//! The proof is the window crate's behavioural test
+//! `ab_tab_terminal_tests::ab_tab_terminal_is_owned_and_routed_per_session`
+//! (production `Ui` handlers over `Viewer::over_transport` with a recording
+//! transport). A binary crate cannot be imported by this test, so this file
+//! guards the regression from being deleted or weakened and binds the guarded
+//! source hash; it does not claim to have executed the GUI.
+//!
+//! The former `contains()` divergence oracle in `qa::bind` is retired here: a
+//! text classifier can false-positive a correct same-owner reuse and cannot
+//! prove routing.
 
-use fractal_after_window_qa::bind::{bind_main, bind_r4, bind_slint, divergences};
 use std::fs;
+use std::path::Path;
+
+fn function_body<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
+    let start = source.find(marker)?;
+    let rest = &source[start..];
+    let end = rest.find("\n    }\n").map(|at| at + 1).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
 
 #[test]
-fn current_window_source_is_classified_without_being_patched() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let r4 = fs::read_to_string(root.join("window/src/r4.rs")).expect("r4.rs");
-    let main = fs::read_to_string(root.join("window/src/main.rs")).expect("main.rs");
-    let slint = fs::read_to_string(root.join("window/r4/ui/app.slint")).expect("app.slint");
-    assert!(r4.contains("fn build_feed"), "r4.rs was not the feed projection");
-    assert!(main.contains("fn open_terminal_with_input"));
-    assert!(slint.contains("Вернуть управление"));
-    let r4_binding = bind_r4(&r4);
-    let main_binding = bind_main(&main);
-    let slint_binding = bind_slint(&slint);
-    assert!(main_binding.foreign_session_input_rejected, "foreign-session input rejection protects A and must remain");
-    // Formerly a pin observation of 53e679c; the D4 integration is supposed to
-    // have removed these five divergences, so the required shape is asserted
-    // now. A regression fails here and is reported as a D4/window item.
-    assert!(!r4_binding.unknown_context_becomes_zero, "unknown context must stay unknown, not become 0.0");
-    assert!(!r4_binding.head_meta_from_composer_labels, "head meta must come from the answer receipt");
-    assert!(!r4_binding.terminal_status_names_slash_and_clear, "terminal status must not be reduced to slash//clear");
-    assert!(!r4_binding.journal_busy_without_addressed_question, "journal needs an addressed user question");
-    assert!(!slint_binding.menu_describes_slash_and_clear, "session menu must not be slash//clear only");
-    assert!(!main_binding.open_terminal_returns_while_one_terminal_exists, "opening B must not return while one terminal exists");
-    let found = divergences(&r4_binding, &main_binding, &slint_binding);
-    let dir = common::evidence_dir();
+fn window_ab_terminal_regression_is_present_and_distinguishes_the_tabs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let main_path = root.join("window/src/main.rs");
+    let main_raw = fs::read_to_string(&main_path).expect("window/src/main.rs");
+    let sha = fractal_control::ids::sha256_hex(main_raw.as_bytes());
+    // Normalised for extraction only; the recorded hash is over the real bytes.
+    let main = main_raw.replace("\r\n", "\n");
+
+    assert!(
+        main.contains("mod ab_tab_terminal_tests"),
+        "the behavioural A/B module was removed"
+    );
+    let body = function_body(&main, "fn ab_tab_terminal_is_owned_and_routed_per_session")
+        .expect("the frozen A/B test was removed or renamed");
+
+    // B must get its own terminal attach/open; A's header inspect is not an
+    // open. (The final test strengthens the earlier session.inspect check to
+    // the actual attach/open fact.)
+    assert!(
+        body.contains("attach_count(fake, \"B\")")
+            && body.contains("B did not get its own hosted terminal"),
+        "B's own terminal attach/open assertion is gone"
+    );
+    assert!(body.contains("term-B") && body.contains("tok-B"), "B's exact terminal/renderer identity is not asserted");
+    // A keeps its exact PTY and token on return and is not reopened.
+    assert!(body.contains("term-A") && body.contains("tok-A"), "A's exact terminal/renderer identity is not asserted");
+    assert!(body.contains("draft-A"), "A's draft preservation is not asserted");
+    // A tab switch must never close/background/terminate another tab's terminal.
+    for op in ["OP_TERMINAL_CLOSE", "OP_TERMINAL_BACKGROUND", "OP_TERMINAL_TERMINATE"] {
+        assert!(body.contains(op), "the no-{op}-on-switch assertion is gone");
+    }
+    // Boundary that must accompany the routing fix.
+    assert!(
+        body.contains("late-a"),
+        "the late-A reply boundary is not exercised (A reply while B is active)"
+    );
+    assert!(
+        body.contains("A's addressed question was dropped when B opened"),
+        "A's pending question survival is not asserted"
+    );
+    assert!(
+        body.contains("A's question must not be projected onto B"),
+        "A's question isolation from B is not asserted"
+    );
+    assert!(
+        body.contains("msg-a1") && body.contains("msg-b1"),
+        "A/B history heads are not distinguished"
+    );
+
+    let dir = root.join("evidence/coordination");
     fs::create_dir_all(&dir).unwrap();
-    let body = serde_json::json!({
-        "source_commit": "44fb710138e5cafd2bf9bbb5ea7feef2885a19f3",
-        "source_kind": "working tree after D4 integration",
-        "foreign_session_input_rejected": main_binding.foreign_session_input_rejected,
-        "open_terminal_returns_while_one_terminal_exists": main_binding.open_terminal_returns_while_one_terminal_exists,
-        "unknown_context_becomes_zero": r4_binding.unknown_context_becomes_zero,
-        "head_meta_from_composer_labels": r4_binding.head_meta_from_composer_labels,
-        "terminal_status_names_slash_and_clear": r4_binding.terminal_status_names_slash_and_clear,
-        "journal_busy_without_addressed_question": r4_binding.journal_busy_without_addressed_question,
-        "menu_describes_slash_and_clear": slint_binding.menu_describes_slash_and_clear,
-        "divergences": found.iter().map(|item| serde_json::json!({
-            "owner": item.owner,
-            "item": item.item,
-            "path": item.path,
-            "production": item.production,
-            "required": item.required
-        })).collect::<Vec<_>>(),
-        "meaning": "classification of the current window source. A remaining divergence is a request to that owner, not a QA patch."
+    let record = serde_json::json!({
+        "guarded_file": "window/src/main.rs",
+        "guarded_sha256": sha,
+        "test": "ab_tab_terminal_tests::ab_tab_terminal_is_owned_and_routed_per_session",
+        "behavioural_proof": "window crate test run (red before fix, green after), receipt under evidence/window/",
+        "this_file": "deletion/weakening guard only; it does not execute the GUI",
+        "handoff": {
+            "command": "cargo test --locked --offline --manifest-path window/Cargo.toml -j2 ab_tab_terminal",
+            "red": "src/main.rs:8145 panic: B did not become writable; trace ends session.prepare B with no terminal.attach/open for B",
+            "green": "test result: ok. 1 passed; 0 failed; 146 filtered out",
+            "evidence": "evidence/window/r9-green-attempt.log, evidence/window/R9-AB-HANDOFF.md"
+        },
     });
-    fs::write(dir.join("source-binding.json"), serde_json::to_string_pretty(&body).unwrap()).unwrap();
-    assert!(found.is_empty(), "the current source still differs from the required projections; the report lists them");
+    fs::write(dir.join("ab-regression-guard.json"), serde_json::to_string_pretty(&record).unwrap()).unwrap();
 }

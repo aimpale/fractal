@@ -145,7 +145,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
         input_generation: Some(1), peer_generation: Some(2), connection_seq: Some(1),
         lease_token: Some("term-token".into()), peer_connected: Some(true), detached: false,
     };
-    fixture.ui.terminal = Some(RemoteTerminal {
+    fixture.ui.set_terminal_for_test(RemoteTerminal {
         session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
         binding: binding_a.clone(), host_epoch: 1, contract: live_tui_contract.clone(),
         snapshot: terminal::RemoteSnapshot {
@@ -179,7 +179,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     };
     fixture.ui.on_terminal_close_reply(&close_cmd, &close_reply);
     wait_for_command_count(&commands, base + 1);
-    assert_eq!(fixture.ui.terminal.as_ref().unwrap().binding, binding_b, "canonical close thread/endpoint must replace local A");
+    assert_eq!(fixture.ui.terminal().unwrap().binding, binding_b, "canonical close thread/endpoint must replace local A");
     let lease_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
     let lease_reject = desk::HostReply {
         request_id: lease_req.clone(), op: OP_TERMINAL_LEASE.into(), outcome: "rejected".into(),
@@ -218,7 +218,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(commands.lock().unwrap().len(), after_reject, "finished snapshots must not send close/lease");
     assert!(fixture.ui.terminal_open, "composer remains blocked after rejected handback");
-    assert!(fixture.ui.terminal.is_some());
+    assert!(fixture.ui.terminal().is_some());
 
     fixture.ui.terminal_close();
     assert!(fixture.ui.pending_terminal_retry.is_some(), "explicit Return starts one read-only reconcile");
@@ -279,7 +279,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     let lease2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..lease2_cmd };
     fixture.ui.on_terminal_lease(&lease2_cmd, &lease2_reply);
     wait_for_command_count(&commands, after_reject + 4);
-    assert!(fixture.ui.terminal.is_some(), "accepted close/lease without matching SessionView must not unlock");
+    assert!(fixture.ui.terminal().is_some(), "accepted close/lease without matching SessionView must not unlock");
     assert!(fixture.ui.terminal_open);
     let mut confirm_view = inspect_value("A", None);
     confirm_view["terminal"] = serde_json::json!({
@@ -297,12 +297,12 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     fixture.ui.handle_return_confirm("A", &confirm_reply, Some(confirm_view));
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(commands.lock().unwrap().len(), after_reject + 4, "matching confirm sends no extra command");
-    assert!(fixture.ui.terminal.is_none(), "matching canonical view completes handback");
+    assert!(fixture.ui.terminal().is_none(), "matching canonical view completes handback");
     assert!(!fixture.ui.terminal_open);
     assert!(fixture.ui.terminal_return_failure.is_none());
 
     // A delayed older receipt must fail before overwriting the newer B binding.
-    fixture.ui.terminal = Some(RemoteTerminal {
+    fixture.ui.set_terminal_for_test(RemoteTerminal {
         session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
         binding: binding_b.clone(), host_epoch: 1,
         contract: TerminalContract { input_generation: Some(5), ..TerminalContract::default() },
@@ -327,7 +327,7 @@ fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
     fixture.ui.on_terminal_close_reply(&stale_command, &stale_reply);
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(commands.lock().unwrap().len(), after_reject + 4, "stale receipt sends no command");
-    assert_eq!(fixture.ui.terminal.as_ref().unwrap().binding, binding_b);
+    assert_eq!(fixture.ui.terminal().unwrap().binding, binding_b);
     assert_eq!(fixture.ui.terminal_endpoint, "endpoint-B");
     assert_eq!(fixture.ui.terminal_thread, "thread-B");
     assert!(fixture.ui.terminal_open);
@@ -347,7 +347,7 @@ fn late_a_verify_and_accepted_only_terminate_do_not_mutate_b() {
         binding: binding.clone(), host_epoch: 1, contract: TerminalContract::default(),
         snapshot: terminal::RemoteSnapshot::default(), background: false,
     };
-    fixture.ui.terminal = Some(terminal("B", "T-B", &binding_b));
+    fixture.ui.set_terminal_for_test(terminal("B", "T-B", &binding_b));
     fixture.ui.terminal_session = "B".into();
     fixture.ui.terminal_endpoint = binding_b.endpoint.clone();
     fixture.ui.terminal_thread = binding_b.thread_id.clone();
@@ -368,7 +368,7 @@ fn late_a_verify_and_accepted_only_terminate_do_not_mutate_b() {
         result: serde_json::json!({"summary":{"id":"A"},"terminal":{"managed_terminal_id":"T-A","hosted_alive":false,"background":true}}),
     };
     fixture.ui.on_terminal_verify_reply(&verify, &verify_reply);
-    assert_eq!(fixture.ui.terminal.as_ref().unwrap().terminal_id, "T-B", "late A verification must not mutate B");
+    assert_eq!(fixture.ui.terminal().unwrap().terminal_id, "T-B", "late A verification must not mutate B");
     assert_eq!(fixture.ui.terminal_session, "B");
 
     fixture.ui.pending_terminal_mutation = Some(TerminalMutation {
@@ -387,7 +387,7 @@ fn late_a_verify_and_accepted_only_terminate_do_not_mutate_b() {
         result: serde_json::json!({"terminal_id":"T-B","closed":true}),
     };
     fixture.ui.on_terminal_mutation_reply(&terminate, &terminate_reply);
-    assert_eq!(fixture.ui.terminal.as_ref().unwrap().terminal_id, "T-B", "accepted-only receipt must not unlock or hide B");
+    assert_eq!(fixture.ui.terminal().unwrap().terminal_id, "T-B", "accepted-only receipt must not unlock or hide B");
     assert!(fixture.ui.pending_terminal_return.is_none());
 }
 
@@ -600,7 +600,7 @@ fn r4_bare_slash_edit_keeps_the_composer_until_an_explicit_tui_pick() {
     assert_eq!(cs.get_slash_items().row_count(), 2);
     assert!(state.borrow().pending_terminal_open.is_none());
     assert!(!ui.get_terminal_open());
-    assert!(state.borrow().terminal.is_none());
+    assert!(state.borrow().terminal().is_none());
     cs.invoke_draft_edited("/".into());
     assert!(state.borrow().pending_terminal_open.is_none(), "repeated edits cannot open the terminal");
 
@@ -2368,7 +2368,7 @@ fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
         "snapshot":{"terminal_id":"T-saved","text":"native tui",
             "cursor_visible":true,"finished":false,"revision":1}
     }));
-    let terminal = fixture.ui.terminal.as_ref().expect("exact hosted terminal");
+    let terminal = fixture.ui.terminal().expect("exact hosted terminal");
     assert_eq!(terminal.session_id, session);
     assert_eq!(terminal.binding.endpoint, "endpoint-saved");
     assert_eq!(terminal.binding.thread_id, "thread-saved", "the saved native thread is preserved");
@@ -2405,7 +2405,7 @@ fn explicit_tui_prepare_rejection_keeps_draft_and_creates_no_replacement_pty() {
     tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "rejected", serde_json::json!({}));
     assert!(fixture.ui.pending_terminal_open.is_none());
     assert!(!fixture.ui.terminal_open);
-    assert!(fixture.ui.terminal.is_none(), "a failed resume never creates a local replacement PTY");
+    assert!(fixture.ui.terminal().is_none(), "a failed resume never creates a local replacement PTY");
     assert_eq!(fixture.ui.desk.composer(&session), Some("unsent draft"));
     assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "unsent draft");
     assert!(fixture.ui.status.contains("session.prepare отклонён"));
@@ -2647,7 +2647,7 @@ fn explicit_tui_empty_history_still_fences_nonprovisional_saved_thread() {
     fixture.ui.on_terminal_inspect(&session, &fresh,
         &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", replacement));
     assert!(fixture.ui.pending_terminal_open.is_none());
-    assert!(fixture.ui.terminal.is_none());
+    assert!(fixture.ui.terminal().is_none());
     assert!(fixture.ui.status.contains("другой native thread"), "{}", fixture.ui.status);
     assert_eq!(fixture.ui.state.session(&session).unwrap().native_session_id.as_deref(), Some("thread-saved"));
     assert_eq!(commands.lock().unwrap().len(), 3, "replacement gets no lease or PTY");

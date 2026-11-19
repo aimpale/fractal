@@ -52,6 +52,12 @@ pub struct GeneralWorkRequest {
     pub session_trust: bool,
     pub explicit_authorization: bool,
     pub addressed: Option<fractal_control::model::AddressedPrimary>,
+    /// Declared causal basis read before this work starts. Filled work_id after
+    /// minting; empty stays `missing_basis`/not_causal.
+    pub basis: Vec<crate::source_impact::BasisLink>,
+    /// Real `fgraph impact ... --json` envelope supplied with the start. It is
+    /// classified before dispatch and persisted as a bounded typed event.
+    pub impact: Option<serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -76,6 +82,22 @@ pub enum BridgeCommand {
         turn_id: String,
         detail: String,
         reply: Sender<Result<String, String>>,
+    },
+    /// Read one addressed inbox row as the exact recipient. The control owner
+    /// resolves the binding connection and records `read_at_ms`; the host never
+    /// invents a recipient identity.
+    ReadAddressed {
+        work_id: String,
+        logical_session_id: String,
+        delivery_id: Option<String>,
+        reply: Sender<Result<fractal_control::model::AddressedRead, String>>,
+    },
+    /// Persist one bounded source-impact basis event for a work. The payload
+    /// carries hashes/classification only; the excerpt body is never stored.
+    RecordBasis {
+        work_id: String,
+        impact: serde_json::Value,
+        reply: Sender<Result<(), String>>,
     },
     Shutdown,
 }
@@ -366,6 +388,53 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
             }
             BridgeCommand::NoteReturn { notification_id, phase, thread_id, turn_id, detail, reply } => {
                 let result = note_return(&mut owner, &notification_id, &phase, &thread_id, &turn_id, &detail);
+                let _ = reply.send(result);
+            }
+            BridgeCommand::ReadAddressed { work_id, logical_session_id, delivery_id, reply } => {
+                let result = (|| -> Result<fractal_control::model::AddressedRead, String> {
+                    let view = owner.inspect(&work_id).map_err(|error| error.to_string())?;
+                    let delivery = view.addressed_deliveries.iter()
+                        .find(|delivery| {
+                            delivery.logical_session_id == logical_session_id
+                                && delivery.recipient_work_id == work_id
+                                && delivery_id.as_deref().is_none_or(|id| id == delivery.id)
+                        })
+                        .ok_or_else(|| "not_recipient".to_string())?
+                        .clone();
+                    let binding = view.bindings.iter()
+                        .find(|binding| binding.thread_id == delivery.target_thread && !binding.connection_id.trim().is_empty())
+                        .ok_or_else(|| "not_recipient".to_string())?;
+                    owner.store_mut()
+                        .read_addressed_delivery(
+                            &delivery.id,
+                            &delivery.logical_session_id,
+                            &binding.connection_id,
+                            &binding.thread_id,
+                        )
+                        .map_err(|error| error.to_string())
+                })();
+                let _ = reply.send(result);
+            }
+            BridgeCommand::RecordBasis { work_id, impact, reply } => {
+                let mut projected = impact;
+                if let Some(fragment) = projected.get_mut("fragment").and_then(|value| value.as_object_mut()) {
+                    // Bounded fact: hashes/classification only, never the excerpt body.
+                    fragment.remove("excerpt");
+                }
+                let refs = serde_json::json!({
+                    "schema": crate::source_impact::SCHEMA,
+                    "revision": crate::source_impact::REVISION,
+                });
+                let result = owner.store_mut()
+                    .insert_event(fractal_control::evidence::EventDraft::host(
+                        &work_id,
+                        crate::source_impact::SCHEMA,
+                        "fractal-host",
+                        crate::source_impact::REVISION,
+                        refs,
+                        projected,
+                    ))
+                    .map_err(|error| error.to_string());
                 let _ = reply.send(result);
             }
             BridgeCommand::Shutdown => break,

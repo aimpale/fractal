@@ -39,6 +39,20 @@ pub struct Reply {
     pub result: Result<WireReply, String>,
 }
 
+/// Minimal transport seam at the Viewer boundary. Production uses the IPC
+/// [`Client`]; an in-process test can drive the same lanes and the same
+/// production handlers with a recording transport instead of a named pipe.
+#[doc(hidden)]
+pub trait ViewerTransport: Send {
+    fn call(&self, command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply>;
+}
+
+impl ViewerTransport for Client {
+    fn call(&self, command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply> {
+        Client::call(self, command, timeout)
+    }
+}
+
 enum Delivered {
     Exact(Reply),
     Fault(Reply),
@@ -283,7 +297,7 @@ fn close_and_drain(
 }
 
 fn run_command(
-    client: &Client,
+    client: &dyn ViewerTransport,
     command: CommandEnvelope,
     timeout: Duration,
     gate: &Mutex<LaneGate>,
@@ -302,7 +316,7 @@ fn run_command(
 }
 
 fn poll_snapshot(
-    client: &Client,
+    client: &dyn ViewerTransport,
     jobs: &mpsc::Receiver<CommandEnvelope>,
     gate: &Mutex<LaneGate>,
     broken: &AtomicBool,
@@ -340,7 +354,7 @@ fn poll_snapshot(
 }
 
 fn lane_loop(
-    client: Client,
+    client: Box<dyn ViewerTransport>,
     jobs: mpsc::Receiver<CommandEnvelope>,
     gate: Arc<Mutex<LaneGate>>,
     broken: Arc<AtomicBool>,
@@ -367,7 +381,7 @@ fn lane_loop(
             }
         };
         if let Some(command) = next {
-            if !run_command(&client, command, timeout, &gate, &jobs, &broken) {
+            if !run_command(client.as_ref(), command, timeout, &gate, &jobs, &broken) {
                 break;
             }
             continue;
@@ -376,7 +390,7 @@ fn lane_loop(
             break;
         }
         let Some(latest) = &latest else { continue };
-        if !poll_snapshot(&client, &jobs, &gate, &broken, latest, host_epoch, timeout) {
+        if !poll_snapshot(client.as_ref(), &jobs, &gate, &broken, latest, host_epoch, timeout) {
             break;
         }
     }
@@ -384,7 +398,7 @@ fn lane_loop(
 
 fn spawn_lane(
     name: &str,
-    client: Client,
+    client: Box<dyn ViewerTransport>,
     jobs: mpsc::Receiver<CommandEnvelope>,
     gate: Arc<Mutex<LaneGate>>,
     broken: Arc<AtomicBool>,
@@ -503,11 +517,78 @@ impl Viewer {
         let stop = Arc::new(AtomicBool::new(false));
         spawn_lane(
             "fractal-viewer-query",
-            client,
+            Box::new(client),
             ordinary_rx,
             ordinary_gate.clone(),
             ordinary_broken.clone(),
             Some(latest.clone()),
+            stop.clone(),
+            host_epoch,
+            timeout,
+        )?;
+        if let Err(error) = spawn_lane(
+            "fractal-viewer-control",
+            Box::new(control),
+            control_rx,
+            control_gate.clone(),
+            control_broken.clone(),
+            None,
+            stop.clone(),
+            host_epoch,
+            timeout,
+        ) {
+            stop.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(Self {
+            ordinary: Lane {
+                jobs: ordinary_tx,
+                gate: ordinary_gate,
+                broken: ordinary_broken,
+                closed_error: ORDINARY_CLOSED,
+                full_error: ORDINARY_FULL,
+            },
+            control: Lane {
+                jobs: control_tx,
+                gate: control_gate,
+                broken: control_broken,
+                closed_error: CONTROL_CLOSED,
+                full_error: CONTROL_FULL,
+            },
+            latest,
+            stop,
+            host_epoch,
+        })
+    }
+
+    /// In-process lanes over an arbitrary transport. Used by the window's
+    /// behavioural tests where the sandbox denies the owned named pipe; it
+    /// drives the same production lanes and the same `Ui` handlers.
+    #[doc(hidden)]
+    pub fn over_transport(
+        host_epoch: u64,
+        ordinary: Box<dyn ViewerTransport>,
+        control: Box<dyn ViewerTransport>,
+    ) -> Result<Self, String> {
+        if host_epoch == 0 {
+            return Err("viewer requires a nonzero host epoch".into());
+        }
+        let timeout = configured_command_timeout();
+        let (ordinary_tx, ordinary_rx) = mpsc::sync_channel(LANE_CAPACITY);
+        let (control_tx, control_rx) = mpsc::sync_channel(LANE_CAPACITY);
+        let ordinary_gate = new_gate();
+        let control_gate = new_gate();
+        let ordinary_broken = Arc::new(AtomicBool::new(false));
+        let control_broken = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_lane(
+            "fractal-viewer-query",
+            ordinary,
+            ordinary_rx,
+            ordinary_gate.clone(),
+            ordinary_broken.clone(),
+            None,
             stop.clone(),
             host_epoch,
             timeout,

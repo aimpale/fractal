@@ -21,10 +21,24 @@ fn base_home(root: &Path, name: &str) -> (PathBuf, AppState) {
     let home = root.join(name);
     fs::create_dir_all(&home).unwrap();
     let _journal = Journal::open(&home, false).unwrap();
+    write_owner(&home);
     let mut state = AppState::fresh();
     state.host_epoch_last = 1;
     state.clean_shutdown = true;
     (home, state)
+}
+
+/// The native host is the production writer of this file; the synthetic fixture
+/// only provides the confirmed bytes a modern home would carry.
+fn write_owner(home: &Path) {
+    let bytes = serde_json::to_vec_pretty(&json!({
+        "schema": "fractal.workbench.owner.v1",
+        "owner_id": "11111111-2222-4333-8444-555555555555",
+        "created_at_ms": 1_764_000_000_000u64,
+        "origin": {"kind": "new"}
+    }))
+    .unwrap();
+    fs::write(home.join("owner.json"), bytes).unwrap();
 }
 
 const ATTACHMENT: &[u8] = b"attachment bytes for the conversation";
@@ -360,6 +374,34 @@ fn whole_home_restore_replays_a_later_withdrawal_and_keeps_the_independent_rule(
     assert_eq!(load_memory(restored.connection(), &root_id).unwrap().status, "retracted");
     assert_eq!(load_memory(restored.connection(), &dependent_id).unwrap().status, "stale");
     assert_eq!(load_memory(restored.connection(), &independent_id).unwrap().status, "active");
+}
+
+#[test]
+fn archive_without_a_native_owner_is_migrated_by_the_ordinary_restore() {
+    let dir = tempdir().unwrap();
+    let (home, mut state) = base_home(dir.path(), "old-home");
+    add_conversation(&home, &mut state, "session-old", "old draft", &[("notes.txt", b"old bytes")]);
+    store::save(&home, &state).unwrap();
+    fs::remove_file(home.join("owner.json")).unwrap();
+
+    let backup = dir.path().join("old-backup");
+    let snapshot = backup_home(&home, &backup).unwrap();
+    assert_eq!(snapshot.provenance.state, "legacy");
+    assert!(snapshot.provenance.trusted);
+    let legacy_id = snapshot.provenance.legacy_owner_id.clone();
+    assert_eq!(legacy_id, format!("local:{}", fractal_execution::ipc::home_key(&fs::canonicalize(&home).unwrap())));
+
+    // Ordinary restore, no import flag: the historical identity is preserved.
+    let target = dir.path().join("new-home");
+    let report = restore_home(&backup, &home, &target, &[]).unwrap();
+    assert!(report.published);
+    assert!(report.provenance.written);
+    let owner: Value = serde_json::from_slice(&fs::read(target.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(owner["owner_id"], legacy_id);
+    assert_eq!(owner["origin"]["kind"], "restored_legacy");
+    assert_eq!(owner["origin"]["source_owner_id"], legacy_id);
+    assert_eq!(fs::read(home.join("noproject/session-old/notes.txt")).unwrap(), b"old bytes");
+    assert!(!backup.join("owner.json").exists());
 }
 
 #[test]

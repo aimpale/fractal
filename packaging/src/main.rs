@@ -2,7 +2,7 @@
 
 use fractal_release::cold::run_cold_start;
 use fractal_release::error::{ReleaseError, Result};
-use fractal_release::home::{backup_home, restore_home};
+use fractal_release::home::{backup_home, restore_home_with_legacy};
 use fractal_release::lifetime::run_last_client;
 use fractal_release::manifest::{load_manifest, verify_manifest};
 use fractal_release::reader::{reader_check, run_old_reader};
@@ -77,7 +77,7 @@ fn usage() {
                         [--expect-retracted ID ...] [--json]\n\
            backup-home  --home DIR --backup DIR [--json]\n\
            restore-home --backup DIR --authority DIR --home NEWDIR\n\
-                        [--expect-retracted ID ...] [--json]\n\
+                        [--legacy-owner OWNER_ID] [--expect-retracted ID ...] [--json]\n\
            last-client  --home DIR --cwd DIR [--hold-secs 21] [--attach-timeout-secs 10]\n\
                         [--exit-timeout-secs 40] [--json]\n\
            version\n\
@@ -316,10 +316,12 @@ fn command_backup_home(args: &Args) -> Result<()> {
         emit(&report, true)?;
     } else {
         println!(
-            "BACKUP ok={} files={} scratch={} control={} journal={} mem={} backup={}",
+            "BACKUP ok={} files={} scratch={} provenance={} owner={} control={} journal={} mem={} backup={}",
             report.ok,
             report.files.len(),
             report.scratch.len(),
+            report.provenance.state,
+            report.provenance.owner_id,
             report.control_present,
             report.journal_present,
             report.mem_present,
@@ -334,15 +336,24 @@ fn command_restore_home(args: &Args) -> Result<()> {
     let authority = PathBuf::from(args.required("--authority")?);
     let target = PathBuf::from(args.required("--home")?);
     let expected = args.values("--expect-retracted");
-    let report = restore_home(&backup, &authority, &target, &expected)?;
+    let legacy_owner = args.value("--legacy-owner");
+    let report = restore_home_with_legacy(
+        &backup,
+        &authority,
+        &target,
+        &expected,
+        legacy_owner.as_deref(),
+    )?;
     if args.flag("--json") {
         emit(&report, true)?;
     } else {
         println!(
-            "RESTORE_HOME ok={} files={} scratch={} mem={} target={} published={}",
+            "RESTORE_HOME ok={} files={} scratch={} provenance={} owner={} mem={} target={} published={}",
             report.ok,
             report.files.len(),
             report.scratch.len(),
+            report.provenance.state,
+            report.provenance.owner_id,
             report.mem_present,
             report.target_home,
             report.published

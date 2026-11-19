@@ -481,7 +481,7 @@ impl Fixture {
 
 /// Deterministic local E1 memory fixture. It is deliberately not a memory
 /// engine: it only proves the published host boundary (typed operations,
-/// prepare → admit → write order, visible commit and replay/conflict) without a
+/// prepare в†’ admit в†’ write order, visible commit and replay/conflict) without a
 /// model, network, user database or real native process.
 #[derive(Default)]
 struct E1FixtureState {
@@ -575,7 +575,7 @@ impl E1Memory for E1FixtureMemory {
                     retired: memory_revision(target),
                     withdrawn: memory_revision(target),
                     condition,
-                    text: "Прежнее требование к заголовку внутрикомандных сводок отозвано. Форму ответа определяй по текущей задаче.".into(),
+                    text: "РџСЂРµР¶РЅРµРµ С‚СЂРµР±РѕРІР°РЅРёРµ Рє Р·Р°РіРѕР»РѕРІРєСѓ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅС‹С… СЃРІРѕРґРѕРє РѕС‚РѕР·РІР°РЅРѕ. Р¤РѕСЂРјСѓ РѕС‚РІРµС‚Р° РѕРїСЂРµРґРµР»СЏР№ РїРѕ С‚РµРєСѓС‰РµР№ Р·Р°РґР°С‡Рµ.".into(),
                 });
                 state.current = None;
                 E1RuleReceipt {
@@ -788,15 +788,15 @@ impl Fixture {
 
 fn confirm_rule(instruction: &str) -> serde_json::Value {
     serde_json::json!({
-        "user_text": "Подтверждаю правило",
+        "user_text": "РџРѕРґС‚РІРµСЂР¶РґР°СЋ РїСЂР°РІРёР»Рѕ",
         "change": {
             "kind": "confirm",
             "rule": {
                 "instruction": instruction,
-                "condition": "во внутрикомандной сводке",
+                "condition": "РІРѕ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅРѕР№ СЃРІРѕРґРєРµ",
                 "exceptions": [
-                    "для учебного разбора оставляй шаги",
-                    "для писем клиенту сохраняй тон черновика"
+                    "РґР»СЏ СѓС‡РµР±РЅРѕРіРѕ СЂР°Р·Р±РѕСЂР° РѕСЃС‚Р°РІР»СЏР№ С€Р°РіРё",
+                    "РґР»СЏ РїРёСЃРµРј РєР»РёРµРЅС‚Сѓ СЃРѕС…СЂР°РЅСЏР№ С‚РѕРЅ С‡РµСЂРЅРѕРІРёРєР°"
                 ]
             }
         }
@@ -851,8 +851,8 @@ impl Drop for ObserveEnvGuard {
     }
 }
 
-const R1: &str = "Сначала строка «Итог», затем короткие пункты.";
-const R2: &str = "Сначала строка «Риски», затем короткие пункты.";
+const R1: &str = "РЎРЅР°С‡Р°Р»Р° СЃС‚СЂРѕРєР° В«РС‚РѕРіВ», Р·Р°С‚РµРј РєРѕСЂРѕС‚РєРёРµ РїСѓРЅРєС‚С‹.";
+const R2: &str = "РЎРЅР°С‡Р°Р»Р° СЃС‚СЂРѕРєР° В«Р РёСЃРєРёВ», Р·Р°С‚РµРј РєРѕСЂРѕС‚РєРёРµ РїСѓРЅРєС‚С‹.";
 
 #[test]
 fn e1_last_sent_keeps_exact_send_facts_separate_from_selection_and_effective() {
@@ -863,7 +863,7 @@ fn e1_last_sent_keeps_exact_send_facts_separate_from_selection_and_effective() {
         "sent-facts",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("синтетический ход"),
+        send_payload("СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёР№ С…РѕРґ"),
     ));
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -879,7 +879,7 @@ fn e1_last_sent_keeps_exact_send_facts_separate_from_selection_and_effective() {
     assert!(PathBuf::from(&sent.cwd).is_absolute(), "exact cwd is persisted");
     assert!(sent.native_turn_id.is_empty());
 
-    f.host.apply_native(&session, NativeEvent::Status("Ход отправлен".into()));
+    f.host.apply_native(&session, NativeEvent::Status("РҐРѕРґ РѕС‚РїСЂР°РІР»РµРЅ".into()));
     assert_eq!(f.host.state.session(&session).unwrap().last_sent.as_ref().unwrap().stage, "written");
 
     let native_turn = format!("native-{attempt}");
@@ -914,13 +914,13 @@ fn e1_native_turn_response_confirms_delivery_then_one_withdrawal_mark() {
             "e1-mark-first-send",
             OP_CHAT_SEND,
             serde_json::json!({ "session_id": session }),
-            send_payload("первая задача"),
+            send_payload("РїРµСЂРІР°СЏ Р·Р°РґР°С‡Р°"),
         )).receipt.outcome,
         "accepted"
     );
     let first_attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
     let first_prompt = f.next_prompt();
-    assert!(first_prompt.contains("Условие: во внутрикомандной сводке"), "{first_prompt}");
+    assert!(first_prompt.contains("РЈСЃР»РѕРІРёРµ: РІРѕ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅРѕР№ СЃРІРѕРґРєРµ"), "{first_prompt}");
     f.host.apply_native(&session, NativeEvent::TurnStarted {
         turn_id: "native-first".into(),
         attempt_id: first_attempt.clone(),
@@ -967,7 +967,7 @@ fn e1_native_turn_response_confirms_delivery_then_one_withdrawal_mark() {
         "e1-mark-withdraw",
         &session,
         serde_json::json!({
-            "user_text": "Отзываю правило",
+            "user_text": "РћС‚Р·С‹РІР°СЋ РїСЂР°РІРёР»Рѕ",
             "change": {"kind": "withdraw", "target": target},
         }),
     ));
@@ -977,17 +977,17 @@ fn e1_native_turn_response_confirms_delivery_then_one_withdrawal_mark() {
         "e1-mark-next-send",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("следующая обычная задача"),
+        send_payload("СЃР»РµРґСѓСЋС‰Р°СЏ РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р°"),
     ));
     assert_eq!(next.receipt.outcome, "accepted", "{}", next.receipt.message);
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
     let prompt = f.next_prompt();
-    assert!(prompt.contains("Прежнее требование к заголовку внутрикомандных сводок отозвано."), "{prompt}");
-    assert!(prompt.ends_with("следующая обычная задача"), "{prompt}");
+    assert!(prompt.contains("РџСЂРµР¶РЅРµРµ С‚СЂРµР±РѕРІР°РЅРёРµ Рє Р·Р°РіРѕР»РѕРІРєСѓ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅС‹С… СЃРІРѕРґРѕРє РѕС‚РѕР·РІР°РЅРѕ."), "{prompt}");
+    assert!(prompt.ends_with("СЃР»РµРґСѓСЋС‰Р°СЏ РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р°"), "{prompt}");
     assert_eq!(state.lock().unwrap().marks_staged.len(), 1, "mark is staged before the actor write");
     let visible = f.host.state.session(&session).unwrap().messages.iter()
         .find(|message| message.id == format!("user-{attempt}")).unwrap().body.clone();
-    assert_eq!(visible, "следующая обычная задача", "the visible user reply remains original");
+    assert_eq!(visible, "СЃР»РµРґСѓСЋС‰Р°СЏ РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р°", "the visible user reply remains original");
     f.host.apply_native(&session, NativeEvent::TurnStarted {
         turn_id: "native-mark".into(),
         attempt_id: attempt.clone(),
@@ -1022,7 +1022,7 @@ fn e1_ack_without_actual_memo_does_not_confirm_the_admitted_packet() {
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-fence-send", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("задача с памяткой"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-fence-send", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("Р·Р°РґР°С‡Р° СЃ РїР°РјСЏС‚РєРѕР№"))).receipt.outcome,
         "accepted"
     );
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -1049,7 +1049,7 @@ fn e1_unknown_mark_outcome_does_not_reissue_the_same_mark() {
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-unknown-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("первая задача"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-unknown-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("РїРµСЂРІР°СЏ Р·Р°РґР°С‡Р°"))).receipt.outcome,
         "accepted"
     );
     let first = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -1068,17 +1068,17 @@ fn e1_unknown_mark_outcome_does_not_reissue_the_same_mark() {
     let calls_before = state.lock().unwrap().mark_calls;
     assert_eq!(
         f.host.handle_command(f.rule_request("e1-unknown-withdraw", &session, serde_json::json!({
-            "user_text":"Отзываю", "change":{"kind":"withdraw","target":target}
+            "user_text":"РћС‚Р·С‹РІР°СЋ", "change":{"kind":"withdraw","target":target}
         }))).receipt.outcome,
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-unknown-mark", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("задача с отметкой"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-unknown-mark", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("Р·Р°РґР°С‡Р° СЃ РѕС‚РјРµС‚РєРѕР№"))).receipt.outcome,
         "accepted"
     );
     let marked_attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
     let marked_prompt = f.next_prompt();
-    assert!(marked_prompt.contains("Прежнее требование к заголовку внутрикомандных сводок отозвано."), "{marked_prompt}");
+    assert!(marked_prompt.contains("РџСЂРµР¶РЅРµРµ С‚СЂРµР±РѕРІР°РЅРёРµ Рє Р·Р°РіРѕР»РѕРІРєСѓ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅС‹С… СЃРІРѕРґРѕРє РѕС‚РѕР·РІР°РЅРѕ."), "{marked_prompt}");
     f.host.apply_native(&session, NativeEvent::TurnAccepted {
         turn_id: "native-mark-unknown".into(), attempt_id: marked_attempt.clone(), components: None,
     });
@@ -1088,11 +1088,11 @@ fn e1_unknown_mark_outcome_does_not_reissue_the_same_mark() {
     let calls = state.lock().unwrap().mark_calls;
     assert_eq!(calls, calls_before + 1);
     assert_eq!(
-        f.host.handle_command(f.command("e1-unknown-next", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("следующая задача"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-unknown-next", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("СЃР»РµРґСѓСЋС‰Р°СЏ Р·Р°РґР°С‡Р°"))).receipt.outcome,
         "accepted"
     );
     let next_prompt = f.next_prompt();
-    assert!(!next_prompt.contains("Прежнее требование к заголовку внутрикомандных сводок отозвано."), "{next_prompt}");
+    assert!(!next_prompt.contains("РџСЂРµР¶РЅРµРµ С‚СЂРµР±РѕРІР°РЅРёРµ Рє Р·Р°РіРѕР»РѕРІРєСѓ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅС‹С… СЃРІРѕРґРѕРє РѕС‚РѕР·РІР°РЅРѕ."), "{next_prompt}");
     assert_eq!(state.lock().unwrap().mark_calls, calls, "unknown outcome must not select the same mark again");
     assert!(state.lock().unwrap().mark.is_some(), "unconfirmed mark remains a fact/boundary, not a reissue");
 }
@@ -1108,7 +1108,7 @@ fn e1_mark_confirmation_survives_delivery_confirmation_error() {
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-independence-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("первая задача"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-independence-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("РїРµСЂРІР°СЏ Р·Р°РґР°С‡Р°"))).receipt.outcome,
         "accepted"
     );
     let first = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -1145,7 +1145,7 @@ fn e1_mark_confirmation_survives_delivery_confirmation_error() {
         guard.fail_delivery = true;
     }
     assert_eq!(
-        f.host.handle_command(f.command("e1-independence-next", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("следующая задача"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-independence-next", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("СЃР»РµРґСѓСЋС‰Р°СЏ Р·Р°РґР°С‡Р°"))).receipt.outcome,
         "accepted"
     );
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -1285,7 +1285,7 @@ fn e1_ack_without_actual_mark_releases_the_staged_mark() {
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-release-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("первая задача"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-release-first", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("РїРµСЂРІР°СЏ Р·Р°РґР°С‡Р°"))).receipt.outcome,
         "accepted"
     );
     let first = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -1303,12 +1303,12 @@ fn e1_ack_without_actual_mark_releases_the_staged_mark() {
     let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
     assert_eq!(
         f.host.handle_command(f.rule_request("e1-release-withdraw", &session, serde_json::json!({
-            "user_text":"Отзываю", "change":{"kind":"withdraw","target":target}
+            "user_text":"РћС‚Р·С‹РІР°СЋ", "change":{"kind":"withdraw","target":target}
         }))).receipt.outcome,
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-release-mark", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("задача с отметкой"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-release-mark", OP_CHAT_SEND, serde_json::json!({"session_id":session}), send_payload("Р·Р°РґР°С‡Р° СЃ РѕС‚РјРµС‚РєРѕР№"))).receipt.outcome,
         "accepted"
     );
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -1877,7 +1877,7 @@ fn clear_thread_changed_preserves_old_attempt_and_history() {
         state.native_session_id = Some("thread-a".into());
         state.native_binding_provisional = false;
         state.in_flight = Some("old-attempt".into());
-        state.messages.push(crate::model::ChatMessage::new("you", "ВЫ", "old history"));
+        state.messages.push(crate::model::ChatMessage::new("you", "Р’Р«", "old history"));
         state.context_generation = 4;
     }
     {
@@ -2901,12 +2901,12 @@ fn bare_gui_send_carries_input_identity_and_fence() {
 fn native_bridge_input_and_upstream_helpers_are_bounded() {
     let params = serde_json::json!({
         "input": [
-            {"type": "text", "text": "первая"},
-            {"type": "text", "text": "вторая"},
+            {"type": "text", "text": "РїРµСЂРІР°СЏ"},
+            {"type": "text", "text": "РІС‚РѕСЂР°СЏ"},
             {"type": "image", "text": "not text"}
         ]
     });
-    assert_eq!(bridge_input_text(&params), "первая\n\nвторая");
+    assert_eq!(bridge_input_text(&params), "РїРµСЂРІР°СЏ\n\nРІС‚РѕСЂР°СЏ");
     assert_eq!(native_bridge_upstream("unix://C:/fixture/s.sock"), Some(std::path::PathBuf::from(r"C:\fixture\s.sock")));
     assert!(native_bridge_upstream("").is_none());
 }
@@ -2936,7 +2936,7 @@ fn e1_empty_model_efforts_are_not_filled_from_the_provider_aggregate() {
         "no-effort-send",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("синтетический ход"),
+        send_payload("СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёР№ С…РѕРґ"),
     ));
     assert_eq!(reply.receipt.outcome, "rejected", "{}", reply.receipt.message);
     assert!(reply.receipt.message.contains("not offered"), "{}", reply.receipt.message);
@@ -2954,12 +2954,12 @@ fn e1_typed_rule_is_prepared_admitted_and_written_as_a_short_memo() {
         "e1-plain",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("обычная задача"),
+        send_payload("РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р°"),
     ));
     assert_eq!(plain.receipt.outcome, "accepted", "{}", plain.receipt.message);
     let prompt = f.next_prompt();
-    assert!(prompt.ends_with("обычная задача"), "{prompt}");
-    assert!(!prompt.contains("Условие:"), "no rule exists yet: {prompt}");
+    assert!(prompt.ends_with("РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р°"), "{prompt}");
+    assert!(!prompt.contains("РЈСЃР»РѕРІРёРµ:"), "no rule exists yet: {prompt}");
     assert!(state.lock().unwrap().admits.is_empty());
     let first_origin = f
         .host
@@ -2987,7 +2987,7 @@ fn e1_typed_rule_is_prepared_admitted_and_written_as_a_short_memo() {
         .unwrap()
         .messages
         .iter()
-        .find(|message| message.author == "ПАМЯТЬ")
+        .find(|message| message.author == "РџРђРњРЇРўР¬")
         .expect("visible memory commit")
         .body
         .clone();
@@ -2997,16 +2997,16 @@ fn e1_typed_rule_is_prepared_admitted_and_written_as_a_short_memo() {
         "e1-memo",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("сводка по синтетическим фактам"),
+        send_payload("СЃРІРѕРґРєР° РїРѕ СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёРј С„Р°РєС‚Р°Рј"),
     ));
     assert_eq!(memo.receipt.outcome, "accepted", "{}", memo.receipt.message);
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
     let prompt = f.next_prompt();
-    let memo_block = "Сначала строка «Итог», затем короткие пункты.\nУсловие: во внутрикомандной сводке\nИсключения:\n- для учебного разбора оставляй шаги\n- для писем клиенту сохраняй тон черновика";
+    let memo_block = "РЎРЅР°С‡Р°Р»Р° СЃС‚СЂРѕРєР° В«РС‚РѕРіВ», Р·Р°С‚РµРј РєРѕСЂРѕС‚РєРёРµ РїСѓРЅРєС‚С‹.\nРЈСЃР»РѕРІРёРµ: РІРѕ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅРѕР№ СЃРІРѕРґРєРµ\nРСЃРєР»СЋС‡РµРЅРёСЏ:\n- РґР»СЏ СѓС‡РµР±РЅРѕРіРѕ СЂР°Р·Р±РѕСЂР° РѕСЃС‚Р°РІР»СЏР№ С€Р°РіРё\n- РґР»СЏ РїРёСЃРµРј РєР»РёРµРЅС‚Сѓ СЃРѕС…СЂР°РЅСЏР№ С‚РѕРЅ С‡РµСЂРЅРѕРІРёРєР°";
     let memo_at = prompt.find(memo_block).unwrap_or_else(|| panic!("memo block missing: {prompt}"));
-    let user_at = prompt.rfind("сводка по синтетическим фактам").expect("user text");
+    let user_at = prompt.rfind("СЃРІРѕРґРєР° РїРѕ СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёРј С„Р°РєС‚Р°Рј").expect("user text");
     assert!(memo_at < user_at, "memo must precede the user text: {prompt}");
-    assert!(prompt.ends_with("сводка по синтетическим фактам"), "{prompt}");
+    assert!(prompt.ends_with("СЃРІРѕРґРєР° РїРѕ СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёРј С„Р°РєС‚Р°Рј"), "{prompt}");
     let user = f
         .host
         .state
@@ -3016,8 +3016,8 @@ fn e1_typed_rule_is_prepared_admitted_and_written_as_a_short_memo() {
         .iter()
         .find(|message| message.id == format!("user-{attempt}"))
         .unwrap();
-    assert_eq!(user.body, "сводка по синтетическим фактам", "memo must not rewrite the user origin");
-    assert!(!user.body.contains("Итог"));
+    assert_eq!(user.body, "СЃРІРѕРґРєР° РїРѕ СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёРј С„Р°РєС‚Р°Рј", "memo must not rewrite the user origin");
+    assert!(!user.body.contains("РС‚РѕРі"));
     assert_ne!(user.origin_id, first_origin, "each accepted input gets its own origin");
     let guard = state.lock().unwrap();
     assert_eq!(guard.prepares.len(), 2, "selection runs on each accepted direct input");
@@ -3040,11 +3040,11 @@ fn e1_correction_in_the_same_history_supplies_r2_and_not_r1() {
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-first", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("первая сводка"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-first", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("РїРµСЂРІР°СЏ СЃРІРѕРґРєР°"))).receipt.outcome,
         "accepted"
     );
     let first = f.next_prompt();
-    assert!(first.contains("«Итог»"), "{first}");
+    assert!(first.contains("В«РС‚РѕРіВ»"), "{first}");
     f.finish_turn(&session);
 
     let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
@@ -3052,7 +3052,7 @@ fn e1_correction_in_the_same_history_supplies_r2_and_not_r1() {
         "e1-correct",
         &session,
         serde_json::json!({
-            "user_text": "Поправка к правилу",
+            "user_text": "РџРѕРїСЂР°РІРєР° Рє РїСЂР°РІРёР»Сѓ",
             "change": { "kind": "correct", "target": target, "instruction": R2 }
         }),
     ));
@@ -3066,11 +3066,11 @@ fn e1_correction_in_the_same_history_supplies_r2_and_not_r1() {
         .unwrap()
         .messages
         .iter()
-        .find(|message| message.author == "ПАМЯТЬ" && message.body.contains("r2"))
+        .find(|message| message.author == "РџРђРњРЇРўР¬" && message.body.contains("r2"))
         .expect("visible r2 commit")
         .body
         .clone();
-    assert!(commit.contains("ранее r1"), "{commit}");
+    assert!(commit.contains("СЂР°РЅРµРµ r1"), "{commit}");
     let correction = f
         .host
         .state
@@ -3083,17 +3083,17 @@ fn e1_correction_in_the_same_history_supplies_r2_and_not_r1() {
         .expect("the correction stays in the same history")
         .body
         .clone();
-    assert_eq!(correction, "Поправка к правилу");
+    assert_eq!(correction, "РџРѕРїСЂР°РІРєР° Рє РїСЂР°РІРёР»Сѓ");
 
     assert_eq!(
-        f.host.handle_command(f.command("e1-second", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("вторая сводка"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-second", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("РІС‚РѕСЂР°СЏ СЃРІРѕРґРєР°"))).receipt.outcome,
         "accepted"
     );
     let second = f.next_prompt();
-    assert!(second.contains("«Риски»"), "{second}");
-    assert!(!second.contains("«Итог»"), "r1 must not be supplied again: {second}");
-    assert!(second.contains("во внутрикомандной сводке"), "condition is preserved: {second}");
-    assert!(second.contains("для писем клиенту сохраняй тон черновика"), "exception is preserved: {second}");
+    assert!(second.contains("В«Р РёСЃРєРёВ»"), "{second}");
+    assert!(!second.contains("В«РС‚РѕРіВ»"), "r1 must not be supplied again: {second}");
+    assert!(second.contains("РІРѕ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅРѕР№ СЃРІРѕРґРєРµ"), "condition is preserved: {second}");
+    assert!(second.contains("РґР»СЏ РїРёСЃРµРј РєР»РёРµРЅС‚Сѓ СЃРѕС…СЂР°РЅСЏР№ С‚РѕРЅ С‡РµСЂРЅРѕРІРёРєР°"), "exception is preserved: {second}");
     let guard = state.lock().unwrap();
     assert_eq!(guard.admits.len(), 2, "the second turn admits only the new revision");
     assert_eq!(guard.current.as_ref().unwrap().0.revision, 2);
@@ -3113,7 +3113,7 @@ fn e1_withdraw_closes_the_next_admission_and_plain_text_continues() {
     let withdrawn = f.host.handle_command(f.rule_request(
         "e1-withdraw",
         &session,
-        serde_json::json!({ "user_text": "Отзываю правило", "change": { "kind": "withdraw", "target": target } }),
+        serde_json::json!({ "user_text": "РћС‚Р·С‹РІР°СЋ РїСЂР°РІРёР»Рѕ", "change": { "kind": "withdraw", "target": target } }),
     ));
     assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
     assert_eq!(withdrawn.receipt.result["status"], "withdrawn");
@@ -3125,20 +3125,20 @@ fn e1_withdraw_closes_the_next_admission_and_plain_text_continues() {
         .unwrap()
         .messages
         .iter()
-        .filter(|message| message.author == "ПАМЯТЬ")
+        .filter(|message| message.author == "РџРђРњРЇРўР¬")
         .last()
         .expect("visible withdraw commit")
         .body
         .clone();
-    assert!(commit.contains("Правило отозвано"), "{commit}");
+    assert!(commit.contains("РџСЂР°РІРёР»Рѕ РѕС‚РѕР·РІР°РЅРѕ"), "{commit}");
 
     assert_eq!(
-        f.host.handle_command(f.command("e1-after-withdraw", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("обычная задача после отзыва"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-after-withdraw", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р° РїРѕСЃР»Рµ РѕС‚Р·С‹РІР°"))).receipt.outcome,
         "accepted"
     );
     let prompt = f.next_prompt();
-    assert!(prompt.ends_with("обычная задача после отзыва"), "{prompt}");
-    assert!(!prompt.contains("Условие:"), "withdrawn rule must not be supplied: {prompt}");
+    assert!(prompt.ends_with("РѕР±С‹С‡РЅР°СЏ Р·Р°РґР°С‡Р° РїРѕСЃР»Рµ РѕС‚Р·С‹РІР°"), "{prompt}");
+    assert!(!prompt.contains("РЈСЃР»РѕРІРёРµ:"), "withdrawn rule must not be supplied: {prompt}");
     assert!(state.lock().unwrap().admits.is_empty());
 }
 
@@ -3156,18 +3156,18 @@ fn e1_rule_replay_is_idempotent_and_a_changed_payload_conflicts() {
     assert_eq!(replay.receipt.outcome, "accepted", "{}", replay.receipt.message);
     assert_eq!(replay.receipt.result["revision"], first.receipt.result["revision"]);
     assert_eq!(
-        f.host.state.session(&session).unwrap().messages.iter().filter(|message| message.author == "ПАМЯТЬ").count(),
+        f.host.state.session(&session).unwrap().messages.iter().filter(|message| message.author == "РџРђРњРЇРўР¬").count(),
         1,
         "a replayed event must not duplicate the visible commit"
     );
 
     let mut conflicting = payload;
-    conflicting["change"]["rule"]["instruction"] = serde_json::json!("Сначала строка «Другое».");
+    conflicting["change"]["rule"]["instruction"] = serde_json::json!("РЎРЅР°С‡Р°Р»Р° СЃС‚СЂРѕРєР° В«Р”СЂСѓРіРѕРµВ».");
     let conflict = f.host.handle_command(f.rule_request("e1-replay-3", &session, conflicting));
     assert_eq!(conflict.receipt.outcome, "rejected");
     assert_eq!(conflict.receipt.code, "conflict");
     assert_eq!(
-        f.host.state.session(&session).unwrap().messages.iter().filter(|message| message.author == "ПАМЯТЬ").count(),
+        f.host.state.session(&session).unwrap().messages.iter().filter(|message| message.author == "РџРђРњРЇРўР¬").count(),
         1
     );
 }
@@ -3219,7 +3219,7 @@ fn e1_stop_before_send_abandons_the_prepared_memo_and_keeps_history_plain() {
         "e1-queued",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("отмена до отправки"),
+        send_payload("РѕС‚РјРµРЅР° РґРѕ РѕС‚РїСЂР°РІРєРё"),
     ));
     assert_eq!(queued.receipt.outcome, "accepted", "{}", queued.receipt.message);
     let attempt = f.host.state.session(&session).unwrap().in_flight.clone().unwrap();
@@ -3244,7 +3244,7 @@ fn e1_stop_before_send_abandons_the_prepared_memo_and_keeps_history_plain() {
     let durable = f.host.state.session(&session).unwrap();
     assert!(durable.in_flight.is_none());
     assert_eq!(durable.messages.iter().find(|message| message.id == format!("user-{attempt}")).unwrap().status, "cancelled");
-    assert!(!durable.messages.iter().find(|message| message.id == format!("user-{attempt}")).unwrap().body.contains("Условие:"));
+    assert!(!durable.messages.iter().find(|message| message.id == format!("user-{attempt}")).unwrap().body.contains("РЈСЃР»РѕРІРёРµ:"));
 }
 
 #[test]
@@ -3270,7 +3270,7 @@ fn e1_first_native_binding_does_not_stale_the_first_memo() {
         "e1-first-clean-tab",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("первая задача в чистой вкладке"),
+        send_payload("РїРµСЂРІР°СЏ Р·Р°РґР°С‡Р° РІ С‡РёСЃС‚РѕР№ РІРєР»Р°РґРєРµ"),
     ));
     assert_eq!(queued.receipt.outcome, "accepted", "{}", queued.receipt.message);
     assert!(f.host.live.get(&session).unwrap().queued.is_some());
@@ -3279,8 +3279,8 @@ fn e1_first_native_binding_does_not_stale_the_first_memo() {
     f.host.apply_native(&session, NativeEvent::SessionReady { native_id: "thread-first".into() });
     f.host.try_send_queued(&session).expect("first binding accepts the queued send");
     let prompt = f.next_prompt();
-    assert!(prompt.contains("Условие: во внутрикомандной сводке"), "{prompt}");
-    assert!(prompt.ends_with("первая задача в чистой вкладке"), "{prompt}");
+    assert!(prompt.contains("РЈСЃР»РѕРІРёРµ: РІРѕ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅРѕР№ СЃРІРѕРґРєРµ"), "{prompt}");
+    assert!(prompt.ends_with("РїРµСЂРІР°СЏ Р·Р°РґР°С‡Р° РІ С‡РёСЃС‚РѕР№ РІРєР»Р°РґРєРµ"), "{prompt}");
     assert_eq!(
         f.host.state.session(&session).unwrap().context_generation, 0,
         "the first binding establishes the context; it does not invalidate it"
@@ -3302,7 +3302,7 @@ fn e1_handshake_client_generation_reaches_the_actor_admission() {
     );
     f.host.attached_clients.insert("client-test".into(), 9);
     let reply = f.host.handle_command_with_client(
-        f.command("e1-handshake", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("проверка поколения клиента")),
+        f.command("e1-handshake", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("РїСЂРѕРІРµСЂРєР° РїРѕРєРѕР»РµРЅРёСЏ РєР»РёРµРЅС‚Р°")),
         Some(ClientContext { client_id: "client-test".into(), generation: 9, owner_client_id: None, owner_generation: None }),
     );
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
@@ -3330,7 +3330,7 @@ fn e1_withdraw_between_admission_and_actor_write_is_fenced() {
         "accepted"
     );
     assert_eq!(
-        f.host.handle_command(f.command("e1-memo", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("сводка до отзыва"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-memo", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("СЃРІРѕРґРєР° РґРѕ РѕС‚Р·С‹РІР°"))).receipt.outcome,
         "accepted"
     );
     let (memo, fence) = match f.native.try_recv().expect("prompt") {
@@ -3343,7 +3343,7 @@ fn e1_withdraw_between_admission_and_actor_write_is_fenced() {
     let withdrawn = f.host.handle_command(f.rule_request(
         "e1-withdraw-fence",
         &session,
-        serde_json::json!({ "user_text": "Отзываю", "change": { "kind": "withdraw", "target": target } }),
+        serde_json::json!({ "user_text": "РћС‚Р·С‹РІР°СЋ", "change": { "kind": "withdraw", "target": target } }),
     ));
     assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
     assert!(
@@ -3362,7 +3362,7 @@ fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
         f.host.handle_command(f.rule_request("e1-confirm", &session, confirm_rule(R1))).receipt.outcome,
         "accepted"
     );
-    let correction = "Замените в сводке первую строку на «Риски».";
+    let correction = "Р—Р°РјРµРЅРёС‚Рµ РІ СЃРІРѕРґРєРµ РїРµСЂРІСѓСЋ СЃС‚СЂРѕРєСѓ РЅР° В«Р РёСЃРєРёВ».";
     assert_eq!(
         f.host.handle_command(f.command("e1-correction-turn", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload(correction))).receipt.outcome,
         "accepted"
@@ -3426,7 +3426,7 @@ fn e1_correction_binds_the_last_accepted_reply_without_a_second_user_row() {
         1,
         "the typed correction must not duplicate the accepted reply"
     );
-    let commit = session_state.messages.iter().filter(|message| message.author == "ПАМЯТЬ").last().unwrap();
+    let commit = session_state.messages.iter().filter(|message| message.author == "РџРђРњРЇРўР¬").last().unwrap();
     assert!(
         commit.meta.contains(&format!("event_id={origin}/correct")),
         "the correction is bound to the same origin: {}",
@@ -3464,11 +3464,11 @@ fn e1_codex_preparation_observes_current_native_context_unknown() {
         "e1-observe-send",
         OP_CHAT_SEND,
         serde_json::json!({ "session_id": session }),
-        send_payload("наблюдаемая подготовка"),
+        send_payload("РЅР°Р±Р»СЋРґР°РµРјР°СЏ РїРѕРґРіРѕС‚РѕРІРєР°"),
     ));
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let prompt = f.next_prompt();
-    assert!(prompt.contains("Условие: во внутрикомандной сводке"), "unknown context must not skip the memo: {prompt}");
+    assert!(prompt.contains("РЈСЃР»РѕРІРёРµ: РІРѕ РІРЅСѓС‚СЂРёРєРѕРјР°РЅРґРЅРѕР№ СЃРІРѕРґРєРµ"), "unknown context must not skip the memo: {prompt}");
     let log = std::fs::read_to_string(f.host.home.join("e1-observe.jsonl")).unwrap();
     let records: Vec<serde_json::Value> = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     let prepared = records.iter().find(|record| record["stage"] == "prepared").expect("prepared event");
@@ -3610,7 +3610,7 @@ fn e1_withdraw_in_another_tab_fences_a_queued_memo() {
     let target = state.lock().unwrap().current.as_ref().unwrap().0.clone();
     let (verification, mut native) = f.new_fixture_session(state.clone(), "thread-b");
     assert_eq!(
-        f.host.handle_command(f.command("e1-memo-b", OP_CHAT_SEND, serde_json::json!({ "session_id": verification }), send_payload("сводка в другой вкладке"))).receipt.outcome,
+        f.host.handle_command(f.command("e1-memo-b", OP_CHAT_SEND, serde_json::json!({ "session_id": verification }), send_payload("СЃРІРѕРґРєР° РІ РґСЂСѓРіРѕР№ РІРєР»Р°РґРєРµ"))).receipt.outcome,
         "accepted"
     );
     let (memo, fence) = match native.try_recv().expect("memo prompt") {
@@ -3622,7 +3622,7 @@ fn e1_withdraw_in_another_tab_fences_a_queued_memo() {
     let withdrawn = f.host.handle_command(f.rule_request(
         "e1-withdraw-other-tab",
         &source,
-        serde_json::json!({ "user_text": "Отзываю", "change": { "kind": "withdraw", "target": target } }),
+        serde_json::json!({ "user_text": "РћС‚Р·С‹РІР°СЋ", "change": { "kind": "withdraw", "target": target } }),
     ));
     assert_eq!(withdrawn.receipt.outcome, "accepted", "{}", withdrawn.receipt.message);
     assert!(fence.check(&memo).is_err(), "a withdrawal in another tab must invalidate the queued memo");
@@ -3641,7 +3641,7 @@ fn e1_input_owner_leave_before_write_drops_only_the_memo() {
     f.host.live.get_mut(&session).unwrap().connected = false;
     f.host.attached_clients.insert("client-owner".into(), 9);
     let reply = f.host.handle_command_with_client(
-        f.command("e1-owner-queued", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("сводка после ухода владельца")),
+        f.command("e1-owner-queued", OP_CHAT_SEND, serde_json::json!({ "session_id": session }), send_payload("СЃРІРѕРґРєР° РїРѕСЃР»Рµ СѓС…РѕРґР° РІР»Р°РґРµР»СЊС†Р°")),
         Some(ClientContext { client_id: "client-owner".into(), generation: 9, owner_client_id: None, owner_generation: None }),
     );
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
@@ -3650,8 +3650,8 @@ fn e1_input_owner_leave_before_write_drops_only_the_memo() {
     f.ready_codex(&session);
     f.host.try_send_queued(&session).expect("ordinary send continues");
     let prompt = f.next_prompt();
-    assert!(prompt.ends_with("сводка после ухода владельца"), "{prompt}");
-    assert!(!prompt.contains("Условие:"), "the memo must drop, the ordinary turn stays: {prompt}");
+    assert!(prompt.ends_with("СЃРІРѕРґРєР° РїРѕСЃР»Рµ СѓС…РѕРґР° РІР»Р°РґРµР»СЊС†Р°"), "{prompt}");
+    assert!(!prompt.contains("РЈСЃР»РѕРІРёРµ:"), "the memo must drop, the ordinary turn stays: {prompt}");
     assert!(state.lock().unwrap().admits.is_empty(), "the stale memo reached memory admission");
 }
 
@@ -4676,10 +4676,158 @@ fn p3_rework_control_projection_reports_the_admitted_addressed_or_legacy_mode() 
             revisions:vec![],grants:vec![],bindings:vec![],assignments:vec![],attempts:vec![],results:vec![],notifications:vec![],continuations:vec![],events:vec![],addressed_deliveries:vec![],
         };
         assert!(f.host.apply_control_view(&work_id,&view));
-        let fact=f.host.state.work(&work_id).unwrap().facts.iter().find(|fact|fact.label=="Режим").unwrap();
+        let fact=f.host.state.work(&work_id).unwrap().facts.iter().find(|fact|fact.label=="Р РµР¶РёРј").unwrap();
         assert_eq!(fact.value,mode); assert_eq!(fact.status,"known"); assert_eq!(fact.epistemic,"host_observed");
         f.no_effect();
     }
+}
+
+#[test]
+fn work_start_refusal_names_the_write_claim_and_starts_no_worker() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    f.host.state.session_mut(&id).unwrap().session_trust = true;
+    let project = f.host.state.active_project.clone().unwrap();
+    let other = f.host.state.new_session("codex").unwrap();
+    f.host.state.session_mut(&other).unwrap().in_flight = Some("synthetic-writer".into());
+    let request = f.command("claim-busy", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_id": project, "from_session": id, "goal": "synthetic claim probe"}));
+    let response = f.host.handle_command(request);
+    assert_eq!(response.receipt.outcome, "rejected");
+    assert_eq!(response.receipt.code, "busy");
+    assert!(response.receipt.message.contains("own-writer"), "receipt: {}", response.receipt.message);
+    assert!(response.receipt.message.contains("host-local cooperative claim only"), "receipt: {}", response.receipt.message);
+    assert!(f.host.state.works.is_empty(), "a worker work record was created");
+    assert!(f.bridge_commands.try_recv().is_err(), "BridgeCommand::Issue escaped before the refusal");
+    let sha = |path: &str| {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap_or_default();
+        format!("{:x}", Sha256::digest(&bytes))
+    };
+    let mut document = serde_json::to_value(&response.receipt).unwrap();
+    document["captured_at_ms"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
+    document["host_sha256"] = serde_json::json!(sha("src/host.rs"));
+    document["host_tests_sha256"] = serde_json::json!(sha("src/host_tests.rs"));
+    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../evidence/native/R9-D1-RECEIPT.json"),
+        serde_json::to_string_pretty(&document).unwrap()).unwrap();
+    f.no_effect();
+}
+
+#[test]
+fn work_read_accepts_the_addressed_recipient_and_rejects_another_tab() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let other_tab = f.host.state.new_session("codex").unwrap();
+    let request = f.command("read-other", OP_WORK_READ,
+        serde_json::json!({"session_id": other_tab, "work_id": work_id}), serde_json::json!({}));
+    let response = f.host.handle_command(request);
+    assert_eq!(response.receipt.outcome, "rejected");
+    assert_eq!(response.receipt.code, "not_recipient");
+
+    let commands = std::mem::replace(&mut f.bridge_commands, mpsc::channel().1);
+    let expected_session = id.clone();
+    let expected_work = work_id.clone();
+    let responder = std::thread::spawn(move || match commands.recv_timeout(Duration::from_secs(3)).unwrap() {
+        BridgeCommand::ReadAddressed { work_id, logical_session_id, reply, .. } => {
+            assert_eq!(logical_session_id, expected_session);
+            assert_eq!(work_id, expected_work);
+            let read: fractal_control::model::AddressedRead = serde_json::from_value(serde_json::json!({
+                "delivery": {
+                    "id": "delivery-a", "result_id": "res-1", "work_id": work_id,
+                    "revision": 1, "assignment_id": "asg-1", "attempt_id": "child-attempt",
+                    "recipient_id": logical_session_id, "logical_session_id": logical_session_id,
+                    "target_connection": "conn-a", "target_thread": "thread-a",
+                    "recipient_work_id": work_id, "recipient_revision": 1, "grant_id": "grant-1",
+                    "continuation": true, "visibility": "result", "state": "read",
+                    "created_at_ms": 1, "sending_at_ms": 2, "accepted_at_ms": 3,
+                    "observed_at_ms": 4, "read_at_ms": 5, "received_at_ms": null,
+                    "receipt_id": null, "last_error": null
+                },
+                "result": {
+                    "id": "res-1", "work_id": work_id, "revision": 1, "assignment_id": "asg-1",
+                    "attempt_id": "child-attempt", "status": "useful", "bytes": 14,
+                    "sha256": "00", "produced_at_ms": 1
+                },
+                "text": "fixture result"
+            })).unwrap();
+            reply.send(Ok(read)).unwrap();
+        }
+        other => panic!("unexpected control command {other:?}"),
+    });
+    let request = f.command("read-addressed", OP_WORK_READ,
+        serde_json::json!({"session_id": id, "work_id": work_id}), serde_json::json!({}));
+    let response = f.host.handle_command(request);
+    responder.join().unwrap();
+    assert_eq!(response.receipt.outcome, "accepted", "receipt: {:?}", response.receipt);
+    assert_eq!(response.receipt.result["text"], "fixture result");
+    assert!(f.host.state.work(&work_id).unwrap().facts.iter().any(|fact| fact.event_ref.ends_with("/addressed/delivery-a")), "addressed fact missing");
+    assert!(matches!(f.native.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn work_start_uses_the_real_fgraph_fragment_before_and_after_a_source_change() {
+    let before: serde_json::Value = serde_json::from_str(std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/../evidence/dependencies/g3-envelope-before.json")).unwrap()
+        .trim_start_matches('\u{feff}')).unwrap();
+    let after: serde_json::Value = serde_json::from_str(std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/../evidence/dependencies/g3-envelope-after-change.json")).unwrap()
+        .trim_start_matches('\u{feff}')).unwrap();
+    let fragment = &before["fragment"];
+    let basis = serde_json::json!([{
+        "work_id": "",
+        "basis_id": "basis-a",
+        "kind": "basis",
+        "source_path": fragment["path"],
+        "source_sha256": fragment["file_sha256"],
+        "independent": false
+    }]);
+
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    f.host.state.session_mut(&id).unwrap().session_trust = true;
+    let project = f.host.state.active_project.clone().unwrap();
+    let request = f.command("basis-fresh", OP_WORK_START, serde_json::Value::Null, serde_json::json!({
+        "project_id": project, "from_session": id, "goal": "basis probe",
+        "basis": basis, "impact": before
+    }));
+    let response = f.host.handle_command(request);
+    assert_ne!(response.receipt.code, "basis_stale", "fresh basis was refused: {}", response.receipt.message);
+    assert!(matches!(f.bridge_commands.try_recv(), Ok(BridgeCommand::Issue(_))), "fresh basis was not admitted to control: {:?}", response.receipt);
+
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    f.host.state.session_mut(&id).unwrap().session_trust = true;
+    let project = f.host.state.active_project.clone().unwrap();
+    let request = f.command("basis-stale", OP_WORK_START, serde_json::Value::Null, serde_json::json!({
+        "project_id": project, "from_session": id, "goal": "basis probe",
+        "basis": basis, "impact": after
+    }));
+    let response = f.host.handle_command(request);
+    assert_eq!(response.receipt.code, "basis_stale", "receipt: {:?}", response.receipt);
+    assert!(response.receipt.message.contains("freshness=STALE") && response.receipt.message.contains("other_source"), "receipt: {}", response.receipt.message);
+    assert!(f.bridge_commands.try_recv().is_err(), "stale basis reached control");
+}
+
+#[test]
+fn tampered_owner_metadata_fails_closed_and_never_becomes_the_legacy_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("owner.json"), br#"{"schema":"wrong","owner_id":"x"}"#).unwrap();
+    let namespace = e1_owner_namespace(temp.path());
+    assert_eq!(namespace, "invalid-owner:owner_metadata_invalid");
+    assert_ne!(namespace, format!("local:{}", ipc::home_key(temp.path())));
+}
+
+#[test]
+fn absent_metadata_on_a_legacy_home_keeps_the_historical_path_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("state.json"), b"{}").unwrap();
+    assert_eq!(e1_owner_namespace(temp.path()), format!("local:{}", ipc::home_key(temp.path())));
+}
+
+#[test]
+fn owner_identity_keeps_a_restored_legacy_id_verbatim_and_prefixes_only_uuids() {
+    assert_eq!(owner_identity("local:00112233445566778899aabb"), "local:00112233445566778899aabb");
+    assert_eq!(owner_identity("11111111-1111-4111-8111-111111111111"), "local:11111111-1111-4111-8111-111111111111");
 }
 
 include!("host_direct_tests.rs");

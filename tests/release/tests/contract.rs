@@ -213,6 +213,18 @@ fn state_only_home(dir: &Path) -> std::path::PathBuf {
     let home = dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let _journal = Journal::open(&home, false).unwrap();
+    // Confirmed native owner bytes; packaging only carries them.
+    fs::write(
+        home.join("owner.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema": "fractal.workbench.owner.v1",
+            "owner_id": "11111111-2222-4333-8444-555555555555",
+            "created_at_ms": 1_764_000_000_000u64,
+            "origin": {"kind": "new"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let mut state = AppState::fresh();
     state.host_epoch_last = 1;
     state.clean_shutdown = true;

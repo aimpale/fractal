@@ -39,7 +39,7 @@ use crate::protocol::{
     OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
     OP_TERMINAL_OPEN, OP_TERMINAL_ATTACH, OP_TERMINAL_SNAPSHOT, OP_TERMINAL_WRITE, OP_TERMINAL_RESIZE, OP_TERMINAL_CLOSE,
     OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
-    OP_VIEWER_SAVE, OP_WORK_INSPECT,
+    OP_VIEWER_SAVE, OP_WORK_INSPECT, OP_WORK_READ,
     OP_WORK_REVOKE, OP_WORK_START, OP_WORK_STATUS, OP_WORK_STOP, PROTOCOL,
 };
 use crate::store;
@@ -1180,6 +1180,66 @@ fn reconcile_durable_terminal_liveness(state: &mut AppState) {
     }
 }
 
+/// Human-readable refusal that names the refused owner and the mechanism that
+/// actually enforces the claim, not only the session id.
+fn claim_refusal_message(refusal: &admission::ClaimRefusal) -> String {
+    format!(
+        "busy: {} {} ({})",
+        refusal.reason,
+        refusal.other_owner.label(),
+        refusal.other_enforcement.coverage()
+    )
+}
+
+fn declared_basis(command: &CommandEnvelope) -> Vec<crate::source_impact::BasisLink> {
+    command.payload.get("basis").cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+fn classify_basis(
+    basis: &[crate::source_impact::BasisLink],
+    impact: Option<&serde_json::Value>,
+) -> Result<Option<crate::source_impact::SourceImpact>, String> {
+    if basis.is_empty() {
+        return Ok(None);
+    }
+    let envelope = impact.ok_or_else(|| "declared basis requires the fgraph impact envelope".to_string())?;
+    let classification = crate::source_impact::relate_envelope(envelope, basis)?;
+    if classification.related_works.is_empty() {
+        let reasons: Vec<String> = classification.not_causal.iter()
+            .map(|item| format!("{}:{}", item.work_id, item.reason)).collect();
+        return Err(format!(
+            "Основание не подтверждено: freshness={}, coverage={}, not_causal=[{}]",
+            classification.freshness, classification.coverage, reasons.join("; ")
+        ));
+    }
+    Ok(Some(classification))
+}
+
+/// Fail-closed owner namespace. Only a genuinely absent metadata file on an
+/// existing legacy Workbench falls back to the historical path-derived id.
+/// Invalid/IO/mismatched metadata gets a non-matching sentinel so stored rules
+/// can never resolve through a silently reinterpreted owner.
+fn e1_owner_namespace(home: &Path) -> String {
+    match crate::workbench_owner::owner_id(home) {
+        Ok(owner_id) => owner_identity(&owner_id),
+        Err(crate::workbench_owner::OwnerError::ProvenanceMissing) => format!("local:{}", ipc::home_key(home)),
+        Err(error) => {
+            eprintln!("fractal host: owner metadata rejected ({}): {error}", error.code());
+            format!("invalid-owner:{}", error.code())
+        }
+    }
+}
+
+fn owner_identity(owner_id: &str) -> String {
+    if owner_id.starts_with("local:") {
+        owner_id.to_string()
+    } else {
+        format!("local:{owner_id}")
+    }
+}
+
 fn short_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -1492,6 +1552,7 @@ impl Host {
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
             OP_WORK_STATUS | OP_WORK_INSPECT => self.command_work_view(&command),
+            OP_WORK_READ => self.command_work_read(&command),
             OP_PROVIDER_STATUS => self.command_provider_status(&command),
             OP_WORK_REVOKE => self.command_work_revoke(&command),
             OP_WORK_STOP => self.command_work_stop(&command),
@@ -2136,9 +2197,14 @@ impl Host {
         let bridge_permission = live.bridge_permissions.get(permission_id).cloned();
         if grants {
             if live.cleanup_pending {return self.reject(command,"busy","unknown owned cleanup blocks new grants");}
-            let others=match self.active_writers(&id){Ok(v)=>v,Err(e)=>return self.reject(command,"busy",e)};
-            match admission::conflicts(&admission::scope_unbounded(&id),&others) {
-                Ok(None)=>{},Ok(Some(e))=>return self.reject(command,"busy",format!("permission may expand scope: {}",e.reason)),
+            let candidate = admission::Claim {
+                scope: admission::scope_unbounded(&id),
+                owner: admission::ClaimOwner::own(),
+                enforcement: admission::Enforcement::HostCooperative,
+            };
+            let others=match self.active_claims(&id){Ok(v)=>v,Err(e)=>return self.reject(command,"busy",e)};
+            match admission::claims_conflict(&candidate,&others) {
+                Ok(None)=>{},Ok(Some(e))=>return self.reject(command,"busy",format!("permission may expand scope: {}",claim_refusal_message(&e))),
                 Err(e)=>return self.reject(command,"busy",e),
             }
         }
@@ -2508,7 +2574,7 @@ impl Host {
         let others = self.active_claims(session_id)?;
         match admission::claims_conflict(&candidate, &others) {
             Ok(None) => Ok(()),
-            Ok(Some(refusal)) => Err(format!("{}; draft preserved", refusal.reason)),
+            Ok(Some(refusal)) => Err(format!("{}; draft preserved", claim_refusal_message(&refusal))),
             Err(error) => Err(format!("{error}; draft preserved")),
         }
     }
@@ -2819,7 +2885,7 @@ impl Host {
     }
 
     fn e1_owner_id(&self) -> String {
-        format!("local:{}", ipc::home_key(&self.home))
+        e1_owner_namespace(&self.home)
     }
 
     /// Host-issued client generation from the confirmed IPC handshake. The
@@ -5018,20 +5084,29 @@ impl Host {
         if let fractal_control::route::RouteKind::Addressed(route) = decision {
             return self.start_addressed(command, &project, &goal, &zones, authorize, session_trust, route);
         }
-        if project.sessions.iter().any(|s| s.in_flight.is_some()) {
-            return self.reject(command, "busy", "exact project has an ordinary turn in flight; no overlapping worker writes admitted");
-        }
-        let coordinated = admission::scope_limited("work", vec![PathBuf::from(&project.path)]);
-        match self.active_writers("") {
-            Ok(writers) => {
-                if let Some(refusal) = admission::conflicts(&coordinated, &writers).map_err(|error| error).unwrap_or(Some(admission::AdmissionRefusal {
+        let coordinated = admission::Claim {
+            scope: admission::scope_limited("work", vec![PathBuf::from(&project.path)]),
+            owner: match from_session.as_deref().filter(|parent| !parent.is_empty()) {
+                Some(parent) => admission::ClaimOwner::child(parent, ""),
+                None => admission::ClaimOwner::own(),
+            },
+            enforcement: admission::Enforcement::NativeProvider,
+        };
+        match self.active_claims("") {
+            Ok(claims) => {
+                if let Some(refusal) = admission::claims_conflict(&coordinated, &claims).unwrap_or_else(|_| Some(admission::ClaimRefusal {
                     other_session: "unknown".into(),
+                    other_owner: admission::ClaimOwner::OwnWriter,
+                    other_enforcement: admission::Enforcement::HostCooperative,
                     reason: "ordinary writable scope is not a confirmed limited fact".into(),
                 })) {
-                    return self.reject(command, "busy", format!("{}; no coordinated worker was started", refusal.reason));
+                    return self.reject(command, "busy", format!("{}; no coordinated worker was started", claim_refusal_message(&refusal)));
                 }
             }
             Err(error) => return self.reject(command, "busy", format!("{error}; no coordinated worker was started")),
+        }
+        if project.sessions.iter().any(|s| s.in_flight.is_some()) {
+            return self.reject(command, "busy", "exact project has an ordinary turn in flight; no overlapping worker writes admitted");
         }
         if let Some(work) = self.state.live_work() {
             return self.reject(
@@ -5072,6 +5147,12 @@ impl Host {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let mut basis = declared_basis(command);
+        for link in &mut basis { if link.work_id.is_empty() { link.work_id = command.request_id.clone(); } }
+        let impact = command.payload.get("impact").cloned();
+        if let Err(message) = classify_basis(&basis, impact.as_ref()) {
+            return self.reject(command, "basis_stale", message);
+        }
         let request = GeneralWorkRequest {
             request_id: command.request_id.clone(),
             project_label: project.name.clone(),
@@ -5085,6 +5166,8 @@ impl Host {
             session_trust: false,
             explicit_authorization: false,
             addressed: None,
+            basis: basis.clone(),
+            impact: impact.clone(),
         };
         if self.bridge.tx.send(BridgeCommand::Issue(request)).is_err() {
             return self.reject(command, "control_unavailable", "control coordinator is not live");
@@ -5096,6 +5179,7 @@ impl Host {
             Ok(issued) => issued,
             Err((code, message)) => return self.reject(command, &code, message),
         };
+        self.persist_basis(&work_id, &basis, impact.as_ref());
         let title = format!("Работа · {} · {MODE_CODEX_DSH_PRIVATE_V1}", short_chars(&goal, 56));
         let previous_project = self.state.active_project.clone();
         let previous_session = self.state.active_session.clone();
@@ -5290,20 +5374,26 @@ impl Host {
         session_trust: bool,
         route: fractal_control::route::AddressedRoute,
     ) -> CommandReceipt {
-        if project.sessions.iter().any(|s| s.id != route.logical_session_id && s.in_flight.is_some()) {
-            return self.reject(command, "busy", "another session in this project has a turn in flight; no overlapping worker writes admitted");
-        }
-        let coordinated = admission::scope_limited("work", vec![PathBuf::from(&project.path)]);
-        match self.active_writers("") {
-            Ok(writers) => {
-                if let Some(refusal) = admission::conflicts(&coordinated, &writers).unwrap_or(Some(admission::AdmissionRefusal {
+        let coordinated = admission::Claim {
+            scope: admission::scope_limited("work", vec![PathBuf::from(&project.path)]),
+            owner: admission::ClaimOwner::child(&route.logical_session_id, ""),
+            enforcement: admission::Enforcement::NativeProvider,
+        };
+        match self.active_claims("") {
+            Ok(claims) => {
+                if let Some(refusal) = admission::claims_conflict(&coordinated, &claims).unwrap_or_else(|_| Some(admission::ClaimRefusal {
                     other_session: "unknown".into(),
+                    other_owner: admission::ClaimOwner::OwnWriter,
+                    other_enforcement: admission::Enforcement::HostCooperative,
                     reason: "ordinary writable scope is not a confirmed limited fact".into(),
                 })) {
-                    return self.reject(command, "busy", format!("{}; no coordinated worker was started", refusal.reason));
+                    return self.reject(command, "busy", format!("{}; no coordinated worker was started", claim_refusal_message(&refusal)));
                 }
             }
             Err(error) => return self.reject(command, "busy", format!("{error}; no coordinated worker was started")),
+        }
+        if project.sessions.iter().any(|s| s.id != route.logical_session_id && s.in_flight.is_some()) {
+            return self.reject(command, "busy", "another session in this project has a turn in flight; no overlapping worker writes admitted");
         }
         if let Some(work) = self.state.live_work() {
             return self.reject(command, "busy", format!("coordinated work {} is still active; one work per home", work.work_id));
@@ -5329,6 +5419,12 @@ impl Host {
         if (!requested_model.is_empty() && requested_model != model) || (!requested_effort.is_empty() && requested_effort != effort) {
             return self.reject(command, "config_mismatch", "configure the existing primary with chat.config before delegation; work.start cannot silently replace its model or effort");
         }
+        let mut basis = declared_basis(command);
+        for link in &mut basis { if link.work_id.is_empty() { link.work_id = command.request_id.clone(); } }
+        let impact = command.payload.get("impact").cloned();
+        if let Err(message) = classify_basis(&basis, impact.as_ref()) {
+            return self.reject(command, "basis_stale", message);
+        }
         let request = GeneralWorkRequest {
             request_id: command.request_id.clone(),
             project_label: project.name.clone(),
@@ -5347,6 +5443,8 @@ impl Host {
                 native_thread_id: route.native_thread_id.clone(),
                 producer: "host".into(),
             }),
+            basis: basis.clone(),
+            impact: impact.clone(),
         };
         if self.bridge.tx.send(BridgeCommand::Issue(request)).is_err() {
             return self.reject(command, "control_unavailable", "control coordinator is not live");
@@ -5358,6 +5456,7 @@ impl Host {
             Ok(issued) => issued,
             Err((code, message)) => return self.reject(command, &code, message),
         };
+        self.persist_basis(&work_id, &basis, impact.as_ref());
         let current = self.state.session(&session_id);
         let current_binding = self.live.get(&session_id);
         let current_source = current.is_some_and(|session| {
@@ -5370,7 +5469,8 @@ impl Host {
             live.connected && live.backend.is_some() && live.binding_provider == route.provider
                 && live.binding_native == route.native_thread_id && !live.busy()
         });
-        let scopes_current = self.active_writers("").ok().is_some_and(|writers| matches!(admission::conflicts(&coordinated, &writers), Ok(None)));
+        let dispatch_claim = admission::Claim::child(&session_id, &work_id, vec![PathBuf::from(&project.path)], admission::Enforcement::NativeProvider);
+        let scopes_current = self.active_claims("").ok().is_some_and(|claims| matches!(admission::claims_conflict(&dispatch_claim, &claims), Ok(None)));
         if !current_source || !scopes_current {
             let _ = self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.clone(), reason: "addressed admission facts changed before dispatch; no worker started".into() });
             return self.reject(command, "stale_admission", "primary, config, trust or writable-scope facts changed during admission; no worker was dispatched");
@@ -5572,6 +5672,98 @@ impl Host {
         receipt
     }
 
+    /// Persist the bounded basis classification after the work id exists. The
+    /// stored payload keeps hashes/classification only, never the excerpt body.
+    fn persist_basis(&mut self, work_id: &str, basis: &[crate::source_impact::BasisLink], impact: Option<&serde_json::Value>) {
+        if basis.is_empty() {
+            return;
+        }
+        let Some(envelope) = impact else { return; };
+        let mut linked = basis.to_vec();
+        for link in &mut linked {
+            link.work_id = work_id.to_string();
+        }
+        let Ok(classification) = crate::source_impact::relate_envelope(envelope, &linked) else { return; };
+        let impact_json = serde_json::to_value(&classification).unwrap_or(serde_json::Value::Null);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.bridge.tx.send(BridgeCommand::RecordBasis {
+            work_id: work_id.to_string(),
+            impact: impact_json,
+            reply: tx,
+        }).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        let related = classification.related_works.len();
+        let not_causal = classification.not_causal.len();
+        if let Some(record) = self.state.work_mut(work_id) {
+            record.facts.push(crate::model::WorkFactRecord {
+                label: "Основание".into(),
+                value: format!("{related} related, {not_causal} not_causal; freshness={}, coverage={}", classification.freshness, classification.coverage),
+                status: if related > 0 { "known".into() } else { "stale".into() },
+                source: crate::source_impact::SCHEMA.into(),
+                event_ref: format!("{work_id}/basis"),
+                epistemic: "host_observed".into(),
+            });
+            self.dirty = true;
+        }
+    }
+
+    fn command_work_read(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let work_id = command.target.get("work_id").and_then(|value| value.as_str()).filter(|value| !value.is_empty());
+        let Some(work_id) = work_id.map(str::to_string) else {
+            return self.reject(command, "invalid_argument", "work_id missing");
+        };
+        let Some(session_id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(work) = self.state.work(&work_id).cloned() else {
+            return self.reject(command, "not_found", "work not found");
+        };
+        if work.session_id != session_id {
+            return self.reject(command, "not_recipient", "the addressed inbox belongs to another session");
+        }
+        let thread = self.live.get(&session_id).map(|live| live.binding_native.clone()).unwrap_or_default();
+        if thread.is_empty() {
+            return self.reject(command, "not_attached", "addressed receipt needs the exact live native binding");
+        }
+        let delivery_id = command.target.get("delivery_id").and_then(|value| value.as_str()).map(str::to_string);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.bridge.tx.send(BridgeCommand::ReadAddressed {
+            work_id: work_id.clone(),
+            logical_session_id: session_id.clone(),
+            delivery_id,
+            reply: tx,
+        }).is_err() {
+            return self.reject(command, "control_unavailable", "control bridge is not live");
+        }
+        let read = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) if error == "not_recipient" => {
+                return self.reject(command, "not_recipient", "no addressed inbox row for this exact recipient")
+            }
+            Ok(Err(error)) => return self.reject(command, "control_error", error),
+            Err(_) => return self.reject(command, "control_timeout", "addressed read did not answer"),
+        };
+        if read.delivery.logical_session_id != session_id || read.delivery.recipient_work_id != work_id {
+            return self.reject(command, "not_recipient", "control returned another recipient's row");
+        }
+        if let Some(record) = self.state.work_mut(&work_id) {
+            record.facts.push(crate::model::WorkFactRecord {
+                label: "Адресовано".into(),
+                value: format!("прочитано {} (delivery {})", read.delivery.id, read.delivery.state),
+                status: "known".into(),
+                source: "control addressed inbox".into(),
+                event_ref: format!("{work_id}/addressed/{}", read.delivery.id),
+                epistemic: "host_observed".into(),
+            });
+            self.dirty = true;
+        }
+        let _ = self.save_state();
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "addressed inbox row read for the exact recipient");
+        receipt.result = serde_json::to_value(&read).unwrap_or(serde_json::Value::Null);
+        receipt
+    }
+
     fn command_work_revoke(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         let work_id = command
             .target
@@ -5737,6 +5929,8 @@ fn validate_work_start_fields(payload: &serde_json::Value) -> Result<(), (&'stat
             "from_session" => value.is_null() || value.is_string(),
             "authorize" => value.is_boolean(),
             "zones" => value.as_array().is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
+            "basis" => value.is_array(),
+            "impact" => value.is_object(),
             _ => return Err(("unsupported_argument", "unsupported work.start field; route/cwd/profile/rights are frozen".into())),
         };
         if !valid { return Err(("invalid_argument", format!("work.start field {key} has an invalid JSON type"))); }

@@ -58,6 +58,7 @@ pub const OP_CHAT_CONFIG: &str = "chat.config";
 pub const OP_WORK_START: &str = "work.start";
 pub const OP_WORK_STATUS: &str = "work.status";
 pub const OP_WORK_INSPECT: &str = "work.inspect";
+pub const OP_WORK_READ: &str = "work.read";
 pub const OP_WORK_REVOKE: &str = "work.revoke";
 pub const OP_WORK_STOP: &str = "work.stop";
 pub const OP_PROVIDER_STATUS: &str = "provider.status";

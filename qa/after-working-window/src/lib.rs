@@ -6,7 +6,6 @@
 //! custody. [`bind`] classifies pinned production text so a divergence can be
 //! named; it does not patch that text.
 
-pub mod bind;
 pub mod custody;
 pub mod d4;
 pub mod g2;

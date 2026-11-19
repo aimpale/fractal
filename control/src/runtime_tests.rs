@@ -123,3 +123,93 @@ fn addressed_runtime_cannot_substitute_another_primary_or_reenter_the_private_ha
     assert!(owner.inspect(&view.work.id).unwrap().attempts.is_empty());
     assert!(owner.inspect(&view.work.id).unwrap().bindings.is_empty());
 }
+
+// ---- addressed recipient rule (pure, no native process) ----
+
+fn addressed_fixture() -> (AddressedPrimary, NativeBinding, Work, Revision, Grant) {
+    let work = Work {
+        id: "work-recipient".into(),
+        project: "synthetic-project".into(),
+        scope: "addressed-return-v1".into(),
+        created_at_ms: 1,
+        revoked_at_ms: None,
+        revoke_reason: None,
+    };
+    let revision = Revision {
+        work_id: work.id.clone(),
+        revision: 2,
+        created_at_ms: 1,
+        authority: "test:trusted".into(),
+        state: revision_state::OPEN.into(),
+    };
+    let grant = Grant {
+        id: "grant-recipient".into(),
+        work_id: work.id.clone(),
+        revision: 2,
+        destination: "dsh".into(),
+        scope: "addressed-return-v1".into(),
+        allowed_task: "exact task".into(),
+        allowed_task_hash: sha256_hex(b"exact task"),
+        max_assignments: 1,
+        used_assignments: 0,
+        continuation: true,
+        created_at_ms: 1,
+        revoked_at_ms: None,
+        authority: "test:trusted".into(),
+        execution_policy: ExecutionPolicy {
+            project_root: "C:/synthetic/project".into(),
+            filesystem: FilesystemRights::WorkspaceWrite,
+        },
+    };
+    let binding = NativeBinding {
+        id: "bind-recipient".into(),
+        work_id: work.id.clone(),
+        revision: 2,
+        adapter: "codex-app-server".into(),
+        adapter_version: "0.167.2".into(),
+        connection_id: "conn-b".into(),
+        thread_id: "thread-b".into(),
+        model_reported: None,
+        effort_reported: None,
+        cwd: "C:/synthetic/project".into(),
+        created_at_ms: 1,
+    };
+    let primary = AddressedPrimary {
+        logical_session_id: "session-b".into(),
+        provider: "codex".into(),
+        native_thread_id: "thread-b".into(),
+        producer: "host".into(),
+    };
+    (primary, binding, work, revision, grant)
+}
+
+#[test]
+fn addressed_recipient_is_the_frozen_primary_and_its_bound_thread() {
+    let (primary, binding, work, revision, grant) = addressed_fixture();
+    let row = addressed_recipient(&primary, Some(&binding), &work, &revision, &grant).unwrap();
+    assert_eq!(row.recipient_id, "session-b");
+    assert_eq!(row.logical_session_id, "session-b");
+    assert_eq!(row.target_connection, "conn-b");
+    assert_eq!(row.target_thread, "thread-b");
+    assert_eq!(row.recipient_work_id, work.id);
+    assert_eq!(row.recipient_revision, 2);
+    assert_eq!(row.grant_id, grant.id);
+    assert!(row.continuation, "a model effect needs the current grant");
+    assert_eq!(row.visibility, delivery_visibility::RESULT);
+}
+
+#[test]
+fn addressed_recipient_refuses_a_foreign_thread_or_missing_binding() {
+    let (primary, binding, work, revision, grant) = addressed_fixture();
+    let mut foreign = binding.clone();
+    foreign.thread_id = "thread-focused-tab".into();
+    assert!(addressed_recipient(&primary, Some(&foreign), &work, &revision, &grant).is_none(),
+        "a focused tab's thread is not the frozen recipient thread");
+    let mut empty_conn = binding.clone();
+    empty_conn.connection_id.clear();
+    assert!(addressed_recipient(&primary, Some(&empty_conn), &work, &revision, &grant).is_none());
+    assert!(addressed_recipient(&primary, None, &work, &revision, &grant).is_none());
+    let mut unnamed = primary.clone();
+    unnamed.logical_session_id.clear();
+    assert!(addressed_recipient(&unnamed, Some(&binding), &work, &revision, &grant).is_none());
+}

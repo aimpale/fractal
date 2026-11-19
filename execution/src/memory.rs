@@ -972,4 +972,387 @@ mod e1_adapter {
         let text = automatic.e1_prepare(&accepted).unwrap().text;
         assert!(text.contains(&due[0].text), "{text}");
     }
+
+    /// Production order of the direct user send: the host prepares the E1
+    /// packet when the prompt is queued, admits it, then hands `memo.text` to
+    /// `backend::compose_turn_input` with the ordinary memory block and the
+    /// user text. This test uses the same consumer type and the same composer
+    /// that the host uses; it does not call a fixture memory.
+    #[ignore = "confined DSH sandbox: AutomaticMemory opens a fresh store per rule and the second snapshot is denied by SetNamedSecurityInfoW (os error 5); run on an unrestricted Windows host"]
+    #[test]
+    fn queue_preparation_and_send_composition_carry_the_addressed_correction() {
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let ctx = context(home.path());
+        let heading = automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "adapter-origin/confirm".into(),
+                context: ctx.clone(),
+                user_text: "Подтверждаю форму сводки.".into(),
+                change: E1RuleChange::Confirm {
+                    rule: E1RuleText {
+                        instruction: "Сначала строка «Итог».".into(),
+                        condition: "внутрикомандная сводка".into(),
+                        exceptions: vec!["Для учебного разбора оставляй шаги".into()],
+                    },
+                },
+            })
+            .unwrap();
+        let tail = automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "tail-origin/confirm".into(),
+                context: {
+                    let mut tail_ctx = ctx.clone();
+                    tail_ctx.turn.origin_id = "tail-origin".into();
+                    tail_ctx.turn.attempt_id = "attempt-tail".into();
+                    tail_ctx
+                },
+                user_text: "Подтверждаю форму письма.".into(),
+                change: E1RuleChange::Confirm {
+                    rule: E1RuleText {
+                        instruction: "В конце письма оставь подпись «Отдел».".into(),
+                        condition: "письмо клиенту".into(),
+                        exceptions: vec![],
+                    },
+                },
+            })
+            .unwrap();
+        let first = automatic.e1_prepare(&ctx).unwrap();
+        automatic.e1_admit(&ctx, &first).unwrap();
+        let mut accepted = ctx.clone();
+        accepted.native.as_mut().unwrap().turn_id = Some("turn-r1".into());
+        let delivered: Vec<fractal_mem::E1Revision> = first
+            .revisions
+            .iter()
+            .map(|revision| fractal_mem::E1Revision {
+                source_id: revision.source_id.clone(),
+                memory_id: revision.memory_id.clone(),
+                revision: revision.revision,
+            })
+            .collect();
+        automatic
+            .e1_confirm_delivery(
+                &accepted,
+                &fractal_mem::E1DeliveryConfirm {
+                    turn_id: "turn-r1".into(),
+                    packet_id: first.packet_id.clone(),
+                    revisions: delivered,
+                },
+            )
+            .unwrap();
+        assert!(tail.revision.memory_id != heading.revision.memory_id);
+        let mut correct = ctx.clone();
+        correct.turn.origin_id = "correct-origin".into();
+        correct.turn.attempt_id = "attempt-correct".into();
+        let corrected = automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "correct-origin/correct".into(),
+                context: correct,
+                user_text: "Только для еженедельных сводок строка «Решения».".into(),
+                change: E1RuleChange::Correct {
+                    target: crate::handoff::E1Revision {
+                        source_id: heading.revision.source_id.clone(),
+                        memory_id: heading.revision.memory_id.clone(),
+                        revision: heading.revision.revision,
+                    },
+                    instruction: "Сначала строка «Решения».".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(corrected.revision.revision, 2);
+
+        // Queue-time preparation: host.rs `queue_send` calls this same method.
+        let prepared = automatic.e1_prepare(&accepted).unwrap();
+        assert!(prepared.text.contains("Поправка к полученной редакции 1"), "{}", prepared.text);
+        assert!(prepared.text.contains("«Решения»"), "{}", prepared.text);
+        assert!(!prepared.text.contains("«Итог»"), "{}", prepared.text);
+        assert!(prepared.text.contains("подпись «Отдел»"), "independent rule stays: {}", prepared.text);
+
+        // Ordinary memory through the same consumer, a preference stored on one
+        // turn and recalled on the next.
+        let mut turn = turn_ctx(home.path(), "attempt-ordinary-1", "Я предпочитаю, чтобы короткие заметки начинались с метки MEMO-R9. Это устойчивое предпочтение.");
+        let _ = automatic.before_send(&turn);
+        turn.attempt_id = "attempt-ordinary-2".into();
+        turn.user_text = "Обычный вопрос без новой памятки.".into();
+        turn.sent_text = turn.user_text.clone();
+        let ordinary = automatic.before_send(&turn).unwrap_or_default();
+        assert!(ordinary.contains("MEMO-R9"), "ordinary memory missing: {ordinary}");
+
+        // Send composition: host.rs passes `memo.text` into PromptInput and the
+        // backend puts memo, mark and text into the model input.
+        let user = "Что дальше по этой задаче?";
+        let send = crate::backend::compose_turn_input(
+            Some(prepared.text.as_str()),
+            None,
+            &format!("{ordinary}\n\n{user}"),
+        );
+        assert!(send.contains("«Решения»"), "{send}");
+        assert!(send.contains("подпись «Отдел»"), "{send}");
+        assert!(send.contains("MEMO-R9"), "{send}");
+        assert!(send.ends_with(user), "{send}");
+        let due = automatic.e1_addressed_corrections(&accepted, None).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(send.contains(&due[0].text), "{send}");
+
+        // The corrected revision is delivered on the next accepted turn; the
+        // same receipt is then no longer addressed.
+        automatic.e1_admit(&accepted, &prepared).unwrap();
+        automatic
+            .e1_confirm_delivery(
+                &{
+                    let mut next = accepted.clone();
+                    next.native.as_mut().unwrap().turn_id = Some("turn-r2".into());
+                    next
+                },
+                &fractal_mem::E1DeliveryConfirm {
+                    turn_id: "turn-r2".into(),
+                    packet_id: prepared.packet_id.clone(),
+                    revisions: prepared
+                        .revisions
+                        .iter()
+                        .map(|revision| fractal_mem::E1Revision {
+                            source_id: revision.source_id.clone(),
+                            memory_id: revision.memory_id.clone(),
+                            revision: revision.revision,
+                        })
+                        .collect(),
+                },
+            )
+            .unwrap();
+        assert!(automatic.e1_addressed_corrections(&accepted, None).unwrap().is_empty());
+        let after = automatic.e1_prepare(&accepted).unwrap();
+        assert!(!after.text.contains("Поправка"), "{}", after.text);
+        assert!(after.text.contains("«Решения»"), "{}", after.text);
+    }
+
+    /// Measurable part of the same boundary in a confined sandbox: one real
+    /// `fractal_mem::Memory` store, the correction the host would prepare, and
+    /// the real `backend::compose_turn_input` that produces the model input.
+    #[test]
+    fn one_real_store_composes_the_addressed_correction_before_send() {
+        use fractal_mem::{
+            E1Context as MemContext, E1DeliveryConfirm as MemConfirm, E1NativeBinding as MemNative,
+            E1Revision as MemRevision, E1RuleChange as MemChange, E1RuleCommand as MemCommand,
+            E1RuleText as MemRule, E1Scope as MemScope, E1TurnIdentity as MemIdentity, Memory,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = Memory::open(dir.path().join("store.db")).unwrap();
+        let mem_ctx = |session: &str, origin: &str, thread: &str| MemContext {
+            turn: MemIdentity {
+                session_id: session.into(),
+                attempt_id: format!("attempt-{origin}"),
+                origin_id: origin.into(),
+                owner_epoch: 1,
+                client_generation: 1,
+                context_generation: 1,
+            },
+            owner_id: "owner-a".into(),
+            cwd: dir.path().to_path_buf(),
+            scope: MemScope::NoProject,
+            native: Some(MemNative {
+                adapter: "codex".into(),
+                connection_id: "conn-1".into(),
+                thread_id: thread.into(),
+                turn_id: None,
+            }),
+        };
+        let heading = memory
+            .e1_rule(&MemCommand {
+                event_id: "heading-origin/confirm".into(),
+                context: mem_ctx("session-1", "heading-origin", "thread-1"),
+                user_text: "Подтверждаю форму сводки.".into(),
+                change: MemChange::Confirm {
+                    rule: MemRule {
+                        instruction: "Сначала строка «Итог».".into(),
+                        condition: "внутрикомандная сводка".into(),
+                        exceptions: vec![],
+                    },
+                },
+            })
+            .unwrap();
+        memory
+            .e1_rule(&MemCommand {
+                event_id: "tail-origin/confirm".into(),
+                context: mem_ctx("session-1", "tail-origin", "thread-1"),
+                user_text: "Подтверждаю форму письма.".into(),
+                change: MemChange::Confirm {
+                    rule: MemRule {
+                        instruction: "В конце письма оставь подпись «Отдел».".into(),
+                        condition: "письмо клиенту".into(),
+                        exceptions: vec![],
+                    },
+                },
+            })
+            .unwrap();
+        let deliver = mem_ctx("session-1", "deliver", "thread-1");
+        let packet = memory.e1_prepare(&deliver).unwrap().unwrap();
+        memory.e1_admit(&deliver, &packet).unwrap();
+        let mut accepted = deliver.clone();
+        accepted.native.as_mut().unwrap().turn_id = Some("turn-1".into());
+        memory
+            .e1_confirm_delivery(
+                &accepted,
+                &MemConfirm {
+                    turn_id: "turn-1".into(),
+                    packet_id: packet.packet_id.clone(),
+                    revisions: packet
+                        .revisions
+                        .iter()
+                        .map(|revision| MemRevision {
+                            source_id: revision.source_id.clone(),
+                            memory_id: revision.memory_id.clone(),
+                            revision: revision.revision,
+                        })
+                        .collect(),
+                },
+            )
+            .unwrap();
+        memory
+            .e1_rule(&MemCommand {
+                event_id: "correct-origin/correct".into(),
+                context: mem_ctx("session-1", "correct-origin", "thread-1"),
+                user_text: "Только для еженедельных сводок строка «Решения».".into(),
+                change: MemChange::Correct {
+                    target: heading.revision.clone(),
+                    instruction: "Сначала строка «Решения».".into(),
+                },
+            })
+            .unwrap();
+        let prepared = memory.e1_prepare(&accepted).unwrap().unwrap();
+        assert!(prepared.text.contains("Поправка к полученной редакции 1"), "{}", prepared.text);
+        assert!(prepared.text.contains("«Решения»"), "{}", prepared.text);
+        assert!(!prepared.text.contains("«Итог»"), "{}", prepared.text);
+        assert!(prepared.text.contains("подпись «Отдел»"), "{}", prepared.text);
+        assert_eq!(memory.e1_addressed_corrections(&accepted, None).unwrap().len(), 1);
+        let user = "Что дальше по этой задаче?";
+        let send = crate::backend::compose_turn_input(Some(prepared.text.as_str()), None, user);
+        assert!(send.starts_with(&prepared.text), "{send}");
+        assert!(send.ends_with(user), "{send}");
+        assert!(send.contains("«Решения»"), "{send}");
+        assert!(send.contains("подпись «Отдел»"), "{send}");
+    }
+
+    /// The withdrawal half of the same boundary: a non-heading rule is retired
+    /// and its addressed mark is the text the host stages and the backend
+    /// composes into the model input.
+    #[test]
+    fn one_real_store_composes_the_addressed_withdrawal_mark_before_send() {
+        use fractal_mem::{
+            E1Context as MemContext, E1DeliveryConfirm as MemConfirm, E1NativeBinding as MemNative,
+            E1Revision as MemRevision, E1RuleChange as MemChange, E1RuleCommand as MemCommand,
+            E1RuleText as MemRule, E1Scope as MemScope, E1TurnIdentity as MemIdentity, Memory,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = Memory::open(dir.path().join("store.db")).unwrap();
+        let mem_ctx = |origin: &str, thread: &str| MemContext {
+            turn: MemIdentity {
+                session_id: "session-1".into(),
+                attempt_id: format!("attempt-{origin}"),
+                origin_id: origin.into(),
+                owner_epoch: 1,
+                client_generation: 1,
+                context_generation: 1,
+            },
+            owner_id: "owner-a".into(),
+            cwd: dir.path().to_path_buf(),
+            scope: MemScope::NoProject,
+            native: Some(MemNative {
+                adapter: "codex".into(),
+                connection_id: "conn-1".into(),
+                thread_id: thread.into(),
+                turn_id: None,
+            }),
+        };
+        memory
+            .e1_rule(&MemCommand {
+                event_id: "heading-origin/confirm".into(),
+                context: mem_ctx("heading-origin", "thread-1"),
+                user_text: "Подтверждаю форму сводки.".into(),
+                change: MemChange::Confirm {
+                    rule: MemRule {
+                        instruction: "Сначала строка «Итог».".into(),
+                        condition: "внутрикомандная сводка".into(),
+                        exceptions: vec![],
+                    },
+                },
+            })
+            .unwrap();
+        let tail = memory
+            .e1_rule(&MemCommand {
+                event_id: "tail-origin/confirm".into(),
+                context: mem_ctx("tail-origin", "thread-1"),
+                user_text: "Подтверждаю форму письма.".into(),
+                change: MemChange::Confirm {
+                    rule: MemRule {
+                        instruction: "В конце письма оставь подпись «Отдел».".into(),
+                        condition: "письмо клиенту".into(),
+                        exceptions: vec![],
+                    },
+                },
+            })
+            .unwrap();
+        let deliver = mem_ctx("deliver", "thread-1");
+        let packet = memory.e1_prepare(&deliver).unwrap().unwrap();
+        memory.e1_admit(&deliver, &packet).unwrap();
+        let mut accepted = deliver.clone();
+        accepted.native.as_mut().unwrap().turn_id = Some("turn-1".into());
+        memory
+            .e1_confirm_delivery(
+                &accepted,
+                &MemConfirm {
+                    turn_id: "turn-1".into(),
+                    packet_id: packet.packet_id.clone(),
+                    revisions: packet
+                        .revisions
+                        .iter()
+                        .map(|revision| MemRevision {
+                            source_id: revision.source_id.clone(),
+                            memory_id: revision.memory_id.clone(),
+                            revision: revision.revision,
+                        })
+                        .collect(),
+                },
+            )
+            .unwrap();
+        memory
+            .e1_rule(&MemCommand {
+                event_id: "withdraw-tail/withdraw".into(),
+                context: mem_ctx("withdraw-tail", "thread-1"),
+                user_text: "Отзываю требование о подписи.".into(),
+                change: MemChange::Withdraw {
+                    target: tail.revision.clone(),
+                },
+            })
+            .unwrap();
+        let mut next = mem_ctx("next-origin", "thread-1");
+        next.native.as_mut().unwrap().turn_id = Some("turn-2".into());
+        let mark = memory.e1_withdrawal_mark(&next, None).unwrap().unwrap();
+        assert_eq!(mark.condition, "письмо клиенту");
+        assert_ne!(mark.text, fractal_mem::E1_WITHDRAWAL_MARK_TEXT);
+        assert!(mark.text.contains("письмо клиенту"), "{}", mark.text);
+        assert!(mark.text.contains("редакция 1"), "{}", mark.text);
+        memory.e1_stage_mark(&next, &mark).unwrap();
+        let user = "Продолжай без подписи.";
+        let send = crate::backend::compose_turn_input(None, Some(mark.text.as_str()), user);
+        assert!(send.starts_with(&mark.text), "{send}");
+        assert!(send.ends_with(user), "{send}");
+    }
+
+    fn turn_ctx(dir: &std::path::Path, attempt: &str, text: &str) -> TurnContext {
+        TurnContext {
+            schema: SCHEMA,
+            at_ms: 1,
+            project_id: "plain".into(),
+            project_path: dir.to_string_lossy().into(),
+            session_id: "session-1".into(),
+            provider: "codex".into(),
+            native_session_id: None,
+            model: "m".into(),
+            effort: "low".into(),
+            attempt_id: attempt.into(),
+            user_text: text.into(),
+            sent_text: text.into(),
+            capabilities: serde_json::Value::Null,
+        }
+    }
 }

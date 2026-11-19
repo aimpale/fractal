@@ -21,6 +21,38 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// One exact addressed recipient row for a worker result. Pure so the
+/// production path and the tests share one rule: the recipient is the frozen
+/// addressed primary and its bound thread, never the focused tab, a fresh
+/// thread, or a title match.
+pub(crate) fn addressed_recipient(
+    primary: &AddressedPrimary,
+    binding: Option<&NativeBinding>,
+    work: &Work,
+    revision: &Revision,
+    grant: &Grant,
+) -> Option<AddressedRecipient> {
+    let binding = binding?;
+    if primary.logical_session_id.trim().is_empty()
+        || primary.native_thread_id.trim().is_empty()
+        || binding.connection_id.trim().is_empty()
+        || binding.thread_id != primary.native_thread_id
+    {
+        return None;
+    }
+    Some(AddressedRecipient {
+        recipient_id: primary.logical_session_id.clone(),
+        logical_session_id: primary.logical_session_id.clone(),
+        target_connection: binding.connection_id.clone(),
+        target_thread: binding.thread_id.clone(),
+        recipient_work_id: work.id.clone(),
+        recipient_revision: revision.revision,
+        grant_id: grant.id.clone(),
+        continuation: grant.continuation,
+        visibility: delivery_visibility::RESULT.into(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub codex: CodexConfig,
@@ -2408,22 +2440,48 @@ impl<'a> Runtime<'a> {
             reason: reason_text.clone(),
             produced_at_ms: now_ms(),
         };
-        let notification = self.new_notification(&assignment_id, &result);
+        let addressed = self.config.addressed.as_ref().and_then(|primary| {
+            addressed_recipient(
+                primary,
+                self.state.binding.as_ref(),
+                &self.work,
+                &self.revision,
+                &self.grant,
+            )
+        });
         let epoch = self.owner.epoch();
-        match self
-            .owner
-            .store_mut()
-            .record_result_and_notification(result, notification, epoch)
-        {
-            Ok((result, notification)) => {
-                self.state.result_id = Some(result.id.clone());
-                self.state.notification_id = Some(notification.id.clone());
-                self.diag(format!(
-                    "worker result committed: status={} bytes={} reason={}",
-                    result.status, result.bytes, reason_text
-                ));
+        if let Some(recipient) = addressed {
+            match self
+                .owner
+                .store_mut()
+                .record_result_with_recipients(result, None, vec![recipient], epoch)
+            {
+                Ok((result, _notification, deliveries)) => {
+                    self.state.result_id = Some(result.id.clone());
+                    self.diag(format!(
+                        "addressed worker result committed: status={} bytes={} deliveries={} reason={}",
+                        result.status, result.bytes, deliveries.len(), reason_text
+                    ));
+                }
+                Err(e) => self.diag(format!("cannot commit addressed worker result: {e}")),
             }
-            Err(e) => self.diag(format!("cannot commit worker result+pending: {e}")),
+        } else {
+            let notification = self.new_notification(&assignment_id, &result);
+            match self
+                .owner
+                .store_mut()
+                .record_result_and_notification(result, notification, epoch)
+            {
+                Ok((result, notification)) => {
+                    self.state.result_id = Some(result.id.clone());
+                    self.state.notification_id = Some(notification.id.clone());
+                    self.diag(format!(
+                        "worker result committed: status={} bytes={} reason={}",
+                        result.status, result.bytes, reason_text
+                    ));
+                }
+                Err(e) => self.diag(format!("cannot commit worker result+pending: {e}")),
+            }
         }
         if let Some(session_id) = self.state.worker_collected.session_id.clone() {
             self.owner
