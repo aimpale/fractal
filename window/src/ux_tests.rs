@@ -2239,6 +2239,38 @@ fn tui_command(request_id: &str, op: &str, session: &str) -> CommandEnvelope {
     }
 }
 
+fn tui_view_draft(view: &mut Value, draft: &str) {
+    view["draft"] = serde_json::json!(draft);
+    view["draft_revision"] = serde_json::json!(1);
+}
+
+/// Route a synthetic host reply through the real `route_contract` dispatch.
+/// This exercises the same op/request/step routing as `poll_host` without a
+/// live IPC host, including the WaitReady inspect arm that the old code missed.
+fn tui_route(
+    fixture: &mut ViewerFixture,
+    request_id: &str,
+    op: &str,
+    session: &str,
+    outcome: &str,
+    result: Value,
+) {
+    let command = tui_command(request_id, op, session);
+    let mut receipt = if outcome == "accepted" {
+        fractal_execution::CommandReceipt::accepted(request_id, op, 2, "owned fixture")
+    } else {
+        fractal_execution::CommandReceipt::rejected(
+            request_id, op, 2, "native_unavailable",
+            "prepare could not resume this exact thread",
+        )
+    };
+    receipt.result = result;
+    let reply = fractal_execution::protocol::WireReply {
+        protocol: PROTOCOL, kind: "reply".into(), receipt, snapshot_seq: 2, snapshot: None,
+    };
+    fixture.ui.route_contract(&command, &reply);
+}
+
 /// Regression for the actual product failure: a deliberate TUI open on a
 /// detached saved logical session used to stop at `Native TUI недоступен`
 /// because the ordinary inspect is read-only and the idle actor was released.
@@ -2267,9 +2299,9 @@ fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
     assert_eq!(commands.lock().unwrap().len(), 1, "a duplicate open gesture sends no second inspect");
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().request_id, inspect);
 
-    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
-    fixture.ui.on_terminal_inspect(&session, &inspect,
-        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let mut detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_view_draft(&mut detached, "draft before open");
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().expected_thread, "thread-saved");
     let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
@@ -2277,26 +2309,21 @@ fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
     assert_eq!(commands.lock().unwrap()[1].op, desk::OP_SESSION_PREPARE);
 
     // A reply for a superseded prepare request must be ignored.
-    fixture.ui.on_terminal_prepare(
-        &tui_command("stale-prepare", desk::OP_SESSION_PREPARE, &session),
-        &tui_host_reply("stale-prepare", desk::OP_SESSION_PREPARE, "rejected", serde_json::json!({})),
-    );
+    tui_route(&mut fixture, "stale-prepare", desk::OP_SESSION_PREPARE, &session, "rejected", serde_json::json!({}));
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().request_id, prepare);
 
-    fixture.ui.on_terminal_prepare(
-        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
-        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})),
-    );
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"prepared":[session]}));
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::WaitReady);
 
     fixture.ui.pump_terminal_open();
     wait_for_command_count(&commands, 3);
     let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     assert_eq!(commands.lock().unwrap()[2].op, OP_SESSION_INSPECT);
-    let ready = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "gui", "token-0", 1, true);
-    fixture.ui.on_terminal_inspect(&session, &fresh,
-        &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", ready));
+    let mut ready = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "gui", "token-0", 1, true);
+    tui_view_draft(&mut ready, "draft before open");
+    tui_route(&mut fixture, &fresh, OP_SESSION_INSPECT, &session, "accepted", ready);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Lease);
     wait_for_command_count(&commands, 4);
     let lease = commands.lock().unwrap()[3].clone();
@@ -2306,20 +2333,17 @@ fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
     let lease_id = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
 
     let lease_token = format!("{session}:1:2");
-    fixture.ui.on_terminal_lease(
-        &tui_command(&lease_id, OP_TERMINAL_LEASE, &session),
-        &tui_host_reply(&lease_id, OP_TERMINAL_LEASE, "accepted", serde_json::json!({
-            "owner":"terminal","endpoint":"endpoint-saved","thread_id":"thread-saved",
-            "input_generation":2,"peer_generation":1,"connection_seq":1,
-            "lease_token":lease_token,
-        })),
-    );
+    tui_route(&mut fixture, &lease_id, OP_TERMINAL_LEASE, &session, "accepted", serde_json::json!({
+        "owner":"terminal","endpoint":"endpoint-saved","thread_id":"thread-saved",
+        "input_generation":2,"peer_generation":1,"connection_seq":1,
+        "lease_token":lease_token,
+    }));
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Confirm);
     wait_for_command_count(&commands, 5);
     let confirm = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
-    let confirmed = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "terminal", &lease_token, 2, true);
-    fixture.ui.on_terminal_inspect(&session, &confirm,
-        &tui_host_reply(&confirm, OP_SESSION_INSPECT, "accepted", confirmed));
+    let mut confirmed = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "terminal", &lease_token, 2, true);
+    tui_view_draft(&mut confirmed, "draft before open");
+    tui_route(&mut fixture, &confirm, OP_SESSION_INSPECT, &session, "accepted", confirmed);
     wait_for_command_count(&commands, 6);
     let open = commands.lock().unwrap()[5].clone();
     assert_eq!(open.op, OP_TERMINAL_OPEN);
@@ -2327,15 +2351,11 @@ fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
     let open_id = fixture.ui.pending_terminal_remote.as_ref().expect("terminal.open pending").request_id.clone();
     assert_eq!(fixture.ui.pending_terminal_remote.as_ref().unwrap().kind, RemoteKind::Open);
 
-    fixture.ui.on_terminal_remote_open(
-        &tui_command(&open_id, OP_TERMINAL_OPEN, &session),
-        &tui_host_reply(&open_id, OP_TERMINAL_OPEN, "accepted", serde_json::json!({
-            "terminal_id":"T-saved","renderer_token":"renderer-saved","hosted_alive":true,
-            "snapshot":{"terminal_id":"T-saved","text":"native tui",
-                "cursor_visible":true,"finished":false,"revision":1}
-        })),
-        RemoteKind::Open,
-    );
+    tui_route(&mut fixture, &open_id, OP_TERMINAL_OPEN, &session, "accepted", serde_json::json!({
+        "terminal_id":"T-saved","renderer_token":"renderer-saved","hosted_alive":true,
+        "snapshot":{"terminal_id":"T-saved","text":"native tui",
+            "cursor_visible":true,"finished":false,"revision":1}
+    }));
     let terminal = fixture.ui.terminal.as_ref().expect("exact hosted terminal");
     assert_eq!(terminal.session_id, session);
     assert_eq!(terminal.binding.endpoint, "endpoint-saved");
@@ -2364,16 +2384,13 @@ fn explicit_tui_prepare_rejection_keeps_draft_and_creates_no_replacement_pty() {
     fixture.ui.open_terminal_with_input(None);
     wait_for_command_count(&commands, 1);
     let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
-    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
-    fixture.ui.on_terminal_inspect(&session, &inspect,
-        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let mut detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_view_draft(&mut detached, "unsent draft");
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
     let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     wait_for_command_count(&commands, 2);
 
-    fixture.ui.on_terminal_prepare(
-        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
-        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "rejected", serde_json::json!({})),
-    );
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "rejected", serde_json::json!({}));
     assert!(fixture.ui.pending_terminal_open.is_none());
     assert!(!fixture.ui.terminal_open);
     assert!(fixture.ui.terminal.is_none(), "a failed resume never creates a local replacement PTY");
@@ -2397,15 +2414,13 @@ fn explicit_tui_prepare_wait_is_bounded_and_keeps_the_original_history() {
     fixture.ui.open_terminal_with_input(None);
     wait_for_command_count(&commands, 1);
     let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
-    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
-    fixture.ui.on_terminal_inspect(&session, &inspect,
-        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let mut detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_view_draft(&mut detached, "bounded draft");
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
     let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     wait_for_command_count(&commands, 2);
-    fixture.ui.on_terminal_prepare(
-        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
-        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})),
-    );
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"prepared":[session]}));
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::WaitReady);
     if let Some(pending) = fixture.ui.pending_terminal_open.as_mut() {
         pending.ready_deadline = Instant::now().checked_sub(Duration::from_secs(1));
@@ -2427,6 +2442,7 @@ fn explicit_tui_open_switching_tab_cancels_prepare_without_writing_to_another_se
     let mut fixture = ViewerFixture::new();
     let session = fixture.ui.active_id().unwrap();
     let other = fixture.ui.state.new_session("grok").unwrap();
+    fixture.ui.state.active_session = Some(session.clone());
     let recorder = fixture.record_commands();
     let commands = fixture.commands.clone();
 
@@ -2434,8 +2450,7 @@ fn explicit_tui_open_switching_tab_cancels_prepare_without_writing_to_another_se
     wait_for_command_count(&commands, 1);
     let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
-    fixture.ui.on_terminal_inspect(&session, &inspect,
-        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
     let before_switch = commands.lock().unwrap().len();
     fixture.ui.select_session(&other);
@@ -2463,8 +2478,7 @@ fn explicit_tui_open_attaches_an_existing_hosted_pty_without_prepare() {
     let mut hosted = tui_inspect_view(&session, "thread-hosted", "endpoint-hosted", true, "terminal", "token-hosted", 3, true);
     hosted["terminal"]["managed_terminal_id"] = serde_json::json!("T-hosted");
     hosted["terminal"]["hosted_alive"] = serde_json::json!(true);
-    fixture.ui.on_terminal_inspect(&session, &inspect,
-        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", hosted));
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", hosted);
     wait_for_command_count(&commands, 2);
     let seen = commands.lock().unwrap();
     assert_eq!(seen[1].op, OP_TERMINAL_ATTACH, "an already-hosted exact PTY is attached, not replaced");
@@ -2491,20 +2505,16 @@ fn explicit_tui_prepare_allows_a_new_thread_only_without_a_saved_thread() {
     wait_for_command_count(&commands, 1);
     let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     let detached = tui_inspect_view(&session, "thread-provisional", "", false, "", "", 0, true);
-    fixture.ui.on_terminal_inspect(&session, &inspect,
-        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
     let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     wait_for_command_count(&commands, 2);
-    fixture.ui.on_terminal_prepare(
-        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
-        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})),
-    );
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"prepared":[session]}));
     fixture.ui.pump_terminal_open();
     wait_for_command_count(&commands, 3);
     let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
     let ready = tui_inspect_view(&session, "thread-new", "endpoint-new", true, "gui", "token-new", 1, false);
-    fixture.ui.on_terminal_inspect(&session, &fresh,
-        &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", ready));
+    tui_route(&mut fixture, &fresh, OP_SESSION_INSPECT, &session, "accepted", ready);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Lease);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().launch.as_ref().unwrap().thread_id, "thread-new");
     wait_for_command_count(&commands, 4);
