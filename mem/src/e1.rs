@@ -584,6 +584,45 @@ fn apply(tx: &Transaction<'_>, command: &Normalized, hash: &str, now: i64) -> Re
     }
 }
 
+fn memo_envelope_skips(rows: &[RuleRow]) -> Result<bool> {
+    let mut used = 0usize;
+    let mut kept = 0usize;
+    for row in rows {
+        let exceptions = exceptions_of(&row.exceptions_json)?;
+        let len = render_rule(&row.instruction, &row.condition, &exceptions).chars().count();
+        if len > RULE_MEMO_MAX {
+            return Ok(true);
+        }
+        let extra = len + if kept == 0 { 0 } else { 2 };
+        if used + extra > PACKET_MEMO_MAX {
+            return Ok(true);
+        }
+        used += extra;
+        kept += 1;
+    }
+    Ok(false)
+}
+
+fn match_rule_content(rules: &[E1RuleCandidate], content: Option<&str>) -> E1WithdrawMatch {
+    let Some(content) = content.map(str::trim).filter(|value| !value.is_empty()) else {
+        return E1WithdrawMatch::None;
+    };
+    let mut found = None;
+    for rule in rules {
+        if !rule.instruction.contains(content) && !rule.condition.contains(content) {
+            continue;
+        }
+        if found.is_some() {
+            return E1WithdrawMatch::Ambiguous;
+        }
+        found = Some(rule.revision.clone());
+    }
+    match found {
+        Some(revision) => E1WithdrawMatch::Unique(revision),
+        None => E1WithdrawMatch::None,
+    }
+}
+
 fn render_rule(instruction: &str, condition: &str, exceptions: &[String]) -> String {
     let mut text = format!("Инструкция: {instruction}\nУсловие: {condition}\nИсключения:");
     if exceptions.is_empty() {
@@ -929,6 +968,64 @@ impl super::Memory {
             revisions,
             text,
         }))
+    }
+
+    /// Active rules for this owner and scope, in `memory_id` order.
+    /// The selector does not write. A set that does not fit the existing
+    /// 1200/2000 memo envelope is `Truncated` with an empty list.
+    pub fn e1_rule_candidates(
+        &self,
+        context: &E1Context,
+        content: Option<&str>,
+    ) -> Result<E1RuleCandidates> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {RULE_COLUMNS} FROM e1_rule_revisions \
+             WHERE owner_id=?1 AND status='active' AND visibility=?2 AND project_id IS ?3 \
+             ORDER BY created_at DESC, memory_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![owner_id, visibility, project_id], row_from)?;
+        let mut listed = Vec::new();
+        for row in rows {
+            listed.push(row?);
+        }
+        if memo_envelope_skips(&listed)? {
+            return Ok(E1RuleCandidates {
+                complete: false,
+                rules: Vec::new(),
+                withdraw_match: E1WithdrawMatch::Truncated,
+            });
+        }
+        let mut rules = Vec::new();
+        for row in listed {
+            let exceptions = exceptions_of(&row.exceptions_json)?;
+            rules.push(E1RuleCandidate {
+                revision: E1Revision {
+                    source_id: row.source_id,
+                    memory_id: row.memory_id,
+                    revision: row.revision,
+                },
+                instruction: row.instruction,
+                condition: row.condition,
+                exceptions,
+            });
+        }
+        rules.sort_by(|left, right| {
+            left.revision
+                .memory_id
+                .cmp(&right.revision.memory_id)
+                .then(left.revision.revision.cmp(&right.revision.revision))
+        });
+        let withdraw_match = match_rule_content(&rules, content);
+        Ok(E1RuleCandidates {
+            complete: true,
+            rules,
+            withdraw_match,
+        })
     }
 
     pub fn e1_admit(&mut self, context: &E1Context, packet: &E1Packet) -> Result<()> {

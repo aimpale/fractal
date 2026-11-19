@@ -162,6 +162,26 @@ impl AutomaticMemory {
         }
     }
 
+    /// Read-only active rules for this owner and scope. Does not grant a right
+    /// from an old delivery and does not write a withdrawal. A missing store is
+    /// not created; unknown withdrawal actuality still fails closed.
+    pub fn e1_rule_candidates(
+        &mut self,
+        context: &handoff::E1Context,
+        content: Option<&str>,
+    ) -> Result<fractal_mem::E1RuleCandidates, String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        if !self.ensure_ready() {
+            return Err("memory store is not ready".into());
+        }
+        let found = self
+            .ready
+            .as_ref()
+            .unwrap()
+            .e1_rule_candidates(&context, content);
+        found.map_err(|error| self.e1_result("e1_rule_candidates", error))
+    }
+
     /// Last local check before a native write. The host must call this after a
     /// withdrawal and must not write the memo when it fails. This adapter does
     /// not hold the native stdin lock; that ordering belongs to the host.
@@ -519,6 +539,24 @@ mod e1_adapter {
         }).unwrap_err();
         assert!(err.contains("not ready"), "{err}");
         assert!(!home.path().join("mem").join("store.db").exists());
+    }
+
+    #[test]
+    fn candidate_query_does_not_create_a_missing_store() {
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let db = home.path().join("mem").join("store.db");
+        let guard = home.path().join("mem").join("guard.db");
+        let err = automatic
+            .e1_rule_candidates(&context(home.path()), Some("Итог"))
+            .unwrap_err();
+        assert!(err.contains("not ready"), "{err}");
+        assert!(!db.exists(), "candidate query created {}", db.display());
+        assert!(!guard.exists(), "candidate query created {}", guard.display());
+        assert!(
+            std::fs::read_dir(home.path().join("mem")).is_err(),
+            "candidate query created the memory directory"
+        );
     }
 
     #[test]

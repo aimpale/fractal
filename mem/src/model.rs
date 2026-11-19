@@ -678,6 +678,32 @@ pub struct E1Packet {
     pub text: String,
 }
 
+/// One active rule the current owner may address in this scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleCandidate {
+    pub revision: E1Revision,
+    pub instruction: String,
+    pub condition: String,
+    pub exceptions: Vec<String>,
+}
+
+/// Read-only content selection. `Unique` carries the current revision only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum E1WithdrawMatch {
+    Unique(E1Revision),
+    None,
+    Ambiguous,
+    Truncated,
+}
+
+/// Active rules for one owner and scope. An incomplete envelope is not a short list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleCandidates {
+    pub complete: bool,
+    pub rules: Vec<E1RuleCandidate>,
+    pub withdraw_match: E1WithdrawMatch,
+}
+
 /// Historical rule row. Delivery uses only an `active` row while withdrawal
 /// actuality is known.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
