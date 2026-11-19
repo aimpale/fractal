@@ -213,6 +213,8 @@ struct E1FixtureState {
     receipts: HashMap<String, E1RuleReceipt>,
     payloads: HashMap<String, String>,
     current: Option<(E1Revision, E1RuleText)>,
+    candidates: Vec<fractal_mem::E1RuleCandidate>,
+    candidates_truncated: bool,
     memory_seq: u64,
     deliveries: Vec<(E1Context, fractal_mem::E1DeliveryConfirm)>,
     mark: Option<fractal_mem::E1WithdrawalMark>,
@@ -432,6 +434,7 @@ impl Fixture {
         let live = self.host.live.get_mut(session).unwrap();
         live.e1_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
         live.e1_withdrawal_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
+        live.e1_candidate_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
         state
     }
 
@@ -523,6 +526,39 @@ fn confirm_rule(instruction: &str) -> serde_json::Value {
 }
 
 static OBSERVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl E1CandidateHooks for E1FixtureMemory {
+    fn e1_rule_candidates(
+        &mut self,
+        _context: &E1Context,
+        content: Option<&str>,
+    ) -> Result<fractal_mem::E1RuleCandidates, String> {
+        let state = self.state.lock().unwrap();
+        if state.candidates_truncated {
+            return Ok(fractal_mem::E1RuleCandidates {
+                complete: false,
+                rules: Vec::new(),
+                withdraw_match: fractal_mem::E1WithdrawMatch::Truncated,
+            });
+        }
+        let rules = state.candidates.clone();
+        let withdraw_match = match content.filter(|text| !text.trim().is_empty()) {
+            None => fractal_mem::E1WithdrawMatch::None,
+            Some(content) => {
+                let matching: Vec<_> = rules.iter()
+                    .filter(|rule| rule.instruction.contains(content) || rule.condition.contains(content))
+                    .map(|rule| rule.revision.clone())
+                    .collect();
+                match matching.as_slice() {
+                    [] => fractal_mem::E1WithdrawMatch::None,
+                    [revision] => fractal_mem::E1WithdrawMatch::Unique(revision.clone()),
+                    _ => fractal_mem::E1WithdrawMatch::Ambiguous,
+                }
+            }
+        };
+        Ok(fractal_mem::E1RuleCandidates { complete: true, rules, withdraw_match })
+    }
+}
 
 struct ObserveEnvGuard(Option<std::ffi::OsString>);
 
@@ -2689,7 +2725,8 @@ impl Fixture {
             default_effort: "low".into(),
         });
         live.e1_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
-        live.e1_withdrawal_fixture = Some(Box::new(E1FixtureMemory { state }));
+        live.e1_withdrawal_fixture = Some(Box::new(E1FixtureMemory { state: state.clone() }));
+        live.e1_candidate_fixture = Some(Box::new(E1FixtureMemory { state }));
         self.host.live.insert(session.clone(), live);
         let target = self.host.state.session_mut(&session).unwrap();
         target.native_session_id = Some(thread.into());
@@ -2720,6 +2757,62 @@ fn e1_memory_state_exposes_the_rule_address_to_another_tab() {
     assert_eq!(reply.receipt.result["kind"], "rule");
     assert_eq!(reply.receipt.result["revisions"][0]["memory_id"], "mem-1");
     assert_eq!(reply.receipt.result["revisions"][0]["revision"], 1);
+}
+
+#[test]
+fn e1_memory_state_candidates_are_unique_ambiguous_or_truncated() {
+    let mut f = Fixture::new();
+    let source = f.attached_primary();
+    f.ready_codex(&source);
+    let state = f.install_e1_memory(&source);
+    let memory = |id: &str, instruction: &str| fractal_mem::E1RuleCandidate {
+        revision: fractal_mem::E1Revision {
+            source_id: "source".into(),
+            memory_id: id.into(),
+            revision: 2,
+        },
+        instruction: instruction.into(),
+        condition: "when asked".into(),
+        exceptions: vec![],
+    };
+    {
+        let mut state = state.lock().unwrap();
+        state.candidates = vec![memory("mem-A", "Rule A"), memory("mem-B", "Rule B")];
+    }
+    let query = |f: &mut Fixture, id: &str, content: &str| f.host.handle_command(f.command(
+        id, OP_MEMORY_STATE, serde_json::json!({"session_id": source}),
+        serde_json::json!({"content": content}),
+    ));
+    let a = query(&mut f, "candidate-a", "Rule A");
+    assert_eq!(a.receipt.outcome, "accepted", "{}", a.receipt.message);
+    assert_eq!(a.receipt.result["candidates_complete"], true);
+    assert_eq!(a.receipt.result["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(a.receipt.result["withdraw_match"], "unique");
+    assert_eq!(a.receipt.result["withdraw_target"]["memory_id"], "mem-A");
+    assert_eq!(a.receipt.result["withdraw_target"]["revision"], 2);
+    let b = query(&mut f, "candidate-b", "Rule B");
+    assert_eq!(b.receipt.result["withdraw_target"]["memory_id"], "mem-B");
+    let ambiguous = query(&mut f, "candidate-ambiguous", "Rule");
+    assert_eq!(ambiguous.receipt.result["withdraw_match"], "ambiguous");
+    assert!(ambiguous.receipt.result["withdraw_target"].is_null());
+    state.lock().unwrap().candidates_truncated = true;
+    let truncated = query(&mut f, "candidate-truncated", "Rule");
+    assert_eq!(truncated.receipt.result["candidates_complete"], false);
+    assert!(truncated.receipt.result["candidates"].as_array().unwrap().is_empty());
+    assert_eq!(truncated.receipt.result["withdraw_match"], "truncated");
+    assert!(truncated.receipt.result["withdraw_target"].is_null());
+}
+
+#[test]
+fn e1_memory_state_missing_store_is_an_error_not_empty_candidates() {
+    let mut f = Fixture::new();
+    let source = f.attached_primary();
+    f.ready_codex(&source);
+    let reply = f.host.handle_command(f.command(
+        "candidate-missing-store", OP_MEMORY_STATE,
+        serde_json::json!({"session_id": source}), serde_json::json!({"content": "Rule"}),
+    ));
+    assert_eq!(reply.receipt.code, "memory_unavailable");
 }
 
 #[test]

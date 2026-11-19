@@ -135,6 +135,15 @@ pub(crate) trait E1WithdrawalHooks {
     ) -> Result<(), String>;
 }
 
+#[cfg(test)]
+pub(crate) trait E1CandidateHooks {
+    fn e1_rule_candidates(
+        &mut self,
+        context: &E1Context,
+        content: Option<&str>,
+    ) -> Result<fractal_mem::E1RuleCandidates, String>;
+}
+
 struct TurnState {
     attempt_id: Option<String>,
     pending_attempt: Option<String>,
@@ -239,6 +248,8 @@ struct LiveSession {
     /// part of the published E1Memory trait.
     #[cfg(test)]
     e1_withdrawal_fixture: Option<Box<dyn E1WithdrawalHooks>>,
+    #[cfg(test)]
+    e1_candidate_fixture: Option<Box<dyn E1CandidateHooks>>,
     /// Shared with the native actor: the final admission is re-checked there at
     /// the actual `turn/start` serialization.
     e1_fence: crate::backend::E1Fence,
@@ -348,6 +359,18 @@ impl LiveSession {
         self.memory.e1_confirm_delivery(context, confirm)
     }
 
+    fn e1_rule_candidates(
+        &mut self,
+        context: &E1Context,
+        content: Option<&str>,
+    ) -> Result<fractal_mem::E1RuleCandidates, String> {
+        #[cfg(test)]
+        if let Some(fixture) = self.e1_candidate_fixture.as_mut() {
+            return fixture.e1_rule_candidates(context, content);
+        }
+        self.memory.e1_rule_candidates(context, content)
+    }
+
     fn e1_withdrawal_mark(
         &mut self,
         context: &E1Context,
@@ -435,6 +458,8 @@ impl LiveSession {
             e1_mark: None,
             #[cfg(test)]
             e1_withdrawal_fixture: None,
+            #[cfg(test)]
+            e1_candidate_fixture: None,
             e1_fence: crate::backend::E1Fence::with_epoch_gate(
                 Some(home.to_path_buf()),
                 memory_epoch,
@@ -3466,13 +3491,41 @@ impl Host {
         if !self.live.contains_key(&session_id) {
             self.live.insert(session_id.clone(), LiveSession::new(&self.home, self.e1_memory_epoch.clone(), self.e1_gate.clone()));
         }
-        let packet = self.live.get_mut(&session_id).and_then(|live| live.e1_prepare(&context));
+        let content = command.payload.get("content").and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty());
+        let (packet, candidates) = {
+            let Some(live) = self.live.get_mut(&session_id) else {
+                return self.reject(command, "not_found", "live session missing");
+            };
+            let packet = live.e1_prepare(&context);
+            let candidates = match live.e1_rule_candidates(&context, content) {
+                Ok(candidates) => candidates,
+                Err(error) => return self.reject(command, "memory_unavailable", format!("memory candidates unavailable: {error}")),
+            };
+            (packet, candidates)
+        };
         let mut reply = CommandReceipt::accepted(
             &command.request_id,
             &command.op,
             self.seq.saturating_add(1),
             "read-only memory state",
         );
+        let withdraw_match = match &candidates.withdraw_match {
+            fractal_mem::E1WithdrawMatch::Unique(_) => "unique",
+            fractal_mem::E1WithdrawMatch::None => "none",
+            fractal_mem::E1WithdrawMatch::Ambiguous => "ambiguous",
+            fractal_mem::E1WithdrawMatch::Truncated => "truncated",
+        };
+        let withdraw_target = match &candidates.withdraw_match {
+            fractal_mem::E1WithdrawMatch::Unique(revision) => serde_json::to_value(revision).ok(),
+            _ => None,
+        };
+        let candidate_values: Vec<serde_json::Value> = candidates.rules.iter().map(|rule| serde_json::json!({
+            "revision": rule.revision,
+            "instruction": rule.instruction,
+            "condition": rule.condition,
+            "exceptions": rule.exceptions,
+        })).collect();
         reply.result = match packet {
             Some(packet) => serde_json::json!({
                 "kind": "rule",
@@ -3480,8 +3533,18 @@ impl Host {
                 "visibility": packet.visibility,
                 "revisions": packet.revisions,
                 "text_sha256": sha256(&packet.text),
+                "candidates_complete": candidates.complete,
+                "candidates": candidate_values,
+                "withdraw_match": withdraw_match,
+                "withdraw_target": withdraw_target,
             }),
-            None => serde_json::json!({"kind": "none"}),
+            None => serde_json::json!({
+                "kind": "none",
+                "candidates_complete": candidates.complete,
+                "candidates": candidate_values,
+                "withdraw_match": withdraw_match,
+                "withdraw_target": withdraw_target,
+            }),
         };
         reply
     }
