@@ -1,0 +1,42 @@
+{
+  "directory": "C:/synthetic/same-project",
+  "focus_assignment_id": "asg-tab2",
+  "dependency_recipient_assignment_id": "asg-y",
+  "producer": {
+    "work_id": "work-tab1",
+    "assignment_id": "asg-x",
+    "attempt_id": "attempt-x",
+    "recipient_id": "actor-x",
+    "parent_recipient_id": "actor-tab1",
+    "title": "проверить результат"
+  },
+  "candidates": [
+    {
+      "work_id": "work-tab2",
+      "assignment_id": "asg-tab2",
+      "attempt_id": "attempt-tab2",
+      "recipient_id": "actor-tab2",
+      "parent_recipient_id": "actor-tab2-parent",
+      "title": "проверить результат",
+      "turn_open": true,
+      "permission_pending": true,
+      "draft": "черновик вкладки 2"
+    },
+    {
+      "work_id": "work-tab1-y",
+      "assignment_id": "asg-y",
+      "attempt_id": "attempt-y",
+      "recipient_id": "actor-y",
+      "parent_recipient_id": "actor-tab1",
+      "title": "проверить результат",
+      "turn_open": false,
+      "permission_pending": false,
+      "draft": ""
+    }
+  ],
+  "result": {
+    "id": "res-x-1",
+    "revision": 1,
+    "sha256": "synthetic-result-sha"
+  }
+}

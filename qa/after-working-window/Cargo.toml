@@ -1,0 +1,11 @@
+[package]
+name = "fractal-after-window-qa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Executable integration counterexamples for the after-working-window QA lane"
+
+[lib]
+name = "fractal_after_window_qa"
+path = "src/lib.rs"

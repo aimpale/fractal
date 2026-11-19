@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const ENVELOPE_SCHEMA: &str = "fgraph.envelope.v1";
+pub const FRAGMENT_SCHEMA: &str = "fgraph.fragment.v1";
 pub const SNAPSHOT_SCHEMA: &str = "fgraph.snapshot.v1";
 pub const POLICY_SCHEMA: &str = "fgraph.policy.v1";
 pub const INDEX_SCHEMA: u32 = 1;
@@ -601,6 +602,32 @@ pub struct LimitsView {
     pub truncated_unknowns: bool,
 }
 
+/// Query-time addressed excerpt. The index still stores no source text.
+/// `usable_as_known` is only a fresh, complete, parsed slice of bytes actually read.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FragmentView {
+    pub schema: String,
+    pub path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub file_sha256: String,
+    pub excerpt_sha256: String,
+    pub excerpt: String,
+    /// `known`, `partial`, `unknown`, or `deleted`.
+    pub coverage: String,
+    /// `FRESH`, `STALE`, or `UNKNOWN`. This is the target file against the
+    /// accepted snapshot, not a claim about semantic completeness.
+    pub freshness: String,
+    #[serde(default)]
+    pub addressed: bool,
+    #[serde(default)]
+    pub usable_as_known: bool,
+    #[serde(default)]
+    pub excerpt_truncated: bool,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ErrorView {
     pub code: String,
@@ -638,6 +665,10 @@ pub struct Envelope {
     pub limits: LimitsView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackView>,
+    /// Present when the impact target is a root-relative file. Bytes come from
+    /// the current allowed read, never from a withheld snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<FragmentView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorView>,
     #[serde(default)]

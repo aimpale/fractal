@@ -1843,7 +1843,7 @@ fn real_product_host_history_reader_whole_case() {
         "body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
 }
 
-struct Headless {
+pub(crate) struct Headless {
     window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
     start: std::time::Instant,
 }
@@ -1853,7 +1853,7 @@ thread_local! {
 }
 
 impl Headless {
-    fn install() {
+    pub(crate) fn install() {
         thread_local! { static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
         INSTALLED.with(|installed| {
             if installed.get() { return; }

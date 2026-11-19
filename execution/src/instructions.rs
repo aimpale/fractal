@@ -11,10 +11,16 @@ use std::path::Path;
 
 pub const GLOBAL_SOURCE_ID: &str = "fractal.global-instructions.v1";
 pub const GLOBAL_SHA256: &str = "b6a77522f8e61ecbb1ae45b519de472a8481e824c8825e1b2153bb8d7bc80535";
+pub const GLOBAL_FILE: &str = "GLOBAL-INSTRUCTIONS-v1.md";
+pub const GLOBAL_LIMIT: usize = 256 * 1024;
 pub const PROJECT_SOURCE_ID: &str = "fractal.project-passport";
 pub const PROJECT_FILE: &str = "fractal.md";
 pub const PROJECT_LIMIT: usize = 32 * 1024;
 
+/// Compiled fallback for a run with no installed resource directory. The
+/// packaged installation ships the same bytes as a resource so the global text
+/// can be inspected and replaced without rebuilding; the frozen hash is
+/// enforced either way.
 const GLOBAL_TEXT: &str = include_str!("../resources/GLOBAL-INSTRUCTIONS-v1.md");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,18 +74,55 @@ fn read_project(path: &Path) -> Result<Option<(String, String)>, String> {
     Ok(Some((text, sha)))
 }
 
+/// The global text for this run: an explicit path, else the installed resource,
+/// else the compiled copy. An installed file with unexpected bytes is a hard
+/// error rather than a silent fallback, so a tampered or stale package cannot
+/// masquerade as the frozen instructions.
+fn global_text(explicit: Option<&Path>) -> Result<String, String> {
+    let candidate = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| crate::install::find_resource(GLOBAL_FILE));
+    let Some(path) = candidate else {
+        return Ok(GLOBAL_TEXT.to_string());
+    };
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("global instructions unreadable at {}: {error}", path.display()))?;
+    if bytes.len() > GLOBAL_LIMIT {
+        return Err(format!("global instructions exceed {GLOBAL_LIMIT} bytes at {}", path.display()));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("global instructions are not UTF-8 at {}", path.display()))?;
+    let sha = digest(text.as_bytes());
+    if sha != GLOBAL_SHA256 {
+        return Err(format!(
+            "installed global instructions do not match the frozen package hash at {}",
+            path.display()
+        ));
+    }
+    Ok(text)
+}
+
 /// Read the current allowed sources. A missing passport is an omission.
 /// An existing passport that cannot be used is a hard error before send.
 pub fn load(project: Option<&Path>) -> Result<InstructionSnapshot, String> {
-    let global_bytes = GLOBAL_TEXT.as_bytes();
+    load_with(project, None)
+}
+
+/// As [`load`], with an explicit installed global-instruction file. Without an
+/// explicit file the packaged resource next to the installation is used; a run
+/// with no resource directory falls back to the compiled copy.
+pub fn load_with(project: Option<&Path>, global_file: Option<&Path>) -> Result<InstructionSnapshot, String> {
+    let global_source = global_text(global_file)?;
+    let global_bytes = global_source.as_bytes();
     let global_sha = digest(global_bytes);
     if global_sha != GLOBAL_SHA256 {
         return Err("shipped global instructions do not match the frozen package hash".into());
     }
+    let global_text = global_source.as_str();
     let mut deliveries = vec![delivery(
         GLOBAL_SOURCE_ID, "product", "global", "v1", &global_sha, "staged", None,
     )];
-    let mut sections = vec![format!("[global {GLOBAL_SOURCE_ID} sha256={global_sha}]\n{GLOBAL_TEXT}")];
+    let mut sections = vec![format!("[global {GLOBAL_SOURCE_ID} sha256={global_sha}]\n{global_text}")];
     let mut project_sha256 = None;
     let mut project_required = false;
     match project {
@@ -156,6 +199,19 @@ mod tests {
         assert!(snap.deliveries.iter().any(|d| d.omission.as_deref() == Some("no_project")));
         assert!(!snap.reference_block.contains("fractal.md"));
         assert!(snap.reference_block.contains("[Fractal reference context]"));
+    }
+
+    #[test]
+    fn installed_global_resource_is_used_and_a_tampered_copy_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resource = tmp.path().join(GLOBAL_FILE);
+        std::fs::write(&resource, GLOBAL_TEXT).unwrap();
+        let snap = load_with(None, Some(&resource)).unwrap();
+        assert_eq!(snap.deliveries[0].sha256, GLOBAL_SHA256);
+
+        std::fs::write(&resource, "replacement text\n").unwrap();
+        let error = load_with(None, Some(&resource)).unwrap_err();
+        assert!(error.contains("do not match"), "unexpected error: {error}");
     }
 
     #[test]

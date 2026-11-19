@@ -1507,19 +1507,42 @@ fn codex_profile(args: &[String]) -> String {
 }
 
 fn codex_executable() -> String {
-    let executable = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
-        r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
-    });
-    if Path::new(&executable).is_file() {
-        return executable;
+    if let Ok(executable) = std::env::var("FRACTAL_CODEX_EXE") {
+        if !executable.is_empty() {
+            return executable;
+        }
     }
-    let fallback = std::env::var("FRACTAL_CODEX_CMD")
-        .unwrap_or_else(|_| r"C:\Users\admin\AppData\Roaming\npm\codex.cmd".into());
-    if Path::new(&fallback).is_file() {
-        fallback
-    } else {
-        executable
+    if let Some(found) = crate::install::find_executable("codex.exe") {
+        return found.to_string_lossy().into_owned();
     }
+    let fallback = std::env::var("FRACTAL_CODEX_CMD").unwrap_or_default();
+    if !fallback.is_empty() && Path::new(&fallback).is_file() {
+        return fallback;
+    }
+    if let Some(found) = crate::install::find_executable("codex.cmd") {
+        return found.to_string_lossy().into_owned();
+    }
+    String::new()
+}
+
+fn grok_executable() -> String {
+    std::env::var("FRACTAL_GROK_EXE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| crate::install::find_executable("grok.exe").map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
+fn dsh_executable() -> String {
+    std::env::var("FRACTAL_DSH_CMD")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            crate::install::find_executable("dsh.cmd")
+                .or_else(|| crate::install::find_executable("dsh.exe"))
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
 }
 
 // Select the native profile only for the Codex child. The child gets an
@@ -1545,14 +1568,10 @@ pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, 
     match provider {
         "codex" => (codex_executable(), codex_profile(args)),
         "grok" => {
-            let exe = std::env::var("FRACTAL_GROK_EXE").unwrap_or_else(|_| r"C:\Users\admin\.grok\bin\grok.exe".into());
-            (exe, "none".into())
+            (grok_executable(), "none".into())
         }
         "dsh" => {
-            let exe = std::env::var("FRACTAL_DSH_CMD").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd".into()
-            });
-            (exe, "acp".into())
+            (dsh_executable(), "acp".into())
         }
         _ => (String::new(), String::new()),
     }
@@ -1606,26 +1625,25 @@ fn spawn_proc(
             c
         }
         "grok" => {
-            let exe = std::env::var("FRACTAL_GROK_EXE")
-                .unwrap_or_else(|_| r"C:\Users\admin\.grok\bin\grok.exe".into());
+            let exe = grok_executable();
             if !Path::new(&exe).is_file() {
-                return Err(format!("Grok CLI не найден: {exe}"));
+                return Err(format!("Grok CLI не найден: {exe}; set FRACTAL_GROK_EXE or install grok on PATH"));
             }
             let mut c = ProcessCommand::new(exe);
             c.args(["agent", "--no-leader", "stdio"]);
             c
         }
         "dsh" => {
-            let script = std::env::var("FRACTAL_DSH_CMD").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd".into()
-            });
+            let script = dsh_executable();
             if !Path::new(&script).is_file() {
-                return Err(format!("dsh CLI не найден: {script}"));
+                return Err(format!("dsh CLI не найден: {script}; set FRACTAL_DSH_CMD or install dsh on PATH"));
             }
             let mut c = ProcessCommand::new("cmd.exe");
             c.arg("/c").arg(&script).args(["--profile", "acp"]);
-            if std::env::var_os("DSH_HOME").is_none() && Path::new(r"C:\dsdev").is_dir() {
-                c.env("DSH_HOME", r"C:\dsdev");
+            if std::env::var_os("DSH_HOME").is_none() {
+                if let Some(home) = crate::install::find_dir("dsh-home") {
+                    c.env("DSH_HOME", home);
+                }
             }
             c
         }

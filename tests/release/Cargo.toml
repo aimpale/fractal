@@ -1,0 +1,30 @@
+[package]
+name = "fractal-release-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace]
+
+[lib]
+name = "fractal_release_tests"
+path = "src/lib.rs"
+
+[[bin]]
+name = "release-probe"
+path = "src/bin/release-probe.rs"
+
+[dependencies]
+fractal-release = { path = "../../packaging" }
+fractal-execution = { path = "../../execution" }
+fractal-mem = { path = "../../mem" }
+serde_json = "=1.0.154"
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+tempfile = "=3.27.0"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+codegen-units = 8

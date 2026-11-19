@@ -7,6 +7,7 @@
 use crate::model::*;
 use crate::{MemError, Result, new_id, now_ms, sha256_hex};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::BTreeMap;
 
 const FIELD_MAX: usize = 500;
 const EXCEPTION_LIMIT: usize = 8;
@@ -640,6 +641,261 @@ fn exceptions_of(json: &str) -> Result<Vec<String>> {
     Ok(serde_json::from_str(json)?)
 }
 
+/// Approved heading sentence, or the addressed condition for every other rule.
+/// The heading sentence is not a search key and is not reused for a tail rule.
+fn render_withdrawal_mark(condition: &str, retired_revision: i64) -> String {
+    if condition == "внутрикомандная сводка" {
+        return E1_WITHDRAWAL_MARK_TEXT.to_string();
+    }
+    format!(
+        "Прежнее требование для условия «{condition}», редакция {retired_revision}, отозвано. Форму ответа определяй по текущей задаче."
+    )
+}
+
+/// Address is the delivered revision number. Meaning is the current instruction.
+/// The stored condition is repeated and is not replaced by a natural phrase.
+fn render_addressed_correction(delivered: &E1Revision, current: &RuleRow) -> String {
+    format!(
+        "Поправка к полученной редакции {revision} правила «{condition}»: {instruction}. Условие сохранено.",
+        revision = delivered.revision,
+        condition = current.condition,
+        instruction = current.instruction,
+    )
+}
+
+fn native_delivered(
+    conn: &Connection,
+    owner_id: &str,
+    visibility: &str,
+    project_id: Option<&str>,
+    session_id: &str,
+    thread_id: &str,
+) -> Result<Vec<E1Revision>> {
+    let mut stmt = conn.prepare(
+        "SELECT revisions_json FROM e1_native_deliveries \
+         WHERE owner_id=?1 AND visibility=?2 AND session_id=?3 AND thread_id=?4 AND project_id IS ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![owner_id, visibility, session_id, thread_id, project_id],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut delivered = Vec::new();
+    for row in rows {
+        let mut revisions: Vec<E1Revision> = serde_json::from_str(&row?)?;
+        delivered.append(&mut revisions);
+    }
+    Ok(delivered)
+}
+
+fn latest_receipts(delivered: &[E1Revision]) -> Result<BTreeMap<String, E1Revision>> {
+    let mut latest: BTreeMap<String, E1Revision> = BTreeMap::new();
+    for revision in delivered {
+        if let Some(held) = latest.get(&revision.memory_id) {
+            if held.revision == revision.revision && held != revision {
+                return Err(MemError::Invalid(
+                    "ambiguous origin: one delivered revision has two sources".into(),
+                ));
+            }
+            if held.revision > revision.revision {
+                continue;
+            }
+        }
+        latest.insert(revision.memory_id.clone(), revision.clone());
+    }
+    Ok(latest)
+}
+
+fn active_row(conn: &Connection, memory_id: &str) -> Result<Option<RuleRow>> {
+    conn.query_row(
+        &format!(
+            "SELECT {RULE_COLUMNS} FROM e1_rule_revisions WHERE memory_id=?1 AND status='active'"
+        ),
+        [memory_id],
+        row_from,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn ancestor(conn: &Connection, active: &RuleRow, held: &E1Revision) -> Result<bool> {
+    let mut revision = active.previous_revision;
+    let mut guard = 0u32;
+    while let Some(previous) = revision {
+        guard += 1;
+        if guard > 64 {
+            return Err(MemError::Invalid("stale: revision chain is too deep".into()));
+        }
+        let row = load_rule(conn, &active.memory_id, previous)?;
+        if row.memory_id == held.memory_id
+            && row.revision == held.revision
+            && row.source_id == held.source_id
+        {
+            return Ok(true);
+        }
+        revision = row.previous_revision;
+    }
+    Ok(false)
+}
+
+fn correction_from(conn: &Connection, held: &E1Revision) -> Result<Option<E1AddressedCorrection>> {
+    let held_row = match load_rule(conn, &held.memory_id, held.revision) {
+        Ok(row) => row,
+        Err(MemError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if held_row.source_id != held.source_id {
+        return Ok(None);
+    }
+    let Some(active) = active_row(conn, &held.memory_id)? else {
+        return Ok(None);
+    };
+    if active.revision == held.revision && active.source_id == held.source_id {
+        return Ok(None);
+    }
+    if !ancestor(conn, &active, held)? {
+        return Ok(None);
+    }
+    Ok(Some(E1AddressedCorrection {
+        event_id: active.event_id.clone(),
+        delivered: held.clone(),
+        current: E1Revision {
+            source_id: active.source_id.clone(),
+            memory_id: active.memory_id.clone(),
+            revision: active.revision,
+        },
+        condition: active.condition.clone(),
+        instruction: active.instruction.clone(),
+        text: render_addressed_correction(held, &active),
+    }))
+}
+
+fn due_corrections(
+    conn: &Connection,
+    owner_id: &str,
+    visibility: &str,
+    project_id: Option<&str>,
+    session_id: &str,
+    thread_id: &str,
+) -> Result<Vec<E1AddressedCorrection>> {
+    let delivered = native_delivered(conn, owner_id, visibility, project_id, session_id, thread_id)?;
+    let latest = latest_receipts(&delivered)?;
+    let mut due = Vec::new();
+    for held in latest.values() {
+        if let Some(correction) = correction_from(conn, held)? {
+            due.push(correction);
+        }
+    }
+    due.sort_by(|left, right| left.delivered.memory_id.cmp(&right.delivered.memory_id));
+    Ok(due)
+}
+
+fn expected_correction(
+    conn: &Connection,
+    owner_id: &str,
+    visibility: &str,
+    project_id: Option<&str>,
+    session_id: &str,
+    thread_id: &str,
+    scope: &E1Scope,
+    expected: &E1Revision,
+) -> Result<Vec<E1AddressedCorrection>> {
+    let row = match load_rule(conn, &expected.memory_id, expected.revision) {
+        Ok(row) => row,
+        Err(MemError::NotFound { .. }) => {
+            return Err(MemError::Invalid(
+                "stale: expected revision is not the stored rule".into(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if row.source_id != expected.source_id {
+        return Err(MemError::Invalid(
+            "stale: expected revision does not match the stored rule".into(),
+        ));
+    }
+    if row.owner_id != owner_id || scope_from(&row.visibility, row.project_id.clone())? != *scope {
+        return Err(MemError::Invalid(
+            "foreign origin: expected revision belongs to another owner or visibility".into(),
+        ));
+    }
+    let delivered = native_delivered(conn, owner_id, visibility, project_id, session_id, thread_id)?;
+    if !delivered.iter().any(|item| item == expected) {
+        return Err(MemError::Invalid(
+            "stale: expected revision was not delivered to this recipient".into(),
+        ));
+    }
+    let latest = latest_receipts(&delivered)?;
+    if latest.get(&expected.memory_id) != Some(expected) {
+        return Err(MemError::Invalid(
+            "stale: expected revision is not this recipient's latest receipt".into(),
+        ));
+    }
+    match correction_from(conn, expected)? {
+        Some(correction) => Ok(vec![correction]),
+        None => Err(MemError::Invalid(
+            "stale: expected revision is not a due correction".into(),
+        )),
+    }
+}
+
+fn join_prefix_and_rules(corrections: &[&str], rules: &str) -> String {
+    if corrections.is_empty() {
+        return rules.to_string();
+    }
+    let mut text = corrections.join("\n\n");
+    if !rules.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(rules);
+    }
+    text
+}
+
+/// Rules keep the existing envelope. A correction is added only while the
+/// whole memo still fits, so an independent rule is not dropped to make room.
+fn compose_delivery_text(correction_texts: &[&str], rules: &str) -> String {
+    let mut chosen: Vec<&str> = Vec::new();
+    for text in correction_texts {
+        let mut trial = chosen.clone();
+        trial.push(text);
+        if join_prefix_and_rules(&trial, rules).chars().count() > PACKET_MEMO_MAX {
+            break;
+        }
+        chosen.push(text);
+    }
+    join_prefix_and_rules(&chosen, rules)
+}
+
+fn correction_texts_for(
+    conn: &Connection,
+    owner_id: &str,
+    scope: &E1Scope,
+    session_id: &str,
+    thread_id: &str,
+    included: &[E1Revision],
+) -> Result<Vec<String>> {
+    if thread_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (visibility, project_id) = scope_db(scope)?;
+    let due = due_corrections(
+        conn,
+        owner_id,
+        visibility,
+        project_id.as_deref(),
+        session_id,
+        thread_id,
+    )?;
+    let included_ids: BTreeMap<&str, ()> = included
+        .iter()
+        .map(|item| (item.memory_id.as_str(), ()))
+        .collect();
+    Ok(due
+        .into_iter()
+        .filter(|item| included_ids.contains_key(item.current.memory_id.as_str()))
+        .map(|item| item.text)
+        .collect())
+}
+
 fn generation_of(turn: &E1TurnIdentity) -> Result<(i64, i64, i64)> {
     Ok((
         fit_generation(turn.owner_epoch)?,
@@ -703,6 +959,8 @@ fn ready_text(
     listed: &[E1Revision],
     owner_id: &str,
     scope: &E1Scope,
+    session_id: &str,
+    thread_id: &str,
 ) -> Result<String> {
     let mut rows = Vec::with_capacity(listed.len());
     for revision in listed {
@@ -743,7 +1001,10 @@ fn ready_text(
             &exceptions_of(&row.exceptions_json)?,
         ));
     }
-    Ok(parts.join("\n\n"))
+    let rules = parts.join("\n\n");
+    let prefix = correction_texts_for(conn, owner_id, scope, session_id, thread_id, listed)?;
+    let borrowed: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    Ok(compose_delivery_text(&borrowed, &rules))
 }
 
 struct StoredAdmit {
@@ -777,7 +1038,7 @@ fn admit_tx(
         return Err(unknown_authority());
     }
     fence_blocks(tx, owner_id, session_id, triple)?;
-    let ready = ready_text(tx, listed, owner_id, scope)?;
+    let ready = ready_text(tx, listed, owner_id, scope, session_id, thread_id)?;
     if ready.as_bytes() != packet_text.as_bytes() {
         return Err(MemError::Invalid(
             "packet text does not match the ready revisions".into(),
@@ -950,7 +1211,23 @@ impl super::Memory {
         if parts.is_empty() {
             return Ok(None);
         }
-        let text = parts.join("\n\n");
+        let rules = parts.join("\n\n");
+        let prefix = match context.native.as_ref() {
+            Some(native) if !native.thread_id.trim().is_empty() => {
+                let session_id = require_token(&context.turn.session_id, "session_id")?;
+                correction_texts_for(
+                    &self.conn,
+                    &owner_id,
+                    &context.scope,
+                    &session_id,
+                    native.thread_id.trim(),
+                    &revisions,
+                )?
+            }
+            _ => Vec::new(),
+        };
+        let borrowed: Vec<&str> = prefix.iter().map(String::as_str).collect();
+        let text = compose_delivery_text(&borrowed, &rules);
         revisions.sort_by(|left, right| left.memory_id.cmp(&right.memory_id));
         let digest = sha256_hex(
             serde_json::to_string(&serde_json::json!({
@@ -1465,12 +1742,13 @@ impl super::Memory {
             if confirmed_current_or_later || (confirmed_earlier && basis != MarkBasis::ContextLost) {
                 continue;
             }
+            let text = render_withdrawal_mark(&condition, retired.revision);
             found.push(E1WithdrawalMark {
                 event_id,
                 retired,
                 withdrawn: E1Revision { source_id, memory_id, revision },
                 condition,
-                text: E1_WITHDRAWAL_MARK_TEXT.to_string(),
+                text,
             });
         }
         match found.len() {
@@ -1819,6 +2097,49 @@ impl super::Memory {
             Ok(())
         })
     }
+
+    /// Corrections for revisions this session and thread were native-delivered.
+    /// The address is that exact latest receipt. A recipient of the current
+    /// revision gets nothing. `expected` that is not that receipt is an error
+    /// and does not select another rule. No natural scope phrase is stored.
+    pub fn e1_addressed_corrections(
+        &self,
+        context: &E1Context,
+        expected: Option<&E1Revision>,
+    ) -> Result<Vec<E1AddressedCorrection>> {
+        if !withdrawals_known(&self.conn)? {
+            return Err(unknown_authority());
+        }
+        let native = require_native(context)?;
+        let thread_id = native.thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(MemError::Invalid("native thread is required".into()));
+        }
+        let owner_id = require_token(&context.owner_id, "owner_id")?;
+        let session_id = require_token(&context.turn.session_id, "session_id")?;
+        let (visibility, project_id) = scope_db(&context.scope)?;
+        if let Some(expected) = expected {
+            expected_correction(
+                &self.conn,
+                &owner_id,
+                visibility,
+                project_id.as_deref(),
+                &session_id,
+                thread_id,
+                &context.scope,
+                expected,
+            )
+        } else {
+            due_corrections(
+                &self.conn,
+                &owner_id,
+                visibility,
+                project_id.as_deref(),
+                &session_id,
+                thread_id,
+            )
+        }
+    }
 }
 
 /// The named withdrawal, only when its retired revision was native-delivered
@@ -1878,12 +2199,13 @@ fn delivered_mark_by_event(
     if !delivered {
         return Ok(None);
     }
+    let text = render_withdrawal_mark(&condition, retired.revision);
     Ok(Some(E1WithdrawalMark {
         event_id,
         retired,
         withdrawn: E1Revision { source_id, memory_id, revision },
         condition,
-        text: E1_WITHDRAWAL_MARK_TEXT.to_string(),
+        text,
     }))
 }
 

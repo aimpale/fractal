@@ -1,0 +1,35 @@
+[package]
+name = "fractal-release"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Fractal release verification, cold-start, lifetime, restore and reader-compatibility utility"
+publish = false
+
+[workspace]
+
+[lib]
+name = "fractal_release"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fractal-release"
+path = "src/main.rs"
+
+[dependencies]
+fractal-execution = { path = "../execution" }
+fractal-mem = { path = "../mem" }
+fractal-control = { path = "../control" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+codegen-units = 8

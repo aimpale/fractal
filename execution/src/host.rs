@@ -2500,13 +2500,57 @@ impl Host {
         }) {
             return Err("the selected primary has an owned dsh attempt; this turn was not started".into());
         }
-        let candidate = self.scope_of(session_id)?;
-        let others = self.active_writers(session_id)?;
-        match admission::conflicts(&candidate, &others) {
+        let candidate = admission::Claim {
+            scope: self.scope_of(session_id)?,
+            owner: admission::ClaimOwner::own(),
+            enforcement: admission::Enforcement::HostCooperative,
+        };
+        let others = self.active_claims(session_id)?;
+        match admission::claims_conflict(&candidate, &others) {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(format!("{}; draft preserved", refusal.reason)),
             Err(error) => Err(format!("{error}; draft preserved")),
         }
+    }
+
+    /// Claim-aware view of the same tracked writers as [`Self::active_writers`].
+    /// The addressed child keeps its parent/work identity and native-provider
+    /// enforcement, so it is never silently renamed into the primary's own
+    /// claim when both point at the same project root.
+    fn active_claims(&self, except: &str) -> Result<Vec<admission::Claim>, String> {
+        let mut others = Vec::new();
+        for session in self.state.iter_sessions() {
+            if session.id == except || !self.writer_active(&session.id) { continue; }
+            others.push(admission::Claim {
+                scope: self.scope_of(&session.id)?,
+                owner: admission::ClaimOwner::own(),
+                enforcement: admission::Enforcement::HostCooperative,
+            });
+        }
+        if let Some(work) = self.state.live_work().filter(|work| work.mode == MODE_ADDRESSED_RETURN_V1 && self.work_stop.is_some()) {
+            others.push(admission::Claim::child(
+                &work.session_id,
+                &work.work_id,
+                vec![PathBuf::from(&work.project_root)],
+                admission::Enforcement::NativeProvider,
+            ));
+            return Ok(others);
+        }
+        let work = self.state.live_work().map(|work| (work.session_id.clone(), work.project_id.clone()));
+        if let Some((work_session, project_id)) = work {
+            if work_session != except && !others.iter().any(|claim| claim.scope.session_id == work_session) {
+                let scope = self.scope_of(&work_session).unwrap_or_else(|_| {
+                    let path = self.state.projects.iter().find(|project| project.id == project_id).map(|project| project.path.clone()).unwrap_or_default();
+                    admission::scope_limited(&work_session, vec![PathBuf::from(path)])
+                });
+                others.push(admission::Claim {
+                    scope,
+                    owner: admission::ClaimOwner::own(),
+                    enforcement: admission::Enforcement::HostCooperative,
+                });
+            }
+        }
+        Ok(others)
     }
 
     fn attachment_block(&self, session: &crate::model::Session, payload: &serde_json::Value) -> Result<String, String> {

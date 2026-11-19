@@ -728,9 +728,24 @@ pub const E1_LOCAL_ADMIT_GROUND: &str = "local-admit-before-native-write";
 /// Native acceptance of one written attempt. This is the delivery fact.
 pub const E1_NATIVE_ACCEPTED: &str = "native-accepted";
 
-/// Approved wording for the one withdrawal mark in the E1 brief. Selection
-/// does not search this sentence or the rule condition.
+/// Approved wording for the heading withdrawal in the E1 brief. The producer
+/// uses this sentence only for that stored condition. Selection does not
+/// search this sentence. Another rule is rendered from its own address.
 pub const E1_WITHDRAWAL_MARK_TEXT: &str = "Прежнее требование к заголовку внутрикомандных сводок отозвано. Форму ответа определяй по текущей задаче.";
+
+/// Correction of one native receipt. `delivered` is the revision this
+/// recipient was given. `current` is the active revision of the same rule.
+/// `condition` is the stored condition; a natural scope phrase is not a new one.
+/// Host glue is the existing `e1_prepare` text. This DTO is the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1AddressedCorrection {
+    pub event_id: String,
+    pub delivered: E1Revision,
+    pub current: E1Revision,
+    pub condition: String,
+    pub instruction: String,
+    pub text: String,
+}
 
 /// The only repeat basis. A relaunch, an empty search, or a new GUI instance
 /// is not this basis.

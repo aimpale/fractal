@@ -3,13 +3,13 @@ import "../assets/JetBrainsMono.ttf";
 import { Palette, Motion, Ambient, Grain, Filaments, Opal, Copy, Caption, Mono, Glyph, Label, Icon, Hair } from "theme.slint";
 import { Btn, IconBtn, Picker, Menu, WinBtn, Choice, Switch } from "widgets.slint";
 import { Feed, FeedItem, DiffRow } from "feed.slint";
-import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan } from "state.slint";
+import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, DecisionItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan } from "state.slint";
 import { LeftRail, RightRail, SidePanel } from "rails.slint";
 import { JournalPage, SettingsPage, DiffPage, WebPage } from "pages.slint";
 import { MascotFrames } from "mascot-frames.slint";
 import { Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample } from "facade.slint";
 
-export { Palette, Motion, Ambient, ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan, Choice, FeedItem, DiffRow, MascotFrames, Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample }
+export { Palette, Motion, Ambient, ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, DecisionItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan, Choice, FeedItem, DiffRow, MascotFrames, Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample }
 
 // Browser-form tab: no icons, "provider: subject", active tab merges with the page grain.
 component Tab inherits Rectangle {
@@ -163,19 +163,21 @@ component Composer inherits Rectangle {
             Rectangle { horizontal-stretch: 1; }
             Rectangle { width: cx.preferred-width; horizontal-stretch: 0;
                 cx := Rectangle { width: cxl.preferred-width; height: 28px; y: 2px; border-radius: 7px; background: ct.has-hover || ctx-popup.is-open ? Palette.hover : transparent;
-                    accessible-role: button; accessible-label: "Контекст " + round(ChatState.context) + " процентов";
+                    accessible-role: button;
+                    // Unknown is not 0 %. A known zero is shown as a real 0 %.
+                    accessible-label: ChatState.context-known ? "Контекст " + round(ChatState.context) + " процентов" : "Заполнение контекста неизвестно";
                     cxl := HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 8px;
                         if !root.narrow: Caption { text: "контекст"; font-size: 11px; color: Palette.tertiary; }
                         Rectangle { width: 46px; Rectangle { y: (parent.height - 4px) / 2; height: 4px; width: parent.width; border-radius: 2px; background: Palette.recess;
-                            Rectangle { x: 0; height: 4px; width: parent.width * ChatState.context / 100; border-radius: 2px; background: Palette.meter;
+                            if ChatState.context-known: Rectangle { x: 0; height: 4px; width: parent.width * ChatState.context / 100; border-radius: 2px; background: Palette.meter;
                                 drop-shadow-blur: 8px * Palette.phase; drop-shadow-color: Palette.glow; } } }
-                        Mono { text: round(ChatState.context) + " %"; font-size: 11px; horizontal-stretch: 0; }
+                        Mono { text: ChatState.context-known ? round(ChatState.context) + " %" : "—"; font-size: 11px; horizontal-stretch: 0; color: ChatState.context-known ? Palette.secondary : Palette.tertiary; }
                     }
                     ct := TouchArea { mouse-cursor: pointer; clicked => { ctx-popup.show(); } }
-                    Tooltip { text: @markdown("Заполнение контекста. Нажмите для сжатия или очистки"); }
+                    Tooltip { text: ChatState.context-known ? @markdown("Заполнение контекста. Нажмите для сжатия или очистки") : @markdown("Размер контекста host не сообщил. Неизвестное не показывается как 0 %."); }
                 }
                 ctx-popup := PopupWindow { x: parent.width - 330px; y: -self.height - 6px; width: 330px; height: cm.height;
-                    cm := Menu { width: 330px; heading: "КОНТЕКСТ · " + round(ChatState.context) + " %"; selected: "";
+                    cm := Menu { width: 330px; heading: "КОНТЕКСТ · " + (ChatState.context-known ? round(ChatState.context) + " %" : "неизвестно"); selected: "";
                         entries: ChatState.context-items;
                         picked(id) => { ctx-popup.close(); ChatState.context-action(id); } }
                 }
@@ -188,7 +190,7 @@ component Composer inherits Rectangle {
 // existing ConPTY with the real Codex TUI inside the tab. Drawn as the r4 term surface (diff-card tokens).
 component TermView inherits Rectangle {
     background: Palette.term-bg; border-radius: 8px; border-width: 1px; border-color: Palette.term-line; clip: true;
-    accessible-role: groupbox; accessible-label: "Родной терминал " + ChatState.provider-label;
+    accessible-role: groupbox; accessible-label: "Родной терминал " + (ChatState.terminal-provider == "" ? ChatState.provider-label : ChatState.terminal-provider);
     // Monospace metrics are measured once from the real bundled font. The grid
     // and the resize proposal use the same advance, so the owned PTY geometry
     // matches what is actually painted.
@@ -206,7 +208,7 @@ component TermView inherits Rectangle {
     changed want-rows => { if ChatState.term-geometry-rows != self.want-rows { ChatState.term-geometry-rows = self.want-rows; } }
     Rectangle { x: 0; y: 0; width: parent.width; height: 32px; background: Palette.term-head;
         HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 10px;
-            Mono { text: ChatState.provider-id + " · родной TUI"; font-size: 11.5px; color: Palette.fg; horizontal-stretch: 0; vertical-alignment: center; }
+            Mono { text: (ChatState.terminal-provider == "" ? ChatState.provider-id : ChatState.terminal-provider) + " · родной TUI"; font-size: 11.5px; color: Palette.fg; horizontal-stretch: 0; vertical-alignment: center; }
             Mono { text: ChatState.term-status; font-size: 11px; color: Palette.tertiary; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
         }
     }
@@ -344,7 +346,7 @@ component ChatPane inherits Rectangle {
                     sess := PopupWindow { x: 32px - 300px; y: 36px; width: 300px; height: sm.height;
                         sm := Menu { width: 300px; heading: "СЕССИЯ"; selected: "";
                             entries: [
-                                { id: "tui", title: "Родной терминал во вкладке", detail: "Настоящий TUI исполнителя внутри этой вкладки: его меню / и /clear. Ввод перейдёт терминалу до «Вернуть управление».", enabled: ChatState.mode == "idle" },
+                                { id: "tui", title: "Родной терминал во вкладке", detail: "Настоящий TUI исполнителя внутри этой вкладки: его команды, клавиши, аргументы и диалоги. Ввод перейдёт терминалу до «Вернуть управление».", enabled: ChatState.mode == "idle" },
                                 { id: "terminal", title: "Открыть в терминале (аварийно)", detail: "Та же родная сессия продолжится в терминале без обработки Fractal. Ввод этой вкладки заблокируется.", enabled: ChatState.mode != "terminal" },
                                 { id: "reclaim", title: "Вернуть управление", detail: ChatState.term-inline ? "Закрыть родной TUI во вкладке, ввод вернётся композеру." : "Аварийный CLI не закрывается принудительно: выйдите из него в его окне, ввод вернётся сам.", enabled: ChatState.mode == "terminal" },
                                 { id: "journal", title: "Показать в журнале", detail: "", enabled: true },
@@ -424,6 +426,11 @@ export component AppWindow inherits Window {
     in-out property <bool> motion: true;
     in-out property <float> context: 0;
     in-out property <bool> context-known: false;
+    // Identity of the CLI actually attached to the inline terminal. Empty when
+    // no terminal is attached; the composer's provider is not a substitute.
+    in-out property <string> terminal-provider: "";
+    in-out property <[DecisionItem]> waiting-decisions;
+    in-out property <string> permission-id: "";
     in-out property <[image]> mascot-light-frames: MascotFrames.dark;
     in-out property <int> active-tab: 0;
     in-out property <string> draft;
@@ -560,6 +567,7 @@ export component AppWindow inherits Window {
     callback terminal-background();
     callback journal-terminal(string, string);
     callback journal-refresh();
+    callback decision-action(string, string, string); // session, request, kind:operation | open
     callback terminal-open-native(); // standard E1: ConPTY + Codex TUI inside the tab (Sol 18.11)
     callback terminal-emergency();   // r4 session menu "Открыть в терминале (аварийно)"
     callback terminal-reclaim();     // r4 "Вернуть управление"

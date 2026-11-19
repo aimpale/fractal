@@ -701,6 +701,183 @@ pub fn is_inside(path: &Path, root: &Path) -> bool {
     p == r || p.starts_with(&format!("{r}/"))
 }
 
+/// One root-relative file opened for an addressed excerpt.
+///
+/// `bytes` is `Some` only for `disposition == "present"`. Denied, ignored,
+/// reparse, oversize and unreadable paths do not carry source text.
+#[derive(Clone, Debug)]
+pub struct FragmentSource {
+    pub rel: String,
+    /// `present`, `missing`, `denied`, `ignored`, `oversize`, `unreadable`, `excluded`.
+    pub disposition: String,
+    pub bytes: Option<Vec<u8>>,
+    pub sha256: String,
+    pub line_count: u32,
+    pub kind: FileKind,
+    pub supported: bool,
+}
+
+fn empty_fragment_source(rel: &str, disposition: &str) -> FragmentSource {
+    FragmentSource {
+        rel: rel.to_string(),
+        disposition: disposition.to_string(),
+        bytes: None,
+        sha256: String::new(),
+        line_count: 0,
+        kind: FileKind::Other,
+        supported: false,
+    }
+}
+
+fn normalize_fragment_rel(rel: &str) -> Option<String> {
+    let text = rel.replace('\\', "/");
+    let text = text.trim_matches('/');
+    if text.is_empty() || text.contains(':') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in text.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    Some(parts.join("/"))
+}
+
+fn absorb_gitignore(
+    root: &Path,
+    dir: &Path,
+    rel_dir: &str,
+    policy: &Policy,
+    rules: &mut Vec<IgnoreRule>,
+) -> io::Result<bool> {
+    let gitignore = dir.join(".gitignore");
+    let meta = match fs::symlink_metadata(&gitignore) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let rel = rel_join(rel_dir, ".gitignore");
+    if is_reparse(&meta) || !meta.is_file() || policy.is_denied_path(&rel, false) {
+        return Ok(false);
+    }
+    let bytes = match read_bounded(root, &gitignore, policy, MAX_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(false),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    rules.extend(parse_gitignore(&text, rel_dir));
+    Ok(true)
+}
+
+fn guard_fragment_dir(root: &Path, dir: &Path, policy: &Policy, guards: &mut Vec<fs::File>) -> bool {
+    #[cfg(windows)]
+    {
+        match windows::open_checked(root, dir, policy, true) {
+            Ok(file) => {
+                guards.push(file);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, dir, policy, guards);
+        true
+    }
+}
+
+/// Read one declared relative file with the same deny, ignore and reparse
+/// boundary as the project scan. This does not follow a link out of `root`.
+pub fn read_for_fragment(root: &Path, policy: &Policy, rel: &str) -> io::Result<FragmentSource> {
+    policy
+        .check_root(root)
+        .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+    let Some(normalized) = normalize_fragment_rel(rel) else {
+        return Ok(empty_fragment_source("", "unreadable"));
+    };
+    let mut rules = Vec::new();
+    let mut dir_guards = Vec::new();
+    if !guard_fragment_dir(root, root, policy, &mut dir_guards) {
+        return Ok(empty_fragment_source(&normalized, "unreadable"));
+    }
+    if !absorb_gitignore(root, root, "", policy, &mut rules)? {
+        return Ok(empty_fragment_source(&normalized, "unreadable"));
+    }
+
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let mut dir = root.to_path_buf();
+    for (index, name) in parts.iter().enumerate() {
+        let is_last = index + 1 == parts.len();
+        let rel_here = parts[..=index].join("/");
+        let path = dir.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(empty_fragment_source(&normalized, "missing"));
+            }
+            Err(_) => return Ok(empty_fragment_source(&normalized, "unreadable")),
+        };
+        if is_reparse(&meta) {
+            return Ok(empty_fragment_source(&normalized, "excluded"));
+        }
+        if !is_last {
+            if !meta.is_dir() {
+                return Ok(empty_fragment_source(&normalized, "missing"));
+            }
+            if denied_component(&rel_here, true) || policy.is_denied_path(&rel_here, true) {
+                return Ok(empty_fragment_source(&normalized, "denied"));
+            }
+            if name.starts_with('.') && *name != ".cargo" {
+                return Ok(empty_fragment_source(&normalized, "ignored"));
+            }
+            if git_ignored(&rules, &rel_here, true) {
+                return Ok(empty_fragment_source(&normalized, "ignored"));
+            }
+            if !guard_fragment_dir(root, &path, policy, &mut dir_guards)
+                || !absorb_gitignore(root, &path, &rel_here, policy, &mut rules)?
+            {
+                return Ok(empty_fragment_source(&normalized, "unreadable"));
+            }
+            dir = path;
+            continue;
+        }
+        if !meta.is_file() {
+            return Ok(empty_fragment_source(&normalized, "unreadable"));
+        }
+        if denied_component(&rel_here, false) || policy.is_denied_path(&rel_here, false) {
+            return Ok(empty_fragment_source(&normalized, "denied"));
+        }
+        if git_ignored(&rules, &rel_here, false) {
+            return Ok(empty_fragment_source(&normalized, "ignored"));
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            return Ok(empty_fragment_source(&normalized, "oversize"));
+        }
+        let ext = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let supported = SUPPORTED_EXT.contains(&ext.as_str());
+        let bytes = match read_bounded(root, &path, policy, MAX_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(empty_fragment_source(&normalized, "unreadable")),
+        };
+        return Ok(FragmentSource {
+            rel: normalized,
+            disposition: "present".to_string(),
+            sha256: sha256_hex(&bytes),
+            line_count: count_lines(&bytes),
+            kind: FileKind::of_path(&rel_here),
+            supported,
+            bytes: Some(bytes),
+        });
+    }
+    Ok(empty_fragment_source(&normalized, "missing"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

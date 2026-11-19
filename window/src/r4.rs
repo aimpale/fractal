@@ -36,6 +36,24 @@ thread_local! { static ST: RefCell<R4> = RefCell::new(R4::default()); }
 
 fn ss(s: &str) -> SharedString { s.into() }
 
+/// A context percentage is only displayable when the host reported a known
+/// size. Presenting an unknown size as 0 % would be a false empty context;
+/// a known 0 / N stays a real 0 %.
+pub fn context_projection(known: bool, percent: f32) -> (bool, f32) {
+    if known { (true, percent.clamp(0.0, 100.0)) } else { (false, 0.0) }
+}
+
+/// Exact receipt line for one turn head. The composer's current selection is
+/// deliberately not an input: switching A -> B must not rewrite A's answer.
+pub fn turn_head_line(model: &str, effort: &str) -> String {
+    match (model.is_empty(), effort.is_empty()) {
+        (true, true) => "модель и усилие не получены".into(),
+        (true, false) => format!("модель не получена · {effort}"),
+        (false, true) => format!("{model} · усилие не получено"),
+        (false, false) => format!("{model} · {effort}"),
+    }
+}
+
 fn memory_notice(text: &str) -> String {
     if text.starts_with("Stop сессии") && text.contains("Подтверждение остановки ожидается") {
         return "Запрошена остановка. Ожидается подтверждение исполнителя.".into();
@@ -426,6 +444,13 @@ pub fn project(ui: &AppWindow) {
         if sh.get_active_kind().as_str() != "chat" { sh.set_active_kind(ss("chat")); }
 
         // ---- navigation + journal ----
+        // A busy tab whose host delivered a real addressed decision is waiting
+        // for this user, not merely "running". The set is built only from the
+        // existing projection: an empty request/session never marks a tab.
+        let waiting: HashSet<String> = ui.get_waiting_decisions().iter()
+            .filter(|d| !d.session.is_empty() && !d.request.is_empty())
+            .map(|d| d.session.to_string())
+            .collect();
         let open: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut nav: Vec<NavItem> = Vec::new();
         let mut journal: Vec<NavItem> = Vec::new();
@@ -440,7 +465,7 @@ pub fn project(ui: &AppWindow) {
             if e.kind.as_str() != "session" { continue; }
             let is_open = open.contains(e.id.as_str());
             let p = provider_label(e.detail.as_str());
-            let state = if e.terminal_background && e.terminal_alive { "background" } else if e.busy { "running" } else if is_open { "open" } else { "closed" };
+            let state = if waiting.contains(e.id.as_str()) { "waiting-user-decision" } else if e.terminal_background && e.terminal_alive { "background" } else if e.busy { "running" } else if is_open { "open" } else { "closed" };
             let journal_detail = if e.terminal_background && e.terminal_alive {
                 format!("{} · фон · фактически работает", p)
             } else if e.terminal_alive {
@@ -466,6 +491,9 @@ pub fn project(ui: &AppWindow) {
         let nav = prune(nav); let journal = prune(journal);
         if nav != st.nav { sh.set_nav(model(nav.clone())); st.nav = nav; }
         if journal != st.journal { sh.set_journal(model(journal.clone())); st.journal = journal; }
+        // Exact addressed decisions only. The projection is built from host
+        // permissions/recovery capability; this module never invents a question.
+        sh.set_decisions(ui.get_waiting_decisions());
         if sh.get_maximized() != ui.window().is_maximized() { sh.set_maximized(ui.window().is_maximized()); }
 
         // ---- chat header / composer ----
@@ -525,15 +553,25 @@ pub fn project(ui: &AppWindow) {
             apply_terminal_projection(&cs, None);
         }
         let status = ui.get_status();
+        // Use the CLI actually attached to the terminal, never the composer's
+        // newly selected provider for another tab.
+        let attached = ui.get_terminal_provider().to_string();
+        // Only a live inline terminal publishes an attached identity. A plain
+        // chat tab leaves this empty instead of borrowing the composer choice.
+        let attached = if terminal { if attached.is_empty() { plabel.to_string() } else { attached } } else { String::new() };
+        cs.set_terminal_provider(ss(&attached));
+        let status_attached = if attached.is_empty() { plabel.to_string() } else { attached.clone() };
         cs.set_status_live(ss(&match mode {
-            "terminal" if st.external_terminal => format!("та же родная сессия {plabel} продолжается во внешнем терминале (аварийный CLI), без обработки Fractal. Ввод этой вкладки заблокирован."),
+            "terminal" if st.external_terminal => format!("та же родная сессия {status_attached} продолжается во внешнем терминале (аварийный CLI), без обработки Fractal. Ввод этой вкладки заблокирован."),
             "terminal" if st.returning => "возвращаю управление…".into(),
-            "terminal" => format!("родной TUI {plabel} работает в этой вкладке: / и /clear вводятся в нём. Ввод композера заблокирован до «Вернуть управление»."),
+            "terminal" => format!("родной TUI {status_attached} работает в этой вкладке. Команды, клавиши и диалоги {status_attached} доступны в этой вкладке. «Вернуть управление» возвращает ввод в чат."),
             _ if !status.is_empty() => memory_notice(status.as_str()),
             "idle" => if project.is_empty() { "готов · проект не выбран".into() } else { "готов к следующей задаче".into() },
             _ => "идёт ход".into(),
         }));
-        cs.set_context(if ui.get_context_known() { ui.get_context() } else { 0.0 });
+        let (context_known, context_percent) = context_projection(ui.get_context_known(), ui.get_context());
+        cs.set_context_known(context_known);
+        cs.set_context(context_percent);
         cs.set_attachments(model(ui.get_attachments().iter().map(|e| choice(&e)).collect()));
         let natives = rows(ui.get_native_commands());
         let clear = natives.iter().find(|c| c.id.as_str().trim_start_matches('/') == "clear").cloned();
@@ -615,17 +653,23 @@ fn build_feed(ui: &AppWindow, src: &ModelRc<EventExample>, opened: &HashSet<Stri
     let mut keys: Vec<String> = Vec::new();
     let push = |out: &mut Vec<FeedItem>, keys: &mut Vec<String>, it: FeedItem, key: String| { out.push(it); keys.push(key); };
     let mut need_head = true;
-    let cs = ui.global::<ChatState>();
-    let head_meta = format!("{} · {}", cs.get_model_label(), cs.get_effort_label());
     for (n, e) in src.iter().enumerate() {
         match e.kind.as_str() {
             "user" => { push(&mut out, &mut keys, item("user", "", &e.body, &e.title), String::new()); need_head = true; }
             "text" => {
-                if need_head { push(&mut out, &mut keys, item("turn-head", &e.title.to_uppercase(), "", &head_meta), String::new()); need_head = false; }
+                if need_head {
+                    // The receipt line travels with the exact turn event. It is
+                    // never rebuilt from the composer's current A/B selection.
+                    let meta = if e.detail.is_empty() { "модель и усилие не получены".to_string() } else { e.detail.to_string() };
+                    push(&mut out, &mut keys, item("turn-head", &e.title.to_uppercase(), "", &meta), String::new()); need_head = false;
+                }
                 push(&mut out, &mut keys, item("answer", "", &e.body, ""), String::new());
             }
             "reasoning" => {
-                if need_head { push(&mut out, &mut keys, item("turn-head", &tab_label(&ui.get_provider()).to_uppercase(), "", &head_meta), String::new()); need_head = false; }
+                if need_head {
+                    let meta = if e.detail.is_empty() { "модель и усилие не получены".to_string() } else { e.detail.to_string() };
+                    push(&mut out, &mut keys, item("turn-head", &tab_label(&ui.get_provider()).to_uppercase(), "", &meta), String::new()); need_head = false;
+                }
                 let key = format!("p{n}");
                 let mut it = item("process", &e.title, &e.body, ""); it.open = opened.contains(&key);
                 push(&mut out, &mut keys, it, key);
@@ -707,6 +751,38 @@ pub fn bind(ui: &AppWindow) {
     } }); }
     { let w = ui.as_weak(); sh.on_nav_open(move |id| { if let Some(ui) = w.upgrade() { if !id.is_empty() { ui.invoke_navigation_picked(ss("session"), id); } } }); }
     { let w = ui.as_weak(); sh.on_journal_refresh(move || { if let Some(ui) = w.upgrade() { ui.invoke_journal_refresh(); } }); }
+    { let w = ui.as_weak(); sh.on_decision_action(move |session, request, operation| { if let Some(ui) = w.upgrade() {
+        let sh = ui.global::<Shell>();
+        if operation.as_str() == "open" {
+            sh.set_overlay(ss(""));
+            if !session.is_empty() { ui.invoke_session_picked(session.clone()); }
+            return;
+        }
+        // Permission answers are valid only in the exact tab that owns the
+        // request. A decision shown from another tab never moves input or
+        // answers on that tab's behalf.
+        let Some((kind, id)) = operation.split_once(':') else { return; };
+        if ui.get_selected_session().as_str() != session.as_str() {
+            toast(&ui, "Этот запрос адресован другой вкладке. Здесь он не отвечается; откройте его вкладку.");
+            return;
+        }
+        match kind {
+            "permission" => {
+                if ui.get_permission_id().as_str() != request.as_str() || ui.get_permission_id().is_empty() {
+                    toast(&ui, "Запрос уже не активен: текущий exact request id другой. Ответ не отправлен.");
+                    return;
+                }
+                sh.set_overlay(ss(""));
+                ui.invoke_permission_option(ss(id));
+            }
+            "recovery" => {
+                if id != "continue" { return; }
+                sh.set_overlay(ss(""));
+                ui.invoke_continue_session();
+            }
+            _ => {}
+        }
+    } }); }
     { let w = ui.as_weak(); sh.on_journal_action(move |id, act| { if let Some(ui) = w.upgrade() {
         match act.as_str() {
             "open" => { ui.global::<Shell>().set_overlay(ss("")); ui.invoke_navigation_picked(ss("session"), id); }
@@ -759,7 +835,7 @@ pub fn bind(ui: &AppWindow) {
             let q = head.trim_start_matches('/');
             let mut items: Vec<Choice> = Vec::new();
             if "tui".starts_with(q) || q.is_empty() {
-                items.push(Choice { id: ss("fractal:tui"), title: ss("/ в родном TUI"), detail: ss("Открыть настоящий TUI исполнителя в этой вкладке: его меню / и /clear"), enabled: true });
+                items.push(Choice { id: ss("fractal:tui"), title: ss("/ в родном TUI"), detail: ss("Открыть настоящий TUI исполнителя в этой вкладке: его команды, клавиши, аргументы и диалоги доступны целиком"), enabled: true });
             }
             let native: Vec<Choice> = ui.get_native_commands().iter().filter(|c| c.id.as_str().trim_start_matches('/').starts_with(q)).map(|c| choice(&c)).collect();
             items.extend(native);
@@ -806,6 +882,7 @@ pub fn bind(ui: &AppWindow) {
                 if ui.get_terminal_open() { ST.with(|s| s.borrow_mut().returning = true); project(&ui); }
                 ui.invoke_terminal_reclaim();
             }
+            "stop" => ui.invoke_stop(),
             "journal" => ui.global::<Shell>().set_overlay(ss("journal")),
             "close" => { let id = ui.get_selected_session(); if !id.is_empty() { ui.invoke_session_close(id); } }
             "rename" | "move" => toast(&ui, "Переименование и перенос беседы не подключены к backend в этой сдаче"),
@@ -994,5 +1071,36 @@ mod terminal_projection_tests {
         let snapshot = snapshot();
         let text: String = display_grid(&snapshot).unwrap().spans.iter().map(|span| span.text.clone()).collect();
         assert!(text.contains("a") && text.contains("b") && text.contains("你") && text.contains("e\u{301}") && text.contains("x"));
+    }
+}
+
+#[cfg(test)]
+mod observation_fixture_tests {
+    use super::{context_projection, turn_head_line};
+
+    #[test]
+    fn unknown_context_is_not_known_zero() {
+        assert_eq!(context_projection(false, 0.0), (false, 0.0));
+        assert_eq!(context_projection(false, 54.0), (false, 0.0));
+        let (known, zero) = context_projection(true, 0.0);
+        assert!(known, "a known empty window stays a real known 0 %");
+        assert_eq!(zero, 0.0);
+        assert_eq!(context_projection(true, 51.5), (true, 51.5));
+        assert_eq!(context_projection(true, 140.0), (true, 100.0));
+    }
+
+    #[test]
+    fn reply_head_uses_its_receipt_not_a_new_composer_selection() {
+        // Turn A was accepted as model-a/high. The user then selects model-b;
+        // that later selection is not an input to A's line.
+        assert_eq!(turn_head_line("model-a", "high"), "model-a · high");
+        assert_ne!(turn_head_line("model-a", "high"), "model-b · high");
+    }
+
+    #[test]
+    fn missing_receipt_fields_are_omitted_as_unknown() {
+        assert_eq!(turn_head_line("", "high"), "модель не получена · high");
+        assert_eq!(turn_head_line("model-a", ""), "model-a · усилие не получено");
+        assert_eq!(turn_head_line("", ""), "модель и усилие не получены");
     }
 }

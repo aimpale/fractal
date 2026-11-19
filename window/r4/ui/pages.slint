@@ -1,6 +1,6 @@
 import { Palette, Motion, Copy, Caption, Mono, Glyph, Label, Icon, Hair } from "theme.slint";
 import { Btn, IconBtn, Choice, Menu, Switch } from "widgets.slint";
-import { Shell, ChatState, MediaState, WebState, SideState, NavItem, Track, SettingRow, ProviderRow } from "state.slint";
+import { Shell, ChatState, MediaState, WebState, SideState, NavItem, DecisionItem, Track, SettingRow, ProviderRow } from "state.slint";
 import { Feed } from "feed.slint";
 import { XaiView } from "xai.slint";
 
@@ -20,6 +20,26 @@ export component JournalPage inherits Rectangle {
     property <length> colw: min(root.width - 56px, 820px);
     VerticalLayout { x: (root.width - root.colw) / 2; width: root.colw; spacing: 8px; padding-bottom: 16px;
         PageHead { title: "Журнал сессий"; note: "История закрытых вкладок остаётся здесь. Удаление — отдельное действие."; }
+        // A real decision addressed to this user. The question and its exact
+        // work/session/attempt/request IDs are shown once; another tab cannot
+        // answer it from here. Unknown/other-agent/absent continuation is not
+        // put in this list.
+        if Shell.decisions.length > 0: VerticalLayout { spacing: 2px;
+            Label { text: "ОЖИДАЮТ ОТВЕТА · " + Shell.decisions.length; }
+            for d in Shell.decisions: Rectangle { height: dj.preferred-height + 16px; border-radius: 9px; background: Palette.quiet;
+                dj := VerticalLayout { padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 3px;
+                    Copy { text: d.question; font-size: 13px; font-weight: 520; }
+                    if d.detail != "": Caption { text: d.detail; font-size: 11.5px; color: Palette.secondary; wrap: word-wrap; }
+                    Caption { text: "work " + (d.work == "" ? "—" : d.work) + " · session " + d.session + " · attempt " + (d.attempt == "" ? "неизвестен" : d.attempt) + " · request " + d.request; font-size: 10.5px; color: Palette.tertiary; wrap: word-wrap; }
+                    Caption { text: d.owner; font-size: 11px; color: Palette.tertiary; }
+                    HorizontalLayout { spacing: 7px; alignment: start;
+                        for o in d.options: Btn { label: o.title; kind: "soft"; enabled: o.enabled; hint: o.detail; activated => { Shell.decision-action(d.session, d.request, d.kind + ":" + o.id); } }
+                        if !d.here && d.kind == "permission": Btn { label: "Открыть вкладку"; kind: "quiet"; hint: "Ответ на этот запрос доступен только в его вкладке"; activated => { Shell.decision-action(d.session, d.request, "open"); } }
+                    }
+                }
+            }
+            Rectangle { height: 8px; }
+        }
         Flickable { vertical-stretch: 1; content-height: jl.preferred-height;
             jl := VerticalLayout { spacing: 2px; alignment: start;
                 for j in Shell.journal: Rectangle {

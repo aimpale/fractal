@@ -1,0 +1,13 @@
+[package]
+name = "fractal-after-window-qa-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Owner-API and fixture runs for the after-working-window QA counterexamples"
+
+[dependencies]
+fractal-after-window-qa = { path = "../../qa/after-working-window" }
+fractal-control = { path = "../../control" }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"

@@ -20,13 +20,23 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-pub const DEFAULT_CODEX_EXE: &str = r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe";
-pub const DEFAULT_CODEX_HOME: &str = r"C:\Users\admin\.codex-arch";
-pub const DEFAULT_DSH_CMD: &str = r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd";
-pub const DEFAULT_DSH_HOME: &str = r"C:\dsdev";
-pub const DEFAULT_NATIVE_PATCH: &str = r"C:\dsdev\profiles\headless\dsh-architect-20261109.patch.yml";
-pub const DEFAULT_LOCAL_PATCH: &str =
-    r"C:\Users\admin\fractal\dev\sol\control-backend-20261112\native-master.patch.yml";
+/// Shipped native overlays. They contain profile composition only (no
+/// credentials or permission overrides) and are resolved relative to the
+/// installation, never from the development tree.
+pub const NATIVE_OVERLAY_RESOURCE: &str = "native/headless-architect.patch.yml";
+pub const LOCAL_OVERLAY_RESOURCE: &str = "native/native-consumer.patch.yml";
+
+/// Resolve one runtime path: explicit environment setting, then a
+/// caller-supplied installation-relative discovery, then empty. An empty value
+/// is rejected by the owning configuration (`DshConfig::validate`), which names
+/// the missing setting instead of silently using a developer path.
+fn configured_path(name: &str, discover: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(discover)
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Debug)]
 pub struct GeneralWorkRequest {
@@ -132,14 +142,10 @@ pub fn start(home: &Path) -> Result<Bridge, String> {
     }
 }
 
-fn env_path(name: &str, default: &str) -> PathBuf {
-    std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default))
-}
-
 pub fn codex_config(home: &Path, project: &Path, model: &str, effort: &str) -> CodexConfig {
     let _ = home;
     CodexConfig {
-        exe: env_path("FRACTAL_CODEX_EXE", DEFAULT_CODEX_EXE),
+        exe: configured_path("FRACTAL_CODEX_EXE", || crate::install::find_executable("codex.exe")),
         home: selected_codex_home(&std::env::args().collect::<Vec<_>>(), std::env::var_os("FRACTAL_CODEX_HOME")),
         cwd: project.to_path_buf(),
         model: (!model.is_empty()).then(|| model.to_string()),
@@ -155,7 +161,14 @@ fn selected_codex_home(args: &[String], configured: Option<std::ffi::OsString>) 
             .or_else(|| (arg == "--codex-home").then(|| args.get(i + 1).filter(|v| !v.is_empty()).map(PathBuf::from)).flatten())
     });
     arg.or_else(|| configured.filter(|v| !v.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CODEX_HOME))
+        .unwrap_or_else(default_codex_home)
+}
+
+/// Ordinary per-user Codex profile. The selected architecture profile is passed
+/// explicitly with `--codex-home`/`FRACTAL_CODEX_HOME`; the fallback is the
+/// standard per-user location, not a developer-specific directory.
+fn default_codex_home() -> PathBuf {
+    crate::install::user_home().map(|home| home.join(".codex")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -166,16 +179,45 @@ mod selection_tests {
         assert_eq!(selected_codex_home(&["--codex-home".into(), "C:/owned-test-profile".into()], Some("C:/env-profile".into())), PathBuf::from("C:/owned-test-profile"));
         assert_eq!(selected_codex_home(&[], Some("C:/env-profile".into())), PathBuf::from("C:/env-profile"));
     }
+
+    /// Regression guard for the audit finding: no runtime default may point
+    /// back into the developer checkout or one administrator's home.
+    #[test]
+    fn runtime_defaults_leave_the_development_tree() {
+        let source = include_str!("work.rs");
+        for needle in [
+            concat!("C:\\Users", "\\admin\\"),
+            concat!("fractal", "\\dev\\"),
+            concat!("dev/", "sol/"),
+        ] {
+            assert!(!source.contains(needle), "development path remains in runtime defaults: {needle}");
+        }
+    }
+
+    #[test]
+    fn shipped_overlay_names_are_installation_relative() {
+        assert_eq!(NATIVE_OVERLAY_RESOURCE, "native/headless-architect.patch.yml");
+        assert_eq!(LOCAL_OVERLAY_RESOURCE, "native/native-consumer.patch.yml");
+        assert!(!NATIVE_OVERLAY_RESOURCE.contains(':'));
+        assert!(!LOCAL_OVERLAY_RESOURCE.contains(':'));
+    }
 }
 
 pub fn dsh_config(project: &Path) -> DshConfig {
     DshConfig {
-        cmd: env_path("FRACTAL_DSH_CMD", DEFAULT_DSH_CMD),
-        home: env_path("FRACTAL_DSH_HOME", DEFAULT_DSH_HOME),
+        cmd: configured_path("FRACTAL_DSH_CMD", || {
+            crate::install::find_executable("dsh.cmd")
+                .or_else(|| crate::install::find_executable("dsh.exe"))
+        }),
+        home: configured_path("FRACTAL_DSH_HOME", || crate::install::find_dir("dsh-home")),
         cwd: project.to_path_buf(),
         additional_dirs: Vec::new(),
-        native_patch: env_path("FRACTAL_DSH_NATIVE_PATCH", DEFAULT_NATIVE_PATCH),
-        local_patch: env_path("FRACTAL_DSH_LOCAL_PATCH", DEFAULT_LOCAL_PATCH),
+        native_patch: configured_path("FRACTAL_DSH_NATIVE_PATCH", || {
+            crate::install::find_resource(NATIVE_OVERLAY_RESOURCE)
+        }),
+        local_patch: configured_path("FRACTAL_DSH_LOCAL_PATCH", || {
+            crate::install::find_resource(LOCAL_OVERLAY_RESOURCE)
+        }),
         permission_mode: "workspace-write".into(),
         approval_policy: "never".into(),
     }

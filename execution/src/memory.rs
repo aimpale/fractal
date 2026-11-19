@@ -12,7 +12,9 @@
 //! shared tool name, or the next unrelated exit 0 is not application evidence.
 
 use crate::handoff::{self, E1Memory, MemoryHooks, NormalizedEvent, TurnContext, TurnOutcome};
-use fractal_mem::{HostSession, MemError, Memory, Outcome, ProjectRef, ToolObservation};
+use fractal_mem::{
+    HostSession, HotHint, MemError, Memory, NextAction, Outcome, ProjectRef, ToolObservation,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -32,6 +34,9 @@ pub struct AutomaticMemory {
     attempt: Option<String>,
     notices: Vec<String>,
     last_error: Option<String>,
+    /// When false, ordinary prepare/capture stays; the hot section is not
+    /// prepended to the next prompt. The explicit hint read stays available.
+    assistant_delivery: bool,
 }
 
 impl AutomaticMemory {
@@ -43,7 +48,60 @@ impl AutomaticMemory {
             attempt: None,
             notices: Vec::new(),
             last_error: None,
+            assistant_delivery: true,
         }
+    }
+
+    /// Assistant-off keeps ordinary memory delivery and skips the hot section.
+    pub fn set_assistant_delivery(&mut self, enabled: bool) {
+        self.assistant_delivery = enabled;
+    }
+
+    /// Supported read before the next command. `None` leaves that command running.
+    /// This is not called from inside a model tool loop; the host seam that can
+    /// call it today is `before_send` for the next turn. A native/Codebox caller
+    /// invokes this with the concrete command and cause before dispatch.
+    pub fn hot_hint_before_action(
+        &mut self,
+        ctx: &TurnContext,
+        command: &str,
+        cause: &str,
+    ) -> Option<HotHint> {
+        if self.host.is_none() {
+            if !self.db.exists() {
+                return None;
+            }
+            if !self.prepare_host(ctx) {
+                return None;
+            }
+        }
+        let Some(host) = self.host.as_ref() else {
+            return None;
+        };
+        let project = ProjectRef::with_key(&ctx.project_id, &ctx.project_path, &ctx.project_id);
+        let action = NextAction {
+            command: command.to_string(),
+            cwd: ctx.project_path.clone(),
+            cause: cause.to_string(),
+        };
+        host.memory().hot_hint_before_action(&project, &action).ok().flatten()
+    }
+
+    fn hot_section(&self, ctx: &TurnContext) -> Option<String> {
+        if !self.assistant_delivery {
+            return None;
+        }
+        let host = self.host.as_ref()?;
+        let project = ProjectRef::with_key(&ctx.project_id, &ctx.project_path, &ctx.project_id);
+        let hint = host
+            .memory()
+            .hot_hint_in_text(&project, &ctx.project_path, &ctx.user_text)
+            .ok()
+            .flatten()?;
+        Some(format!(
+            "[Fractal hot hint]\nreference only; not a new task and not a model report\n{}\ncondition: {}\nexception: {}\nwhy: {}\n[/Fractal hot hint]",
+            hint.text, hint.condition, hint.exception, hint.why_selected
+        ))
     }
 
     fn error(&mut self, phase: &str, error: impl std::fmt::Display) {
@@ -180,6 +238,32 @@ impl AutomaticMemory {
             .unwrap()
             .e1_rule_candidates(&context, content);
         found.map_err(|error| self.e1_result("e1_rule_candidates", error))
+    }
+
+    /// Addressed corrections for the exact revisions this session and thread
+    /// were native-delivered. `expected` names one receipt; a receipt that is
+    /// not that one is an error, never another rule. Read-only: a missing or
+    /// unready store is reported instead of being created. The memo text is
+    /// already produced by `e1_prepare`; this read is for the host receipt.
+    pub fn e1_addressed_corrections(
+        &mut self,
+        context: &handoff::E1Context,
+        expected: Option<&handoff::E1Revision>,
+    ) -> Result<Vec<fractal_mem::E1AddressedCorrection>, String> {
+        let context: fractal_mem::E1Context = bridge(context)?;
+        let expected = match expected {
+            Some(revision) => Some(bridge::<fractal_mem::E1Revision>(revision)?),
+            None => None,
+        };
+        if !self.ensure_ready() {
+            return Err("memory store is not ready".into());
+        }
+        let found = self
+            .ready
+            .as_ref()
+            .unwrap()
+            .e1_addressed_corrections(&context, expected.as_ref());
+        found.map_err(|error| self.e1_result("e1_addressed_corrections", error))
     }
 
     /// Last local check before a native write. The host must call this after a
@@ -356,6 +440,7 @@ impl MemoryHooks for AutomaticMemory {
                             "skippedCount":control.skipped.len()})));
                 }
                 if let Some(text) = block { sections.push(text); }
+                if let Some(hint) = self.hot_section(ctx) { sections.push(hint); }
                 if sections.is_empty() { None } else { Some(format!("{}\n\n--- USER REQUEST ---", sections.join("\n\n"))) }
             }
             Err(error) => {
@@ -389,6 +474,7 @@ impl MemoryHooks for AutomaticMemory {
             self.attempt = None;
             return;
         };
+        host.set_episode_cwd(&ctx.project_path);
         for tool in &outcome.tool_calls {
             let Some(evidence) = &tool.evidence else { continue };
             host.tool(ToolObservation {
@@ -429,8 +515,9 @@ mod e1_adapter {
     use super::AutomaticMemory;
     use crate::handoff::{
         E1Context, E1Memory, E1NativeBinding, E1RuleChange, E1RuleCommand, E1RuleText, E1Scope,
-        E1TurnIdentity, MemoryHooks, TurnContext, SCHEMA,
+        E1TurnIdentity, MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome, SCHEMA,
     };
+    use crate::backend::ToolEvidence;
 
     fn context(dir: &std::path::Path) -> E1Context {
         E1Context {
@@ -635,5 +722,254 @@ mod e1_adapter {
         assert_eq!(mark.withdrawn.revision, 2);
         automatic.e1_confirm_mark(&next, &mark).unwrap();
         assert!(automatic.e1_withdrawal_mark(&next, None).unwrap().is_none());
+    }
+
+    fn turn(attempt: &str, text: &str) -> TurnContext {
+        TurnContext {
+            schema: SCHEMA,
+            at_ms: 1,
+            project_id: "proj-hot".into(),
+            project_path: "C:\\work\\checkout-a".into(),
+            session_id: "session-hot".into(),
+            provider: "codex".into(),
+            native_session_id: None,
+            model: "m".into(),
+            effort: "low".into(),
+            attempt_id: attempt.into(),
+            user_text: text.into(),
+            sent_text: text.into(),
+            capabilities: serde_json::Value::Null,
+        }
+    }
+
+    fn evidence(command: &str, success: bool, exit_code: i32, output: &str) -> ToolEvidence {
+        ToolEvidence {
+            command: command.into(),
+            success,
+            exit_code: Some(exit_code),
+            output: output.into(),
+            source: "test".into(),
+        }
+    }
+
+    #[test]
+    fn hot_hint_is_read_before_the_next_action_and_reuses_the_tool_event() {
+        const CAUSE: &str = "ModuleNotFoundError: No module named 'pytest'";
+        const COMMAND: &str = "python -m pytest tests/test_app.py";
+        const REMEDY: &str = "py -3 -m pytest tests/test_app.py";
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let ctx = turn("attempt-1", "Continue the notes migration.");
+        let blocked = automatic.before_send(&ctx);
+        assert!(!blocked.unwrap_or_default().contains("[Fractal hot hint]"));
+        automatic.normalized(&NormalizedEvent::new("turn_started", &ctx));
+        automatic.after_turn(
+            &ctx,
+            &TurnOutcome {
+                status: "completed".into(),
+                assistant_text: "The tool result is the observation.".into(),
+                tool_calls: vec![
+                    ToolRecord {
+                        call_id: "call-1".into(),
+                        name: "shell".into(),
+                        status: "failed".into(),
+                        detail: String::new(),
+                        evidence: Some(evidence(COMMAND, false, 1, CAUSE)),
+                    },
+                    ToolRecord {
+                        call_id: "call-2".into(),
+                        name: "shell".into(),
+                        status: "completed".into(),
+                        detail: String::new(),
+                        evidence: Some(evidence(REMEDY, true, 0, "")),
+                    },
+                ],
+                turn_id: "native-turn-1".into(),
+                turn_id_source: "native".into(),
+                ..Default::default()
+            },
+        );
+        // after_turn records the episode. It does not itself publish the hint.
+        automatic.after_turn(&ctx, &TurnOutcome::default());
+        let unrelated = turn("attempt-2", "Continue the notes migration.");
+        let still = automatic.before_send(&unrelated);
+        assert!(!still.unwrap_or_default().contains("[Fractal hot hint]"));
+
+        let hint = automatic
+            .hot_hint_before_action(&ctx, COMMAND, CAUSE)
+            .expect("AutomaticMemory::hot_hint_before_action before the repeated command");
+        assert_eq!(hint.event_id, "attempt-1/tool/call-1");
+        assert_eq!(hint.command, COMMAND);
+        assert_eq!(hint.cause, CAUSE);
+        assert!(hint.text.contains(REMEDY));
+        let mut other_cwd = ctx.clone();
+        other_cwd.project_path = "C:\\work\\checkout-b".into();
+        assert!(automatic.hot_hint_before_action(&other_cwd, COMMAND, CAUSE).is_none());
+        assert!(automatic.hot_hint_before_action(&ctx, COMMAND, "ModuleNotFoundError: No module named 'pytest_cov'").is_none());
+
+        automatic.set_assistant_delivery(false);
+        let quiet = turn("attempt-off", &format!("{COMMAND}\n{CAUSE}"));
+        let off = automatic.before_send(&quiet);
+        assert!(!off.unwrap_or_default().contains("[Fractal hot hint]"));
+        automatic.set_assistant_delivery(true);
+        let shown = turn("attempt-on", &format!("{COMMAND}\n{CAUSE}"));
+        let on = automatic.before_send(&shown).unwrap_or_default();
+        assert!(on.contains("[Fractal hot hint]"), "{on}");
+        assert!(on.contains("attempt-1/tool/call-1"), "{on}");
+        assert!(on.contains("not a model report"), "{on}");
+
+        let replay = turn("attempt-1", "Continue the notes migration.");
+        automatic.before_send(&replay);
+        automatic.normalized(&NormalizedEvent::new("turn_started", &replay));
+        automatic.after_turn(
+            &replay,
+            &TurnOutcome {
+                status: "completed".into(),
+                assistant_text: "replayed observation".into(),
+                tool_calls: vec![ToolRecord {
+                    call_id: "call-1".into(),
+                    name: "shell".into(),
+                    status: "failed".into(),
+                    detail: String::new(),
+                    evidence: Some(evidence(COMMAND, false, 1, CAUSE)),
+                }],
+                turn_id: "native-turn-replay".into(),
+                turn_id_source: "native".into(),
+                ..Default::default()
+            },
+        );
+        let again = automatic.hot_hint_before_action(&ctx, COMMAND, CAUSE).unwrap();
+        assert_eq!(again.event_id, "attempt-1/tool/call-1");
+
+        let memory = fractal_mem::Memory::open(home.path().join("mem").join("store.db")).unwrap();
+        let hot_rows: i64 = memory
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE source_event_id=?1 AND conditions LIKE 'hot:v1|%'",
+                ["attempt-1/tool/call-1"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hot_rows, 1);
+        let tool_events: i64 = memory
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE id=?1",
+                ["attempt-1/tool/call-1"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tool_events, 1);
+        let reports: i64 = memory
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='assistant' AND content LIKE '%Fractal hot hint%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reports, 0);
+    }
+
+    #[test]
+    fn addressed_correction_is_read_from_the_exact_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let mut automatic = AutomaticMemory::new(home.path());
+        let ctx = context(home.path());
+        let receipt = automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "adapter-origin/confirm".into(),
+                context: ctx.clone(),
+                user_text: "Подтверждаю форму ответа.".into(),
+                change: E1RuleChange::Confirm {
+                    rule: E1RuleText {
+                        instruction: "Сначала строка «Итог».".into(),
+                        condition: "внутрикомандная сводка".into(),
+                        exceptions: vec!["Для учебного разбора оставляй шаги".into()],
+                    },
+                },
+            })
+            .unwrap();
+        let packet = automatic.e1_prepare(&ctx).unwrap();
+        automatic.e1_admit(&ctx, &packet).unwrap();
+        let mut accepted = ctx.clone();
+        accepted.native.as_mut().unwrap().turn_id = Some("turn-1".into());
+        let delivered: Vec<fractal_mem::E1Revision> = packet
+            .revisions
+            .iter()
+            .map(|revision| fractal_mem::E1Revision {
+                source_id: revision.source_id.clone(),
+                memory_id: revision.memory_id.clone(),
+                revision: revision.revision,
+            })
+            .collect();
+        automatic
+            .e1_confirm_delivery(
+                &accepted,
+                &fractal_mem::E1DeliveryConfirm {
+                    turn_id: "turn-1".into(),
+                    packet_id: packet.packet_id.clone(),
+                    revisions: delivered.clone(),
+                },
+            )
+            .unwrap();
+        assert!(automatic
+            .e1_addressed_corrections(&accepted, None)
+            .unwrap()
+            .is_empty());
+
+        let target = crate::handoff::E1Revision {
+            source_id: receipt.revision.source_id.clone(),
+            memory_id: receipt.revision.memory_id.clone(),
+            revision: receipt.revision.revision,
+        };
+        let mut correct = ctx.clone();
+        correct.turn.origin_id = "correct-origin".into();
+        correct.turn.attempt_id = "attempt-correct".into();
+        let corrected = automatic
+            .e1_rule(&E1RuleCommand {
+                event_id: "correct-origin/correct".into(),
+                context: correct,
+                user_text: "Сначала строка «Решения».".into(),
+                change: E1RuleChange::Correct {
+                    target: target.clone(),
+                    instruction: "Сначала строка «Решения».".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(corrected.revision.revision, receipt.revision.revision + 1);
+
+        let due = automatic.e1_addressed_corrections(&accepted, None).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].delivered, delivered[0]);
+        assert_eq!(due[0].current.memory_id, corrected.revision.memory_id);
+        assert_eq!(due[0].current.revision, corrected.revision.revision);
+        assert_eq!(due[0].current.source_id, corrected.revision.source_id);
+        assert_eq!(due[0].condition, "внутрикомандная сводка");
+        assert!(due[0].text.contains("«Решения»"));
+        assert!(!due[0].text.contains("«Итог»"));
+        let named = automatic
+            .e1_addressed_corrections(&accepted, Some(&target))
+            .unwrap();
+        assert_eq!(named, due);
+
+        let current = crate::handoff::E1Revision {
+            source_id: corrected.revision.source_id.clone(),
+            memory_id: corrected.revision.memory_id.clone(),
+            revision: corrected.revision.revision,
+        };
+        let stale = automatic
+            .e1_addressed_corrections(&accepted, Some(&current))
+            .unwrap_err();
+        assert!(stale.contains("stale"), "{stale}");
+        let mut fresh = ctx.clone();
+        fresh.turn.session_id = "session-fresh".into();
+        fresh.native.as_mut().unwrap().thread_id = "thread-fresh".into();
+        assert!(automatic
+            .e1_addressed_corrections(&fresh, None)
+            .unwrap()
+            .is_empty());
+        let text = automatic.e1_prepare(&accepted).unwrap().text;
+        assert!(text.contains(&due[0].text), "{text}");
     }
 }

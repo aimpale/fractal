@@ -116,8 +116,8 @@ fn tool_card(session_id: &str, tool: &fractal_execution::handoff::ToolRecord) ->
     out.tools = ModelRc::from(Rc::new(VecModel::from(vec![one])));
     out
 }
-fn reasoning_card(title: impl Into<String>, body: impl Into<String>) -> EventExample {
-    card("reasoning", title, body, "")
+fn reasoning_card(title: impl Into<String>, body: impl Into<String>, receipt: impl Into<String>) -> EventExample {
+    card("reasoning", title, body, receipt)
 }
 fn permission_card(p: &PermissionRequest) -> EventExample {
     card("permission", p.title.clone(), permission_summary(p), p.detail.clone())
@@ -941,6 +941,117 @@ struct StopNotice {
     message: String,
 }
 
+/// One addressed decision derived from a real host projection. This is kept
+/// separate from the Slint row so its boundaries are testable without a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WaitingDecision {
+    session: String,
+    work: String,
+    attempt: String,
+    request: String,
+    kind: String,
+    question: String,
+    detail: String,
+    owner: String,
+    operations: String,
+    here: bool,
+    /// id, title, detail, enabled
+    options: Vec<(String, String, String, bool)>,
+}
+
+/// Exact receipt line for one attempt from the in-process ledger or durable
+/// `last_sent`. The current composer selection is not an input.
+fn turn_receipt_line_from(
+    session_id: &str,
+    session: Option<&fractal_execution::Session>,
+    ledger: &HashMap<String, (String, String)>,
+    attempt: Option<&str>,
+) -> String {
+    let Some(attempt) = attempt.filter(|attempt| !attempt.is_empty()) else {
+        return r4::turn_head_line("", "");
+    };
+    if let Some((model, effort)) = ledger.get(&format!("{session_id}/{attempt}")) {
+        return r4::turn_head_line(model, effort);
+    }
+    if let Some(sent) = session.and_then(|session| session.last_sent.as_ref())
+        .filter(|sent| sent.attempt_id == attempt)
+    {
+        return r4::turn_head_line(&sent.model, &sent.effort);
+    }
+    r4::turn_head_line("", "")
+}
+
+/// Project only real permission requests. `needs_human`, an unknown outcome or
+/// a missing continuation right is attention, not an addressed question.
+fn permission_decisions(
+    permissions: &[PermissionView],
+    state: &AppState,
+    active: Option<&str>,
+    current_permission: Option<&str>,
+) -> Vec<WaitingDecision> {
+    permissions
+        .iter()
+        .filter(|view| !view.request.id.is_empty())
+        .map(|view| {
+            let session = view.session_id.as_str();
+            let row = state.session(session);
+            let title = row
+                .map(|session| session.display_title())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| session.to_string());
+            let work = row.and_then(|session| session.work_id.clone()).unwrap_or_default();
+            // A pending permission belongs to the live turn. If the turn is
+            // not in flight, the attempt is unknown rather than the last one.
+            let attempt = row
+                .and_then(|session| session.in_flight.clone())
+                .filter(|attempt| !attempt.is_empty())
+                .unwrap_or_default();
+            // Actionable only in the owning tab AND only while this is the
+            // exact current request. A stale same-tab request is visible but
+            // cannot be answered from the journal.
+            let here = active == Some(session) && current_permission == Some(view.request.id.as_str());
+            let options: Vec<(String, String, String, bool)> = view
+                .request
+                .options
+                .iter()
+                .filter(|option| !option.id.is_empty())
+                .map(|option| {
+                    let title = if option.label.is_empty() { option.id.clone() } else { option.label.clone() };
+                    (option.id.clone(), title, option.kind.clone(), here)
+                })
+                .collect();
+            let operations = if options.is_empty() {
+                "host не предложил ни одного варианта".to_string()
+            } else {
+                options.iter().map(|(_, title, _, _)| title.clone()).collect::<Vec<_>>().join(" · ")
+            };
+            WaitingDecision {
+                session: session.to_string(),
+                work,
+                attempt,
+                request: view.request.id.clone(),
+                kind: "permission".into(),
+                question: if view.request.title.trim().is_empty() {
+                    "Запрос разрешения: host не передал текст вопроса".to_string()
+                } else {
+                    view.request.title.clone()
+                },
+                detail: view.request.detail.clone(),
+                owner: if here {
+                    "вы · эта вкладка".to_string()
+                } else if active == Some(session) {
+                    "эта вкладка · запрос уже не текущий; ответ не отправляется".to_string()
+                } else {
+                    format!("вкладка «{title}» · ответ только в ней, здесь не действует")
+                },
+                operations,
+                here,
+                options,
+            }
+        })
+        .collect()
+}
+
 struct Ui {
     home: PathBuf,
     client: Viewer,
@@ -990,6 +1101,12 @@ struct Ui {
     native_completions: HashMap<String, (String, String)>,
     queued_config_changes: HashMap<String, (String, String)>,
     submit_config_basis: HashMap<String, (String, String, bool)>,
+    /// Exact (model, effort) basis captured before a chat.send, keyed by request
+    /// id until the accepted attempt id is known.
+    send_receipts: HashMap<String, (String, String)>,
+    /// Accepted turn receipt, keyed by `session/attempt`. The composer's later
+    /// A/B selection never rewrites these facts.
+    turn_receipts: HashMap<String, (String, String)>,
     project_requests: HashMap<String, u64>,
     project_selection_wait: Option<(String, u64, u64)>,
     draft_save_at: Instant,
@@ -2029,6 +2146,275 @@ mod terminal_state_tests {
     }
 }
 
+#[cfg(test)]
+mod after_window_observation_tests {
+    use super::*;
+
+    fn permission(session: &str, id: &str, title: &str) -> PermissionView {
+        PermissionView {
+            session_id: session.into(),
+            connection_epoch: 7,
+            request: PermissionRequest {
+                id: id.into(),
+                title: title.into(),
+                detail: "{\"command\":\"cargo test\"}".into(),
+                options: vec![
+                    PermissionOption { id: "allow-once".into(), label: "Разрешить один раз".into(), kind: "allow".into() },
+                    PermissionOption { id: "deny".into(), label: "Отклонить".into(), kind: "deny".into() },
+                ],
+            },
+        }
+    }
+
+    fn session(id: &str, title: &str) -> fractal_execution::Session {
+        let mut session = fractal_execution::Session::new("codex", title);
+        session.id = id.into();
+        session
+    }
+
+    #[test]
+    fn known_a_reply_keeps_a_when_composer_is_b() {
+        let mut turn = session("S", "A");
+        turn.model = "B".into();
+        turn.effort = "low".into();
+        turn.last_sent = Some(SentTurn {
+            attempt_id: "turn-A".into(),
+            stage: "terminal".into(),
+            model: "A".into(),
+            effort: "high".into(),
+            ..Default::default()
+        });
+        let ledger = HashMap::new();
+        let line = turn_receipt_line_from("S", Some(&turn), &ledger, Some("turn-A"));
+        assert_eq!(line, "A · high");
+        assert!(!line.contains('B'), "the newly selected composer must not rewrite the answer receipt");
+
+        // A new B turn gets its own receipt; the old attempt stays A.
+        let mut ledger = HashMap::new();
+        ledger.insert("S/turn-B".to_string(), ("B".to_string(), "low".to_string()));
+        assert_eq!(turn_receipt_line_from("S", Some(&turn), &ledger, Some("turn-B")), "B · low");
+        assert_eq!(turn_receipt_line_from("S", Some(&turn), &ledger, Some("turn-A")), "A · high");
+    }
+
+    #[test]
+    fn missing_model_or_effort_never_inherits_the_composer() {
+        let mut turn = session("S", "A");
+        turn.model = "B".into();
+        turn.effort = "low".into();
+        turn.last_sent = Some(SentTurn {
+            attempt_id: "turn-A".into(),
+            stage: "accepted".into(),
+            model: String::new(),
+            effort: "high".into(),
+            ..Default::default()
+        });
+        let ledger = HashMap::new();
+        assert_eq!(turn_receipt_line_from("S", Some(&turn), &ledger, Some("turn-A")), "модель не получена · high");
+        assert_eq!(turn_receipt_line_from("S", Some(&turn), &ledger, None), "модель и усилие не получены");
+        assert_eq!(turn_receipt_line_from("S", Some(&turn), &ledger, Some("other-turn")), "модель и усилие не получены");
+    }
+
+    #[test]
+    fn foreign_permission_is_shown_but_not_actionable_here() {
+        let mut state = AppState::fresh();
+        let tab1 = state.new_unbound_session("codex");
+        let tab2 = state.new_unbound_session("dsh");
+        {
+            let session = state.session_mut(&tab2).unwrap();
+            session.title = "вторая вкладка".into();
+            session.work_id = Some("work-2".into());
+            session.in_flight = Some("attempt-2".into());
+        }
+        let permissions = vec![permission(&tab2, "perm-9", "Разрешить запись view/chat.slint?")];
+        let decisions = permission_decisions(&permissions, &state, Some(&tab1), None);
+        assert_eq!(decisions.len(), 1, "the real question is still shown in the journal");
+        let decision = &decisions[0];
+        assert_eq!(decision.session, tab2);
+        assert_eq!(decision.request, "perm-9");
+        assert_eq!(decision.work, "work-2");
+        assert_eq!(decision.attempt, "attempt-2");
+        assert_eq!(decision.question, "Разрешить запись view/chat.slint?");
+        assert!(!decision.here);
+        assert!(decision.owner.contains("только в ней"));
+        assert!(decision.options.iter().all(|(_, _, _, enabled)| !enabled), "another tab cannot answer this here");
+
+        // In its own tab the same exact request is actionable and offers only
+        // the host's own options.
+        let own = permission_decisions(&permissions, &state, Some(&tab2), Some("perm-9"));
+        assert!(own[0].here);
+        assert!(own[0].options.iter().all(|(_, _, _, enabled)| *enabled));
+        assert_eq!(own[0].options.iter().map(|(id, _, _, _)| id.as_str()).collect::<Vec<_>>(), vec!["allow-once", "deny"]);
+
+        // A stale request in the same tab is still visible, but it is not the
+        // current exact request and cannot be answered.
+        let stale = permission_decisions(&permissions, &state, Some(&tab2), Some("perm-newer"));
+        assert!(!stale[0].here);
+        assert!(stale[0].owner.contains("не текущий"));
+        assert!(stale[0].options.iter().all(|(_, _, _, enabled)| !enabled));
+    }
+
+    #[test]
+    fn empty_permission_text_is_visible_as_unknown_not_hidden() {
+        let mut state = AppState::fresh();
+        let tab = state.new_unbound_session("codex");
+        let mut view = permission(&tab, "perm-empty", "");
+        view.request.options.clear();
+        let decisions = permission_decisions(&[view], &state, Some(&tab), Some("perm-empty"));
+        assert_eq!(decisions.len(), 1, "a real permission is not dropped for missing text");
+        assert!(decisions[0].question.contains("host не передал текст вопроса"));
+        assert_eq!(decisions[0].attempt, "", "a non-live permission has no invented attempt");
+        assert_eq!(decisions[0].operations, "host не предложил ни одного варианта");
+    }
+
+    #[test]
+    fn unknown_or_absent_continuation_is_not_a_waiting_decision() {
+        let mut state = AppState::fresh();
+        let tab = state.new_unbound_session("codex");
+        {
+            let session = state.session_mut(&tab).unwrap();
+            session.work_id = Some("work-unknown".into());
+            session.recovery_state = "unknown".into();
+        }
+        let mut work = WorkRecord::default();
+        work.work_id = "work-unknown".into();
+        work.session_id = tab.clone();
+        work.stage = "unknown".into();
+        work.needs_human = true;
+        state.works.push(work);
+        assert!(permission_decisions(&[], &state, Some(&tab), None).is_empty(),
+            "needs_human/unknown state is attention, not an addressed user question");
+    }
+
+    #[test]
+    fn headless_projection_keeps_unknown_context_and_attached_cli_wording() {
+        crate::ux_tests::Headless::install();
+        let ui = AppWindow::new().expect("headless AppWindow");
+        ui.set_context_known(false);
+        ui.set_context(54.0);
+        crate::r4::project(&ui);
+        {
+            let cs = ui.global::<ChatState>();
+            assert!(!cs.get_context_known(), "unknown context must stay unknown");
+            assert_eq!(cs.get_context(), 0.0, "unknown must not look like 54 %");
+        }
+        ui.set_context_known(true);
+        ui.set_context(0.0);
+        crate::r4::project(&ui);
+        {
+            let cs = ui.global::<ChatState>();
+            assert!(cs.get_context_known(), "known empty context is a real zero");
+            assert_eq!(cs.get_context(), 0.0);
+        }
+
+        ui.set_terminal_open(true);
+        ui.set_terminal_provider("DeepSeek (dsh)".into());
+        crate::r4::project(&ui);
+        let status = ui.global::<ChatState>().get_status_live().to_string();
+        assert!(status.contains("DeepSeek (dsh)"), "attached CLI identity is used: {status}");
+        assert!(status.contains("Команды, клавиши и диалоги"), "full native surface wording: {status}");
+        assert!(!status.contains("меню / и /clear"), "terminal is not advertised as only / and /clear");
+    }
+
+    #[test]
+    fn headless_projection_carries_addressed_decisions_to_the_journal() {
+        crate::ux_tests::Headless::install();
+        let ui = AppWindow::new().expect("headless AppWindow");
+        let item = DecisionItem {
+            session: "tab-2".into(),
+            work: "work-2".into(),
+            attempt: "attempt-2".into(),
+            request: "perm-9".into(),
+            kind: "permission".into(),
+            question: "Разрешить запись view/chat.slint?".into(),
+            detail: "Инструмент ждёт решения.".into(),
+            owner: "вкладка «вторая» · ответ только в ней".into(),
+            operations: "Разрешить один раз · Отклонить".into(),
+            here: false,
+            options: ModelRc::from(Rc::new(VecModel::from(vec![
+                Choice { id: "allow-once".into(), title: "Разрешить один раз".into(), detail: "allow".into(), enabled: false },
+                Choice { id: "deny".into(), title: "Отклонить".into(), detail: "deny".into(), enabled: false },
+            ]))),
+        };
+        ui.set_waiting_decisions(ModelRc::from(Rc::new(VecModel::from(vec![item]))));
+        crate::r4::project(&ui);
+        let decisions = ui.global::<Shell>().get_decisions();
+        assert_eq!(decisions.row_count(), 1);
+        let row = decisions.row_data(0).expect("decision row");
+        assert_eq!(row.request.as_str(), "perm-9");
+        assert_eq!(row.session.as_str(), "tab-2");
+        assert!(!row.here);
+        assert_eq!(row.options.row_count(), 2);
+        assert!(!row.options.row_data(0).unwrap().enabled);
+    }
+
+    #[test]
+    fn busy_tab_is_running_until_its_own_addressed_decision_is_waiting() {
+        crate::ux_tests::Headless::install();
+        let ui = AppWindow::new().expect("headless AppWindow");
+        ui.set_has_session(true);
+        ui.set_selected_session("tab-busy".into());
+        ui.set_navigation_entries(ModelRc::from(Rc::new(VecModel::from(vec![
+            NavigationEntry { id: "tab-busy".into(), title: "Busy".into(), detail: "codex".into(), kind: "session".into(), depth: 0, expanded: false, busy: true, terminal_alive: false, terminal_background: false },
+            NavigationEntry { id: "tab-other".into(), title: "Other".into(), detail: "codex".into(), kind: "session".into(), depth: 0, expanded: false, busy: true, terminal_alive: false, terminal_background: false },
+        ]))));
+
+        crate::r4::project(&ui);
+        let journal = ui.global::<Shell>().get_journal();
+        let row = journal.iter().find(|r| r.id == "tab-busy").expect("journal row");
+        assert_eq!(row.state.as_str(), "running", "a busy tab with no addressed decision is not waiting");
+
+        // The decision belongs to tab-other, not to tab-busy: a foreign decision
+        // must not mark the busy tab as waiting for this user.
+        let foreign = DecisionItem {
+            session: "tab-other".into(),
+            work: "work-9".into(),
+            attempt: "attempt-9".into(),
+            request: "perm-9".into(),
+            kind: "permission".into(),
+            question: "Разрешить запись другому табу?".into(),
+            detail: String::new().into(),
+            owner: "вкладка «Other» · ответ только в ней".into(),
+            operations: "Разрешить один раз".into(),
+            here: false,
+            options: ModelRc::from(Rc::new(VecModel::from(vec![
+                Choice { id: "allow-once".into(), title: "Разрешить один раз".into(), detail: "allow".into(), enabled: false },
+            ]))),
+        };
+        ui.set_waiting_decisions(ModelRc::from(Rc::new(VecModel::from(vec![foreign.clone()]))));
+        crate::r4::project(&ui);
+        let journal = ui.global::<Shell>().get_journal();
+        let busy = journal.iter().find(|r| r.id == "tab-busy").expect("journal row");
+        assert_eq!(busy.state.as_str(), "running", "a decision addressed to another tab does not make this tab wait");
+        let other = journal.iter().find(|r| r.id == "tab-other").expect("journal row");
+        assert_eq!(other.state.as_str(), "waiting-user-decision");
+
+        // The same busy tab now owns a real addressed decision.
+        let own = DecisionItem {
+            session: "tab-busy".into(),
+            work: "work-1".into(),
+            attempt: "attempt-1".into(),
+            request: "perm-1".into(),
+            kind: "permission".into(),
+            question: "Разрешить запись?".into(),
+            detail: "Инструмент ждёт решения.".into(),
+            owner: "вы · эта вкладка".into(),
+            operations: "Отклонить".into(),
+            here: true,
+            options: ModelRc::from(Rc::new(VecModel::from(vec![
+                Choice { id: "deny".into(), title: "Отклонить".into(), detail: "deny".into(), enabled: true },
+            ]))),
+        };
+        ui.set_waiting_decisions(ModelRc::from(Rc::new(VecModel::from(vec![foreign, own]))));
+        crate::r4::project(&ui);
+        let journal = ui.global::<Shell>().get_journal();
+        let busy = journal.iter().find(|r| r.id == "tab-busy").expect("journal row");
+        assert_eq!(busy.state.as_str(), "waiting-user-decision", "the addressed decision is visible in the journal state");
+        let nav = ui.global::<Shell>().get_nav();
+        let nav_busy = nav.iter().find(|r| r.id == "tab-busy").expect("nav row");
+        assert_eq!(nav_busy.state.as_str(), "waiting-user-decision");
+    }
+}
+
 impl Ui {
     fn attach(home: PathBuf, cwd: Option<String>, smoke: Option<Smoke>) -> Result<Self, String> {
         let client = ensure_host(&home, "window")?;
@@ -2102,6 +2488,8 @@ impl Ui {
             native_completions: HashMap::new(),
             queued_config_changes: HashMap::new(),
             submit_config_basis: HashMap::new(),
+            send_receipts: HashMap::new(),
+            turn_receipts: HashMap::new(),
             project_requests: HashMap::new(),
             project_selection_wait: None,
             draft_save_at: Instant::now(),
@@ -2743,6 +3131,17 @@ impl Ui {
             desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
             OP_CHAT_SEND => {
+                // Bind the immutable send basis to the accepted attempt id. A
+                // rejected/unknown reply drops it; it is not reused for another
+                // send and the current composer selection never overwrites it.
+                if let Some((model, effort)) = self.send_receipts.remove(&command.request_id) {
+                    if host.outcome == "accepted" && !session.is_empty() {
+                        let attempt = host.result.get("attempt_id").and_then(Value::as_str).unwrap_or("");
+                        if !attempt.is_empty() {
+                            self.turn_receipts.insert(format!("{session}/{attempt}"), (model, effort));
+                        }
+                    }
+                }
                 let _ = self.desk.observe_send(&host);
                 let pending = self.pending_corrections.remove(&command.request_id);
                 let mut correction_dispatched = false;
@@ -3208,8 +3607,13 @@ impl Ui {
         let payload=match serde_json::to_value(request){Ok(value)=>value,Err(error)=>{self.status=error.to_string();return;}};
         let correction = self.queued_corrections.remove(&session_id)
             .filter(|(queued_text, _)| queued_text == &capture.text);
+        // This is the exact basis this send was validated against in
+        // flush_queued_submits. It stays immutable for the attempt even if the
+        // composer later shows model B.
+        let receipt_basis = self.config_basis_for(&session_id);
         match self.command(OP_CHAT_SEND, serde_json::json!({"session_id": session_id.clone()}), payload) {
             Ok(request_id) => {
+                self.send_receipts.insert(request_id.clone(), receipt_basis);
                 if let Some((_, target)) = correction {
                     self.pending_corrections.insert(
                         request_id.clone(),
@@ -5685,6 +6089,71 @@ impl Ui {
             .or_else(|| self.active().map(|session| session.effort.clone())).unwrap_or_default()
     }
 
+    /// Exact model/effort basis for this session's next ordinary send. It is
+    /// captured before the request and never re-read from another tab.
+    fn config_basis_for(&self, session: &str) -> (String, String) {
+        let face = self.desk.config.get(session);
+        let model = face.map(|face| face.requested_model.clone()).filter(|value| !value.is_empty())
+            .or_else(|| self.state.session(session).map(|session| session.model.clone())).unwrap_or_default();
+        let effort = face.map(|face| face.requested_effort.clone()).filter(|value| !value.is_empty())
+            .or_else(|| self.state.session(session).map(|session| session.effort.clone())).unwrap_or_default();
+        (model, effort)
+    }
+
+    /// Head line for one exact turn. Only an accepted receipt for this attempt
+    /// (in-process ledger) or the durable `last_sent` for the same attempt is
+    /// used. A later composer selection is never consulted.
+    fn turn_receipt_line(&self, session_id: &str, attempt: Option<&str>) -> String {
+        let session = self.state.session(session_id).or_else(|| self.inspected_sessions.get(session_id));
+        turn_receipt_line_from(session_id, session, &self.turn_receipts, attempt)
+    }
+
+    /// Exact addressed decisions shown to this user. Permissions are real host
+    /// requests; continuation appears only when the host recovery offer is
+    /// explicitly Continue. Unknown/failed/needs-human without a supported
+    /// operation is deliberately absent.
+    fn waiting_decisions(&self) -> Vec<DecisionItem> {
+        let active = self.active_id();
+        let current_request = self.current_permission_face().map(|face| face.permission_id);
+        let mut decisions = permission_decisions(&self.permissions, &self.state, active.as_deref(), current_request.as_deref());
+        if let Some(session) = self.active() {
+            let unknown_message = session.messages.iter().any(|message| message.status == "unknown");
+            if self.desk.recovery_offer(&session.id, session.in_flight.as_deref(), unknown_message) == desk::RecoveryOffer::Continue {
+                let attempt = session.in_flight.clone()
+                    .or_else(|| session.last_sent.as_ref().map(|sent| sent.attempt_id.clone()))
+                    .unwrap_or_default();
+                decisions.push(WaitingDecision {
+                    session: session.id.clone(),
+                    work: session.work_id.clone().unwrap_or_default(),
+                    attempt,
+                    request: format!("recovery-{}", session.recovery_basis),
+                    kind: "recovery".into(),
+                    question: "Работа прервана. Продолжение только явной кнопкой, без слепого повтора.".into(),
+                    detail: "Это отдельное предложение продолжения, а не автоматический повтор.".into(),
+                    owner: "вы · эта вкладка".into(),
+                    operations: "Продолжить".into(),
+                    here: true,
+                    options: vec![("continue".into(), "Продолжить".into(), "явное продолжение".into(), true)],
+                });
+            }
+        }
+        decisions.into_iter().map(|decision| DecisionItem {
+            session: decision.session.into(),
+            work: decision.work.into(),
+            attempt: decision.attempt.into(),
+            request: decision.request.into(),
+            kind: decision.kind.into(),
+            question: decision.question.into(),
+            detail: decision.detail.into(),
+            owner: decision.owner.into(),
+            operations: decision.operations.into(),
+            here: decision.here,
+            options: ModelRc::from(Rc::new(VecModel::from(decision.options.into_iter().map(|(id, title, detail, enabled)| Choice {
+                id: id.into(), title: title.into(), detail: detail.into(), enabled,
+            }).collect::<Vec<_>>()))),
+        }).collect()
+    }
+
     fn active_models_for(&self, session: Option<&str>) -> Vec<ModelChoice> {
         enabled_models(&self.all_models, session.and_then(|id| self.disabled_models.get(id)))
     }
@@ -5964,6 +6433,18 @@ impl Ui {
             m.body.hash(&mut h);
             m.status.hash(&mut h);
         }
+        if let Some(sent) = session.last_sent.as_ref() {
+            sent.attempt_id.hash(&mut h);
+            sent.model.hash(&mut h);
+            sent.effort.hash(&mut h);
+        }
+        for (key, (model, effort)) in &self.turn_receipts {
+            if key.starts_with(&format!("{}/", session.id)) {
+                key.hash(&mut h);
+                model.hash(&mut h);
+                effort.hash(&mut h);
+            }
+        }
         for m in &self.models {
             m.id.hash(&mut h);
         }
@@ -5999,18 +6480,21 @@ impl Ui {
         message.body.clone()
     }
 
-    fn message_card(&self, session_id: &str, m: &ChatMessage) -> EventExample {
+    fn message_card(&self, session_id: &str, m: &ChatMessage, attempt: Option<&str>) -> EventExample {
         let body = self.shown_body(session_id, m);
         match m.role.as_str() {
             "you" => card("user", if m.author.is_empty() { format!("ВЫ · {}", provider_display(&self.provider())) } else { m.author.clone() }, body, self.provider()),
             "assistant" => {
                 let body = if m.status == "streaming" { format!("{body}▌") } else { body };
                 let title = if m.author.is_empty() { provider_display(&self.provider()).to_string() } else { m.author.clone() };
-                card("text", title, body, "")
+                // The turn head shows the receipt of this exact attempt, not
+                // the model/effort the composer shows right now.
+                card("text", title, body, self.turn_receipt_line(session_id, attempt))
             }
             "tool" => {
                 if m.author.eq_ignore_ascii_case("thought") || m.author.eq_ignore_ascii_case("reasoning") {
-                    reasoning_card(format!("Мысли · {}", tool_state_label(&m.status)), desk::bounded_tool_text(&body))
+                    reasoning_card(format!("Мысли · {}", tool_state_label(&m.status)), desk::bounded_tool_text(&body),
+                        self.turn_receipt_line(session_id, attempt))
                 } else {
                     tool_card(session_id, &fractal_execution::handoff::ToolRecord {
                         call_id: m.id.clone(), name: m.author.clone(), status: m.status.clone(),
@@ -6124,8 +6608,12 @@ impl Ui {
             page1.push(meta_card(format!("{} · новая сессия. Введите задачу или /help.", provider_display(&self.provider()))));
         }
         let known: HashSet<&str> = session.messages.iter().map(|message| message.id.as_str()).collect();
+        let mut history_attempt: Option<String> = None;
         for entry in self.desk.history_entries(&session.id) {
             if known.contains(entry.message_id.as_str()) { continue; }
+            if entry.role == "you" {
+                history_attempt = entry.message_id.strip_prefix("user-").map(str::to_string);
+            }
             let message = ChatMessage {
                 id: entry.message_id, role: entry.role, author: entry.author, body: entry.body,
                 status: if entry.complete { entry.status } else { format!("{} · фрагмент", entry.status) },
@@ -6133,18 +6621,22 @@ impl Ui {
                 display_mode: String::new(), display_raw: None,
                 origin_id: String::new(),
             };
-            page1.push(self.message_card(&session.id, &message));
+            page1.push(self.message_card(&session.id, &message, history_attempt.as_deref()));
         }
         // Paging offsets, message IDs and hashes belong to Svedeniya/reader.
         // Ordinary replies remain ordinary conversation entries.
         if self.snapshot.history_truncated {
             page1.push(meta_card("Снимок истории неполный. Недостающие сообщения дочитываются через history.page."));
         }
+        let mut attempt: Option<String> = None;
         for m in &session.messages {
-            let entry = self.message_card(&session.id, m);
+            if m.role == "you" {
+                attempt = m.id.strip_prefix("user-").map(str::to_string);
+            }
+            let entry = self.message_card(&session.id, m, attempt.as_deref());
             if m.role == "tool" { page2.push(entry.clone()); }
             page1.push(entry);
-            if m.role == "error" || m.role == "notice" { page3.push(self.message_card(&session.id, m)); }
+            if m.role == "error" || m.role == "notice" { page3.push(self.message_card(&session.id, m, attempt.as_deref())); }
         }
         for work in self.state.works.iter().filter(|w| w.session_id == session.id) {
             page1.push(self.work_card(work));
@@ -6430,6 +6922,13 @@ impl Ui {
         };
         let provider = self.provider();
         ui.set_provider(provider.clone().into());
+        // The inline terminal's own CLI identity. It may differ from the
+        // currently shown composer choice; the terminal text must use this one.
+        let terminal_provider = self.terminal.as_ref().and_then(|terminal| {
+            self.state.session(&terminal.session_id).map(|session| session.provider.clone())
+                .or_else(|| self.desk.sessions.iter().find(|row| row.id == terminal.session_id).map(|row| row.provider.clone()))
+        }).map(|provider| provider_display(provider.as_str()).to_string()).unwrap_or_default();
+        ui.set_terminal_provider(terminal_provider.into());
         ui.set_active_tab(provider_index(&provider));
         ui.set_connected(self.connected);
         ui.set_busy(self.busy);
@@ -6444,6 +6943,7 @@ impl Ui {
         ui.set_can_allow_once(self.current_permission().is_some_and(|p| pick_permission_option(&p, "allow-once").is_some()));
         ui.set_can_deny(self.current_permission().is_some_and(|p| pick_permission_option(&p, "deny").is_some()));
         if let Some(permission) = self.current_permission() {
+            ui.set_permission_id(permission.id.clone().into());
             ui.set_permission_title(permission.title.clone().into());
             ui.set_permission_body(permission_summary(&permission).into());
             ui.set_permission_detail(permission.detail.clone().into());
@@ -6453,6 +6953,7 @@ impl Ui {
                 detail: option.kind.clone().into(),
             }).collect()));
         } else {
+            ui.set_permission_id("".into());
             ui.set_permission_title("".into()); ui.set_permission_body("".into()); ui.set_permission_detail("".into());
             ui.set_permission_options(ui_choices(ui.get_permission_options(), Vec::new()));
         }
@@ -6478,9 +6979,12 @@ impl Ui {
             ui.set_project_name_short("".into());
             ui.set_project_path("".into());
         }
-        let context = if self.context_size > 0 { (self.context_used as f32 / self.context_size as f32 * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+        let (context_known, context) = r4::context_projection(
+            self.context_size > 0,
+            if self.context_size > 0 { self.context_used as f32 / self.context_size as f32 * 100.0 } else { 0.0 },
+        );
+        ui.set_context_known(context_known);
         ui.set_context(context);
-        ui.set_context_known(self.context_size > 0);
         ui.set_models_text(format!("модель · {}", if session.model.is_empty() { "—".to_string() } else { short_chars(&session.model, 18) }).into());
         ui.set_efforts_text(format!("усилие · {}", if session.effort.is_empty() { "—".to_string() } else { short_chars(&session.effort, 26) }).into());
         if let Some(page) = self.suggested_page.take() { ui.set_event_page(page); }
@@ -6566,6 +7070,10 @@ impl Ui {
         ui.set_commands_note("Нет выбранной сессии".into());
         ui.set_process_label("".into()); ui.set_process_text("".into());
         ui.set_context_known(false); ui.set_context(0.0);
+        ui.set_permission_id("".into());
+        ui.set_terminal_provider("".into());
+        let decisions = self.waiting_decisions();
+        ui.set_waiting_decisions(ModelRc::from(Rc::new(VecModel::from(decisions))));
         ui.set_live_page1(ModelRc::new(VecModel::from(vec![meta_card("Откройте сессию из журнала или создайте новый разговор.")])));
         ui.set_live_page2(ModelRc::new(VecModel::from(Vec::<EventExample>::new())));
         ui.set_live_page3(ModelRc::new(VecModel::from(Vec::<EventExample>::new())));
@@ -6585,6 +7093,8 @@ impl Ui {
         ui.set_history_can_earlier(false);
         ui.set_history_can_later(false);
         ui.set_reading_body("".into());
+        let decisions = self.waiting_decisions();
+        ui.set_waiting_decisions(ModelRc::from(Rc::new(VecModel::from(decisions))));
     }
 
     fn catalogue_note(&self) -> String {

@@ -145,6 +145,22 @@ export component RightRail inherits Rectangle {
             }
             if Shell.right-panel == "observe": VerticalLayout { width: parent.width; height: parent.height; spacing: 4px; alignment: start;
                 Caption { text: "Фоновые задачи этой и других вкладок. Не блокируют смену исполнителя."; wrap: word-wrap; overflow: clip; font-size: 11px; color: Palette.tertiary; }
+                // Observation is read-only by construction: opening it changes no
+                // selected tab and transfers no terminal/composer input lease.
+                if Shell.decisions.length > 0: VerticalLayout { spacing: 2px;
+                    Label { text: "ОЖИДАЮТ ОТВЕТА · " + Shell.decisions.length; }
+                    for d in Shell.decisions: Rectangle { height: od.preferred-height + 10px; border-radius: 7px; background: Palette.quiet;
+                        od := VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 5px; padding-bottom: 5px; spacing: 1px;
+                            Copy { text: d.question; font-size: 12px; font-weight: 500; }
+                            Caption { text: d.owner; font-size: 10.5px; color: Palette.tertiary; wrap: word-wrap; }
+                            Caption { text: "session " + d.session + " · request " + d.request + " · " + (d.here ? "ответ ниже в ленте вкладки" : "ответ только в его вкладке"); font-size: 10px; color: Palette.tertiary; wrap: word-wrap; }
+                        }
+                    }
+                }
+                HorizontalLayout { spacing: 5px; alignment: start;
+                    if ChatState.mode == "running" || ChatState.mode == "stopping": Btn { label: "Стоп"; kind: "danger"; enabled: ChatState.mode != "stopping"; hint: "Остановить текущий ход этой вкладки; capability host проверяется"; activated => { ChatState.session-action("stop"); } }
+                    if ChatState.mode == "running" || ChatState.mode == "stopping": Caption { text: "вкладка не переключается"; font-size: 10px; color: Palette.tertiary; vertical-alignment: center; }
+                }
                 Rectangle { height: 4px; }
                 for w in SideState.works: Rectangle { height: 48px; border-radius: 8px; background: wt.has-hover ? Palette.quiet : transparent;
                     VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 1px;

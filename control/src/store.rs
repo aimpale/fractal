@@ -14,7 +14,7 @@ use crate::evidence::{EventDraft, bound_result, truncate_utf8};
 use crate::ids::{BoundTask, new_id, now_ms, sha256_hex};
 use crate::model::*;
 use crate::ids::canonical_hash;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,15 @@ use crate::process::OwnerLease;
 
 pub const DB_FILE: &str = "control.db";
 const OBSERVER_BUSY_MS: u64 = 5_000;
+/// Addressed delivery is additive to the accepted schema 2 layout.  A schema 2
+/// store is migrated once, in the owner transaction, before any addressed write.
+const MIGRATABLE_SCHEMA: u32 = 2;
+const ADDITIVE_SCHEMA_OBJECTS: [&str; 4] = [
+    "table/addressed_delivery",
+    "index/addressed_delivery_result_recipient",
+    "index/addressed_delivery_recipient",
+    "index/addressed_delivery_work",
+];
 
 #[derive(Debug)]
 pub enum ControlError {
@@ -70,6 +79,7 @@ pub struct RecoveryReport {
     pub unknown_notifications: usize,
     pub unknown_assignments: usize,
     pub stale_connections: usize,
+    pub unknown_deliveries: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -79,6 +89,7 @@ pub struct RevokeReport {
     pub revoked_at_ms: i64,
     pub assignments_marked_revoked: usize,
     pub notifications_blocked: usize,
+    pub addressed_blocked: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +245,33 @@ fn init_schema(conn: &Connection) -> Result<()> {
           last_error TEXT,
           owner_epoch INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS addressed_delivery (
+          id TEXT PRIMARY KEY NOT NULL,
+          result_id TEXT NOT NULL,
+          work_id TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          assignment_id TEXT NOT NULL,
+          attempt_id TEXT,
+          recipient_id TEXT NOT NULL,
+          logical_session_id TEXT NOT NULL,
+          target_connection TEXT NOT NULL,
+          target_thread TEXT NOT NULL,
+          recipient_work_id TEXT NOT NULL,
+          recipient_rev INTEGER NOT NULL,
+          grant_id TEXT NOT NULL,
+          continuation INTEGER NOT NULL,
+          visibility TEXT NOT NULL,
+          state TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          sending_at_ms INTEGER,
+          accepted_at_ms INTEGER,
+          observed_at_ms INTEGER,
+          read_at_ms INTEGER,
+          received_at_ms INTEGER,
+          receipt_id TEXT,
+          last_error TEXT,
+          owner_epoch INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS continuation (
           id TEXT PRIMARY KEY NOT NULL,
           notification_id TEXT NOT NULL,
@@ -285,6 +323,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS notification_result_unique ON notification(result_id);
         CREATE UNIQUE INDEX IF NOT EXISTS continuation_notification_unique ON continuation(notification_id);
         CREATE INDEX IF NOT EXISTS notification_work_rev ON notification(work_id, rev);
+        CREATE UNIQUE INDEX IF NOT EXISTS addressed_delivery_result_recipient ON addressed_delivery(result_id, recipient_id);
+        CREATE INDEX IF NOT EXISTS addressed_delivery_recipient ON addressed_delivery(recipient_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS addressed_delivery_work ON addressed_delivery(work_id, rev);
         CREATE INDEX IF NOT EXISTS event_work ON event(work_id, created_at_ms);
         "#,
     )?;
@@ -299,6 +340,15 @@ fn init_schema(conn: &Connection) -> Result<()> {
             )?;
         }
         Some(v) if v.parse::<u32>().ok() == Some(SCHEMA) => {}
+        Some(v) if v.parse::<u32>().ok() == Some(MIGRATABLE_SCHEMA) => {
+            // The accepted schema 2 body is unchanged; only the addressed
+            // delivery table/indexes above are additive.  The owner transaction
+            // records the new marker after the exact layout is verified.
+            conn.execute(
+                "UPDATE meta SET value=?1 WHERE key='schema'",
+                params![SCHEMA.to_string()],
+            )?;
+        }
         Some(v) => {
             return Err(ControlError::Schema(format!(
                 "control schema {v} is not {SCHEMA}"
@@ -311,7 +361,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
 impl Store {
     pub fn preflight(home: &Path) -> Result<()> {
         let mut pair = crate::source_copy::SourcePair::open(&home.join(DB_FILE), std::time::Instant::now())?;
-        if !pair.empty() { pair.inspect(false, |conn, _| verify_schema(conn))?; }
+        if !pair.empty() { pair.inspect(false, |conn, _| verify_schema_compatible(conn))?; }
         pair.verify()
     }
     pub(crate) fn open_owner(home: &Path, lease: Arc<OwnerLease>) -> Result<Self> {
@@ -327,11 +377,10 @@ impl Store {
         let mut conn = Connection::open(&path)
             .map_err(|_| ControlError::Io("control database cannot be opened".into()))?;
         configure(&conn)?;
-        if nonempty { verify_schema(&conn)?; } else {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            init_schema(&tx)?;
-            tx.commit()?;
-        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        init_schema(&tx)?;
+        tx.commit()?;
+        verify_schema(&conn)?;
         Ok(Self { conn:crate::source_copy::OwnedConnection::live(conn), home: home.to_path_buf(), observer: false, _lease: Some(lease) })
     }
 
@@ -347,7 +396,7 @@ impl Store {
         }
         let mut pair = crate::source_copy::SourcePair::open(&path, std::time::Instant::now())?;
         let conn = pair.connection()?;
-        verify_schema(&conn)?;
+        verify_schema_compatible(&conn)?;
         pair.verify()?;
         Ok(Self {
             conn,
@@ -448,6 +497,16 @@ impl Store {
         )?;
         tx.execute("UPDATE continuation SET state='unknown_after_crash' WHERE state='started' AND notification_id IN (SELECT id FROM notification WHERE owner_epoch<>?1)",params![epoch])?;
         tx.execute("UPDATE notification SET state='unknown' WHERE owner_epoch<>?1 AND state IN ('accepted','observed')",params![epoch])?;
+        let unknown_deliveries = tx.execute(
+            "UPDATE addressed_delivery SET state=?1, last_error=?2 \
+             WHERE owner_epoch<>?3 AND state=?4",
+            params![
+                delivery_state::UNKNOWN,
+                "previous owner ended after the possibly-sent addressed marker; no automatic retry",
+                epoch,
+                delivery_state::SENDING
+            ],
+        )?;
         let unknown_assignments = tx.execute(
             "UPDATE assignment SET state=?1 \
              WHERE id IN (SELECT assignment_id FROM attempt WHERE state=?2)",
@@ -466,6 +525,7 @@ impl Store {
             unknown_notifications,
             unknown_assignments,
             stale_connections,
+            unknown_deliveries,
         };
         let event = EventDraft::host(
             "",
@@ -725,6 +785,7 @@ impl Store {
                 revoked_at_ms: work.revoked_at_ms.unwrap_or(now),
                 assignments_marked_revoked: 0,
                 notifications_blocked: 0,
+                addressed_blocked: 0,
             };
             tx.commit()?;
             return Ok(report);
@@ -768,6 +829,18 @@ impl Store {
         )?;
         // A `sending` row is already possibly sent.  Leave it for the runtime to
         // classify Unknown; revocation cannot retract a native effect.
+        // A recipient may be in another work/tab; revoking either side holds the
+        // dependent model effect while leaving visibility/read evidence intact.
+        let addressed = tx.execute(
+            "UPDATE addressed_delivery SET state=?1, last_error=?2 \
+             WHERE (work_id=?3 OR recipient_work_id=?3) AND state=?4",
+            params![
+                delivery_state::BLOCKED,
+                "work or recipient authority revoked before the addressed effect",
+                work_id,
+                delivery_state::PENDING
+            ],
+        )?;
         insert_event(
             &tx,
             &EventDraft::host(
@@ -781,6 +854,7 @@ impl Store {
                     "requester": requester,
                     "assignments_marked_revoked": assignments,
                     "notifications_blocked": notifications,
+                    "addressed_blocked": addressed,
                     "native_cancellation_claimed": false
                 }),
             )
@@ -793,6 +867,7 @@ impl Store {
             revoked_at_ms: now,
             assignments_marked_revoked: assignments,
             notifications_blocked: notifications,
+            addressed_blocked: addressed,
         })
     }
 
@@ -915,6 +990,31 @@ impl Store {
         Ok(stmt
             .query_row(params![assignment_id], map_result)
             .optional()?)
+    }
+
+    /// Stable public reference for a stored result, without copying its body.
+    pub fn result_ref(&self, result_id: &str) -> Result<Option<ResultRef>> {
+        let result = self
+            .conn
+            .query_row(
+                "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
+                 FROM result WHERE id=?1",
+                params![result_id],
+                map_result,
+            )
+            .optional()?;
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        let attempt_id = self
+            .conn
+            .query_row(
+                "SELECT id FROM attempt WHERE assignment_id=?1 ORDER BY presend_at_ms DESC LIMIT 1",
+                params![result.assignment_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(Some(result.result_ref(attempt_id)))
     }
 
     pub fn load_notification(&self, id: &str) -> Result<Option<Notification>> {
@@ -1531,10 +1631,30 @@ impl Store {
     /// stale and the notification is blocked; it cannot reopen old work.
     pub fn record_result_and_notification(
         &mut self,
-        mut result: ResultArtifact,
-        mut notification: Notification,
+        result: ResultArtifact,
+        notification: Notification,
         epoch: i64,
     ) -> Result<(ResultArtifact, Notification)> {
+        let (result, notification, _) =
+            self.record_result_with_recipients(result, Some(notification), Vec::new(), epoch)?;
+        Ok((
+            result,
+            notification.expect("notification was committed in the same transaction"),
+        ))
+    }
+
+    /// Store one immutable result once and commit one independent durable
+    /// delivery row per explicitly frozen recipient.  The legacy parent
+    /// notification (when supplied) remains a distinct return leg; an addressed
+    /// recipient that has no continuation right gets visibility/read evidence
+    /// only and never a synthesized model turn.
+    pub fn record_result_with_recipients(
+        &mut self,
+        mut result: ResultArtifact,
+        mut notification: Option<Notification>,
+        recipients: Vec<AddressedRecipient>,
+        epoch: i64,
+    ) -> Result<(ResultArtifact, Option<Notification>, Vec<AddressedDelivery>)> {
         self.require_writer()?;
         let tx = self
             .conn
@@ -1554,12 +1674,40 @@ impl Store {
                 "result does not match assignment work/revision".into(),
             ));
         }
-        if notification.assignment_id != assignment.id || notification.work_id != assignment.work_id
-            || notification.revision != assignment.revision
-            || notification.target_connection != assignment.origin_connection
-            || notification.target_thread != assignment.origin_thread
-        {
-            return Err(ControlError::Conflict("result notification does not match immutable assignment target".into()));
+        if let Some(notification) = notification.as_ref() {
+            if notification.assignment_id != assignment.id
+                || notification.work_id != assignment.work_id
+                || notification.revision != assignment.revision
+                || notification.target_connection != assignment.origin_connection
+                || notification.target_thread != assignment.origin_thread
+            {
+                return Err(ControlError::Conflict(
+                    "result notification does not match immutable assignment target".into(),
+                ));
+            }
+        }
+        let existing_result: Option<String> = tx
+            .query_row(
+                "SELECT id FROM result WHERE assignment_id=?1",
+                params![result.assignment_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_id) = existing_result {
+            return Err(ControlError::Conflict(format!(
+                "assignment {} already has result {existing_id}; a duplicate return is not a new experience",
+                result.assignment_id
+            )));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for recipient in &recipients {
+            if !seen.insert(recipient.recipient_id.as_str()) {
+                return Err(ControlError::Conflict(format!(
+                    "recipient {} appears more than once for one result",
+                    recipient.recipient_id
+                )));
+            }
+            validate_addressed_recipient(&tx, recipient)?;
         }
         let work = load_work_tx(&tx, &result.work_id)?
             .ok_or_else(|| ControlError::NotFound("result work not found".into()))?;
@@ -1578,19 +1726,6 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| ControlError::NotFound("result grant not found".into()))?;
-        let existing_result: Option<String> = tx
-            .query_row(
-                "SELECT id FROM result WHERE assignment_id=?1",
-                params![result.assignment_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(existing_id) = existing_result {
-            return Err(ControlError::Conflict(format!(
-                "assignment {} already has result {existing_id}; a duplicate return is not a new experience",
-                result.assignment_id
-            )));
-        }
         let stale_revoked = work.revoked_at_ms.is_some();
         let stale_revision = latest_rev != result.revision as i64;
         if stale_revoked {
@@ -1598,17 +1733,33 @@ impl Store {
         } else if stale_revision {
             result.status = result_state::STALE_REVISION.to_string();
         }
-        if stale_revoked {
-            notification.state = notification_state::BLOCKED.to_string();
-            notification.last_error =
-                Some("work revoked before the result return; artifact is inspect-only".into());
-        } else if stale_revision {
-            notification.state = notification_state::SUPERSEDED.to_string();
-            notification.last_error =
-                Some("revision superseded before the result return; artifact is inspect-only".into());
-        } else if !grant.continuation {
-            notification.state = notification_state::BLOCKED.to_string();
-            notification.last_error = Some("grant has no continuation right".into());
+        if let Some(notification) = notification.as_mut() {
+            if notification.state.is_empty() {
+                notification.state = notification_state::PENDING.to_string();
+            }
+            if stale_revoked {
+                notification.state = notification_state::BLOCKED.to_string();
+                notification.last_error = Some(
+                    "work revoked before the result return; artifact is inspect-only".into(),
+                );
+            } else if stale_revision {
+                notification.state = notification_state::SUPERSEDED.to_string();
+                notification.last_error = Some(
+                    "revision superseded before the result return; artifact is inspect-only"
+                        .into(),
+                );
+            } else if !grant.continuation
+                && notification.state == notification_state::PENDING
+            {
+                notification.state = notification_state::BLOCKED.to_string();
+                notification.last_error = Some("grant has no continuation right".into());
+            }
+            notification.result_id = result.id.clone();
+            notification.created_at_ms = if notification.created_at_ms == 0 {
+                now_ms()
+            } else {
+                notification.created_at_ms
+            };
         }
         let bounded = bound_result(&result.text);
         if bounded.truncated && result.status == result_state::USEFUL {
@@ -1617,12 +1768,6 @@ impl Store {
         result.text = bounded.text;
         result.bytes = result.text.len();
         result.sha256 = sha256_hex(result.text.as_bytes());
-        notification.result_id = result.id.clone();
-        notification.created_at_ms = if notification.created_at_ms == 0 {
-            now_ms()
-        } else {
-            notification.created_at_ms
-        };
         let assignment_state = if result.status == result_state::USEFUL {
             assignment_state::RESULT_READY
         } else {
@@ -1648,36 +1793,41 @@ impl Store {
                 result.produced_at_ms
             ],
         )?;
-        tx.execute(
-            "INSERT INTO notification(id,assignment_id,work_id,rev,result_id,target_connection,\
-             target_thread,payload_text,delivery_id,state,created_at_ms,sending_at_ms,\
-             accepted_at_ms,observed_at_ms,continued_at_ms,last_error,owner_epoch) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,NULL,NULL,NULL,?12,?13)",
-            params![
-                notification.id,
-                notification.assignment_id,
-                notification.work_id,
-                notification.revision as i64,
-                notification.result_id,
-                notification.target_connection,
-                notification.target_thread,
-                notification.payload_text,
-                notification.delivery_id,
-                notification.state,
-                notification.created_at_ms,
-                notification.last_error,
-                epoch
-            ],
-        )?;
-        let refs = json!({
+        if let Some(notification) = notification.as_ref() {
+            tx.execute(
+                "INSERT INTO notification(id,assignment_id,work_id,rev,result_id,target_connection,\
+                 target_thread,payload_text,delivery_id,state,created_at_ms,sending_at_ms,\
+                 accepted_at_ms,observed_at_ms,continued_at_ms,last_error,owner_epoch) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,NULL,NULL,NULL,?12,?13)",
+                params![
+                    notification.id,
+                    notification.assignment_id,
+                    notification.work_id,
+                    notification.revision as i64,
+                    notification.result_id,
+                    notification.target_connection,
+                    notification.target_thread,
+                    notification.payload_text,
+                    notification.delivery_id,
+                    notification.state,
+                    notification.created_at_ms,
+                    notification.last_error,
+                    epoch
+                ],
+            )?;
+        }
+        let attempt_id = attempt_id_tx(&tx, &result.assignment_id)?;
+        let base_refs = json!({
             "work_id": result.work_id,
             "revision": result.revision,
             "assignment_id": result.assignment_id,
-            "attempt_id": attempt_id_tx(&tx, &result.assignment_id)?,
+            "attempt_id": attempt_id.clone(),
             "result_id": result.id,
-            "notification_id": notification.id,
-            "native_connection": notification.target_connection,
-            "native_thread": notification.target_thread,
+            "origin_connection": assignment.origin_connection,
+            "origin_thread": assignment.origin_thread,
+            "notification_id": notification.as_ref().map(|n| n.id.clone()),
+            "native_connection": notification.as_ref().map(|n| n.target_connection.clone()),
+            "native_thread": notification.as_ref().map(|n| n.target_thread.clone()),
         });
         insert_event(
             &tx,
@@ -1686,7 +1836,7 @@ impl Store {
                 "result.recorded",
                 "control/owner",
                 env!("CARGO_PKG_VERSION"),
-                refs.clone(),
+                base_refs.clone(),
                 json!({
                     "status": result.status,
                     "bytes": result.bytes,
@@ -1697,37 +1847,130 @@ impl Store {
             )
             .into_event(),
         )?;
-        insert_event(
-            &tx,
-            &EventDraft::host(
-                &result.work_id,
-                "notification.committed",
-                "control/owner",
-                env!("CARGO_PKG_VERSION"),
-                refs,
-                json!({
-                    "state": notification.state,
-                    "delivery_id": notification.delivery_id,
-                    "atomic_with_result": true,
-                }),
-            )
-            .into_event(),
-        )?;
+        if let Some(notification) = notification.as_ref() {
+            insert_event(
+                &tx,
+                &EventDraft::host(
+                    &result.work_id,
+                    "notification.committed",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    base_refs,
+                    json!({
+                        "state": notification.state,
+                        "delivery_id": notification.delivery_id,
+                        "atomic_with_result": true,
+                    }),
+                )
+                .into_event(),
+            )?;
+        }
+        let delivery_state = if stale_revoked {
+            delivery_state::BLOCKED
+        } else if stale_revision {
+            delivery_state::SUPERSEDED
+        } else {
+            delivery_state::PENDING
+        };
+        let delivery_error = if stale_revoked {
+            Some("work revoked before the addressed result; artifact is inspect-only")
+        } else if stale_revision {
+            Some("revision superseded before the addressed result; artifact is inspect-only")
+        } else {
+            None
+        };
+        let mut committed = Vec::with_capacity(recipients.len());
+        for recipient in &recipients {
+            let delivery_id = new_id("adl");
+            let created_at = now_ms();
+            tx.execute(
+                "INSERT INTO addressed_delivery(id,result_id,work_id,rev,assignment_id,attempt_id,\
+                 recipient_id,logical_session_id,target_connection,target_thread,recipient_work_id,\
+                 recipient_rev,grant_id,continuation,visibility,state,created_at_ms,sending_at_ms,\
+                 accepted_at_ms,observed_at_ms,read_at_ms,received_at_ms,receipt_id,last_error,owner_epoch) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,NULL,NULL,NULL,NULL,NULL,?18,?19)",
+                params![
+                    delivery_id,
+                    result.id,
+                    result.work_id,
+                    result.revision as i64,
+                    result.assignment_id,
+                    attempt_id,
+                    recipient.recipient_id,
+                    recipient.logical_session_id,
+                    recipient.target_connection,
+                    recipient.target_thread,
+                    recipient.recipient_work_id,
+                    recipient.recipient_revision as i64,
+                    recipient.grant_id,
+                    if recipient.continuation { 1 } else { 0 },
+                    recipient.visibility,
+                    delivery_state,
+                    created_at,
+                    delivery_error,
+                    epoch
+                ],
+            )?;
+            insert_event(
+                &tx,
+                &EventDraft::host(
+                    &result.work_id,
+                    "addressed_delivery.committed",
+                    "control/owner",
+                    env!("CARGO_PKG_VERSION"),
+                    json!({
+                        "work_id": result.work_id,
+                        "revision": result.revision,
+                        "assignment_id": result.assignment_id,
+                        "attempt_id": attempt_id.clone(),
+                        "result_id": result.id,
+                        "delivery_id": delivery_id,
+                        "recipient_id": recipient.recipient_id,
+                        "recipient_work_id": recipient.recipient_work_id,
+                        "recipient_revision": recipient.recipient_revision,
+                        "logical_session_id": recipient.logical_session_id,
+                        "target_connection": recipient.target_connection,
+                        "target_thread": recipient.target_thread,
+                        "grant_id": recipient.grant_id,
+                    }),
+                    json!({
+                        "state": delivery_state,
+                        "visibility": recipient.visibility,
+                        "continuation": recipient.continuation,
+                        "result_sha256": result.sha256,
+                        "atomic_with_result": true,
+                    }),
+                )
+                .into_event(),
+            )?;
+            committed.push(tx.query_row(
+                "SELECT id,result_id,work_id,rev,assignment_id,attempt_id,recipient_id,\
+                 logical_session_id,target_connection,target_thread,recipient_work_id,recipient_rev,\
+                 grant_id,continuation,visibility,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+                 observed_at_ms,read_at_ms,received_at_ms,receipt_id,last_error \
+                 FROM addressed_delivery WHERE id=?1",
+                params![delivery_id],
+                map_addressed_delivery,
+            )?);
+        }
         let stored_result = tx.query_row(
             "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
              FROM result WHERE id=?1",
             params![result.id],
             map_result,
         )?;
-        let stored_notification = tx.query_row(
-            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
-             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
-             observed_at_ms,continued_at_ms,last_error FROM notification WHERE id=?1",
-            params![notification.id],
-            map_notification,
-        )?;
+        let stored_notification = match notification.as_ref() {
+            Some(notification) => Some(tx.query_row(
+                "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+                 payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+                 observed_at_ms,continued_at_ms,last_error FROM notification WHERE id=?1",
+                params![notification.id],
+                map_notification,
+            )?),
+            None => None,
+        };
         tx.commit()?;
-        Ok((stored_result, stored_notification))
+        Ok((stored_result, stored_notification, committed))
     }
 
     /// Commit the possibly-sent marker before writing the return to the native
@@ -1989,6 +2232,501 @@ impl Store {
         Ok(changed > 0)
     }
 
+    fn has_addressed_delivery_table(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='addressed_delivery')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn load_addressed_delivery(&self, id: &str) -> Result<Option<AddressedDelivery>> {
+        if !self.has_addressed_delivery_table()? {
+            return Ok(None);
+        }
+        Ok(self.conn.query_row(
+            "SELECT id,result_id,work_id,rev,assignment_id,attempt_id,recipient_id,\
+             logical_session_id,target_connection,target_thread,recipient_work_id,recipient_rev,\
+             grant_id,continuation,visibility,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,read_at_ms,received_at_ms,receipt_id,last_error \
+             FROM addressed_delivery WHERE id=?1",
+            params![id],
+            map_addressed_delivery,
+        ).optional()?)
+    }
+
+    pub fn addressed_deliveries_for_work(&self, work_id: &str) -> Result<Vec<AddressedDelivery>> {
+        if !self.has_addressed_delivery_table()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id,result_id,work_id,rev,assignment_id,attempt_id,recipient_id,\
+             logical_session_id,target_connection,target_thread,recipient_work_id,recipient_rev,\
+             grant_id,continuation,visibility,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,read_at_ms,received_at_ms,receipt_id,last_error \
+             FROM addressed_delivery WHERE work_id=?1 ORDER BY created_at_ms,id",
+        )?;
+        let rows = stmt.query_map(params![work_id], map_addressed_delivery)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Inbox for an explicitly registered recipient.  It returns durable
+    /// visibility rows only; it never creates a model turn, and blocked/stale
+    /// rows stay inspectable.
+    pub fn inbox_for_recipient(
+        &self,
+        recipient_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AddressedDelivery>> {
+        if recipient_id.trim().is_empty() {
+            return Err(ControlError::Authority("inbox needs an explicit recipient identity".into()));
+        }
+        if !self.has_addressed_delivery_table()? {
+            return Ok(Vec::new());
+        }
+        let bounded = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id,result_id,work_id,rev,assignment_id,attempt_id,recipient_id,\
+             logical_session_id,target_connection,target_thread,recipient_work_id,recipient_rev,\
+             grant_id,continuation,visibility,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,read_at_ms,received_at_ms,receipt_id,last_error \
+             FROM addressed_delivery WHERE recipient_id=?1 ORDER BY created_at_ms DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![recipient_id, bounded], map_addressed_delivery)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Read the fragment this recipient is allowed to see and durably record
+    /// the read.  Reading is not a delivery effect: it neither sends a turn nor
+    /// resurrects a blocked/unknown row.
+    pub fn read_addressed_delivery(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+    ) -> Result<AddressedRead> {
+        self.require_writer()?;
+        let current = self
+            .load_addressed_delivery(delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
+        ensure_addressed_identity(&current, recipient_id, target_connection, target_thread)?;
+        let result = self
+            .conn
+            .query_row(
+                "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
+                 FROM result WHERE id=?1",
+                params![current.result_id],
+                map_result,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("addressed result not found".into()))?;
+        let text = if current.visibility == delivery_visibility::RESULT {
+            Some(result.text.clone())
+        } else {
+            None
+        };
+        if current.read_at_ms.is_none() {
+            let read_at = now_ms();
+            self.conn.execute(
+                "UPDATE addressed_delivery SET read_at_ms=?1 WHERE id=?2 AND read_at_ms IS NULL",
+                params![read_at, current.id],
+            )?;
+            self.insert_event(EventDraft::host(
+                &current.work_id,
+                "addressed_delivery.read",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                addressed_refs(&current),
+                json!({
+                    "delivery_id": current.id,
+                    "recipient_id": current.recipient_id,
+                    "visibility": current.visibility,
+                    "result_sha256": result.sha256,
+                    "authority_effect": false,
+                    "model_turn": false,
+                }),
+            ))?;
+        }
+        let delivery = self
+            .load_addressed_delivery(delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery disappeared".into()))?;
+        let result_ref = result.result_ref(delivery.attempt_id.clone());
+        Ok(AddressedRead { delivery, result: result_ref, text })
+    }
+
+    /// Record a recipient's durable received ACK.  The same receipt id is
+    /// idempotent; a different receipt after the first one is late evidence,
+    /// not a second effect, and an unknown/blocked row stays unchanged.
+    pub fn mark_addressed_received(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+        receipt_id: &str,
+    ) -> Result<bool> {
+        self.require_writer()?;
+        let receipt_id = receipt_id.trim();
+        if receipt_id.is_empty() || receipt_id.len() > 200 {
+            return Err(ControlError::Authority(
+                "received ACK needs a bounded non-empty receipt id".into(),
+            ));
+        }
+        let current = self
+            .load_addressed_delivery(delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
+        ensure_addressed_identity(&current, recipient_id, target_connection, target_thread)?;
+        if current.read_at_ms.is_none() {
+            return Err(ControlError::Conflict(
+                "received ACK requires a matching durable read first".into(),
+            ));
+        }
+        if let Some(existing) = current.receipt_id.as_deref() {
+            if existing == receipt_id {
+                return Ok(true);
+            }
+            self.insert_event(EventDraft::host(
+                &current.work_id,
+                "addressed_delivery.late_ack",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                addressed_refs(&current),
+                json!({
+                    "claimed_receipt": receipt_id,
+                    "stored_receipt": existing,
+                    "claimed": false,
+                    "reason": "a later ACK for the same delivery is inspect-only",
+                }),
+            ))?;
+            return Ok(false);
+        }
+        let received_at = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE addressed_delivery SET received_at_ms=?1,receipt_id=?2 \
+             WHERE id=?3 AND received_at_ms IS NULL",
+            params![received_at, receipt_id, current.id],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.insert_event(EventDraft::host(
+            &current.work_id,
+            "addressed_delivery.received",
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            addressed_refs(&current),
+            json!({
+                "delivery_id": current.id,
+                "recipient_id": current.recipient_id,
+                "receipt_id": receipt_id,
+                "state_unchanged": current.state,
+                "authority_effect": false,
+            }),
+        ))?;
+        Ok(true)
+    }
+
+    /// Commit the possibly-sent marker for a recipient model effect.  The
+    /// recipient's own current work/revision/grant and the frozen native
+    /// binding are rechecked before the marker; read-only rows refuse here.
+    pub fn mark_addressed_sending(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+        epoch: i64,
+    ) -> Result<AddressedDelivery> {
+        self.require_writer()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_addressed_tx(&tx, delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
+        ensure_addressed_identity(&current, recipient_id, target_connection, target_thread)?;
+        if current.state != delivery_state::PENDING {
+            return Err(ControlError::Conflict(format!(
+                "addressed delivery {} is {}, not pending; no automatic resend",
+                current.id, current.state
+            )));
+        }
+        if !current.continuation || current.grant_id.trim().is_empty() {
+            return Err(ControlError::Authority(
+                "recipient has no model continuation right; only read/inbox is permitted".into(),
+            ));
+        }
+        let block = |tx: &rusqlite::Transaction<'_>, state: &str, error: &str| -> Result<()> {
+            tx.execute(
+                "UPDATE addressed_delivery SET state=?1,last_error=?2 WHERE id=?3",
+                params![state, error, current.id],
+            )?;
+            Ok(())
+        };
+        let work = load_work_tx(&tx, &current.work_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed source work not found".into()))?;
+        let latest_rev: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+            params![current.work_id],
+            |r| r.get(0),
+        )?;
+        let source_revision: Revision = tx
+            .query_row(
+                "SELECT work_id,rev,created_at_ms,authority,state FROM revision \
+                 WHERE work_id=?1 AND rev=?2",
+                params![current.work_id, current.revision as i64],
+                map_revision,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("addressed source revision not found".into()))?;
+        if work.revoked_at_ms.is_some() {
+            block(&tx, delivery_state::BLOCKED, "source work revoked; addressed turn not sent")?;
+            tx.commit()?;
+            return Err(ControlError::Authority("source work is revoked".into()));
+        }
+        if source_revision.state != revision_state::OPEN
+            || latest_rev != current.revision as i64
+        {
+            block(&tx, delivery_state::SUPERSEDED, "source revision is no longer current/open")?;
+            tx.commit()?;
+            return Err(ControlError::Authority(
+                "source revision is no longer current/open".into(),
+            ));
+        }
+        let recipient_work = load_work_tx(&tx, &current.recipient_work_id)?
+            .ok_or_else(|| ControlError::NotFound("recipient work not found".into()))?;
+        let recipient_latest: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+            params![current.recipient_work_id],
+            |r| r.get(0),
+        )?;
+        let recipient_revision: Revision = tx
+            .query_row(
+                "SELECT work_id,rev,created_at_ms,authority,state FROM revision \
+                 WHERE work_id=?1 AND rev=?2",
+                params![current.recipient_work_id, current.recipient_revision as i64],
+                map_revision,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("recipient revision not found".into()))?;
+        if recipient_work.revoked_at_ms.is_some() {
+            block(&tx, delivery_state::BLOCKED, "recipient work revoked; addressed turn not sent")?;
+            tx.commit()?;
+            return Err(ControlError::Authority("recipient work is revoked".into()));
+        }
+        if recipient_revision.state != revision_state::OPEN
+            || recipient_latest != current.recipient_revision as i64
+        {
+            block(&tx, delivery_state::SUPERSEDED, "recipient revision is no longer current/open")?;
+            tx.commit()?;
+            return Err(ControlError::Authority(
+                "recipient revision is no longer current/open".into(),
+            ));
+        }
+        let grant: Grant = tx
+            .query_row(
+                "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+                 max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+                 FROM grant WHERE id=?1",
+                params![current.grant_id],
+                map_grant,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("recipient grant not found".into()))?;
+        if grant.work_id != current.recipient_work_id
+            || grant.revision != current.recipient_revision
+            || grant.revoked_at_ms.is_some()
+            || !grant.continuation
+        {
+            block(&tx, delivery_state::BLOCKED, "recipient grant is no longer current or lacks continuation")?;
+            tx.commit()?;
+            return Err(ControlError::Authority(
+                "recipient grant is no longer current or lacks continuation".into(),
+            ));
+        }
+        let sending_at = now_ms();
+        tx.execute(
+            "UPDATE addressed_delivery SET state=?1,sending_at_ms=?2,last_error=NULL,owner_epoch=?3 \
+             WHERE id=?4 AND state=?5",
+            params![
+                delivery_state::SENDING,
+                sending_at,
+                epoch,
+                current.id,
+                delivery_state::PENDING
+            ],
+        )?;
+        insert_event(
+            &tx,
+            &EventDraft::host(
+                &current.work_id,
+                "addressed_delivery.sending",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                addressed_refs(&current),
+                json!({
+                    "state": delivery_state::SENDING,
+                    "recipient_id": current.recipient_id,
+                    "native_thread": current.target_thread,
+                    "possibly_sent": true,
+                    "automatic_retry": false,
+                }),
+            )
+            .into_event(),
+        )?;
+        let updated = load_addressed_tx(&tx, &current.id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery disappeared".into()))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn mark_addressed_accepted(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+    ) -> Result<bool> {
+        self.require_writer()?;
+        self.transition_addressed(
+            delivery_id,
+            recipient_id,
+            target_connection,
+            target_thread,
+            delivery_state::ACCEPTED,
+            &[delivery_state::SENDING],
+        )
+    }
+
+    pub fn mark_addressed_observed(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+    ) -> Result<bool> {
+        self.require_writer()?;
+        self.transition_addressed(
+            delivery_id,
+            recipient_id,
+            target_connection,
+            target_thread,
+            delivery_state::OBSERVED,
+            &[delivery_state::SENDING, delivery_state::ACCEPTED],
+        )
+    }
+
+    pub fn mark_addressed_unknown(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+        error: &str,
+    ) -> Result<bool> {
+        self.require_writer()?;
+        let current = self
+            .load_addressed_delivery(delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
+        ensure_addressed_identity(&current, recipient_id, target_connection, target_thread)?;
+        let changed = self.conn.execute(
+            "UPDATE addressed_delivery SET state=?1,last_error=?2 WHERE id=?3 AND state=?4",
+            params![
+                delivery_state::UNKNOWN,
+                truncate_utf8(error, 1024),
+                current.id,
+                delivery_state::SENDING
+            ],
+        )?;
+        if changed == 0 {
+            self.insert_event(EventDraft::host(
+                &current.work_id,
+                "addressed_delivery.late_ack",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                addressed_refs(&current),
+                json!({
+                    "attempted_transition": delivery_state::UNKNOWN,
+                    "claimed": false,
+                    "current_state": current.state,
+                    "reason": "the addressed delivery was not sending; late outcome is inspect-only",
+                }),
+            ))?;
+            return Ok(false);
+        }
+        self.insert_event(EventDraft::host(
+            &current.work_id,
+            "addressed_delivery.unknown",
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            addressed_refs(&current),
+            json!({
+                "state": delivery_state::UNKNOWN,
+                "reason": error,
+                "automatic_retry": false,
+            }),
+        ))?;
+        Ok(true)
+    }
+
+    fn transition_addressed(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+        to: &str,
+        from: &[&str],
+    ) -> Result<bool> {
+        let current = self
+            .load_addressed_delivery(delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
+        ensure_addressed_identity(&current, recipient_id, target_connection, target_thread)?;
+        let now = now_ms();
+        let changed = match to {
+            delivery_state::ACCEPTED => self.conn.execute(
+                "UPDATE addressed_delivery SET state=?1,accepted_at_ms=?2 \
+                 WHERE id=?3 AND state IN (?4,?5)",
+                params![to, now, current.id, from[0], from.get(1).copied().unwrap_or(from[0])],
+            )?,
+            delivery_state::OBSERVED => self.conn.execute(
+                "UPDATE addressed_delivery SET state=?1,observed_at_ms=?2 \
+                 WHERE id=?3 AND state IN (?4,?5)",
+                params![to, now, current.id, from[0], from.get(1).copied().unwrap_or(from[0])],
+            )?,
+            _ => return Err(ControlError::Conflict("unsupported addressed transition".into())),
+        };
+        if changed == 0 {
+            self.insert_event(EventDraft::host(
+                &current.work_id,
+                "addressed_delivery.late_ack",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                addressed_refs(&current),
+                json!({
+                    "attempted_transition": to,
+                    "claimed": false,
+                    "current_state": current.state,
+                    "reason": "late addressed native receipt is inspect-only",
+                }),
+            ))?;
+            return Ok(false);
+        }
+        self.insert_event(EventDraft::host(
+            &current.work_id,
+            "addressed_delivery.native_accepted",
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            addressed_refs(&current),
+            json!({
+                "state": to,
+                "recipient_id": current.recipient_id,
+                "native_thread": current.target_thread,
+            }),
+        ))?;
+        Ok(true)
+    }
+
     pub fn continuation_for_notification(&self, notification_id: &str) -> Result<Option<Continuation>> {
         Ok(self.conn.query_row(
             "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE notification_id=?1",
@@ -2238,6 +2976,7 @@ impl Store {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         let notifications = self.notifications_for_work(work_id)?;
+        let addressed_deliveries = self.addressed_deliveries_for_work(work_id)?;
         let continuations = {
             let mut stmt = self.conn.prepare(
                 "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,\
@@ -2257,6 +2996,7 @@ impl Store {
             attempts,
             results,
             notifications,
+            addressed_deliveries,
             continuations,
             events,
         })
@@ -2310,6 +3050,150 @@ fn attempt_id_tx(tx: &rusqlite::Transaction<'_>, assignment_id: &str) -> Result<
             |r| r.get(0),
         )
         .optional()?)
+}
+
+fn validate_addressed_recipient(conn: &Connection, recipient: &AddressedRecipient) -> Result<()> {
+    if recipient.recipient_id.trim().is_empty() || recipient.recipient_id.len() > 200 {
+        return Err(ControlError::Authority(
+            "addressed recipient needs a bounded explicit identity".into(),
+        ));
+    }
+    if recipient.logical_session_id.trim().is_empty() || recipient.logical_session_id.len() > 200 {
+        return Err(ControlError::Authority(
+            "addressed recipient needs a frozen logical session".into(),
+        ));
+    }
+    if recipient.target_connection.trim().is_empty() || recipient.target_connection.len() > 500 {
+        return Err(ControlError::Authority(
+            "addressed recipient needs a frozen native connection".into(),
+        ));
+    }
+    if recipient.target_thread.trim().is_empty() || recipient.target_thread.len() > 500 {
+        return Err(ControlError::Authority(
+            "addressed recipient needs a frozen native thread".into(),
+        ));
+    }
+    if recipient.recipient_work_id.trim().is_empty()
+        || recipient.recipient_work_id.len() > 200
+        || recipient.recipient_revision == 0
+    {
+        return Err(ControlError::Authority(
+            "addressed recipient needs its own work/revision".into(),
+        ));
+    }
+    if recipient.visibility != delivery_visibility::RESULT
+        && recipient.visibility != delivery_visibility::METADATA
+    {
+        return Err(ControlError::Authority(
+            "addressed recipient visibility must be result or metadata".into(),
+        ));
+    }
+    let work = load_work_tx(conn, &recipient.recipient_work_id)?
+        .ok_or_else(|| ControlError::NotFound("recipient work not found".into()))?;
+    if work.revoked_at_ms.is_some() {
+        return Err(ControlError::Authority("recipient work is revoked".into()));
+    }
+    let latest_rev: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(rev),0) FROM revision WHERE work_id=?1",
+        params![recipient.recipient_work_id],
+        |r| r.get(0),
+    )?;
+    let revision: Revision = conn
+        .query_row(
+            "SELECT work_id,rev,created_at_ms,authority,state FROM revision \
+             WHERE work_id=?1 AND rev=?2",
+            params![recipient.recipient_work_id, recipient.recipient_revision as i64],
+            map_revision,
+        )
+        .optional()?
+        .ok_or_else(|| ControlError::NotFound("recipient revision not found".into()))?;
+    if revision.state != revision_state::OPEN || latest_rev != recipient.recipient_revision as i64 {
+        return Err(ControlError::Authority(
+            "recipient revision is not current/open".into(),
+        ));
+    }
+    if recipient.grant_id.trim().is_empty() {
+        if recipient.continuation {
+            return Err(ControlError::Authority(
+                "a continuation recipient needs its own current grant".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let grant: Grant = conn
+        .query_row(
+            "SELECT id,work_id,rev,destination,scope,allowed_task,allowed_task_hash,\
+             max_assignments,used_assignments,continuation,created_at_ms,revoked_at_ms,authority,execution_policy \
+             FROM grant WHERE id=?1",
+            params![recipient.grant_id],
+            map_grant,
+        )
+        .optional()?
+        .ok_or_else(|| ControlError::NotFound("recipient grant not found".into()))?;
+    if grant.work_id != recipient.recipient_work_id
+        || grant.revision != recipient.recipient_revision
+        || grant.revoked_at_ms.is_some()
+    {
+        return Err(ControlError::Authority(
+            "recipient grant is not current for its work/revision".into(),
+        ));
+    }
+    if recipient.continuation && !grant.continuation {
+        return Err(ControlError::Authority(
+            "recipient grant has no continuation right".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_addressed_tx(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<AddressedDelivery>> {
+    Ok(conn.query_row(
+        "SELECT id,result_id,work_id,rev,assignment_id,attempt_id,recipient_id,\
+         logical_session_id,target_connection,target_thread,recipient_work_id,recipient_rev,\
+         grant_id,continuation,visibility,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+         observed_at_ms,read_at_ms,received_at_ms,receipt_id,last_error \
+         FROM addressed_delivery WHERE id=?1",
+        params![id],
+        map_addressed_delivery,
+    ).optional()?)
+}
+
+fn ensure_addressed_identity(
+    delivery: &AddressedDelivery,
+    recipient_id: &str,
+    target_connection: &str,
+    target_thread: &str,
+) -> Result<()> {
+    if delivery.recipient_id != recipient_id
+        || delivery.target_connection != target_connection
+        || delivery.target_thread != target_thread
+    {
+        return Err(ControlError::Authority(
+            "reader/native binding does not match the frozen addressed recipient".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn addressed_refs(delivery: &AddressedDelivery) -> Value {
+    json!({
+        "work_id": delivery.work_id,
+        "revision": delivery.revision,
+        "assignment_id": delivery.assignment_id,
+        "attempt_id": delivery.attempt_id,
+        "result_id": delivery.result_id,
+        "delivery_id": delivery.id,
+        "recipient_id": delivery.recipient_id,
+        "recipient_work_id": delivery.recipient_work_id,
+        "recipient_revision": delivery.recipient_revision,
+        "logical_session_id": delivery.logical_session_id,
+        "target_connection": delivery.target_connection,
+        "target_thread": delivery.target_thread,
+        "grant_id": delivery.grant_id,
+    })
 }
 
 fn insert_event(conn: &Connection, event: &Event) -> Result<()> {
@@ -2473,6 +3357,35 @@ fn map_notification(r: &rusqlite::Row<'_>) -> rusqlite::Result<Notification> {
     })
 }
 
+fn map_addressed_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<AddressedDelivery> {
+    Ok(AddressedDelivery {
+        id: r.get(0)?,
+        result_id: r.get(1)?,
+        work_id: r.get(2)?,
+        revision: r.get::<_, i64>(3)? as u64,
+        assignment_id: r.get(4)?,
+        attempt_id: r.get(5)?,
+        recipient_id: r.get(6)?,
+        logical_session_id: r.get(7)?,
+        target_connection: r.get(8)?,
+        target_thread: r.get(9)?,
+        recipient_work_id: r.get(10)?,
+        recipient_revision: r.get::<_, i64>(11)? as u64,
+        grant_id: r.get(12)?,
+        continuation: r.get::<_, i64>(13)? != 0,
+        visibility: r.get(14)?,
+        state: r.get(15)?,
+        created_at_ms: r.get(16)?,
+        sending_at_ms: r.get(17)?,
+        accepted_at_ms: r.get(18)?,
+        observed_at_ms: r.get(19)?,
+        read_at_ms: r.get(20)?,
+        received_at_ms: r.get(21)?,
+        receipt_id: r.get(22)?,
+        last_error: r.get(23)?,
+    })
+}
+
 fn map_continuation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Continuation> {
     Ok(Continuation {
         id: r.get(0)?,
@@ -2500,6 +3413,7 @@ pub struct InspectView {
     pub attempts: Vec<Attempt>,
     pub results: Vec<ResultArtifact>,
     pub notifications: Vec<Notification>,
+    pub addressed_deliveries: Vec<AddressedDelivery>,
     pub continuations: Vec<Continuation>,
     pub events: Vec<Event>,
 }
@@ -2510,29 +3424,122 @@ fn policy_for(req: &StartRequest) -> Result<ExecutionPolicy> {
     Ok(ExecutionPolicy { project_root: root.to_string_lossy().into_owned(), filesystem: req.worker_filesystem.clone() })
 }
 
-fn verify_schema(conn: &Connection) -> Result<()> {
+fn schema_declarations(conn: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut statement = conn.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name")?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<String>>(2)?)))?;
+    let mut declarations = std::collections::BTreeMap::new();
+    for row in rows {
+        let (kind, name, sql) = row?;
+        let normalized = sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        declarations.insert(format!("{kind}/{name}"), normalized);
+    }
+    Ok(declarations)
+}
+
+fn schema_marker(conn: &Connection) -> Result<u32> {
     let marker = conn.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get::<_, String>(0))
         .map_err(|_| ControlError::Schema("foreign or unmarked control database".into()))?;
-    if marker.parse::<u32>().ok() != Some(SCHEMA) {
+    marker
+        .parse::<u32>()
+        .map_err(|_| ControlError::Schema("unsupported control schema; database left unchanged".into()))
+}
+
+fn verify_schema(conn: &Connection) -> Result<()> {
+    if schema_marker(conn)? != SCHEMA {
         return Err(ControlError::Schema("unsupported control schema; database left unchanged".into()));
     }
     // The marker alone does not identify this authority. Validate the complete
     // declared table/index layout on the private copy before any writer PRAGMA.
     let reference = Connection::open_in_memory()?;
     init_schema(&reference)?;
-    fn declarations(conn: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
-        let mut statement = conn.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name")?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<String>>(2)?)))?;
-        let mut declarations = std::collections::BTreeMap::new();
-        for row in rows {
-            let (kind, name, sql) = row?;
-            let normalized = sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-            declarations.insert(format!("{kind}/{name}"), normalized);
-        }
-        Ok(declarations)
-    }
-    if declarations(conn)? != declarations(&reference)? {
+    if schema_declarations(conn)? != schema_declarations(&reference)? {
         return Err(ControlError::Schema("foreign/incomplete control schema; source bytes unchanged".into()));
     }
     Ok(())
+}
+
+/// Preflight accepts the exact current layout, or the accepted schema 2 body
+/// with only the additive addressed-delivery objects absent.  Anything extra or
+/// different is foreign; it is never silently altered.
+fn verify_schema_compatible(conn: &Connection) -> Result<()> {
+    match schema_marker(conn)? {
+        SCHEMA => verify_schema(conn),
+        MIGRATABLE_SCHEMA => {
+            let reference = Connection::open_in_memory()?;
+            init_schema(&reference)?;
+            let mut expected = schema_declarations(&reference)?;
+            for name in ADDITIVE_SCHEMA_OBJECTS {
+                expected.remove(name);
+            }
+            if schema_declarations(conn)? != expected {
+                return Err(ControlError::Schema(
+                    "foreign/incomplete control schema; source bytes unchanged".into(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(ControlError::Schema(
+            "unsupported control schema; database left unchanged".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn schema2_layout_migrates_additively_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            init_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO work(id,project,scope,created_at_ms,revoked_at_ms,revoke_reason) \
+                 VALUES('work-legacy','legacy','legacy',1,NULL,NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "DROP TABLE addressed_delivery; \
+                 UPDATE meta SET value='2' WHERE key='schema';",
+            )
+            .unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            verify_schema_compatible(&conn).unwrap();
+            assert_eq!(schema_marker(&conn).unwrap(), MIGRATABLE_SCHEMA);
+            init_schema(&conn).unwrap();
+            verify_schema(&conn).unwrap();
+            assert_eq!(schema_marker(&conn).unwrap(), SCHEMA);
+            let preserved: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM work WHERE id='work-legacy'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(preserved, 1);
+            let addressed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema \
+                     WHERE type='table' AND name='addressed_delivery'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(addressed, 1);
+        }
+    }
+
+    #[test]
+    fn schema_compatibility_rejects_a_foreign_extra_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch("CREATE TABLE foreign_data(value TEXT);")
+            .unwrap();
+        assert!(verify_schema_compatible(&conn).is_err());
+    }
 }
