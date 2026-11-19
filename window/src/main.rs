@@ -21,6 +21,12 @@ use fractal_execution::protocol::{
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+const OP_TERMINAL_OPEN: &str = "terminal.open";
+const OP_TERMINAL_ATTACH: &str = "terminal.attach";
+const OP_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
+const OP_TERMINAL_WRITE: &str = "terminal.write";
+const OP_TERMINAL_CLOSE: &str = "terminal.close";
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -318,14 +324,61 @@ enum TerminalStep {
     Inspect,
     Lease,
     Confirm,
+    Close,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HostedView {
+    terminal_id: String,
+    hosted_alive: bool,
+    renderer_available: bool,
+}
+
+impl HostedView {
+    fn from_value(value: &Value) -> Self {
+        let terminal = value.get("terminal").unwrap_or(value);
+        Self {
+            terminal_id: terminal.get("managed_terminal_id").and_then(Value::as_str).unwrap_or("").to_string(),
+            hosted_alive: terminal.get("hosted_alive").and_then(Value::as_bool).unwrap_or(false),
+            renderer_available: terminal.get("renderer_available").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RemoteTerminal {
+    session_id: String,
+    terminal_id: String,
+    renderer_token: String,
+    binding: TerminalBinding,
+    host_epoch: u64,
+    contract: TerminalContract,
+    snapshot: terminal::RemoteSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteKind {
+    Open,
+    Attach,
+}
+
+#[derive(Clone, Debug)]
+struct RemotePending {
+    session_id: String,
+    terminal_id: String,
+    kind: RemoteKind,
+    request_id: String,
+    host_epoch: u64,
+    binding: TerminalBinding,
+    contract: TerminalContract,
+    initial_input: Option<String>,
+    draft_before: String,
 }
 
 #[derive(Clone, Debug)]
 struct TerminalLaunch {
     endpoint: String,
     thread_id: String,
-    cwd: String,
-    history: bool,
 }
 
 impl TerminalLaunch {
@@ -472,13 +525,6 @@ impl TerminalContract {
     }
 }
 
-#[derive(Clone, Debug)]
-struct TerminalInitial {
-    text: String,
-    draft_before: String,
-    session_id: String,
-}
-
 struct TerminalOpen {
     session_id: String,
     step: TerminalStep,
@@ -497,10 +543,11 @@ struct TerminalReturn {
     step: TerminalStep,
     request_id: String,
     host_epoch: u64,
+    terminal_id: String,
     binding: TerminalBinding,
     contract: TerminalContract,
-    /// Set when the PTY could not start. The overlay stays open until the
-    /// host acknowledges the gui lease, then reports this reason.
+    /// Set when the hosted terminal could not start. The overlay stays open
+    /// until the host acknowledges the gui lease, then reports this reason.
     open_failure: Option<String>,
 }
 
@@ -575,7 +622,7 @@ struct Ui {
     /// Explicit correction mode: the next ordinary text in this exact session
     /// is the correction reply. It never carries a `/correct` prefix.
     correction_mode: Option<(String, fractal_execution::handoff::E1Revision)>,
-    terminal: Option<terminal::TerminalSession>,
+    terminal: Option<RemoteTerminal>,
     terminal_open: bool,
     terminal_status: String,
     terminal_endpoint: String,
@@ -583,11 +630,12 @@ struct Ui {
     terminal_session: String,
     terminal_host_epoch: u64,
     terminal_contract: TerminalContract,
-    terminal_initial: Option<TerminalInitial>,
-    terminal_has_output: bool,
-    terminal_cursor_ready: bool,
     pending_terminal_open: Option<TerminalOpen>,
+    pending_terminal_remote: Option<RemotePending>,
     pending_terminal_return: Option<TerminalReturn>,
+    terminal_snapshot_request: Option<String>,
+    terminal_snapshot_at: Instant,
+    pending_terminal_writes: HashSet<String>,
     pending_stop_requests: HashMap<String, StopNotice>,
     stop_notice: Option<StopNotice>,
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
@@ -665,22 +713,27 @@ fn terminal_gui_receipt_matches(host: &desk::HostReply, binding: &TerminalBindin
         && !binding.endpoint.is_empty()
 }
 
-fn terminal_initial_ready(contract: &TerminalContract, has_output: bool, cursor_visible: bool) -> bool {
-    contract.peer_ready() && has_output && cursor_visible
-}
-
-fn post_start_terminal_contract(mut contract: TerminalContract) -> TerminalContract {
-    // A pre-PTY view cannot prove the peer that will own the new TUI.
-    contract.peer_connected = None;
-    contract.detached = true;
-    contract
-}
-
 /// A verified owned-terminal view can move the captured thread after `/clear`.
 /// An empty transient thread does not erase the last confirmed binding; the
 /// handback receipt can still provide the final actual thread.
 fn refreshed_terminal_thread<'a>(current: &'a str, incoming: &'a str) -> &'a str {
     if incoming.is_empty() { current } else { incoming }
+}
+
+fn terminal_should_attach(hosted: &HostedView) -> bool {
+    !hosted.terminal_id.is_empty() && hosted.hosted_alive
+}
+
+fn remote_snapshot_is_current(current: &terminal::RemoteSnapshot, incoming: &terminal::RemoteSnapshot) -> bool {
+    incoming.terminal_id == current.terminal_id && incoming.revision >= current.revision
+}
+
+fn terminal_write_payload(terminal_id: &str, renderer_token: &str, data: &str) -> Value {
+    serde_json::json!({
+        "terminal_id": terminal_id,
+        "renderer_token": renderer_token,
+        "data": data,
+    })
 }
 
 /// The local Stop notice is cleared only by a terminal outcome of the exact
@@ -797,7 +850,6 @@ mod terminal_state_tests {
         assert_eq!(absent.peer_connected, None);
         assert!(absent.detached);
         assert!(!absent.peer_ready());
-        assert!(!terminal_initial_ready(&absent, true, true));
 
         let bool_only = TerminalContract::from_view(&serde_json::json!({
             "terminal": {"peer_connected": true}
@@ -819,9 +871,6 @@ mod terminal_state_tests {
         assert_eq!(ready.input_generation, Some(4));
         assert_eq!(ready.lease_token.as_deref(), Some("issued-token"));
         assert!(ready.peer_ready());
-        assert!(terminal_initial_ready(&ready, true, true));
-        assert!(!terminal_initial_ready(&ready, false, true));
-        assert!(!terminal_initial_ready(&ready, true, false));
     }
 
     #[test]
@@ -890,17 +939,46 @@ mod terminal_state_tests {
     }
 
     #[test]
-    fn pre_pty_peer_boolean_is_not_trusted_as_post_start_readiness() {
-        let before = TerminalContract::from_view(&serde_json::json!({
-            "terminal": {"input_generation": 4, "peer_generation": 2, "connection_seq": 7,
-                "lease_token": "pre", "peer_connected": true}
+    fn hosted_view_attaches_only_to_an_alive_existing_terminal() {
+        let alive = HostedView::from_value(&serde_json::json!({
+            "terminal": {"managed_terminal_id": "terminal-a", "hosted_alive": true, "renderer_available": false}
         }));
-        assert!(before.peer_ready());
-        let after = post_start_terminal_contract(before);
-        assert!(!after.peer_ready());
-        assert!(after.detached);
-        assert_eq!(after.input_generation, Some(4));
-        assert_eq!(after.connection_seq, Some(7));
+        assert_eq!(alive.terminal_id, "terminal-a");
+        assert!(terminal_should_attach(&alive), "a disconnected renderer can still attach");
+        let dead = HostedView::from_value(&serde_json::json!({
+            "terminal": {"managed_terminal_id": "terminal-a", "hosted_alive": false}
+        }));
+        assert!(!terminal_should_attach(&dead));
+        let absent = HostedView::from_value(&serde_json::json!({"terminal": {}}));
+        assert!(!terminal_should_attach(&absent));
+    }
+
+    #[test]
+    fn snapshot_rejects_other_terminal_and_lower_revision() {
+        let current = terminal::RemoteSnapshot {
+            terminal_id: "terminal-a".into(), text: "old".into(), revision: 7, ..Default::default()
+        };
+        let newer = terminal::RemoteSnapshot {
+            terminal_id: "terminal-a".into(), text: "new".into(), revision: 8, ..Default::default()
+        };
+        let stale = terminal::RemoteSnapshot {
+            terminal_id: "terminal-a".into(), text: "stale".into(), revision: 6, ..Default::default()
+        };
+        let other = terminal::RemoteSnapshot {
+            terminal_id: "terminal-b".into(), text: "other".into(), revision: 9, ..Default::default()
+        };
+        assert!(remote_snapshot_is_current(&current, &newer));
+        assert!(!remote_snapshot_is_current(&current, &stale));
+        assert!(!remote_snapshot_is_current(&current, &other));
+    }
+
+    #[test]
+    fn write_payload_preserves_exact_data_without_enter() {
+        let payload = terminal_write_payload("terminal-a", "renderer-a", "/clear\r");
+        assert_eq!(payload["terminal_id"], "terminal-a");
+        assert_eq!(payload["renderer_token"], "renderer-a");
+        assert_eq!(payload["data"], "/clear\r");
+        assert!(!payload["data"].as_str().unwrap().ends_with("\n"));
     }
 
     #[test]
@@ -1032,11 +1110,12 @@ impl Ui {
     terminal_session: String::new(),
     terminal_host_epoch: 0,
     terminal_contract: TerminalContract::default(),
-    terminal_initial: None,
-    terminal_has_output: false,
-    terminal_cursor_ready: false,
     pending_terminal_open: None,
+    pending_terminal_remote: None,
     pending_terminal_return: None,
+    terminal_snapshot_request: None,
+    terminal_snapshot_at: Instant::now(),
+    pending_terminal_writes: HashSet::new(),
     pending_stop_requests: HashMap::new(),
     stop_notice: None,
     pending_emergency: None,
@@ -1567,6 +1646,11 @@ impl Ui {
                 }
             }
             OP_TERMINAL_LEASE => self.on_terminal_lease(command, &host),
+            OP_TERMINAL_OPEN => self.on_terminal_remote_open(command, &host, RemoteKind::Open),
+            OP_TERMINAL_ATTACH => self.on_terminal_remote_open(command, &host, RemoteKind::Attach),
+            OP_TERMINAL_SNAPSHOT => self.on_terminal_snapshot_reply(command, &host),
+            OP_TERMINAL_WRITE => self.on_terminal_write_reply(command, &host),
+            OP_TERMINAL_CLOSE => self.on_terminal_close_reply(command, &host),
             desk::OP_VIEWER_SAVE => self.desk.observe_viewer_save(&host),
             "draft.set" => { let _ = self.desk.observe_draft_ack(&host); }
             OP_CHAT_SEND => {
@@ -2316,19 +2400,13 @@ impl Ui {
         if self.terminal.is_some() {
             self.terminal_open = true;
             if let Some(input) = initial_input {
-                let draft_before = self.current_terminal_draft();
-                self.terminal_initial = Some(TerminalInitial {
-                    text: input,
-                    draft_before,
-                    session_id: self.terminal_session.clone(),
-                });
-                self.try_send_terminal_initial();
+                let _ = self.terminal_send_input(&input);
             }
             return;
         }
-        if self.pending_terminal_open.is_some() {
+        if self.pending_terminal_open.is_some() || self.pending_terminal_remote.is_some() {
             self.terminal_open = true;
-            self.terminal_status = "Открытие native TUI уже ожидает подтверждения host".into();
+            self.terminal_status = "Открытие hosted terminal уже ожидает подтверждения host".into();
             return;
         }
         let Some(session_id) = self.state.active_session.clone() else {
@@ -2364,21 +2442,15 @@ impl Ui {
             contract: TerminalContract::default(),
         });
         self.terminal_open = true;
-        self.terminal_status = "Запрашиваю приватный native endpoint; PTY ещё не запущен".into();
-        self.status = "Открываю native TUI только после accepted terminal.lease".into();
+        self.terminal_status = "Запрашиваю native binding; hosted terminal ещё не открыт".into();
+        self.status = "Открываю hosted terminal только после accepted terminal.lease".into();
     }
 
     fn cancel_terminal_open(&mut self, reason: &str) {
         let Some(pending) = self.pending_terminal_open.take() else { return; };
         if pending.step != TerminalStep::Inspect {
             if let Some(launch) = pending.launch {
-                self.begin_terminal_release(
-                    &pending.session_id,
-                    &launch.binding(),
-                    &pending.contract,
-                    Some(reason.to_string()),
-                );
-                return;
+                self.send_gui_lease_best_effort(&pending.session_id, &launch.binding(), &pending.contract);
             }
         }
         self.terminal_open = false;
@@ -2419,14 +2491,15 @@ impl Ui {
             return;
         }
         let Some(view) = view else {
-            self.fail_terminal_open("SessionView не разобран; PTY не запущен".into());
+            self.fail_terminal_open("SessionView не разобран; hosted terminal не открыт".into());
             return;
         };
         if view.summary.id != session || self.state.active_session.as_deref() != Some(session) {
             self.cancel_terminal_open("Вкладка изменилась; открытие native TUI отменено, draft сохранён");
             return;
         }
-        if !view.terminal.available {
+        let hosted = HostedView::from_value(&host.result);
+        if !terminal_should_attach(&hosted) && !view.terminal.available {
             let reason = if view.terminal.reason.is_empty() { "socket backend is not active" } else { view.terminal.reason.as_str() };
             self.fail_terminal_open(format!("Native TUI недоступен: {reason}"));
             return;
@@ -2440,14 +2513,12 @@ impl Ui {
             return;
         }
         if self.terminal.is_some() {
-            self.fail_terminal_open("Native TUI уже запущен; второй PTY не создаётся".into());
+            self.fail_terminal_open("Hosted terminal уже открыт; второй PTY не создаётся".into());
             return;
         }
         let launch = TerminalLaunch {
             endpoint: view.terminal.endpoint.clone(),
             thread_id: view.terminal.thread_id.clone(),
-            cwd: view.terminal.cwd.clone(),
-            history: view.terminal.history,
         };
         let contract = TerminalContract::from_view(&host.result);
         if let Some(pending) = self.pending_terminal_open.as_mut() {
@@ -2472,7 +2543,7 @@ impl Ui {
                     pending.request_id = request_id;
                     pending.host_epoch = epoch;
                 }
-                self.terminal_status = "Lease terminal запрошен; PTY ещё не запущен".into();
+                self.terminal_status = "Lease terminal запрошен; hosted terminal ещё не открыт".into();
             }
             Err(error) => self.fail_terminal_open(format!("Lease не отправлен: {}", short_chars(&error, 300))),
         }
@@ -2489,7 +2560,7 @@ impl Ui {
                     pending.request_id = request_id;
                     pending.host_epoch = epoch;
                 }
-                self.terminal_status = "Lease принят; подтверждаю SessionView перед запуском PTY".into();
+                self.terminal_status = "Lease принят; подтверждаю SessionView перед terminal.open/attach".into();
             }
             Err(error) => self.fail_terminal_open(format!("SessionView не запрошен: {}", short_chars(&error, 300))),
         }
@@ -2506,7 +2577,7 @@ impl Ui {
             return;
         }
         let Some(view) = view else {
-            self.fail_terminal_open("SessionView после lease не разобран; PTY не запущен".into());
+            self.fail_terminal_open("SessionView после lease не разобран; hosted terminal не открыт".into());
             return;
         };
         let Some(binding) = self.pending_terminal_open.as_ref()
@@ -2529,7 +2600,7 @@ impl Ui {
             return;
         }
         if self.terminal.is_some() {
-            self.fail_terminal_open("Native TUI уже запущен; второй PTY не создаётся".into());
+            self.fail_terminal_open("Hosted terminal уже открыт; второй PTY не создаётся".into());
             return;
         }
         // The confirmed view is the latest word on cwd/history as well as the
@@ -2545,60 +2616,62 @@ impl Ui {
             pending.launch = Some(TerminalLaunch {
                 endpoint: view.terminal.endpoint.clone(),
                 thread_id: view.terminal.thread_id.clone(),
-                cwd: view.terminal.cwd.clone(),
-                history: view.terminal.history,
             });
             pending.contract.merge(&view_contract);
         }
-        self.start_terminal_confirmed();
+        self.start_hosted_terminal(&HostedView::from_value(&host.result));
     }
 
-    fn start_terminal_confirmed(&mut self) {
+    fn start_hosted_terminal(&mut self, hosted: &HostedView) {
         let Some(pending) = self.pending_terminal_open.take() else { return; };
         let Some(launch) = pending.launch.clone() else {
             self.terminal_open = false;
             self.terminal_status.clear();
-            self.status = "Native TUI не запущен: нет точной native привязки".into();
+            self.status = "Hosted terminal не открыт: нет точной native привязки".into();
             return;
         };
-        let thread = if launch.history { Some(launch.thread_id.as_str()) } else { None };
-        let profile = std::env::var("FRACTAL_CODEX_HOME").ok();
-        match terminal::TerminalSession::start_codex(&launch.endpoint, thread, &launch.cwd, profile.as_deref(), 120, 30) {
-            Ok(session) => {
-                self.terminal = Some(session);
-                self.terminal_open = true;
-                self.terminal_session = pending.session_id.clone();
-                self.terminal_endpoint = launch.endpoint.clone();
-                self.terminal_thread = launch.thread_id.clone();
-                self.terminal_host_epoch = self.client.host_epoch;
-                self.terminal_contract = post_start_terminal_contract(pending.contract.clone());
-                self.terminal_has_output = false;
-                self.terminal_cursor_ready = false;
-                self.terminal_initial = pending.initial_input.map(|text| TerminalInitial {
-                    text,
+        let attach = terminal_should_attach(hosted);
+        let (op, payload, terminal_id, kind) = if attach {
+            (
+                OP_TERMINAL_ATTACH,
+                serde_json::json!({"terminal_id": hosted.terminal_id}),
+                hosted.terminal_id.clone(),
+                RemoteKind::Attach,
+            )
+        } else {
+            let mut payload = serde_json::json!({});
+            if let Some(initial) = pending.initial_input.as_ref() {
+                payload["initial_input"] = Value::String(initial.clone());
+            }
+            (OP_TERMINAL_OPEN, payload, String::new(), RemoteKind::Open)
+        };
+        let session = pending.session_id.clone();
+        let epoch = self.client.host_epoch;
+        match self.command(op, serde_json::json!({"session_id": session.clone()}), payload) {
+            Ok(request_id) => {
+                self.pending_terminal_remote = Some(RemotePending {
+                    session_id: session,
+                    terminal_id,
+                    kind,
+                    request_id,
+                    host_epoch: epoch,
+                    binding: launch.binding(),
+                    contract: pending.contract,
+                    initial_input: pending.initial_input,
                     draft_before: pending.draft_before,
-                    session_id: pending.session_id.clone(),
                 });
-                self.terminal_status = format!(
-                    "Native TUI · {} · {}{}",
-                    if launch.history { "resume" } else { "new thread" },
-                    launch.endpoint,
-                    if self.terminal_contract.token().is_empty() { "" } else { " · lease token" }
-                );
-                self.status = if self.terminal_initial.is_some() && !self.terminal_contract.peer_ready() {
-                    "Native TUI запущен; initial slash удерживается до подтверждённого native peer".into()
+                self.terminal_open = true;
+                self.terminal_status = if attach {
+                    "Attach к существующему hosted terminal; жду renderer token".into()
                 } else {
-                    "Native TUI открыт после accepted lease; ввод идёт в родной TUI".into()
+                    "Открываю hosted terminal в host; жду renderer token".into()
                 };
-                self.try_send_terminal_initial();
             }
             Err(error) => {
-                self.begin_terminal_release(
-                    &pending.session_id,
-                    &launch.binding(),
-                    &pending.contract,
-                    Some(format!("Native TUI не запущен: {}", short_chars(&error, 300))),
-                );
+                self.send_gui_lease_best_effort(&pending.session_id, &launch.binding(), &pending.contract);
+                self.terminal_open = false;
+                self.terminal_status.clear();
+                self.status = format!("Hosted terminal не открыт: {}", short_chars(&error, 300));
             }
         }
     }
@@ -2607,18 +2680,22 @@ impl Ui {
         let Some(pending) = self.pending_terminal_open.take() else { return; };
         if pending.step != TerminalStep::Inspect {
             if let Some(launch) = pending.launch {
-                self.begin_terminal_release(
-                    &pending.session_id,
-                    &launch.binding(),
-                    &pending.contract,
-                    Some(reason),
-                );
-                return;
+                self.send_gui_lease_best_effort(&pending.session_id, &launch.binding(), &pending.contract);
             }
         }
         self.terminal_open = false;
         self.terminal_status.clear();
         self.status = reason;
+    }
+
+    fn send_gui_lease_best_effort(
+        &mut self,
+        session_id: &str,
+        binding: &TerminalBinding,
+        contract: &TerminalContract,
+    ) {
+        let payload = terminal_lease_payload("gui", binding, contract.token());
+        let _ = self.command(OP_TERMINAL_LEASE, serde_json::json!({"session_id": session_id}), payload);
     }
 
     fn begin_terminal_release(
@@ -2629,39 +2706,267 @@ impl Ui {
         open_failure: Option<String>,
     ) {
         if self.pending_terminal_return.is_some() { return; }
-        let payload = terminal_lease_payload("gui", binding, contract.token());
+        let Some(terminal) = self.terminal.as_ref() else {
+            self.send_gui_lease_best_effort(session_id, binding, contract);
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            self.status = open_failure.unwrap_or_else(|| "Hosted terminal не открыт; ввод возвращён".into());
+            return;
+        };
+        if terminal.renderer_token.is_empty() {
+            self.status = "Hosted terminal не имеет renderer token; close не отправлен".into();
+            return;
+        }
+        let terminal_id = terminal.terminal_id.clone();
+        let renderer_token = terminal.renderer_token.clone();
+        let payload = serde_json::json!({
+            "terminal_id": terminal_id,
+            "renderer_token": renderer_token,
+        });
         let epoch = self.client.host_epoch;
         let failure_status = open_failure.clone();
-        match self.command(OP_TERMINAL_LEASE, serde_json::json!({"session_id": session_id}), payload) {
+        match self.command(OP_TERMINAL_CLOSE, serde_json::json!({"session_id": session_id}), payload) {
             Ok(request_id) => {
                 self.pending_terminal_return = Some(TerminalReturn {
                     session_id: session_id.to_string(),
-                    step: TerminalStep::Lease,
+                    step: TerminalStep::Close,
                     request_id,
                     host_epoch: epoch,
+                    terminal_id,
                     binding: binding.clone(),
                     contract: contract.clone(),
                     open_failure,
                 });
                 self.terminal_open = true;
                 self.terminal_status = if failure_status.is_some() {
-                    "Возвращаю lease после сбоя запуска; жду accepted terminal.lease owner gui".into()
+                    "Hosted terminal завершается после сбоя; жду close receipt и matching SessionView".into()
                 } else {
-                    "Возвращаю ввод GUI: жду accepted terminal.lease owner gui и SessionView".into()
+                    "Закрываю hosted terminal; жду accepted close receipt и SessionView lease gui".into()
                 };
             }
             Err(error) => {
-                let reason = failure_status.unwrap_or_else(|| "Возврат ввода не подтверждён".into());
-                self.status = format!("{reason}; terminal.lease owner gui не отправлен: {}", short_chars(&error, 300));
-                if self.terminal.is_none() {
-                    self.terminal_open = false;
-                    self.terminal_status.clear();
-                } else {
-                    self.terminal_open = true;
-                    self.terminal_status = format!("Возврат не отправлен: {}", short_chars(&error, 300));
-                }
+                let reason = failure_status.unwrap_or_else(|| "Hosted terminal close не отправлен".into());
+                self.status = format!("{reason}: {}", short_chars(&error, 300));
+                self.terminal_open = true;
+                self.terminal_status = format!("Close не отправлен: {}", short_chars(&error, 300));
             }
         }
+    }
+
+    fn fail_remote_open(&mut self, reason: String) {
+        let Some(pending) = self.pending_terminal_remote.take() else { return; };
+        self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+        self.terminal_open = false;
+        self.terminal_status.clear();
+        self.status = reason;
+    }
+
+    fn on_terminal_remote_open(
+        &mut self,
+        command: &CommandEnvelope,
+        host: &desk::HostReply,
+        kind: RemoteKind,
+    ) {
+        let matches = self.pending_terminal_remote.as_ref().is_some_and(|pending|
+            pending.request_id == command.request_id && pending.kind == kind);
+        if !matches { return; }
+        if self.pending_terminal_remote.as_ref().is_some_and(|pending|
+            self.state.active_session.as_deref() != Some(pending.session_id.as_str()))
+        {
+            self.fail_remote_open("Активная вкладка изменилась; hosted terminal open не применён".into());
+            return;
+        }
+        if host.outcome != "accepted" {
+            self.fail_remote_open(format!("Hosted terminal {} отклонён ({}): {}",
+                if kind == RemoteKind::Attach { "attach" } else { "open" }, host.code, host.message));
+            return;
+        }
+        let Some(pending) = self.pending_terminal_remote.take() else { return; };
+        let initial_input = pending.initial_input.clone();
+        if self.client.host_epoch != pending.host_epoch {
+            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            self.status = "Host epoch изменился между terminal.open/attach и ответом".into();
+            return;
+        }
+        let open = match terminal::parse_open(&host.result) {
+            Ok(open) => open,
+            Err(error) => {
+                self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+                self.terminal_open = false;
+                self.terminal_status.clear();
+                self.status = error;
+                return;
+            }
+        };
+        if open.terminal_id.is_empty() || open.renderer_token.is_empty() {
+            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            self.status = "Hosted terminal не вернул terminal_id/renderer_token; local fallback не создан".into();
+            return;
+        }
+        if kind == RemoteKind::Attach && !pending.terminal_id.is_empty() && pending.terminal_id != open.terminal_id {
+            self.fail_remote_open("Attach вернул другой terminal_id; current terminal не заменён".into());
+            return;
+        }
+        if self.terminal.is_some() {
+            self.fail_remote_open("Hosted terminal уже захвачен этим renderer".into());
+            return;
+        }
+        let mut snapshot = open.snapshot.unwrap_or_default();
+        if snapshot.terminal_id.is_empty() {
+            snapshot.terminal_id = open.terminal_id.clone();
+        }
+        if snapshot.terminal_id != open.terminal_id {
+            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+            self.terminal_open = false;
+            self.terminal_status.clear();
+            self.status = "Hosted terminal snapshot относится к другому terminal_id".into();
+            return;
+        }
+        let mut contract = pending.contract.clone();
+        contract.merge(&TerminalContract::from_lease(&host.result));
+        self.terminal = Some(RemoteTerminal {
+            session_id: pending.session_id.clone(),
+            terminal_id: open.terminal_id.clone(),
+            renderer_token: open.renderer_token.clone(),
+            binding: pending.binding.clone(),
+            host_epoch: pending.host_epoch,
+            contract: contract.clone(),
+            snapshot: snapshot.clone(),
+        });
+        self.terminal_open = true;
+        self.terminal_session = pending.session_id.clone();
+        self.terminal_endpoint = pending.binding.endpoint.clone();
+        self.terminal_thread = pending.binding.thread_id.clone();
+        self.terminal_host_epoch = pending.host_epoch;
+        self.terminal_contract = contract;
+        self.terminal_snapshot_request = None;
+        self.terminal_snapshot_at = Instant::now();
+        self.terminal_status = format!(
+            "Hosted terminal {} · {} · revision {}",
+            if kind == RemoteKind::Attach { "attach" } else { "open" },
+            open.terminal_id,
+            snapshot.revision
+        );
+        self.status = if kind == RemoteKind::Attach {
+            "Hosted terminal подключён к существующему PTY; native questions сохранены".into()
+        } else {
+            "Hosted terminal открыт; initial input удерживает host".into()
+        };
+        if let Some(initial) = initial_input {
+            // `terminal.open` keeps the initial slash in the host. An attach
+            // to an already-hosted PTY has no initial_input field on the wire,
+            // so the user's new slash is a normal exact write after attach.
+            let consumed = if kind == RemoteKind::Attach {
+                self.terminal_send_input(&initial)
+            } else {
+                true
+            };
+            if consumed
+                && self.state.active_session.as_deref() == Some(pending.session_id.as_str())
+                && pending.draft_before == initial
+            {
+                self.clear_local_draft();
+            }
+        }
+        if snapshot.finished {
+            let binding = pending.binding;
+            let contract = pending.contract;
+            self.begin_terminal_release(&pending.session_id, &binding, &contract, None);
+        }
+    }
+
+    fn on_terminal_snapshot_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        if self.terminal_snapshot_request.as_deref() != Some(command.request_id.as_str()) { return; }
+        self.terminal_snapshot_request = None;
+        if host.outcome != "accepted" {
+            self.terminal_status = format!("Hosted terminal snapshot: {} ({})", host.message, host.code);
+            return;
+        }
+        let snapshot = match terminal::parse_snapshot(&host.result) {
+            Ok(snapshot) => snapshot,
+            Err(error) => { self.terminal_status = error; return; }
+        };
+        let session = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
+        let Some(terminal) = self.terminal.as_mut() else { return; };
+        if terminal.session_id != session
+            || self.state.active_session.as_deref() != Some(terminal.session_id.as_str())
+            || terminal.host_epoch != self.client.host_epoch
+            || !remote_snapshot_is_current(&terminal.snapshot, &snapshot)
+        {
+            return;
+        }
+        terminal.snapshot = snapshot;
+        let finished = terminal.snapshot.finished;
+        let session = terminal.session_id.clone();
+        let binding = terminal.binding.clone();
+        let contract = terminal.contract.clone();
+        if finished && self.pending_terminal_return.is_none() {
+            self.terminal_status = "Hosted terminal завершился; возвращаю GUI через close/lease/SessionView".into();
+            self.begin_terminal_release(&session, &binding, &contract, None);
+        }
+    }
+
+    fn on_terminal_write_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        if !self.pending_terminal_writes.remove(&command.request_id) { return; }
+        if host.outcome != "accepted" {
+            self.terminal_status = format!("Hosted terminal write отклонён ({}): {}", host.code, host.message);
+        }
+    }
+
+    fn send_gui_lease_for_return(&mut self) {
+        let Some(pending) = self.pending_terminal_return.as_ref() else { return; };
+        if pending.step != TerminalStep::Lease { return; }
+        let payload = terminal_lease_payload("gui", &pending.binding, pending.contract.token());
+        let session = pending.session_id.clone();
+        let epoch = self.client.host_epoch;
+        match self.command(OP_TERMINAL_LEASE, serde_json::json!({"session_id": session}), payload) {
+            Ok(request_id) => {
+                if let Some(pending) = self.pending_terminal_return.as_mut() {
+                    pending.request_id = request_id;
+                    pending.host_epoch = epoch;
+                }
+                self.terminal_status = "Close receipt принят; возвращаю terminal.lease owner gui".into();
+            }
+            Err(error) => self.fail_terminal_return(format!("terminal.lease gui после close не отправлен: {}", short_chars(&error, 300))),
+        }
+    }
+
+    fn on_terminal_close_reply(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let matches = self.pending_terminal_return.as_ref().is_some_and(|pending|
+            pending.step == TerminalStep::Close && pending.request_id == command.request_id);
+        if !matches { return; }
+        if host.outcome != "accepted" {
+            self.fail_terminal_return(format!("Hosted terminal close отклонён ({}): {}", host.code, host.message));
+            return;
+        }
+        let Some(pending) = self.pending_terminal_return.as_mut() else { return; };
+        if self.client.host_epoch != pending.host_epoch {
+            self.fail_terminal_return("Host epoch изменился между close и ответом".into());
+            return;
+        }
+        let result_id = host.result.get("terminal_id").and_then(Value::as_str).unwrap_or("");
+        if !result_id.is_empty() && result_id != pending.terminal_id {
+            self.fail_terminal_return("Close receipt относится к другому terminal_id".into());
+            return;
+        }
+        let actual_thread = host.result.get("thread_id").and_then(Value::as_str).unwrap_or("").to_string();
+        if !actual_thread.is_empty() {
+            pending.binding.thread_id = actual_thread;
+        }
+        let receipt_contract = TerminalContract::from_lease(&host.result);
+        if !receipt_contract.is_not_older_than(&pending.contract) {
+            self.fail_terminal_return("Close receipt откатывает generation".into());
+            return;
+        }
+        pending.contract.merge(&receipt_contract);
+        pending.step = TerminalStep::Lease;
+        self.terminal_contract = pending.contract.clone();
+        self.terminal_thread = pending.binding.thread_id.clone();
+        self.send_gui_lease_for_return();
     }
 
     fn on_terminal_lease(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
@@ -2679,7 +2984,7 @@ impl Ui {
                 return;
             }
             if self.client.host_epoch != epoch {
-                self.fail_terminal_open("Host epoch изменился между запросом lease и ответом; PTY не запущен".into());
+                self.fail_terminal_open("Host epoch изменился между запросом lease и ответом; hosted terminal не открыт".into());
                 return;
             }
             if !terminal_lease_matches(host, "terminal", &binding) {
@@ -2690,7 +2995,7 @@ impl Ui {
             let stale = self.pending_terminal_open.as_ref()
                 .is_some_and(|pending| !receipt_contract.is_not_older_than(&pending.contract));
             if stale {
-                self.fail_terminal_open("Accepted lease terminal откатывает generation; PTY не запущен".into());
+                self.fail_terminal_open("Accepted lease terminal откатывает generation; hosted terminal не открыт".into());
                 return;
             }
             if let Some(pending) = self.pending_terminal_open.as_mut() {
@@ -2781,6 +3086,10 @@ impl Ui {
             self.fail_terminal_return("SessionView не подтверждает lease gui для этой привязки".into());
             return;
         }
+        if HostedView::from_value(&host.result).hosted_alive {
+            self.fail_terminal_return("SessionView подтверждает lease gui, но hosted_alive ещё true".into());
+            return;
+        }
         let view_contract = TerminalContract::from_view(&host.result);
         if !view_contract.is_not_older_than(&expected) || !view_contract.agrees_with(&expected) {
             self.fail_terminal_return("SessionView возврата не совпадает с exact receipt/generation".into());
@@ -2794,9 +3103,9 @@ impl Ui {
         self.pending_terminal_return = None;
         self.terminal_open = true;
         let suffix = if self.terminal.is_some() {
-            "TUI остаётся открыт, ввод удерживается"
+            "hosted terminal остаётся открыт, ввод удерживается"
         } else {
-            "PTY не запущен; lease не подтверждён"
+            "hosted terminal не открыт; lease не подтверждён"
         };
         self.terminal_status = format!("{reason}; {suffix}");
         self.status = reason;
@@ -2804,9 +3113,7 @@ impl Ui {
 
     fn finish_terminal_return(&mut self) {
         let Some(pending) = self.pending_terminal_return.take() else { return; };
-        if let Some(mut session) = self.terminal.take() {
-            session.stop();
-        }
+        self.terminal = None;
         self.terminal_open = false;
         self.terminal_status.clear();
         self.terminal_session.clear();
@@ -2814,41 +3121,61 @@ impl Ui {
         self.terminal_thread.clear();
         self.terminal_host_epoch = 0;
         self.terminal_contract = TerminalContract::default();
-        self.terminal_initial = None;
-        self.terminal_has_output = false;
-        self.terminal_cursor_ready = false;
+        self.terminal_snapshot_request = None;
+        self.pending_terminal_remote = None;
+        self.pending_terminal_writes.clear();
         self.status = pending.open_failure.unwrap_or_else(|| {
-            "Ввод возвращён GUI; native thread остаётся в истории".into()
+            "Ввод возвращён GUI; hosted native history остаётся в host".into()
         });
     }
 
     fn terminal_send_input(&mut self, text: &str) -> bool {
         if self.pending_terminal_return.is_some() { return false; }
-        let result = match self.terminal.as_ref() {
-            Some(session) => session.send_text(text),
-            None => return false,
-        };
-        match result {
-            Ok(()) => true,
+        let Some(terminal) = self.terminal.as_ref() else { return false; };
+        if self.state.active_session.as_deref() != Some(terminal.session_id.as_str()) {
+            self.terminal_status = "Hosted terminal принадлежит другой вкладке: ввод удерживается".into();
+            return false;
+        }
+        if terminal.renderer_token.is_empty() {
+            self.terminal_status = "Hosted terminal без renderer token: ввод недоступен".into();
+            return false;
+        }
+        let payload = terminal_write_payload(&terminal.terminal_id, &terminal.renderer_token, text);
+        let session = terminal.session_id.clone();
+        match self.command(OP_TERMINAL_WRITE, serde_json::json!({"session_id": session}), payload) {
+            Ok(request_id) => {
+                self.pending_terminal_writes.insert(request_id);
+                true
+            }
             Err(error) => {
-                self.terminal_status = format!("TUI input: {error}");
+                self.terminal_status = format!("Hosted terminal write не отправлен: {}", short_chars(&error, 300));
                 false
             }
         }
     }
 
     fn poll_terminal(&mut self) {
-        if self.pending_terminal_return.is_some() { return; }
-        let finished = self.terminal.as_mut().is_some_and(|session| session.is_finished());
-        if !finished { return; }
-        let session_id = self.terminal_session.clone();
-        let binding = TerminalBinding {
-            endpoint: self.terminal_endpoint.clone(),
-            thread_id: self.terminal_thread.clone(),
-        };
-        let contract = self.terminal_contract.clone();
-        self.terminal_status = "TUI завершился; возвращаю lease тем же идемпотентным путём".into();
-        self.begin_terminal_release(&session_id, &binding, &contract, None);
+        if self.terminal.is_none()
+            || self.pending_terminal_return.is_some()
+            || self.pending_terminal_remote.is_some()
+            || self.terminal_snapshot_request.is_some()
+            || self.terminal_snapshot_at.elapsed() < Duration::from_millis(100)
+        {
+            return;
+        }
+        let Some(terminal) = self.terminal.as_ref() else { return; };
+        if self.state.active_session.as_deref() != Some(terminal.session_id.as_str()) { return; }
+        let terminal_id = terminal.terminal_id.clone();
+        let session = terminal.session_id.clone();
+        self.terminal_snapshot_at = Instant::now();
+        match self.command(
+            OP_TERMINAL_SNAPSHOT,
+            serde_json::json!({"session_id": session}),
+            serde_json::json!({"terminal_id": terminal_id}),
+        ) {
+            Ok(request_id) => self.terminal_snapshot_request = Some(request_id),
+            Err(error) => self.terminal_status = format!("Hosted terminal snapshot не отправлен: {}", short_chars(&error, 300)),
+        }
     }
 
     /// Consume the optional contract fields only from the owned terminal's
@@ -2866,6 +3193,12 @@ impl Ui {
             || view.terminal.endpoint != self.terminal_endpoint
         {
             return;
+        }
+        let hosted = HostedView::from_value(raw);
+        if let Some(terminal) = self.terminal.as_ref() {
+            if !hosted.terminal_id.is_empty() && hosted.terminal_id != terminal.terminal_id {
+                return;
+            }
         }
         let incoming = TerminalContract::from_view(raw);
         if !has_nonzero_generation(incoming.input_generation, incoming.peer_generation, incoming.connection_seq) {
@@ -2895,44 +3228,6 @@ impl Ui {
         }
     }
 
-    /// Hold the initial slash through Folder Trust/native startup. A peer
-    /// boolean from the host is the readiness signal; one VT byte or the trust
-    /// screen alone is never treated as the native menu.
-    fn try_send_terminal_initial(&mut self) {
-        if self.pending_terminal_return.is_some() || self.terminal.is_none() || self.terminal_initial.is_none() { return; }
-        let session_changed = self.terminal_initial.as_ref()
-            .is_some_and(|initial| self.state.active_session.as_deref() != Some(initial.session_id.as_str()));
-        if session_changed {
-            let status = "Вкладка native TUI изменилась; initial '/' удерживается";
-            if self.terminal_status != status { self.terminal_status = status.into(); }
-            return;
-        }
-        if !terminal_initial_ready(&self.terminal_contract, self.terminal_has_output, self.terminal_cursor_ready) {
-            if !self.terminal_contract.peer_ready() {
-                let status = "Ожидаю native peer/trust; initial '/' удерживается";
-                if self.terminal_status != status { self.terminal_status = status.into(); }
-            } else {
-                let status = "Native peer подтверждён; жду вывода и стандартного cursor readiness TUI";
-                if self.terminal_status != status { self.terminal_status = status.into(); }
-            }
-            return;
-        }
-        let initial = self.terminal_initial.take().unwrap();
-        if self.terminal_send_input(&initial.text) {
-            self.terminal_status = "Native peer готов; initial '/' передан в TUI".into();
-            if self.state.active_session.as_deref() == Some(initial.session_id.as_str())
-                && initial.draft_before == initial.text
-            {
-                // The slash was consumed by the native TUI; the GUI draft for
-                // that same tab must be empty on handback.
-                self.clear_local_draft();
-            }
-        } else {
-            self.terminal_initial = Some(initial);
-            self.terminal_status = "Initial '/' не принят TUI; ввод сохранён".into();
-        }
-    }
-
     // grokbot: emergency path only. The standard E1 terminal view (native
     // menu / and /clear inside the Fractal window, GUI -> terminal -> GUI)
     // stays on open_terminal/start_terminal above; its view technology is an
@@ -2943,8 +3238,10 @@ impl Ui {
             return;
         };
         if self.emergency.is_some() { self.status = "Аварийный терминал уже открыт".into(); return; }
-        if self.terminal.is_some() || self.pending_terminal_open.is_some() || self.pending_terminal_return.is_some() {
-            self.status = "Сначала завершите переход native TUI".into();
+        if self.terminal.is_some() || self.pending_terminal_open.is_some()
+            || self.pending_terminal_remote.is_some() || self.pending_terminal_return.is_some()
+        {
+            self.status = "Сначала завершите переход hosted terminal".into();
             return;
         }
         match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), serde_json::json!({})) {
@@ -3030,12 +3327,10 @@ impl Ui {
             return;
         }
         if self.terminal.is_none() {
-            self.terminal_status = "Ввод удерживается: PTY ещё не запущен после lease и SessionView".into();
+            self.terminal_status = "Ввод удерживается: hosted terminal ещё не привязан".into();
             return;
         }
-        if !self.terminal_send_input(text) {
-            self.terminal_status = "TUI input не принят; ввод не отправлен".into();
-        }
+        let _ = self.terminal_send_input(text);
     }
 
     fn terminal_enter(&mut self) {
@@ -3043,21 +3338,20 @@ impl Ui {
             self.terminal_status = "Ввод удерживается до accepted terminal.lease owner gui".into();
             return;
         }
-        let result = match self.terminal.as_ref() {
-            Some(session) => session.send_enter(),
-            None => {
-                self.terminal_status = "Enter удерживается: PTY ещё не запущен после lease и SessionView".into();
-                return;
-            }
-        };
-        if let Err(error) = result {
-            self.terminal_status = format!("TUI enter: {error}");
+        if self.terminal.is_none() {
+            self.terminal_status = "Enter удерживается: hosted terminal ещё не привязан".into();
+            return;
         }
+        let _ = self.terminal_send_input("\r");
     }
 
     fn terminal_close(&mut self) {
         if self.pending_terminal_return.is_some() {
             self.terminal_status = "Ожидаю accepted terminal.lease owner gui; ввод удерживается".into();
+            return;
+        }
+        if self.pending_terminal_remote.is_some() {
+            self.fail_remote_open("Открытие hosted terminal отменено; draft сохранён".into());
             return;
         }
         if let Some(pending) = self.pending_terminal_open.take() {
@@ -3088,7 +3382,6 @@ impl Ui {
             thread_id: self.terminal_thread.clone(),
         };
         let contract = self.terminal_contract.clone();
-        self.terminal_initial = None;
         self.begin_terminal_release(&session_id, &binding, &contract, None);
     }
 
@@ -3111,7 +3404,10 @@ impl Ui {
 
     fn start_unbound(&mut self) {
         if self.pending_terminal_open.is_some() {
-            self.cancel_terminal_open("Создание нового разговора отменило открытие native TUI; draft сохранён");
+            self.cancel_terminal_open("Создание нового разговора отменило открытие hosted terminal; draft сохранён");
+        }
+        if self.pending_terminal_remote.is_some() {
+            self.fail_remote_open("Создание нового разговора отменило hosted terminal open; draft сохранён".into());
         }
         let intent = desk::Desk::unbound_session_intent(&self.provider());
         if let Err(error) = self.dispatch_intent(intent) {
@@ -3266,7 +3562,10 @@ impl Ui {
 
     fn select_session(&mut self, id: &str) {
         if self.pending_terminal_open.as_ref().is_some_and(|pending| pending.session_id != id) {
-            self.cancel_terminal_open("Вкладка изменилась; открытие native TUI отменено, draft сохранён");
+            self.cancel_terminal_open("Вкладка изменилась; открытие hosted terminal отменено, draft сохранён");
+        }
+        if self.pending_terminal_remote.as_ref().is_some_and(|pending| pending.session_id != id) {
+            self.fail_remote_open("Вкладка изменилась; hosted terminal open отменён, draft сохранён".into());
         }
         if self.correction_mode.is_some() && !correction_mode_matches(self.correction_mode.as_ref(), Some(id)) {
             self.correction_mode = None;
@@ -3326,7 +3625,10 @@ impl Ui {
 
     fn close_local_view(&mut self, id: &str) {
         if self.pending_terminal_open.as_ref().is_some_and(|pending| pending.session_id == id) {
-            self.cancel_terminal_open("Вкладка закрыта; открытие native TUI отменено, draft сохранён");
+            self.cancel_terminal_open("Вкладка закрыта; открытие hosted terminal отменено, draft сохранён");
+        }
+        if self.pending_terminal_remote.as_ref().is_some_and(|pending| pending.session_id == id) {
+            self.fail_remote_open("Вкладка закрыта; hosted terminal open отменён, draft сохранён".into());
         }
         if self.correction_mode.as_ref().is_some_and(|(session, _)| session == id) {
             self.correction_mode = None;
@@ -3896,22 +4198,16 @@ impl Ui {
         self.poll_terminal();
         self.poll_emergency();
         self.sync_bridge(ui);
-        self.try_send_terminal_initial();
         ui.set_terminal_status(self.terminal_status.clone().into());
         r4::project(ui);
     }
 
     fn sync_bridge(&mut self, ui: &AppWindow) {
-        let snapshot = self.terminal.as_ref().map(|session| session.snapshot());
-        if let Some(snapshot) = snapshot {
-            self.terminal_has_output = !snapshot.trim().is_empty();
-            self.terminal_cursor_ready = self.terminal.as_ref().is_some_and(|session| session.cursor_visible());
-            ui.set_terminal_text(snapshot.into());
-        } else {
-            self.terminal_has_output = false;
-            self.terminal_cursor_ready = false;
-            ui.set_terminal_text("".into());
-        }
+        let text = self.terminal.as_ref()
+            .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
+            .map(|terminal| terminal.snapshot.text.clone())
+            .unwrap_or_default();
+        ui.set_terminal_text(text.into());
         ui.set_terminal_open(self.terminal_open);
         ui.set_terminal_status(self.terminal_status.clone().into());
         let nav_rows = self.navigation_rows(ui.get_search_query().as_str());
@@ -4870,7 +5166,7 @@ fn main() -> Result<(), slint::PlatformError> {
     terminal_timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
         if let Some(ui) = weak_terminal.upgrade() {
             let mut st = state_terminal.borrow_mut();
-            if st.terminal.is_some() { st.sync(&ui); }
+            if st.terminal.is_some() || st.terminal_open { st.sync(&ui); }
         }
     });
 
