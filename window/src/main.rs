@@ -691,6 +691,15 @@ fn terminal_view_lease_matches(
             == normalized_terminal_thread(Some(binding.thread_id.as_str()))
 }
 
+fn hosted_lease_releases_gui(
+    view: &fractal_execution::presentation::TerminalView,
+    raw: &Value,
+    binding: &TerminalBinding,
+) -> bool {
+    terminal_view_lease_matches(view, "gui", binding)
+        && !HostedView::from_value(raw).hosted_alive
+}
+
 fn terminal_lease_payload(owner: &str, binding: &TerminalBinding, lease_token: &str) -> Value {
     let mut payload = serde_json::json!({
         "owner": owner,
@@ -726,6 +735,10 @@ fn terminal_should_attach(hosted: &HostedView) -> bool {
 
 fn remote_snapshot_is_current(current: &terminal::RemoteSnapshot, incoming: &terminal::RemoteSnapshot) -> bool {
     incoming.terminal_id == current.terminal_id && incoming.revision >= current.revision
+}
+
+fn snapshot_requires_close(snapshot: &terminal::RemoteSnapshot) -> bool {
+    snapshot.finished
 }
 
 fn terminal_write_payload(terminal_id: &str, renderer_token: &str, data: &str) -> Value {
@@ -970,6 +983,27 @@ mod terminal_state_tests {
         assert!(remote_snapshot_is_current(&current, &newer));
         assert!(!remote_snapshot_is_current(&current, &stale));
         assert!(!remote_snapshot_is_current(&current, &other));
+    }
+
+    #[test]
+    fn finished_snapshot_requires_close_but_close_receipt_alone_is_not_unlock() {
+        let running = terminal::RemoteSnapshot { finished: false, ..Default::default() };
+        let finished = terminal::RemoteSnapshot { finished: true, ..Default::default() };
+        assert!(!snapshot_requires_close(&running));
+        assert!(snapshot_requires_close(&finished));
+
+        let binding = binding();
+        let gui_view = fractal_execution::presentation::TerminalView {
+            endpoint: binding.endpoint.clone(),
+            thread_id: binding.thread_id.clone(),
+            lease: "gui".into(),
+            ..Default::default()
+        };
+        let closed = serde_json::json!({"terminal": {"hosted_alive": false}});
+        assert!(hosted_lease_releases_gui(&gui_view, &closed, &binding));
+        assert!(!hosted_lease_releases_gui(&gui_view, &serde_json::json!({"terminal": {"hosted_alive": true}}), &binding));
+        let terminal_view = fractal_execution::presentation::TerminalView { lease: "terminal".into(), ..gui_view.clone() };
+        assert!(!hosted_lease_releases_gui(&terminal_view, &closed, &binding));
     }
 
     #[test]
@@ -2413,10 +2447,6 @@ impl Ui {
             self.status = "Сначала откройте сессию".into();
             return;
         };
-        if self.state.session(&session_id).is_some_and(|session| session.in_flight.is_some()) {
-            self.status = "Native TUI ждёт завершения текущего хода".into();
-            return;
-        }
         let draft_before = self.current_terminal_draft();
         let request_id = match self.command(
             OP_SESSION_INSPECT,
@@ -2508,7 +2538,17 @@ impl Ui {
             self.fail_terminal_open("Native TUI недоступен: host вернул пустой endpoint".into());
             return;
         }
-        if view.runtime.busy || self.state.session(session).is_some_and(|item| item.in_flight.is_some()) {
+        let contract = TerminalContract::from_view(&host.result);
+        // Restoring the exact hosted PTY while its native turn/approval is
+        // still pending is an attach, not a new lease or a new PTY. The host's
+        // attach path validates the current owner/renderer token and returns a
+        // fresh token; it does not need the busy-gated terminal-owner lease.
+        let existing_attach = terminal_should_attach(&hosted)
+            && view.terminal.lease == "terminal"
+            && contract.lease_token.as_deref().is_some_and(|token| !token.is_empty());
+        if !existing_attach
+            && (view.runtime.busy || self.state.session(session).is_some_and(|item| item.in_flight.is_some()))
+        {
             self.fail_terminal_open("Native TUI ждёт завершения текущего хода".into());
             return;
         }
@@ -2520,12 +2560,15 @@ impl Ui {
             endpoint: view.terminal.endpoint.clone(),
             thread_id: view.terminal.thread_id.clone(),
         };
-        let contract = TerminalContract::from_view(&host.result);
         if let Some(pending) = self.pending_terminal_open.as_mut() {
             pending.launch = Some(launch);
             pending.contract = contract;
         }
-        self.send_terminal_lease_open();
+        if existing_attach {
+            self.start_hosted_terminal(&hosted);
+        } else {
+            self.send_terminal_lease_open();
+        }
     }
 
     fn send_terminal_lease_open(&mut self) {
@@ -2595,7 +2638,14 @@ impl Ui {
             self.fail_terminal_open("SessionView не подтверждает accepted lease terminal для этой привязки".into());
             return;
         }
-        if view.runtime.busy || self.state.session(session).is_some_and(|item| item.in_flight.is_some()) {
+        let view_contract = TerminalContract::from_view(&host.result);
+        let hosted_view = HostedView::from_value(&host.result);
+        let restoring = terminal_should_attach(&hosted_view)
+            && view.terminal.lease == "terminal"
+            && view_contract.lease_token.as_deref().is_some_and(|token| !token.is_empty());
+        if !restoring
+            && (view.runtime.busy || self.state.session(session).is_some_and(|item| item.in_flight.is_some()))
+        {
             self.fail_terminal_open("Native TUI ждёт завершения текущего хода".into());
             return;
         }
@@ -2605,7 +2655,6 @@ impl Ui {
         }
         // The confirmed view is the latest word on cwd/history as well as the
         // binding. Start from that exact view, not from the earlier inspect.
-        let view_contract = TerminalContract::from_view(&host.result);
         if let Some(pending) = self.pending_terminal_open.as_ref() {
             if !view_contract.is_not_older_than(&pending.contract) {
                 self.fail_terminal_open("SessionView после lease откатывает generation; PTY не запущен".into());
@@ -2619,7 +2668,7 @@ impl Ui {
             });
             pending.contract.merge(&view_contract);
         }
-        self.start_hosted_terminal(&HostedView::from_value(&host.result));
+        self.start_hosted_terminal(&hosted_view);
     }
 
     fn start_hosted_terminal(&mut self, hosted: &HostedView) {
@@ -2753,9 +2802,18 @@ impl Ui {
         }
     }
 
+    fn release_failed_remote_open(&mut self, pending: &RemotePending) {
+        // A failed attach means another/current owner remains in control. Do
+        // not steal the lease back to GUI; only a failed new open releases the
+        // lease this GUI had just acquired.
+        if pending.kind == RemoteKind::Open {
+            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+        }
+    }
+
     fn fail_remote_open(&mut self, reason: String) {
         let Some(pending) = self.pending_terminal_remote.take() else { return; };
-        self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+        self.release_failed_remote_open(&pending);
         self.terminal_open = false;
         self.terminal_status.clear();
         self.status = reason;
@@ -2784,7 +2842,7 @@ impl Ui {
         let Some(pending) = self.pending_terminal_remote.take() else { return; };
         let initial_input = pending.initial_input.clone();
         if self.client.host_epoch != pending.host_epoch {
-            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+            self.release_failed_remote_open(&pending);
             self.terminal_open = false;
             self.terminal_status.clear();
             self.status = "Host epoch изменился между terminal.open/attach и ответом".into();
@@ -2793,7 +2851,7 @@ impl Ui {
         let open = match terminal::parse_open(&host.result) {
             Ok(open) => open,
             Err(error) => {
-                self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+                self.release_failed_remote_open(&pending);
                 self.terminal_open = false;
                 self.terminal_status.clear();
                 self.status = error;
@@ -2801,7 +2859,7 @@ impl Ui {
             }
         };
         if open.terminal_id.is_empty() || open.renderer_token.is_empty() {
-            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+            self.release_failed_remote_open(&pending);
             self.terminal_open = false;
             self.terminal_status.clear();
             self.status = "Hosted terminal не вернул terminal_id/renderer_token; local fallback не создан".into();
@@ -2820,7 +2878,7 @@ impl Ui {
             snapshot.terminal_id = open.terminal_id.clone();
         }
         if snapshot.terminal_id != open.terminal_id {
-            self.send_gui_lease_best_effort(&pending.session_id, &pending.binding, &pending.contract);
+            self.release_failed_remote_open(&pending);
             self.terminal_open = false;
             self.terminal_status.clear();
             self.status = "Hosted terminal snapshot относится к другому terminal_id".into();
@@ -2900,7 +2958,7 @@ impl Ui {
             return;
         }
         terminal.snapshot = snapshot;
-        let finished = terminal.snapshot.finished;
+        let finished = snapshot_requires_close(&terminal.snapshot);
         let session = terminal.session_id.clone();
         let binding = terminal.binding.clone();
         let contract = terminal.contract.clone();
@@ -3082,12 +3140,8 @@ impl Ui {
         let Some((binding, expected)) = self.pending_terminal_return.as_ref()
             .map(|pending| (pending.binding.clone(), pending.contract.clone()))
         else { return; };
-        if view.summary.id != session || !terminal_view_lease_matches(&view.terminal, "gui", &binding) {
-            self.fail_terminal_return("SessionView не подтверждает lease gui для этой привязки".into());
-            return;
-        }
-        if HostedView::from_value(&host.result).hosted_alive {
-            self.fail_terminal_return("SessionView подтверждает lease gui, но hosted_alive ещё true".into());
+        if view.summary.id != session || !hosted_lease_releases_gui(&view.terminal, &host.result, &binding) {
+            self.fail_terminal_return("SessionView не подтверждает lease gui/hosted_alive=false для этой привязки".into());
             return;
         }
         let view_contract = TerminalContract::from_view(&host.result);
