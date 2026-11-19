@@ -17,13 +17,15 @@ use alacritty_terminal::grid::Dimensions;
 #[cfg(windows)]
 use alacritty_terminal::sync::FairMutex;
 #[cfg(windows)]
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Term};
 #[cfg(windows)]
 use alacritty_terminal::tty::{self, Options, Shell};
+#[cfg(windows)]
+use alacritty_terminal::vte::ansi::{Color, CursorShape};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[cfg(windows)]
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex as StdMutex, mpsc};
 #[cfg(windows)]
 use std::thread::JoinHandle;
 #[cfg(windows)]
@@ -41,12 +43,55 @@ pub struct PtySpec {
     pub rows: u16,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PtyColor {
+    Named { index: u16 },
+    Indexed { index: u8 },
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+/// One visible grid cell. `text` includes combining/zero-width characters;
+/// `flags` is the exact alacritty `Flags` bitmask (inverse, bold, underline,
+/// wide character, ...), which preserves native menu/current-item emphasis.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PtyCell {
+    pub text: String,
+    pub fg: PtyColor,
+    pub bg: PtyColor,
+    pub flags: u16,
+    pub underline_color: Option<PtyColor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PtyCursor {
+    pub line: u32,
+    pub column: u32,
+    pub visible: bool,
+    pub shape: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PtySelection {
+    pub start_line: u32,
+    pub start_column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+    pub is_block: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PtySnapshot {
     pub text: String,
     pub cursor_visible: bool,
     pub finished: bool,
     pub pid: Option<u32>,
+    pub cols: u16,
+    pub rows: u16,
+    /// Row-major visible grid; the same top-left order as `text`.
+    pub cells: Vec<PtyCell>,
+    pub cursor: PtyCursor,
+    pub selection: Option<PtySelection>,
 }
 
 #[cfg(windows)]
@@ -90,6 +135,9 @@ pub struct ManagedTerminal {
     finished: bool,
     stopped: bool,
     pid: Option<u32>,
+    /// Current viewport for VT `TextAreaSizeRequest` replies; updated by
+    /// `resize` before the event loop applies the same size.
+    size: Arc<StdMutex<(u16, u16)>>,
 }
 
 #[cfg(windows)]
@@ -135,6 +183,8 @@ impl ManagedTerminal {
 
         // VT replies (DSR/DA/window-size reports) must return to the PTY. The
         // native program remains the only interpreter of its own input.
+        let size = Arc::new(StdMutex::new((spec.cols, spec.rows)));
+        let forward_size = size.clone();
         let forward_input = input.clone();
         let events = rx;
         let forwarder = std::thread::spawn(move || {
@@ -144,10 +194,13 @@ impl ManagedTerminal {
                         let _ = forward_input.send(Msg::Input(text.into_bytes().into()));
                     }
                     Event::TextAreaSizeRequest(reply) => {
+                        let (cols, rows) = *forward_size
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
                         let _ = forward_input.send(Msg::Input(
                             reply(WindowSize {
-                                num_lines: spec.rows,
-                                num_cols: spec.cols,
+                                num_lines: rows,
+                                num_cols: cols,
                                 cell_width: 8,
                                 cell_height: 16,
                             })
@@ -169,6 +222,7 @@ impl ManagedTerminal {
             finished: false,
             stopped: false,
             pid,
+            size,
         })
     }
 
@@ -179,22 +233,90 @@ impl ManagedTerminal {
             .map_err(|error| error.to_string())
     }
 
+    /// Resize the existing ConPTY/VT. This is not a new terminal or a second
+    /// screen model; it forwards the standard alacritty resize message.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        if cols == 0 || rows == 0 {
+            return Err("terminal size must be non-zero".into());
+        }
+        // `Msg::Resize` resizes the ConPTY only; alacritty's event loop does
+        // not resize the VT grid itself. Keep the existing model in step so
+        // screen export and cursor coordinates use the same dimensions.
+        self.term.lock().resize(Size {
+            cols: cols as usize,
+            rows: rows as usize,
+        });
+        self.input
+            .send(Msg::Resize(WindowSize {
+                num_lines: rows,
+                num_cols: cols,
+                cell_width: 8,
+                cell_height: 16,
+            }))
+            .map_err(|error| error.to_string())?;
+        *self
+            .size
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = (cols, rows);
+        Ok(())
+    }
+
     pub fn snapshot(&mut self) -> PtySnapshot {
         let finished = self.is_finished();
         let grid = self.term.lock();
+        let content = grid.renderable_content();
+        let (fallback_cols, fallback_rows) = *self
+            .size
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let cols = grid.columns() as u16;
+        let rows = grid.screen_lines() as u16;
+        let cols = if cols == 0 { fallback_cols } else { cols };
+        let rows = if rows == 0 { fallback_rows } else { rows };
         let mut text = String::new();
-        for cell in grid.grid().display_iter() {
+        let mut cells = Vec::with_capacity(cols as usize * rows as usize);
+        for cell in content.display_iter {
             if cell.point.column.0 == 0 {
                 text.push('\n');
             }
             text.push(cell.c);
+            let mut cell_text = String::new();
+            cell_text.push(cell.c);
+            if let Some(zerowidth) = cell.zerowidth() {
+                cell_text.extend(zerowidth);
+            }
+            cells.push(PtyCell {
+                text: cell_text,
+                fg: pty_color(cell.fg),
+                bg: pty_color(cell.bg),
+                flags: cell.flags.bits(),
+                underline_color: cell.underline_color().map(pty_color),
+            });
         }
-        let cursor_visible = grid.mode().contains(TermMode::SHOW_CURSOR);
+        let cursor = content.cursor;
+        let cursor_visible = cursor.shape != CursorShape::Hidden;
+        let selection = content.selection.map(|selection| PtySelection {
+            start_line: selection.start.line.0.max(0) as u32,
+            start_column: selection.start.column.0 as u32,
+            end_line: selection.end.line.0.max(0) as u32,
+            end_column: selection.end.column.0 as u32,
+            is_block: selection.is_block,
+        });
         PtySnapshot {
             text,
             cursor_visible,
             finished,
             pid: self.pid,
+            cols,
+            rows,
+            cells,
+            cursor: PtyCursor {
+                line: cursor.point.line.0.max(0) as u32,
+                column: cursor.point.column.0 as u32,
+                visible: cursor_visible,
+                shape: format!("{:?}", cursor.shape).to_lowercase(),
+            },
+            selection,
         }
     }
 
@@ -238,6 +360,21 @@ impl Drop for ManagedTerminal {
 }
 
 #[cfg(windows)]
+fn pty_color(color: Color) -> PtyColor {
+    match color {
+        Color::Named(named) => PtyColor::Named {
+            index: named as u16,
+        },
+        Color::Indexed(index) => PtyColor::Indexed { index },
+        Color::Spec(rgb) => PtyColor::Rgb {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+        },
+    }
+}
+
+#[cfg(windows)]
 fn bounded_join(handle: JoinHandle<()>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !handle.is_finished() && Instant::now() < deadline {
@@ -264,12 +401,26 @@ impl ManagedTerminal {
         Err("managed terminal is only supported on Windows ConPTY".into())
     }
 
+    pub fn resize(&mut self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Err("managed terminal is only supported on Windows ConPTY".into())
+    }
+
     pub fn snapshot(&mut self) -> PtySnapshot {
         PtySnapshot {
             text: String::new(),
             cursor_visible: false,
             finished: true,
             pid: None,
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            cursor: PtyCursor {
+                line: 0,
+                column: 0,
+                visible: false,
+                shape: "hidden".into(),
+            },
+            selection: None,
         }
     }
 

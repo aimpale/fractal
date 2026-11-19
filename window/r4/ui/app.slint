@@ -201,17 +201,61 @@ component TermView inherits Rectangle {
     }
     fs := FocusScope { x: 0; y: 0; width: parent.width; height: parent.height;
         key-pressed(e) => {
-            if e.text == Key.Return { ChatState.term-enter(); return accept; }
-            if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С") { ChatState.term-raw("\u{3}"); return accept; }
-            if e.modifiers.control || e.modifiers.alt || e.modifiers.meta { return reject; }
-            if e.text == Key.Backspace { ChatState.term-raw("\u{7f}"); return accept; }
+            if e.text == Key.Return {
+                if e.modifiers.alt || e.modifiers.meta { ChatState.term-raw("\u{1b}\u{d}"); }
+                else { ChatState.term-enter(); }
+                return accept;
+            }
+            if e.text == Key.UpArrow {
+                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5A"); }
+                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3A"); }
+                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2A"); }
+                else { ChatState.term-raw("\u{1b}[A"); }
+                return accept;
+            }
+            if e.text == Key.DownArrow {
+                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5B"); }
+                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3B"); }
+                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2B"); }
+                else { ChatState.term-raw("\u{1b}[B"); }
+                return accept;
+            }
+            if e.text == Key.RightArrow {
+                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5C"); }
+                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3C"); }
+                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2C"); }
+                else { ChatState.term-raw("\u{1b}[C"); }
+                return accept;
+            }
+            if e.text == Key.LeftArrow {
+                if e.modifiers.control { ChatState.term-raw("\u{1b}[1;5D"); }
+                else if e.modifiers.alt { ChatState.term-raw("\u{1b}[1;3D"); }
+                else if e.modifiers.shift { ChatState.term-raw("\u{1b}[1;2D"); }
+                else { ChatState.term-raw("\u{1b}[D"); }
+                return accept;
+            }
+            if e.text == Key.Backspace {
+                if e.modifiers.control { ChatState.term-raw("\u{17}"); }
+                else if e.modifiers.alt { ChatState.term-raw("\u{1b}\u{7f}"); }
+                else { ChatState.term-raw("\u{7f}"); }
+                return accept;
+            }
+            if e.text == Key.Delete { ChatState.term-raw("\u{1b}[3~"); return accept; }
+            if e.text == Key.Home { ChatState.term-raw("\u{1b}[H"); return accept; }
+            if e.text == Key.End { ChatState.term-raw("\u{1b}[F"); return accept; }
+            if e.text == Key.PageUp { ChatState.term-raw("\u{1b}[5~"); return accept; }
+            if e.text == Key.PageDown { ChatState.term-raw("\u{1b}[6~"); return accept; }
             if e.text == Key.Escape { ChatState.term-raw("\u{1b}"); return accept; }
-            if e.text == Key.Tab { ChatState.term-raw("\u{9}"); return accept; }
-            if e.text == Key.UpArrow { ChatState.term-raw("\u{1b}[A"); return accept; }
-            if e.text == Key.DownArrow { ChatState.term-raw("\u{1b}[B"); return accept; }
-            if e.text == Key.RightArrow { ChatState.term-raw("\u{1b}[C"); return accept; }
-            if e.text == Key.LeftArrow { ChatState.term-raw("\u{1b}[D"); return accept; }
-            ChatState.term-input(e.text); return accept;
+            if e.text == Key.Tab {
+                if e.modifiers.shift { ChatState.term-raw("\u{1b}[Z"); }
+                else { ChatState.term-raw("\u{9}"); }
+                return accept;
+            }
+            if e.modifiers.control || e.modifiers.alt || e.modifiers.meta {
+                ChatState.terminal-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                return accept;
+            }
+            ChatState.terminal-key(e.text, false, false, false, false); return accept;
         }
         TouchArea { clicked => { fs.focus(); } }
     }
@@ -423,6 +467,8 @@ export component AppWindow inherits Window {
     callback correct-rule();
     callback cancel-correction();
     callback project-open(string);
+    callback pick-project();
+    callback pick-attachment();
     callback session-picked(string);
     callback attach-submit(string);
     callback attach-remove(string);
@@ -446,6 +492,7 @@ export component AppWindow inherits Window {
     callback window-action(int);
     callback terminal-send(string);
     callback terminal-raw(string);
+    callback terminal-key(string, bool, bool, bool, bool);
     callback terminal-enter();
     callback terminal-close();
     callback terminal-background();
@@ -530,6 +577,11 @@ export component AppWindow inherits Window {
                 tabs := HorizontalLayout { spacing: 0px; horizontal-stretch: 0; alignment: start;
                     for t[i] in Shell.tabs: Tab { info: t; active: i == Shell.active; next-active: i + 1 == Shell.active; last: i == Shell.tabs.length - 1;
                         select => { Shell.tab-select(i); } close => { Shell.tab-close(i); } }
+                    VerticalLayout { alignment: center; padding-left: 4px;
+                        Rectangle { width: 32px; height: 32px;
+                            IconBtn { icon: @image-url("../assets/lucide/folder.svg"); hint: "Открыть рабочий каталог разработки"; activated => { root.pick-project(); } }
+                        }
+                    }
                     VerticalLayout { alignment: center; padding-left: 4px;
                         Rectangle { width: 32px; height: 32px;
                             IconBtn { icon: @image-url("../assets/lucide/plus.svg"); hint: "Новая вкладка: чат или интернет · Ctrl+T — чат"; activated => { newtab.show(); } }

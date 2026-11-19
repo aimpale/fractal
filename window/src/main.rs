@@ -41,6 +41,10 @@ use std::time::{Duration, Instant};
 slint::include_modules!();
 // grokbot: approved static r4 window drawn over the bridge facade.
 mod r4;
+// Root-owned native Windows file/folder dialog. This module is supplied by
+// root; the window only consumes the two typed calls below.
+mod file_picker;
+mod picker_ui;
 
 mod terminal;
 
@@ -1032,6 +1036,60 @@ fn snapshot_requires_close(snapshot: &terminal::RemoteSnapshot) -> bool {
     snapshot.finished
 }
 
+/// One terminal key event. Multi-character input (a paste or IME commit) is
+/// wrapped in bracketed paste so embedded newlines cannot submit early. Control
+/// and meta modifiers become the bytes a native terminal expects; unknown
+/// non-printable events are dropped rather than guessed.
+fn terminal_key_sequence(text: &str, control: bool, alt: bool, _shift: bool, meta: bool) -> Option<String> {
+    if text.is_empty() { return None; }
+    if text.chars().count() > 1 || text.contains('\n') || text.contains('\r') {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        return Some(format!("\x1b[200~{normalized}\x1b[201~"));
+    }
+    let ch = text.chars().next()?;
+    let control_byte = |ch: char| -> Option<u8> {
+        match ch {
+            'a'..='z' => Some(ch as u8 & 0x1f),
+            'A'..='Z' => Some(ch as u8 & 0x1f),
+            '[' => Some(0x1b), '\\' => Some(0x1c), ']' => Some(0x1d),
+            '^' => Some(0x1e), '_' => Some(0x1f), '?' => Some(0x7f),
+            _ => None,
+        }
+    };
+    let mut bytes = Vec::new();
+    if control || alt || meta {
+        if alt || meta { bytes.push(0x1b); }
+        if control {
+            if let Some(byte) = control_byte(ch) { bytes.push(byte); }
+            else { return None; }
+        } else {
+            let mut buffer = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+        }
+    } else {
+        let mut buffer = [0u8; 4];
+        bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn attachment_state_label(state: &str) -> &'static str {
+    match state {
+        "chosen" => "выбран",
+        "preparing" => "готовится",
+        "staged" => "готов",
+        "failed" => "ошибка",
+        "remove_pending" => "снимаю",
+        "remove_unknown" => "снятие неизвестно",
+        "removed" => "снят",
+        _ => "состояние неизвестно",
+    }
+}
+
+fn attachment_title(chip: &desk::AttachmentChip) -> String {
+    format!("{} · {}", chip.name, attachment_state_label(&chip.state))
+}
+
 fn terminal_write_payload(terminal_id: &str, renderer_token: &str, data: &str) -> Value {
     serde_json::json!({
         "terminal_id": terminal_id,
@@ -1301,6 +1359,31 @@ mod terminal_state_tests {
         desk.set_terminal_state("A", "T-A", false, false);
         assert!(!desk.sessions[0].terminal_alive);
         assert!(!desk.sessions[0].terminal_background);
+    }
+
+    #[test]
+    fn terminal_keys_preserve_modifiers_and_paste_is_bracketed() {
+        assert_eq!(terminal_key_sequence("c", true, false, false, false).as_deref(), Some("\u{3}"));
+        assert_eq!(terminal_key_sequence("C", true, false, true, false).as_deref(), Some("\u{3}"));
+        assert_eq!(terminal_key_sequence("x", false, true, false, false).as_deref(), Some("\u{1b}x"));
+        assert_eq!(terminal_key_sequence("x", false, false, false, true).as_deref(), Some("\u{1b}x"));
+        assert_eq!(terminal_key_sequence("x", true, true, false, false).as_deref(), Some("\u{1b}\u{18}"));
+        assert_eq!(terminal_key_sequence("я", false, false, false, false).as_deref(), Some("я"));
+        assert_eq!(terminal_key_sequence("a\r\nb", false, false, false, false).as_deref(),
+            Some("\u{1b}[200~a\nb\u{1b}[201~"));
+        assert_eq!(terminal_key_sequence("1", true, false, false, false), None);
+    }
+
+    #[test]
+    fn attachment_titles_expose_ready_and_error_state() {
+        let chip = |state: &str, note: &str| desk::AttachmentChip {
+            local_id: "local".into(), path: "C:\\work\\a.txt".into(), id: "att".into(),
+            name: "a.txt".into(), revision: 1, sha256: "abc".into(), mime: "text/plain".into(),
+            size_bytes: 4, origin: "explicit_user_file".into(), state: state.into(), note: note.into(),
+        };
+        assert_eq!(attachment_title(&chip("staged", "")), "a.txt · готов");
+        assert_eq!(attachment_title(&chip("failed", "boom")), "a.txt · ошибка");
+        assert!(attachment_title(&chip("failed", "boom")).contains("ошибка"));
     }
 
     #[test]
@@ -4167,6 +4250,12 @@ impl Ui {
         let _ = self.terminal_send_input(text);
     }
 
+    fn terminal_key(&mut self, text: &str, control: bool, alt: bool, shift: bool, meta: bool) {
+        if let Some(sequence) = terminal_key_sequence(text, control, alt, shift, meta) {
+            self.terminal_send(&sequence);
+        }
+    }
+
     fn terminal_enter(&mut self) {
         if self.pending_terminal_return.is_some() {
             self.terminal_status = "Ввод удерживается до accepted terminal.lease owner gui".into();
@@ -4601,11 +4690,15 @@ impl Ui {
             self.status = "Нет сессии для вложения".into();
             return;
         };
-        match self.desk.stage_attachment(&session_id, &path) {
+        self.attach_file_to(&session_id, path);
+    }
+
+    fn attach_file_to(&mut self, session_id: &str, path: String) {
+        match self.desk.stage_attachment(session_id, &path) {
             Err(error) => self.status = error,
             Ok((local_id, intent)) => match self.dispatch_intent(intent) {
                 Ok(request_id) => {
-                    if let Err(error) = self.desk.bind_prepare(request_id, &session_id, &local_id) {
+                    if let Err(error) = self.desk.bind_prepare(request_id, session_id, &local_id) {
                         self.status = error;
                     } else {
                         self.status = "Файл выбран. Жду prepare. Исходный файл не читается соседним каталогом.".into();
@@ -5781,8 +5874,10 @@ impl Ui {
         let chips = self.desk.attachments.get(&session.id).cloned().unwrap_or_default();
         ui.set_attachments(ui_choices(ui.get_attachments(), chips.iter().filter(|chip| chip.state != "removed").map(|chip| ChoiceEntry {
             id: chip.local_id.clone().into(),
-            title: format!("{} · {}", chip.name, chip.note).into(),
-            detail: if chip.path.is_empty() { chip.state.clone().into() } else { format!("{} · {}", chip.state, chip.path).into() },
+            title: attachment_title(chip).into(),
+            detail: if !chip.note.is_empty() { chip.note.clone().into() }
+                else if chip.path.is_empty() { chip.state.clone().into() }
+                else { format!("{} · {}", attachment_state_label(&chip.state), chip.path).into() },
         }).collect()));
         let unknown_message = session.messages.iter().any(|message| message.status == "unknown");
         let recovery = match self.desk.recovery_offer(&session.id, session.in_flight.as_deref(), unknown_message) {
@@ -6049,6 +6144,15 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
     {
         let weak = ui.as_weak();
         let state = state.clone();
+        ui.on_terminal_key(move |text, control, alt, shift, meta| { if let Some(ui) = weak.upgrade() {
+            let mut st = state.borrow_mut();
+            st.terminal_key(&text, control, alt, shift, meta);
+            st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
         ui.on_terminal_enter(move || { if let Some(ui) = weak.upgrade() {
             let mut st = state.borrow_mut();
             st.terminal_enter();
@@ -6129,6 +6233,52 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
                 }
             }
             st.sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_pick_attachment(move || { if let Some(ui) = weak.upgrade() {
+            let (session, edit, epoch) = { let st = state.borrow(); (st.active_id(), st.desk.view_edit(), st.client.host_epoch) };
+            let state = state.clone();
+            picker_ui::pick(&ui, file_picker::PickerKind::File, move |ui, result| {
+            let mut st = state.borrow_mut();
+            match result {
+                Ok(Some(path)) => {
+                    if session != st.active_id() || edit != st.desk.view_edit() || epoch != st.client.host_epoch {
+                        st.status = "Выбор файла устарел: вкладка сменилась, черновик не изменён".into();
+                    } else if let Some(session) = session {
+                        st.attach_file_to(&session, path.display().to_string());
+                    } else {
+                        st.status = "Нет сессии для вложения".into();
+                    }
+                }
+                Ok(None) => st.status = "Выбор файла отменён; черновик сохранён".into(),
+                Err(error) => st.status = short_chars(&format!("Файл не выбран: {error}"), 300),
+            }
+            st.sync(&ui);
+            });
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_pick_project(move || { if let Some(ui) = weak.upgrade() {
+            let (session, edit, epoch) = { let st = state.borrow(); (st.active_id(), st.desk.view_edit(), st.client.host_epoch) };
+            let state = state.clone();
+            picker_ui::pick(&ui, file_picker::PickerKind::Folder, move |ui, result| {
+            let mut st = state.borrow_mut();
+            match result {
+                Ok(Some(path)) => {
+                    if session != st.active_id() || edit != st.desk.view_edit() || epoch != st.client.host_epoch {
+                        st.status = "Выбор каталога устарел: вкладка сменилась, текущая работа сохранена".into();
+                    } else {
+                        st.open_project(path.display().to_string());
+                    }
+                }
+                Ok(None) => st.status = "Выбор каталога отменён; текущая вкладка сохранена".into(),
+                Err(error) => st.status = short_chars(&format!("Каталог не выбран: {error}"), 300),
+            }
+            st.sync(&ui);
+            });
         }});
     }
     {

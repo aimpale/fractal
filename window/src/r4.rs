@@ -464,8 +464,7 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); cs.on_model_picked(move |id| { if let Some(ui) = w.upgrade() { ui.invoke_model_picked(id); } }); }
     { let w = ui.as_weak(); cs.on_effort_picked(move |id| { if let Some(ui) = w.upgrade() { ui.invoke_effort_picked(id); } }); }
     { let w = ui.as_weak(); cs.on_attach(move || { if let Some(ui) = w.upgrade() {
-        // The bridge prepares attachments from a path; the r4 picker dialog is not wired yet.
-        toast(&ui, "Вложение: перетащите путь файла в поле ввода — системный диалог выбора ещё не подключён");
+        ui.invoke_pick_attachment();
     } }); }
     { let w = ui.as_weak(); cs.on_attach_remove(move |id| { if let Some(ui) = w.upgrade() { ui.invoke_attach_remove(id); } }); }
     { let w = ui.as_weak(); cs.on_context_action(move |id| { if let Some(ui) = w.upgrade() {
@@ -521,6 +520,7 @@ pub fn bind(ui: &AppWindow) {
 
     { let w = ui.as_weak(); cs.on_term_input(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_send(t); } }); }
     { let w = ui.as_weak(); cs.on_term_raw(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_raw(t); } }); }
+    { let w = ui.as_weak(); cs.on_terminal_key(move |t, ctrl, alt, shift, meta| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_key(t, ctrl, alt, shift, meta); } }); }
     { let w = ui.as_weak(); cs.on_term_enter(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_enter(); } }); }
     { let w = ui.as_weak(); cs.on_terminal_background(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_background(); } }); }
 

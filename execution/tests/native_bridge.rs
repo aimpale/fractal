@@ -75,7 +75,7 @@ fn spawn_upstream(path: &Path) -> mpsc::Receiver<WebSocket<UnixStream>> {
             if let Ok(socket) = tungstenite::accept(stream) {
                 let _ = socket
                     .get_ref()
-                    .set_read_timeout(Some(Duration::from_secs(3)));
+                    .set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = sender.send(socket);
             }
         }
@@ -92,7 +92,7 @@ fn spawn_upstream_n(path: &Path, count: usize) -> mpsc::Receiver<WebSocket<UnixS
             let Ok(socket) = tungstenite::accept(stream) else { continue };
             let _ = socket
                 .get_ref()
-                .set_read_timeout(Some(Duration::from_secs(3)));
+                .set_read_timeout(Some(Duration::from_secs(10)));
             if sender.send(socket).is_err() {
                 break;
             }
@@ -181,7 +181,7 @@ fn connect_tui(path: &Path) -> WebSocket<UnixStream> {
     let socket = native_socket::connect(path, Duration::from_secs(3)).unwrap();
     let _ = socket
         .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(3)));
+        .set_read_timeout(Some(Duration::from_secs(10)));
     socket
 }
 
@@ -192,7 +192,7 @@ fn connect_tui_retry(path: &Path) -> WebSocket<UnixStream> {
             Ok(socket) => {
                 let _ = socket
                     .get_ref()
-                    .set_read_timeout(Some(Duration::from_secs(3)));
+                    .set_read_timeout(Some(Duration::from_secs(10)));
                 return socket;
             }
             Err(error) if Instant::now() < deadline => {

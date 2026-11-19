@@ -71,6 +71,61 @@ fn cursor_and_owned_child_exit_are_observed() {
 }
 
 #[test]
+fn snapshot_preserves_styles_cursor_and_survives_resize() {
+    let mut terminal = ManagedTerminal::start(spec(
+        "powershell.exe",
+        &["-NoProfile", "-NoLogo"],
+    ))
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    // The command is caller-supplied raw input; the primitive adds no bytes.
+    terminal
+        .write(b"Write-Host 'STYLE_MENU' -ForegroundColor Red\r\n")
+        .unwrap();
+    wait_for_text(&mut terminal, "STYLE_MENU");
+    let before = terminal.snapshot();
+    assert_eq!(before.cols, 80);
+    assert_eq!(before.rows, 24);
+    assert_eq!(before.cells.len(), 80 * 24);
+    assert!(before.cursor.visible, "cursor must stay visible");
+    let default_fg = before
+        .cells
+        .iter()
+        .find(|cell| cell.text == " ")
+        .map(|cell| cell.fg.clone());
+    assert!(
+        before.cells.iter().any(|cell| {
+            cell.text == "S" && Some(&cell.fg) != default_fg.as_ref()
+        }),
+        "visible native-menu color/style must survive export: {:?}",
+        before.cells.iter().filter(|cell| cell.text == "S").collect::<Vec<_>>()
+    );
+
+    terminal.resize(100, 30).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let after = terminal.snapshot();
+        if after.cols == 100 && after.rows == 30 {
+            assert!(after.text.contains("STYLE_MENU"), "resize must not lose text");
+            assert_eq!(after.cells.len(), 100 * 30);
+            assert!(
+                after.cells.iter().any(|cell| {
+                    cell.text == "S" && Some(&cell.fg) != default_fg.as_ref()
+                }),
+                "resize must not lose the visible style"
+            );
+            assert!(after.cursor.line < 30 && after.cursor.column < 100);
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("VT did not resize: {}x{}", after.cols, after.rows);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    terminal.stop();
+}
+
+#[test]
 fn stop_of_a_running_shell_is_bounded() {
     let mut terminal = ManagedTerminal::start(spec("cmd.exe", &[])).unwrap();
     std::thread::sleep(Duration::from_millis(150));
