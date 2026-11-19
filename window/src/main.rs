@@ -962,6 +962,7 @@ fn terminal_should_attach(hosted: &HostedView) -> bool {
 
 fn remote_snapshot_is_current(current: &terminal::RemoteSnapshot, incoming: &terminal::RemoteSnapshot) -> bool {
     incoming.terminal_id == current.terminal_id && incoming.revision >= current.revision
+        && (!current.finished || incoming.finished)
 }
 
 fn snapshot_requires_close(snapshot: &terminal::RemoteSnapshot) -> bool {
@@ -1299,6 +1300,10 @@ mod terminal_state_tests {
         let finished = terminal::RemoteSnapshot { finished: true, ..Default::default() };
         assert!(!snapshot_requires_close(&running));
         assert!(snapshot_requires_close(&finished));
+        let newer_running = terminal::RemoteSnapshot { revision: 1, ..running.clone() };
+        assert!(!remote_snapshot_is_current(&finished, &newer_running));
+        let newer_finished = terminal::RemoteSnapshot { revision: 1, ..finished.clone() };
+        assert!(remote_snapshot_is_current(&finished, &newer_finished));
 
         let binding = binding();
         let gui_view = fractal_execution::presentation::TerminalView {
@@ -4189,6 +4194,12 @@ impl Ui {
                     self.terminal_status = "Terminate receipt не содержит observed hosted_alive=false; композер остаётся заблокирован".into();
                     return;
                 }
+                // A confirmed dead terminal cannot become live again under
+                // the same ID. Keep its renderer only for guarded handback.
+                if let Some(terminal) = self.terminal.as_mut() {
+                    terminal.snapshot.finished = true;
+                }
+                self.desk.set_terminal_state(&pending.session_id, &pending.terminal_id, false, false);
                 let mut contract = pending.contract.clone();
                 contract.merge(&view_contract);
                 self.begin_terminate_handback(&pending, contract);
@@ -5064,8 +5075,8 @@ impl Ui {
                 rows.extend(children.into_iter().map(|(id,_,title,provider)| {
                     let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
                     let current = self.terminal.as_ref().filter(|terminal| terminal.session_id == *id);
-                    let (alive, background) = if current.is_some() {
-                        (true, self.terminal_background)
+                    let (alive, background) = if let Some(current) = current {
+                        (!current.snapshot.finished, !current.snapshot.finished && self.terminal_background)
                     } else {
                         (terminal.is_some_and(|row| row.terminal_alive), terminal.is_some_and(|row| row.terminal_background))
                     };
@@ -5084,8 +5095,8 @@ impl Ui {
             .map(|(id,_,title,provider)| {
                 let terminal = self.desk.sessions.iter().find(|row| row.id == *id);
                 let current = self.terminal.as_ref().filter(|terminal| terminal.session_id == *id);
-                let (alive, background) = if current.is_some() {
-                    (true, self.terminal_background)
+                let (alive, background) = if let Some(current) = current {
+                    (!current.snapshot.finished, !current.snapshot.finished && self.terminal_background)
                 } else {
                     (terminal.is_some_and(|row| row.terminal_alive), terminal.is_some_and(|row| row.terminal_background))
                 };
