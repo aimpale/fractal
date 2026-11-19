@@ -293,7 +293,27 @@ component TermView inherits Rectangle {
             ChatState.terminal-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
             return accept;
         }
-        TouchArea { clicked => { fs.focus(); } }
+        TouchArea {
+            mouse-cursor: ChatState.term-grid ? text : default;
+            // Match the real grid's measured advance and Flickable offsets.
+            // Pointer coordinates stay cell-addressed; no native mouse bytes.
+            property <length> content-x: Math.min(0px, (parent.width - 16px) - Math.max(parent.width - 16px, ChatState.term-cols * cell-w + 8px));
+            property <length> content-y: Math.min(0px, (parent.height - 46px) - Math.max(parent.height - 46px, ChatState.term-rows * cell-h + 8px));
+            property <int> grid-column-index: Math.floor((self.mouse-x - 8px - self.content-x) / cell-w);
+            property <int> grid-row-index: Math.floor((self.mouse-y - 38px - self.content-y) / cell-h);
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left {
+                    if e.kind == PointerEventKind.down {
+                        fs.focus();
+                        if ChatState.term-grid && self.mouse-x >= 8px && self.mouse-y >= 38px && self.mouse-x < self.width - 8px && self.mouse-y < self.height - 8px {
+                            ChatState.terminal-pointer(0, self.grid-row-index, self.grid-column-index);
+                        } else { ChatState.terminal-pointer(3, 0, 0); }
+                    }
+                    if e.kind == PointerEventKind.up { ChatState.terminal-pointer(2, self.grid-row-index, self.grid-column-index); }
+                }
+            }
+            moved => { if self.pressed && ChatState.term-grid { ChatState.terminal-pointer(1, self.grid-row-index, self.grid-column-index); } }
+        }
     }
     if ChatState.term-returning: Rectangle { background: Palette.term-bg.transparentize(0.2);
         Caption { text: "возвращаю управление…"; font-size: 12.5px; color: Palette.secondary; }

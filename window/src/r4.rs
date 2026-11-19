@@ -29,6 +29,7 @@ struct R4 {
     terminal_projection: Option<RemoteSnapshot>,
     /// Snapshot currently shown in the terminal grid (dedupes model rebuilds).
     terminal_displayed: Option<RemoteSnapshot>,
+    terminal_mouse_selection: crate::terminal::MouseSelection,
 }
 
 thread_local! { static ST: RefCell<R4> = RefCell::new(R4::default()); }
@@ -321,7 +322,27 @@ impl From<DisplaySpan> for TermSpan {
 /// Bridge -> projection input. Only the active owner of this terminal publishes
 /// its snapshot here; a foreign tab's snapshot never reaches the grid.
 pub fn set_terminal_projection(snapshot: Option<RemoteSnapshot>) {
-    ST.with(|cell| cell.borrow_mut().terminal_projection = snapshot);
+    ST.with(|cell| {
+        let mut state=cell.borrow_mut();
+        state.terminal_mouse_selection.reconcile(snapshot.as_ref());
+        state.terminal_projection=snapshot;
+    });
+}
+
+/// Local selection can only be copied for the same currently bound terminal.
+pub fn selected_terminal_text(terminal_id: &str) -> Option<String> {
+    ST.with(|cell| {
+        let state=cell.borrow();
+        let snapshot=state.terminal_projection.as_ref().filter(|snapshot|snapshot.terminal_id==terminal_id)?;
+        state.terminal_mouse_selection.text_for(snapshot)
+    })
+}
+
+fn selected_projection(snapshot: Option<RemoteSnapshot>, selection: &crate::terminal::MouseSelection) -> Option<RemoteSnapshot> {
+    snapshot.map(|mut snapshot| {
+        if let Some(range)=selection.selection_for(&snapshot) { snapshot.selection=Some(range); }
+        snapshot
+    })
 }
 
 fn apply_terminal_projection(cs: &ChatState, snapshot: Option<&RemoteSnapshot>) {
@@ -491,7 +512,7 @@ pub fn project(ui: &AppWindow) {
             cs.set_term_status(ui.get_terminal_status());
         }
         // ---- terminal projection: only the active owner's real grid ----
-        let projected = st.terminal_projection.clone();
+        let projected = selected_projection(st.terminal_projection.clone(),&st.terminal_mouse_selection);
         if term_in_window {
             if st.terminal_displayed.as_ref() != projected.as_ref() {
                 st.terminal_displayed = projected.clone();
@@ -827,6 +848,14 @@ pub fn bind(ui: &AppWindow) {
 
     { let w = ui.as_weak(); cs.on_term_input(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_send(t); } }); }
     { let w = ui.as_weak(); cs.on_term_raw(move |t| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_raw(t); } }); }
+    { let w = ui.as_weak(); cs.on_terminal_pointer(move |phase,line,column| { if let Some(ui) = w.upgrade() {
+        let changed=ST.with(|cell| {
+            let mut state=cell.borrow_mut();
+            let snapshot=state.terminal_projection.clone();
+            state.terminal_mouse_selection.pointer(snapshot.as_ref(),phase,line,column)
+        });
+        if changed { project(&ui); }
+    } }); }
     { let w = ui.as_weak(); cs.on_terminal_key(move |t, ctrl, alt, shift, meta| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_key(t, ctrl, alt, shift, meta); } }); }
     { let w = ui.as_weak(); cs.on_terminal_key_name(move |t, ctrl, alt, shift, meta| { if let Some(ui) = w.upgrade() { ui.invoke_terminal_key_name(t, ctrl, alt, shift, meta); } }); }
     { let w = ui.as_weak(); cs.on_term_enter(move || { if let Some(ui) = w.upgrade() { ui.invoke_terminal_enter(); } }); }
@@ -929,6 +958,40 @@ mod terminal_projection_tests {
         snapshot.cursor.as_mut().unwrap().line = 99;
         let grid = display_grid(&snapshot).expect("grid");
         assert!(!grid.cursor_visible, "an out-of-grid cursor is not invented");
+    }
+
+    #[test]
+    fn mouse_selection_highlights_real_cells_without_replacing_native_cursor_or_source() {
+        let mut source=snapshot();source.selection=None;
+        let mut mouse=crate::terminal::MouseSelection::default();
+        mouse.pointer(Some(&source),0,0,0);mouse.pointer(Some(&source),2,0,1);
+        let selected=selected_projection(Some(source.clone()),&mouse).unwrap();
+        let painted=display_grid(&selected).unwrap();
+        assert_eq!(painted.spans.iter().filter(|span|span.selected).map(|span|span.cell_count).sum::<i32>(),2);
+        assert_eq!(mouse.text_for(&source).as_deref(),Some("ab"));
+        assert_eq!(selected.cursor,source.cursor);
+        assert_eq!(selected.cells,source.cells);
+        assert!(source.selection.is_none());
+        mouse.pointer(Some(&source),3,0,0);
+        assert_eq!(selected_projection(Some(source.clone()),&mouse),Some(source));
+    }
+
+    #[test]
+    fn local_copy_resolves_only_the_current_projected_terminal_and_cells() {
+        let mut source=snapshot();source.selection=None;
+        set_terminal_projection(Some(source.clone()));
+        ST.with(|cell| {
+            let mut state=cell.borrow_mut();
+            state.terminal_mouse_selection.pointer(Some(&source),0,0,0);
+            state.terminal_mouse_selection.pointer(Some(&source),2,0,1);
+        });
+        assert_eq!(selected_terminal_text("terminal-real").as_deref(),Some("ab"));
+        assert!(selected_terminal_text("another-terminal").is_none());
+        source.cells[1].text="updated".into();
+        set_terminal_projection(Some(source));
+        assert!(selected_terminal_text("terminal-real").is_none());
+        set_terminal_projection(None);
+        assert!(selected_terminal_text("terminal-real").is_none());
     }
 
     #[test]

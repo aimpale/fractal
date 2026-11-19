@@ -137,6 +137,10 @@ impl RemoteSnapshot {
     /// selection or no complete grid. No cell is synthesized.
     pub fn selection_text(&self) -> Option<String> {
         let selection = self.selection.as_ref()?;
+        self.text_in_selection(selection)
+    }
+
+    pub fn text_in_selection(&self, selection: &PtySelection) -> Option<String> {
         let grid = self.complete_grid()?;
         let mut out = String::new();
         let mut wrote_row = false;
@@ -149,16 +153,83 @@ impl RemoteSnapshot {
                 }
                 row_selected = true;
                 if let Some(cell) = grid.cell(line, column) {
-                    row.push_str(&cell.text);
+                    // A wide glyph's spacer is a grid position, not a second
+                    // character to put on the clipboard.
+                    if cell.flags & (0x0040 | 0x0400) == 0 { row.push_str(&cell.text); }
                 }
             }
             if row_selected {
-                if wrote_row { out.push('\n'); }
+                // Alacritty's WRAPLINE marks a visual continuation of the
+                // same logical line. A rectangular selection still has rows.
+                let soft_wrap=line>0 && grid.cell(line-1,grid.cols-1).is_some_and(|cell|cell.flags&0x0010!=0);
+                if wrote_row && (selection.is_block || !soft_wrap) { out.push('\n'); }
                 out.push_str(&row);
                 wrote_row = true;
             }
         }
         (!out.is_empty() || wrote_row).then_some(out)
+    }
+}
+
+/// Window-local text selection from actual displayed cells. This never sends
+/// mouse bytes to the native program or pretends to be its VT selection.
+/// The capture is fenced to terminal identity, geometry and cell contents;
+/// cursor-only/revision-only updates preserve a user's drag.
+#[derive(Clone, Debug, Default)]
+pub struct MouseSelection {
+    source: Option<RemoteSnapshot>,
+    anchor: (usize, usize),
+    head: (usize, usize),
+    dragging: bool,
+    moved: bool,
+}
+
+impl MouseSelection {
+    fn agrees_with(&self, snapshot: &RemoteSnapshot) -> bool {
+        self.source.as_ref().is_some_and(|source|
+            source.terminal_id == snapshot.terminal_id && source.cols == snapshot.cols
+            && source.rows == snapshot.rows && source.cells == snapshot.cells)
+    }
+
+    pub fn reconcile(&mut self, snapshot: Option<&RemoteSnapshot>) {
+        if !snapshot.is_some_and(|snapshot| self.agrees_with(snapshot)) { *self = Self::default(); }
+    }
+
+    /// 0=left down, 1=drag move, 2=left up, 3=clear. Coordinates name real
+    /// cells after the view maps measured font metrics and viewport offsets.
+    pub fn pointer(&mut self, snapshot: Option<&RemoteSnapshot>, phase: i32, line: i32, column: i32) -> bool {
+        if phase == 3 { let changed=self.source.is_some(); *self=Self::default(); return changed; }
+        self.reconcile(snapshot);
+        let Some(snapshot)=snapshot else { return false; };
+        let Some(grid)=snapshot.complete_grid() else { return false; };
+        if phase == 0 {
+            let previous=self.source.is_some();
+            *self=Self::default();
+            if line<0 || column<0 || line as usize>=grid.rows || column as usize>=grid.cols { return previous; }
+            self.source=Some(snapshot.clone());
+            self.anchor=(line as usize,column as usize);self.head=self.anchor;self.dragging=true;
+            return true;
+        }
+        if !self.dragging || !matches!(phase,1|2) { return false; }
+        let head=(line.clamp(0,grid.rows as i32-1) as usize,column.clamp(0,grid.cols as i32-1) as usize);
+        let changed=self.head!=head || phase==2;
+        self.head=head;self.moved|=head!=self.anchor;
+        if phase==2 { self.dragging=false; if !self.moved { *self=Self::default(); } }
+        changed
+    }
+
+    pub fn selection_for(&self, snapshot: &RemoteSnapshot) -> Option<PtySelection> {
+        if !self.moved || !self.agrees_with(snapshot) { return None; }
+        let grid=snapshot.complete_grid()?;
+        let normalize=|(line,column):(usize,usize)| {
+            if column>0 && grid.cell(line,column).is_some_and(|cell|cell.flags&0x0040!=0) {(line,column-1)} else {(line,column)}
+        };
+        let start=normalize(self.anchor);let end=normalize(self.head);
+        Some(PtySelection{start_line:start.0 as u32,start_column:start.1 as u32,end_line:end.0 as u32,end_column:end.1 as u32,is_block:false})
+    }
+
+    pub fn text_for(&self, snapshot: &RemoteSnapshot) -> Option<String> {
+        snapshot.text_in_selection(&self.selection_for(snapshot)?)
     }
 }
 
@@ -183,6 +254,83 @@ pub fn selection_contains(selection: &PtySelection, line: usize, column: usize) 
             ((end_line, end_column), (start_line, start_column))
         };
         start <= (line, column) && (line, column) <= end
+    }
+}
+
+#[cfg(test)]
+mod mouse_selection_tests {
+    use super::*;
+
+    fn grid() -> RemoteSnapshot {
+        let cells=["a","b","你"," ","e\u{301}"," ","c","d","e","f","g"," "]
+            .into_iter().enumerate().map(|(index,text)|PtyCell {
+                text:text.into(),fg:PtyColor::Named{index:256},bg:PtyColor::Named{index:257},
+                flags:match index {2=>0x20,3=>0x40,_=>0},underline_color:None,
+            }).collect();
+        RemoteSnapshot{terminal_id:"owned-terminal".into(),text:"ab你 e\u{301} \ncdefg ".into(),cols:6,rows:2,cells,revision:1,..Default::default()}
+    }
+
+    #[test]
+    fn drag_in_both_directions_copies_real_rows_and_combining_glyphs() {
+        let snapshot=grid();
+        for (start,end) in [((0,1),(1,2)),((1,2),(0,1))] {
+            let mut mouse=MouseSelection::default();
+            assert!(mouse.pointer(Some(&snapshot),0,start.0,start.1));
+            assert!(mouse.pointer(Some(&snapshot),1,end.0,end.1));
+            assert!(mouse.pointer(Some(&snapshot),2,end.0,end.1));
+            assert_eq!(mouse.text_for(&snapshot).as_deref(),Some("b你e\u{301} \ncde"));
+            assert!(snapshot.selection.is_none(),"local view selection mutated native snapshot");
+        }
+    }
+
+    #[test]
+    fn single_click_clears_and_wide_spacer_drag_copies_one_glyph() {
+        let snapshot=grid();let mut mouse=MouseSelection::default();
+        mouse.pointer(Some(&snapshot),0,0,2);
+        mouse.pointer(Some(&snapshot),2,0,3);
+        assert_eq!(mouse.text_for(&snapshot).as_deref(),Some("你"));
+        mouse.pointer(Some(&snapshot),0,0,0);
+        mouse.pointer(Some(&snapshot),2,0,0);
+        assert!(mouse.selection_for(&snapshot).is_none());
+        assert!(mouse.text_for(&snapshot).is_none());
+    }
+
+    #[test]
+    fn cursor_only_poll_preserves_but_foreign_terminal_changed_cells_or_geometry_clear() {
+        let snapshot=grid();let mut selected=MouseSelection::default();
+        selected.pointer(Some(&snapshot),0,0,0);selected.pointer(Some(&snapshot),2,0,1);
+        let mut cursor_only=snapshot.clone();cursor_only.revision+=1;
+        cursor_only.cursor=Some(PtyCursor{line:1,column:3,visible:true,shape:"beam".into()});
+        selected.reconcile(Some(&cursor_only));
+        assert_eq!(selected.text_for(&cursor_only).as_deref(),Some("ab"));
+        let mut foreign=snapshot.clone();foreign.terminal_id="another-terminal".into();
+        let mut mouse=selected.clone();mouse.reconcile(Some(&foreign));assert!(mouse.selection_for(&foreign).is_none());
+        let mut changed=snapshot.clone();changed.cells[1].text="new native output".into();
+        let mut mouse=selected.clone();mouse.reconcile(Some(&changed));assert!(mouse.text_for(&changed).is_none());
+        let mut resized=snapshot.clone();resized.cols=3;resized.rows=4;
+        let mut mouse=selected.clone();mouse.reconcile(Some(&resized));assert!(mouse.text_for(&resized).is_none());
+        selected.reconcile(None);assert!(selected.text_for(&snapshot).is_none());
+    }
+
+    #[test]
+    fn drag_clamps_to_real_grid_and_legacy_text_never_invents_cells() {
+        let snapshot=grid();let mut mouse=MouseSelection::default();
+        mouse.pointer(Some(&snapshot),0,0,1);mouse.pointer(Some(&snapshot),2,99,99);
+        assert_eq!(mouse.text_for(&snapshot).as_deref(),Some("b你e\u{301} \ncdefg "));
+        mouse.pointer(Some(&snapshot),0,-1,-1);assert!(mouse.text_for(&snapshot).is_none());
+        let legacy=RemoteSnapshot{text:"plain old host".into(),..Default::default()};
+        assert!(!mouse.pointer(Some(&legacy),0,0,0));assert!(mouse.text_for(&legacy).is_none());
+    }
+
+    #[test]
+    fn copy_keeps_hard_line_breaks_but_joins_real_vt_soft_wraps() {
+        let mut snapshot=grid();
+        let range=PtySelection{start_line:0,start_column:1,end_line:1,end_column:2,is_block:false};
+        assert_eq!(snapshot.text_in_selection(&range).as_deref(),Some("b你e\u{301} \ncde"));
+        snapshot.cells[5].flags|=0x0010;
+        assert_eq!(snapshot.text_in_selection(&range).as_deref(),Some("b你e\u{301} cde"));
+        let block=PtySelection{is_block:true,..range};
+        assert_eq!(snapshot.text_in_selection(&block).as_deref(),Some("b你\nde"));
     }
 }
 

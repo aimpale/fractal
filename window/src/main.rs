@@ -1187,6 +1187,8 @@ mod clipboard {
         fn EmptyClipboard() -> i32;
         fn GetClipboardData(format: u32) -> *mut c_void;
         fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
+        fn GetActiveWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -1195,6 +1197,7 @@ mod clipboard {
         fn GlobalFree(memory: *mut c_void) -> *mut c_void;
         fn GlobalLock(memory: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(memory: *mut c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
     }
 
     pub fn read_text() -> Option<String> {
@@ -1214,6 +1217,14 @@ mod clipboard {
     }
 
     pub fn write_text(text: &str) -> bool {
+        // EmptyClipboard needs a real owner window: opening with NULL is only
+        // suitable for reading and can make SetClipboardData fail. Use this
+        // UI thread's active owned window; never borrow another app's HWND.
+        let owner=unsafe { GetActiveWindow() };
+        if owner.is_null() { return false; }
+        let mut process=0;
+        unsafe { GetWindowThreadProcessId(owner,&mut process); }
+        if process!=unsafe { GetCurrentProcessId() } { return false; }
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>());
@@ -1222,7 +1233,7 @@ mod clipboard {
             if raw.is_null() { GlobalFree(handle); return false; }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len());
             GlobalUnlock(handle);
-            if OpenClipboard(std::ptr::null_mut()) == 0 { GlobalFree(handle); return false; }
+            if OpenClipboard(owner) == 0 { GlobalFree(handle); return false; }
             if EmptyClipboard() == 0 { CloseClipboard(); GlobalFree(handle); return false; }
             if SetClipboardData(CF_UNICODETEXT, handle).is_null() {
                 CloseClipboard();
@@ -1232,6 +1243,14 @@ mod clipboard {
             CloseClipboard();
             true
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn clipboard_copy_without_an_owned_ui_window_does_not_borrow_foreground() {
+        // This fresh worker has no HWND. The guard returns before opening or
+        // emptying the user's clipboard, even if another app is foreground.
+        assert!(!std::thread::spawn(||write_text("not-published-by-this-test")).join().unwrap());
     }
 }
 
@@ -4649,7 +4668,8 @@ impl Ui {
     fn terminal_copy(&mut self) {
         let text = self.terminal.as_ref()
             .filter(|terminal| self.state.active_session.as_deref() == Some(terminal.session_id.as_str()))
-            .and_then(|terminal| terminal.snapshot.selection_text());
+            .and_then(|terminal| r4::selected_terminal_text(&terminal.terminal_id)
+                .or_else(|| terminal.snapshot.selection_text()));
         let Some(text) = text else {
             self.terminal_status = "В терминале нет выделения".into();
             return;
