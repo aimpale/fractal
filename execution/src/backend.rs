@@ -1709,7 +1709,7 @@ fn spawn_command(
         prepare_only:false,prepared:false,baseline_processes:None,last_processes:None,activity_checked:Instant::now(),
         epoch,
         child,
-        stdin: BoundedWriter::spawn_with_limit(stdin, 1024 * 1024),
+        stdin: BoundedWriter::spawn_with_limit(stdin, crate::attachments::NATIVE_STDIN_FRAME_BYTES),
         closed: false,
         spawned_at: Instant::now(),
         spawn_ms,
@@ -2251,7 +2251,7 @@ fn send_acp_notification(a: &mut Acp, method: &str, params: Value) -> Result<(),
 
 /// Compose independently optional E1 blocks with the ordinary request text.
 /// A skipped memo or mark leaves the other block and the user text intact.
-fn compose_turn_input(memo: Option<&str>, mark: Option<&str>, text: &str) -> String {
+pub(crate) fn compose_turn_input(memo: Option<&str>, mark: Option<&str>, text: &str) -> String {
     let mut parts = Vec::new();
     if let Some(memo) = memo.filter(|value| !value.is_empty()) {
         parts.push(memo);
@@ -2263,6 +2263,31 @@ fn compose_turn_input(memo: Option<&str>, mark: Option<&str>, text: &str) -> Str
         parts.push(text);
     }
     parts.join("\n\n")
+}
+
+/// Validate the serialized turn against its actual carrier before a native
+/// write is attempted. Stdio includes the newline; WebSocket sends JSON text.
+pub(crate) fn admit_codex_input(
+    frame: &crate::attachments::CodexStdioFrame<'_>,
+    socket: bool,
+) -> Result<usize, String> {
+    if !socket {
+        return crate::attachments::admit_codex_stdio_frame(frame);
+    }
+    #[cfg(windows)]
+    {
+        let line = crate::attachments::codex_stdio_frame(frame)?;
+        let bytes = line.len() - 1;
+        let config = tungstenite::protocol::WebSocketConfig::default();
+        let limit = config.max_frame_size.unwrap_or(usize::MAX)
+            .min(crate::native_bridge::DEFAULT_MAX_MESSAGE_BYTES);
+        if bytes > limit {
+            return Err(format!("Composed turn is {bytes} bytes; the local socket frame limit is {limit}."));
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(windows))]
+    { Err("This build has no native Codex socket route.".into()) }
 }
 
 fn e1_digest(text: &str) -> String {
@@ -2475,6 +2500,30 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             );
             let input_bytes = input_text.len() as u64;
             let input_sha256 = e1_digest(&input_text);
+            #[cfg(windows)]
+            let socket = c.proc.ws_writer.is_some();
+            #[cfg(not(windows))]
+            let socket = false;
+            let admitted_size = u64::try_from(c.next_id)
+                .map_err(|_| "Native request sequence exhausted.".to_string())
+                .and_then(|id| admit_codex_input(&crate::attachments::CodexStdioFrame {
+                id,
+                thread_id: &thread_id,
+                model: &model,
+                effort: &effort,
+                input_text: &input_text,
+            }, socket));
+            if let Err(reason) = admitted_size {
+                c.current_attempt = None;
+                let _ = tx.send(Event::TurnUnwritten {
+                    attempt_id: attempt_id.clone(),
+                    reason: reason.clone(),
+                    memo_packet_id: admitted.as_ref().map(|(memo, _)| memo.packet_id.clone()),
+                    mark_event_id: written_mark.as_ref().map(|mark| mark.event_id.clone()),
+                });
+                turn_failed(tx, &attempt_id, reason);
+                return;
+            }
             let params = json!({
                 "threadId": thread_id.clone(),
                 "input": [{"type": "text", "text": input_text, "text_elements": []}],
@@ -5000,6 +5049,46 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_serialized_turn_is_unwritten_and_keeps_its_request_id() {
+        let mut actor = test_support::test_codex(unreachable_proc());
+        actor.thread_id = Some("actual-thread".into());
+        let original_id = actor.next_id;
+        let mut live = Live::Codex(actor);
+        let (tx, rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        // Newlines double in the JSON string; testing the raw prompt length misses this boundary.
+        handle_command(&mut live, Command::Prompt {
+            attempt_id: "large-attempt".into(),
+            text: "\n".repeat(crate::attachments::NATIVE_STDIN_FRAME_BYTES / 2),
+            model: "m".into(),
+            effort: "low".into(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnUnwritten {attempt_id, ..} if attempt_id == "large-attempt")));
+        assert!(!events.iter().any(|event| matches!(event, Event::WriterObserved { .. })));
+        let Live::Codex(actor) = live else { unreachable!() };
+        assert_eq!(actor.next_id, original_id);
+        assert!(!actor.pending.contains_key(&original_id));
+        assert!(actor.current_attempt.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn socket_turn_above_stdio_limit_uses_websocket_payload_length() {
+        let text = "x".repeat(crate::attachments::NATIVE_STDIN_FRAME_BYTES);
+        let frame = crate::attachments::CodexStdioFrame {
+            id: 17, thread_id: "t", model: "m", effort: "low", input_text: &text,
+        };
+        assert!(admit_codex_input(&frame, false).is_err());
+        let wire = codex_message(json!({"id": 17, "method":"turn/start", "params":{
+            "threadId":"t", "model":"m", "effort":"low",
+            "input":[{"type":"text","text":text,"text_elements":[]}]
+        }}));
+        assert_eq!(admit_codex_input(&frame, true).unwrap(), serde_json::to_vec(&wire).unwrap().len());
+    }
 
     #[test]
     fn codex_uncertain_write_observes_actual_writer_address_not_old_context() {
