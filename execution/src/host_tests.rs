@@ -4663,3 +4663,121 @@ fn late_writer_observation_cannot_change_the_next_attempt_ledger() {
     assert_eq!(live.turn.writer_thread.as_deref(), Some("thread-b"));
     assert_eq!(live.turn.ctx.as_ref().unwrap().native_session_id.as_deref(), Some("thread-b"));
 }
+
+fn working_attachment_prepare(f: &mut Fixture, session: &str, source: &std::path::Path) -> serde_json::Value {
+    let reply = f.host.handle_command(f.command(&new_id("attachment-prepare"), OP_ATTACHMENT_PREPARE,
+        serde_json::json!({"session_id":session}), serde_json::json!({"path":source.to_string_lossy()})));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    reply.receipt.result
+}
+
+fn working_attachment_draft(f: &mut Fixture, session: &str, text: &str) -> u64 {
+    let revision = f.host.state.session(session).unwrap().draft_revision;
+    let reply = f.host.handle_command(f.command(&new_id("attachment-draft"), OP_DRAFT_SET,
+        serde_json::json!({"session_id":session}), serde_json::json!({"text":text,"expected_draft_revision":revision,"client_edit_id":"working-attachment-edit"})));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    f.host.state.session(session).unwrap().draft_revision
+}
+
+fn working_attachment_send(f: &mut Fixture, session: &str, text: &str, refs: Vec<serde_json::Value>) -> CommandReceipt {
+    let target = f.host.state.session(session).unwrap();
+    let payload = serde_json::json!({"text":text,"expected_draft_revision":target.draft_revision,
+        "expected_config_revision":target.config_revision,"client_edit_id":target.draft_edit_id,"attachment_refs":refs});
+    f.host.handle_command(f.command(&new_id("attachment-send"), OP_CHAT_SEND, serde_json::json!({"session_id":session}),payload)).receipt
+}
+
+#[test]
+fn working_attachment_complete_95343_uses_single_list_and_preserves_neighbor() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary(); f.ready_codex(&session);
+    let head = "START-DOC\n"; let tail = "\nEND-DOC-95343: preserve the condition and its exception";
+    let body = format!("{head}{}{tail}", "x".repeat(95_343-head.len()-tail.len()));
+    assert_eq!(body.len(),95_343);
+    let source = f._dir.path().join("handoff.md"); std::fs::write(&source,&body).unwrap();
+    let other = f.host.state.new_session("codex").unwrap();
+    working_attachment_draft(&mut f,&other,"other tab draft");
+    let neighbor_source=f._dir.path().join("neighbor.md"); std::fs::write(&neighbor_source,"neighbor document").unwrap();
+    working_attachment_prepare(&mut f,&other,&neighbor_source);
+    let neighbor=serde_json::to_value(f.host.state.session(&other).unwrap()).unwrap();
+    let reference=working_attachment_prepare(&mut f,&session,&source);
+    assert_eq!(reference["size_bytes"],95_343);
+    assert_eq!(reference["sha256"],sha256(&body));
+    assert_eq!(f.host.state.session(&session).unwrap().attachments.len(),1);
+    working_attachment_draft(&mut f,&session,"use the whole selected document");
+    let sent=working_attachment_send(&mut f,&session,"use the whole selected document",vec![reference.clone()]);
+    assert_eq!(sent.outcome,"accepted","{}",sent.message);
+    let prompt=f.next_prompt(); assert!(prompt.contains(&body)); assert!(prompt.contains(tail));
+    assert!(!prompt.contains(source.to_str().unwrap()));
+    assert_eq!(serde_json::to_value(f.host.state.session(&other).unwrap()).unwrap(),neighbor);
+    let ctx=f.host.live.get(&session).unwrap().turn.ctx.as_ref().unwrap();
+    assert_eq!(ctx.project_path,f.host.state.project_of_session(&session).unwrap().path);
+    assert!(!ctx.project_path.contains("fractal-noproject-scratch"));
+    let stored=serde_json::to_value(&f.host.state).unwrap();
+    assert!(!stored.to_string().contains("carrier_attachments"));
+    let restored:AppState=serde_json::from_value(stored).unwrap();
+    assert_eq!(restored.session(&session).unwrap().attachments[0].size_bytes,95_343);
+    let removed=f.host.handle_command(f.command("working-remove",OP_ATTACHMENT_REMOVE,serde_json::json!({"session_id":session}),
+        serde_json::json!({"id":reference["id"],"revision":reference["revision"]})));
+    assert_eq!(removed.receipt.outcome,"accepted"); assert_eq!(std::fs::read_to_string(&source).unwrap(),body);
+    assert!(f.host.state.session(&session).unwrap().attachments.is_empty());
+    assert_eq!(serde_json::to_value(f.host.state.session(&other).unwrap()).unwrap(),neighbor);
+}
+
+#[test]
+fn working_attachment_cross_session_metadata_and_stale_source_preserve_drafts() {
+    let mut f=Fixture::new(); let session=f.attached_primary(); f.ready_codex(&session);
+    let source=f._dir.path().join("own.md"); std::fs::write(&source,"actual material").unwrap();
+    let reference=working_attachment_prepare(&mut f,&session,&source);
+    let other=f.host.state.new_session("codex").unwrap();
+    working_attachment_draft(&mut f,&other,"other text");
+    let cross=working_attachment_send(&mut f,&other,"other text",vec![reference.clone()]);
+    assert_eq!(cross.code,"stale_attachment"); assert_eq!(f.host.state.session(&other).unwrap().draft,"other text");
+    working_attachment_draft(&mut f,&session,"own text");
+    let mut stale=reference.clone(); stale["size_bytes"]=serde_json::json!(999);
+    let bad=working_attachment_send(&mut f,&session,"own text",vec![stale]);
+    assert_eq!(bad.code,"stale_attachment"); assert_eq!(f.host.state.session(&session).unwrap().draft,"own text");
+    std::fs::write(&source,"changed material").unwrap();
+    let changed=working_attachment_send(&mut f,&session,"own text",vec![reference]);
+    assert_eq!(changed.code,"stale_attachment"); assert_eq!(f.host.state.session(&session).unwrap().draft,"own text");
+    assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
+    assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn working_attachment_aggregate_json_budget_preserves_draft_before_send() {
+    let mut f=Fixture::new(); let session=f.attached_primary(); f.ready_codex(&session);
+    let other=f.host.state.new_session("codex").unwrap(); working_attachment_draft(&mut f,&other,"untouched");
+    let neighbor=serde_json::to_value(f.host.state.session(&other).unwrap()).unwrap();
+    let mut refs=Vec::new();
+    for n in 0..2 { let source=f._dir.path().join(format!("escaped-{n}.txt"));
+        std::fs::write(&source,"\\".repeat(400_000)).unwrap(); refs.push(working_attachment_prepare(&mut f,&session,&source)); }
+    let revision=working_attachment_draft(&mut f,&session,"preserve aggregate draft");
+    let rejected=working_attachment_send(&mut f,&session,"preserve aggregate draft",refs);
+    assert_eq!(rejected.outcome,"rejected","{}",rejected.message); assert_eq!(rejected.code,"too_large");
+    let record=f.host.state.session(&session).unwrap();
+    assert_eq!(record.draft,"preserve aggregate draft"); assert_eq!(record.draft_revision,revision);
+    assert!(record.in_flight.is_none()); assert_eq!(record.attachments.len(),2);
+    assert_eq!(serde_json::to_value(f.host.state.session(&other).unwrap()).unwrap(),neighbor);
+    assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn working_attachment_missing_queued_stage_restores_only_its_own_draft() {
+    for new_edit in [false,true] {
+        let mut f=Fixture::new(); let session=f.attached_primary(); f.ready_codex(&session);
+        let source=f._dir.path().join("queued.md"); std::fs::write(&source,"captured material").unwrap();
+        let reference=working_attachment_prepare(&mut f,&session,&source);
+        working_attachment_draft(&mut f,&session,"queued text");
+        f.host.live.get_mut(&session).unwrap().connected=false;
+        let accepted=working_attachment_send(&mut f,&session,"queued text",vec![reference]); assert_eq!(accepted.outcome,"accepted");
+        assert!(f.host.state.session(&session).unwrap().draft.is_empty());
+        if new_edit {working_attachment_draft(&mut f,&session,"newer edit");}
+        let staged=f.host.state.session(&session).unwrap().attachments[0].staged_rel.clone();
+        std::fs::remove_file(f.host.home.join(staged)).unwrap();
+        f.host.live.get_mut(&session).unwrap().connected=true;
+        assert!(f.host.try_send_queued(&session).is_err(),"missing staged copy was sent");
+        assert_eq!(f.host.state.session(&session).unwrap().draft,if new_edit {"newer edit"} else {"queued text"});
+        assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
+        assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
+    }
+}

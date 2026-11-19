@@ -1848,7 +1848,7 @@ impl Host {
         let Some(session)=self.state.session(&id) else { return self.reject(command,"not_found","session not found"); };
         if session.draft_revision!=request.expected_draft_revision { return self.reject(command,"stale_revision","a newer draft is already stored"); }
         if let Some(refs)=&request.attachment_refs {
-            if refs.iter().any(|r|!session.attachments.iter().any(|a|a.id==r.id&&a.revision==r.revision&&a.sha256==r.sha256)) {
+            if refs.iter().any(|r|!session.attachments.iter().any(|a|crate::attachments::to_ref(a)==*r)) {
                 return self.reject(command,"stale_attachment","draft contains an unaccepted attachment revision");
             }
         }
@@ -2035,7 +2035,10 @@ impl Host {
         let revision = session.attachments.len() as u64 + 1;
         let staged = match crate::attachments::stage(&self.home, &id, Path::new(path), revision) {
             Ok(staged) => staged,
-            Err(error) => return self.reject(command, "unsupported", error),
+            Err(error) => {
+                let code = if error.contains("exceeds") { "too_large" } else { "unsupported" };
+                return self.reject(command, code, error);
+            }
         };
         let public = crate::attachments::to_ref(&staged);
         let Some(session) = self.state.session_mut(&id) else {
@@ -2066,6 +2069,9 @@ impl Host {
         let Some(pos) = session.attachments.iter().position(|a| a.id == attachment_id && a.revision == revision) else {
             return self.reject(command, "not_found", "attachment revision is not staged");
         };
+        if let Err(error) = crate::attachments::validate_record(&id, &session.attachments[pos]) {
+            return self.reject(command, "stale_attachment", error);
+        }
         let removed = session.attachments.remove(pos);
         session.updated_at = now_ms();
         if let Err(error) = crate::attachments::delete_staged(&self.home, &removed) {
@@ -2471,8 +2477,11 @@ impl Host {
         for reference in refs {
             let staged = session.attachments.iter().find(|item| item.id == reference.id && item.revision == reference.revision && item.sha256 == reference.sha256)
                 .ok_or_else(|| format!("attachment {} revision is not staged", reference.id))?;
+            if crate::attachments::to_ref(staged) != reference {
+                return Err(format!("attachment {} metadata no longer matches its captured revision", reference.id));
+            }
             crate::attachments::verify_source(staged)?;
-            let body = crate::attachments::read_staged(&self.home, staged)?;
+            let body = crate::attachments::read_staged_in(&self.home, &session.id, staged)?;
             blocks.push(crate::attachments::reference_block(&staged.name, &staged.sha256, &body));
         }
         Ok(blocks.join("\n\n"))
@@ -4008,6 +4017,28 @@ impl Host {
             .and_then(|v| v.as_str())
             .unwrap_or(&session.effort)
             .to_string();
+        // Reject an already-impossible mandatory payload before touching the
+        // draft or recording a user turn. Optional memory and the confirmed
+        // native binding are checked again immediately before actor admission.
+        if session.provider == "codex" && !native_command {
+            let mut mandatory = String::new();
+            for block in [&instructions.reference_block, &attachment_block] {
+                if !block.is_empty() { mandatory.push_str(block); mandatory.push_str("\n\n"); }
+            }
+            mandatory.push_str(&text);
+            let live = self.live.get(&session_id);
+            let frame = crate::attachments::CodexStdioFrame {
+                id: u64::MAX,
+                thread_id: live.map(|live| live.binding_native.as_str()).unwrap_or(""),
+                model: &requested_model,
+                effort: &requested_effort,
+                input_text: &mandatory,
+            };
+            if let Err(error) = crate::backend::admit_codex_input(&frame,
+                live.is_some_and(|live| !live.socket_endpoint.is_empty())) {
+                return self.reject(command, "too_large", format!("{error}; draft preserved"));
+            }
+        }
         let ctx = TurnContext {
             schema: crate::handoff::SCHEMA,
             at_ms: now_ms(),
@@ -4116,7 +4147,8 @@ impl Host {
         }
         if let Err(e) = self.try_send_queued(&session_id) {
             self.status_line = e.clone();
-            return self.reject(command, "native_unavailable", e);
+            let code = if e.starts_with("native_frame_too_large:") { "too_large" } else { "native_unavailable" };
+            return self.reject(command, code, e);
         }
         let mut receipt = CommandReceipt::accepted(
             &command.request_id,
@@ -4270,6 +4302,11 @@ impl Host {
                     self.fail_queued_before_send(session_id, &queued, "failed", &message);
                     return Err(message);
                 }
+                if let Err(error) = crate::attachments::read_staged_in(&self.home, session_id, staged) {
+                    let message = format!("staged attachment changed before send: {error}");
+                    self.fail_queued_before_send(session_id, &queued, "failed", &message);
+                    return Err(message);
+                }
             }
         }
         let e1_envelope = queued.e1.clone();
@@ -4291,6 +4328,7 @@ impl Host {
         let mut e1_admission: Option<E1Admission> = None;
         let mut admitted_delivery: Option<E1Delivery> = None;
         let mut mark_pending: Option<E1Mark> = None;
+        let mut frame_error: Option<String> = None;
         let mut ctx = queued.ctx.clone();
         let (sent_text, notices, send_ok) = {
             let Some(live) = self.live.get_mut(session_id) else {
@@ -4449,7 +4487,24 @@ impl Host {
                 connection_id: format!("{session_id}/{}", live.connection_epoch),
                 thread_id: expected_thread_id,
             };
-            let send_ok = live.backend.as_ref().map(|backend| {
+            if queued.ctx.provider == "codex" && !queued.native_command {
+                let input_text = crate::backend::compose_turn_input(
+                    e1_admission.as_ref().map(|memo| memo.text.as_str()),
+                    mark_pending.as_ref().map(|pending| pending.mark.text.as_str()),
+                    &sent_text,
+                );
+                let frame = crate::attachments::CodexStdioFrame {
+                    id: u64::MAX,
+                    thread_id: &input.thread_id,
+                    model: &model,
+                    effort: &effort,
+                    input_text: &input_text,
+                };
+                if let Err(error) = crate::backend::admit_codex_input(&frame, !live.socket_endpoint.is_empty()) {
+                    frame_error = Some(format!("native_frame_too_large: {error}; draft preserved"));
+                }
+            }
+            let send_ok = frame_error.is_none() && live.backend.as_ref().map(|backend| {
                 if queued.native_command {
                     backend.send(NativeCommand::SlashPrompt{attempt_id:queued.attempt_id.clone(),text:queued.original.clone(),reference,model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone()})
                 } else {
@@ -4512,6 +4567,10 @@ impl Host {
             self.notice(format!("Память: памятка не подана, обычная отправка продолжена: {error}"));
         }
         if !send_ok {
+            if let Some(error) = frame_error {
+                self.fail_queued_before_send(session_id, &queued, "failed", &error);
+                return Err(error);
+            }
             self.fail_queued_before_send(session_id, &queued, "unknown", "adapter admission failed; no automatic retry");
             return Err("backend did not accept prompt; input remains unknown, no automatic retry".into());
         }
