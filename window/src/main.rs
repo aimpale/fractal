@@ -462,9 +462,98 @@ struct TerminalBinding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalStep {
     Inspect,
+    /// One explicit `session.prepare` was sent for this exact logical session.
+    /// It resumes the saved provider/profile/cwd/thread through the existing
+    /// host `ensure_backend`; it is never an ordinary-focus side effect.
+    Prepare,
+    /// Prepare ACK received, but the real native endpoint is not ready yet.
+    /// The window polls read-only inspect until the bounded deadline.
+    WaitReady,
     Lease,
     Confirm,
     Close,
+}
+
+/// The explicit open's next action, decided from the real inspect view and the
+/// current step. Keeping this pure makes the "prepare only on a deliberate
+/// open, never on ordinary inspect" boundary testable without a live host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalOpenReadiness {
+    Attach,
+    Ready,
+    Prepare,
+    Waiting,
+    Fail(String),
+}
+
+fn terminal_open_readiness(
+    step: TerminalStep,
+    view: &fractal_execution::presentation::SessionView,
+    hosted: &HostedView,
+    journal_attach: bool,
+    busy: bool,
+) -> TerminalOpenReadiness {
+    if terminal_should_attach(hosted) {
+        if view.terminal.endpoint.is_empty() {
+            return TerminalOpenReadiness::Fail("Native TUI недоступен: host вернул пустой endpoint".into());
+        }
+        return TerminalOpenReadiness::Attach;
+    }
+    if journal_attach {
+        return TerminalOpenReadiness::Fail("Терминал из журнала уже не жив; новый PTY не создаётся".into());
+    }
+    if view.terminal.available && !view.terminal.endpoint.is_empty() {
+        return TerminalOpenReadiness::Ready;
+    }
+    if view.terminal.available {
+        return TerminalOpenReadiness::Fail("Native TUI недоступен: host вернул пустой endpoint".into());
+    }
+    if step == TerminalStep::Inspect {
+        if busy {
+            return TerminalOpenReadiness::Fail("Native TUI ждёт завершения текущего хода".into());
+        }
+        return TerminalOpenReadiness::Prepare;
+    }
+    if step == TerminalStep::WaitReady {
+        return TerminalOpenReadiness::Waiting;
+    }
+    TerminalOpenReadiness::Fail("Native TUI недоступен: native endpoint is not connected".into())
+}
+
+/// Match the host's materialized-binding criterion. A message count or the
+/// thread reported by the reply being checked cannot establish this fence.
+fn terminal_saved_thread(native_id: Option<&str>, provisional: bool) -> String {
+    if provisional { return String::new(); }
+    native_id.filter(|id| !id.is_empty()).unwrap_or("").to_string()
+}
+
+fn terminal_thread_fence_allows(expected: &str, actual: &str) -> bool {
+    expected.is_empty() || expected == actual
+}
+
+/// The prepare receipt is accepted only for this exact logical session's actor.
+/// A coordinated/work session can return an accepted receipt without starting
+/// an ordinary actor; that must fail now instead of waiting out the deadline.
+fn terminal_prepare_result(session: &str, host: &desk::HostReply) -> Result<(), String> {
+    if host.outcome != "accepted" {
+        let detail = if host.message.is_empty() {
+            host.code.clone()
+        } else {
+            format!("{}: {}", host.code, host.message)
+        };
+        return Err(format!(
+            "Native TUI недоступен: session.prepare отклонён ({}); сохранённый native thread не заменялся, draft сохранён",
+            short_chars(&detail, 300)
+        ));
+    }
+    let prepared_here = host.result.get("prepared").and_then(Value::as_array)
+        .map(|items| items.iter().any(|item| item.as_str() == Some(session)));
+    if prepared_here == Some(false) {
+        return Err(
+            "Native TUI недоступен: session.prepare не запустил actor этого логического session; draft сохранён".into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -790,6 +879,14 @@ struct TerminalOpen {
     initial_input: Option<String>,
     draft_before: String,
     contract: TerminalContract,
+    /// Exact saved native thread observed before prepare. A resumed actor may
+    /// only return this same thread; an empty value is a genuinely new thread.
+    expected_thread: String,
+    /// Set after the accepted prepare; ACK alone never starts the lease.
+    ready_deadline: Option<Instant>,
+    next_ready_poll_at: Option<Instant>,
+    ready_inspect_inflight: bool,
+    last_unready_reason: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1063,6 +1160,19 @@ fn terminal_should_attach(hosted: &HostedView) -> bool {
     !hosted.terminal_id.is_empty() && hosted.hosted_alive
 }
 
+/// Honest, bounded reason while an explicit open waits for the prepared actor.
+/// Runtime causes are already sanitized by the presentation layer; terminal
+/// reason is the host's current no-endpoint explanation, not a fabricated one.
+fn terminal_unready_reason(view: &fractal_execution::presentation::SessionView) -> String {
+    if let Some(cause) = view.runtime.cause.as_ref() {
+        let message = cause.message.trim();
+        if !message.is_empty() { return short_chars(message, 240); }
+        if !cause.code.is_empty() { return cause.code.clone(); }
+    }
+    if !view.terminal.reason.is_empty() { return view.terminal.reason.clone(); }
+    "native endpoint is not connected".into()
+}
+
 fn remote_snapshot_is_current(current: &terminal::RemoteSnapshot, incoming: &terminal::RemoteSnapshot) -> bool {
     incoming.terminal_id == current.terminal_id && incoming.revision >= current.revision
         && (!current.finished || incoming.finished)
@@ -1305,6 +1415,13 @@ fn terminal_resize_payload(terminal_id: &str, renderer_token: &str, cols: u16, r
 }
 
 const WINDOW_CLOSE_GRACE: Duration = Duration::from_secs(3);
+
+/// A deliberate native-TUI open may prepare a detached/idle actor, but only a
+/// fresh `SessionView` with the exact live endpoint is ready. The prepare ACK
+/// alone is not enough; bound the wait so a failed resume keeps its honest
+/// reason and the original history/draft instead of generating a replacement.
+const TERMINAL_OPEN_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const TERMINAL_OPEN_READY_POLL: Duration = Duration::from_millis(250);
 
 fn window_close_budget_expired(elapsed: Duration) -> bool {
     elapsed >= WINDOW_CLOSE_GRACE
@@ -2091,6 +2208,11 @@ impl Ui {
             self.pending_terminal_retry = None;
             self.journal_refresh_inflight.clear();
             self.pending_journal_terminal = None;
+            if self.pending_terminal_open.is_some() {
+                // The prepared request belongs to the previous host epoch. A
+                // new host must not receive its late lease or inspect.
+                self.abandon_terminal_open("Host epoch сменился; открытие native TUI отменено, draft сохранён");
+            }
             if self.pending_window_close.take().is_some() {
                 self.window_close_acked = true;
             }
@@ -2731,6 +2853,7 @@ impl Ui {
                 // terminal snapshot arrives.
                 let _ = self.desk.observe_stop(&host);
             }
+            desk::OP_SESSION_PREPARE => self.on_terminal_prepare(command, &host),
             desk::OP_SESSION_CONTINUE => {
                 let captured = self.continue_requests.remove(&command.request_id);
                 self.desk.last_notice = if host.outcome == "accepted"
@@ -3511,6 +3634,9 @@ impl Ui {
             return;
         };
         let draft_before = self.current_terminal_draft();
+        let expected_thread = self.state.session(&session_id)
+            .map(|session| terminal_saved_thread(session.native_session_id.as_deref(), session.native_binding_provisional))
+            .unwrap_or_default();
         let request_id = match self.command(
             OP_SESSION_INSPECT,
             serde_json::json!({"session_id": session_id.clone()}),
@@ -3533,6 +3659,11 @@ impl Ui {
             initial_input,
             draft_before,
             contract: TerminalContract::default(),
+            expected_thread,
+            ready_deadline: None,
+            next_ready_poll_at: None,
+            ready_inspect_inflight: false,
+            last_unready_reason: String::new(),
         });
         self.terminal_open = true;
         self.terminal_status = "Запрашиваю native binding; hosted terminal ещё не открыт".into();
@@ -3564,7 +3695,8 @@ impl Ui {
         } else { None };
         if open {
             match self.pending_terminal_open.as_ref().map(|pending| pending.step) {
-                Some(TerminalStep::Inspect) => self.handle_open_inspect(session, host, view),
+                Some(TerminalStep::Inspect) | Some(TerminalStep::WaitReady) =>
+                    self.handle_open_inspect(session, host, view),
                 Some(TerminalStep::Confirm) => self.handle_open_confirm(session, host, view),
                 _ => {}
             }
@@ -3594,17 +3726,47 @@ impl Ui {
             return;
         }
         let hosted = HostedView::from_value(&host.result);
-        if !terminal_should_attach(&hosted) && !view.terminal.available {
-            let reason = if view.terminal.reason.is_empty() { "socket backend is not active" } else { view.terminal.reason.as_str() };
-            self.fail_terminal_open(format!("Native TUI недоступен: {reason}"));
-            return;
+        let step = self.pending_terminal_open.as_ref().map(|pending| pending.step);
+        let busy = view.runtime.busy
+            || self.state.session(session).is_some_and(|item| item.in_flight.is_some());
+        match terminal_open_readiness(
+            step.unwrap_or(TerminalStep::Inspect),
+            &view,
+            &hosted,
+            self.pending_journal_terminal.is_some(),
+            busy,
+        ) {
+            TerminalOpenReadiness::Fail(reason) => {
+                self.fail_terminal_open(reason);
+                return;
+            }
+            TerminalOpenReadiness::Prepare | TerminalOpenReadiness::Waiting => {
+                self.on_unready_terminal_inspect(session, &view);
+                return;
+            }
+            TerminalOpenReadiness::Attach | TerminalOpenReadiness::Ready => {}
         }
+        let existing_attach_possible = terminal_should_attach(&hosted);
         if view.terminal.endpoint.is_empty() {
             self.fail_terminal_open("Native TUI недоступен: host вернул пустой endpoint".into());
             return;
         }
+        let expected_thread = self.pending_terminal_open.as_ref()
+            .map(|pending| pending.expected_thread.clone()).unwrap_or_default();
+        if !existing_attach_possible
+            && !terminal_thread_fence_allows(&expected_thread, &view.terminal.thread_id)
+        {
+            self.fail_terminal_open(
+                "Native TUI недоступен: prepare вернул другой native thread; сохранённый thread не заменяется, draft сохранён".into(),
+            );
+            return;
+        }
+        if let Some(pending) = self.pending_terminal_open.as_mut() {
+            pending.ready_inspect_inflight = false;
+            pending.next_ready_poll_at = None;
+        }
         if self.pending_journal_terminal.is_some() {
-            if !terminal_should_attach(&hosted) {
+            if !existing_attach_possible {
                 self.fail_terminal_open("Терминал из журнала уже не жив; новый PTY не создаётся".into());
                 return;
             }
@@ -3644,6 +3806,186 @@ impl Ui {
         } else {
             self.send_terminal_lease_open();
         }
+    }
+
+    /// Explicit open found no live endpoint. This is the one deliberate path
+    /// that may prepare the exact logical session; ordinary focus/inspect stays
+    /// read-only. The saved thread/provider/profile/cwd resume is decided by the
+    /// existing host `ensure_backend`, never by a new window-side launcher.
+    fn on_unready_terminal_inspect(
+        &mut self,
+        session: &str,
+        view: &fractal_execution::presentation::SessionView,
+    ) {
+        let reason = terminal_unready_reason(view);
+        let step = self.pending_terminal_open.as_ref().map(|pending| pending.step);
+        if step == Some(TerminalStep::Inspect) {
+            if let Some(pending) = self.pending_terminal_open.as_mut() {
+                pending.ready_inspect_inflight = false;
+                pending.last_unready_reason = reason;
+            }
+            self.start_terminal_prepare(session);
+            return;
+        }
+        if step == Some(TerminalStep::WaitReady) {
+            self.continue_terminal_ready_wait(session, reason);
+            return;
+        }
+        self.fail_terminal_open(format!("Native TUI недоступен: {reason}"));
+    }
+
+    fn start_terminal_prepare(&mut self, session: &str) {
+        let epoch = self.client.host_epoch;
+        let intent = desk::Desk::prepare_intent(session, false);
+        match self.dispatch_intent(intent) {
+            Ok(request_id) => {
+                if let Some(pending) = self.pending_terminal_open.as_mut()
+                    .filter(|pending| pending.session_id == session)
+                {
+                    pending.step = TerminalStep::Prepare;
+                    pending.request_id = request_id;
+                    pending.host_epoch = epoch;
+                    pending.launch = None;
+                    pending.ready_deadline = Some(Instant::now() + TERMINAL_OPEN_READY_TIMEOUT);
+                    pending.next_ready_poll_at = None;
+                    pending.ready_inspect_inflight = false;
+                }
+                self.terminal_status = "Native endpoint не был подключён; session.prepare резюмирует точный сохранённый thread".into();
+                self.status = "Открываю native TUI через существующий session.prepare; модель не запускается".into();
+            }
+            Err(error) => self.fail_terminal_open(format!(
+                "Native TUI недоступен: session.prepare не отправлен ({}); draft и история сохранены",
+                short_chars(&error, 300)
+            )),
+        }
+    }
+
+    fn on_terminal_prepare(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        let Some(pending) = self.pending_terminal_open.as_ref() else { return; };
+        if pending.step != TerminalStep::Prepare || pending.request_id != command.request_id {
+            return;
+        }
+        let session = pending.session_id.clone();
+        let epoch = pending.host_epoch;
+        if self.client.host_epoch != epoch
+            || command.target.get("session_id").and_then(Value::as_str) != Some(session.as_str())
+            || self.state.active_session.as_deref() != Some(session.as_str())
+        {
+            self.cancel_terminal_open("Ответ session.prepare устарел или вкладка изменилась; native TUI не открыт, draft сохранён");
+            return;
+        }
+        if let Err(reason) = terminal_prepare_result(&session, host) {
+            self.fail_terminal_open(reason);
+            return;
+        }
+        let now = Instant::now();
+        if let Some(pending) = self.pending_terminal_open.as_mut() {
+            pending.step = TerminalStep::WaitReady;
+            pending.ready_deadline.get_or_insert(now + TERMINAL_OPEN_READY_TIMEOUT);
+            pending.next_ready_poll_at = Some(now);
+            pending.ready_inspect_inflight = false;
+            pending.last_unready_reason.clear();
+        }
+        self.terminal_status = "session.prepare принят; жду реальный native endpoint, ACK не считается готовностью".into();
+        self.status = "Native TUI: prepare принят; проверяю фактическую готовность без запроса модели".into();
+    }
+
+    fn continue_terminal_ready_wait(&mut self, session: &str, reason: String) {
+        let now = Instant::now();
+        let expired = self.pending_terminal_open.as_ref().is_some_and(|pending|
+            pending.step == TerminalStep::WaitReady
+                && pending.ready_deadline.is_some_and(|deadline| now >= deadline));
+        if expired {
+            self.fail_terminal_open(format!(
+                "Native TUI недоступен: session.prepare принят, но native endpoint не стал доступен за {} с ({}); native thread не заменялся, draft сохранён",
+                TERMINAL_OPEN_READY_TIMEOUT.as_secs(),
+                short_chars(&reason, 240)
+            ));
+            return;
+        }
+        if let Some(pending) = self.pending_terminal_open.as_mut()
+            .filter(|pending| pending.session_id == session && pending.step == TerminalStep::WaitReady)
+        {
+            pending.ready_inspect_inflight = false;
+            pending.next_ready_poll_at = Some(now + TERMINAL_OPEN_READY_POLL);
+            pending.last_unready_reason = reason.clone();
+        }
+        self.terminal_status = format!(
+            "session.prepare принят; жду фактический endpoint ({})",
+            short_chars(&reason, 160)
+        );
+    }
+
+    /// Bounded, cancellable wait for the real endpoint after prepare. A reply
+    /// from a superseded request id is ignored by the existing exact-id guard;
+    /// a host-epoch change abandons the open without writing to the new host.
+    fn pump_terminal_open(&mut self) {
+        let Some(pending) = self.pending_terminal_open.as_ref() else { return; };
+        let (session, epoch, step, inflight, deadline, next_poll, last_reason) = (
+            pending.session_id.clone(),
+            pending.host_epoch,
+            pending.step,
+            pending.ready_inspect_inflight,
+            pending.ready_deadline,
+            pending.next_ready_poll_at,
+            pending.last_unready_reason.clone(),
+        );
+        if epoch != self.client.host_epoch {
+            self.abandon_terminal_open("Host epoch сменился; открытие native TUI отменено, draft сохранён");
+            return;
+        }
+        if !matches!(step, TerminalStep::Prepare | TerminalStep::WaitReady) {
+            return;
+        }
+        let now = Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            let reason = if last_reason.is_empty() {
+                "native endpoint is not connected".to_string()
+            } else {
+                last_reason
+            };
+            self.fail_terminal_open(format!(
+                "Native TUI недоступен: native endpoint не стал доступен за {} с ({}); native thread не заменялся, draft сохранён",
+                TERMINAL_OPEN_READY_TIMEOUT.as_secs(),
+                short_chars(&reason, 240)
+            ));
+            return;
+        }
+        if step == TerminalStep::Prepare || inflight {
+            return;
+        }
+        if next_poll.is_some_and(|next| now < next) {
+            return;
+        }
+        match self.command(
+            OP_SESSION_INSPECT,
+            serde_json::json!({"session_id": session}),
+            serde_json::json!({}),
+        ) {
+            Ok(request_id) => {
+                if let Some(pending) = self.pending_terminal_open.as_mut()
+                    .filter(|pending| pending.step == TerminalStep::WaitReady)
+                {
+                    pending.request_id = request_id;
+                    pending.ready_inspect_inflight = true;
+                    pending.next_ready_poll_at = Some(now + TERMINAL_OPEN_READY_POLL);
+                }
+                self.terminal_status = "Проверяю фактическую готовность native endpoint после prepare".into();
+            }
+            Err(error) => self.fail_terminal_open(format!(
+                "Native TUI недоступен: повторный session.inspect не отправлен ({}); draft сохранён",
+                short_chars(&error, 300)
+            )),
+        }
+    }
+
+    fn abandon_terminal_open(&mut self, reason: &str) {
+        self.pending_terminal_open = None;
+        self.terminal_open = false;
+        self.terminal_resize_pending = None;
+        self.terminal_size = (0, 0);
+        self.terminal_status.clear();
+        self.status = reason.into();
     }
 
     fn send_terminal_lease_open(&mut self) {
@@ -4437,6 +4779,7 @@ impl Ui {
     }
 
     fn poll_terminal(&mut self, ui: &AppWindow) {
+        self.pump_terminal_open();
         self.maybe_resize_terminal(ui);
         if self.terminal.is_none()
             || self.pending_terminal_return.is_some()

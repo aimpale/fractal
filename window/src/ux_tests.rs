@@ -2188,3 +2188,446 @@ fn provider_mapping_is_opaque_and_stable() {
     assert_eq!(provider_index("dsh"), 2);
     assert_eq!(provider_index("unknown"), 0);
 }
+
+fn tui_inspect_view(
+    id: &str,
+    thread: &str,
+    endpoint: &str,
+    available: bool,
+    lease: &str,
+    lease_token: &str,
+    generation: u64,
+    history: bool,
+) -> Value {
+    let mut view = inspect_value(id, None);
+    view["summary"]["message_count"] = serde_json::json!(if history { 2 } else { 0 });
+    view["terminal"] = serde_json::json!({
+        "endpoint": endpoint,
+        "thread_id": thread,
+        "cwd": "C:\\synthetic",
+        "available": available,
+        "lease": lease,
+        "input_generation": generation,
+        "peer_generation": if generation > 0 { 1 } else { 0 },
+        "connection_seq": if generation > 0 { 1 } else { 0 },
+        "lease_token": lease_token,
+        "peer_connected": generation > 0,
+        "managed_terminal_id": "",
+        "hosted_alive": false,
+        "renderer_available": false,
+        "background": false,
+        "history": history,
+        "reason": if available { "" } else { "host actor is not connected" },
+    });
+    view
+}
+
+fn tui_host_reply(request_id: &str, op: &str, outcome: &str, result: Value) -> desk::HostReply {
+    desk::HostReply {
+        request_id: request_id.into(), op: op.into(), outcome: outcome.into(),
+        code: if outcome == "accepted" { "ok".into() } else { "native_unavailable".into() },
+        message: if outcome == "accepted" { String::new() } else { "prepare could not resume this exact thread".into() },
+        result,
+    }
+}
+
+fn tui_command(request_id: &str, op: &str, session: &str) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: request_id.into(), op: op.into(),
+        target: serde_json::json!({"session_id": session}), payload: serde_json::json!({}),
+        expected_seq: None, expected_epoch: Some(1),
+    }
+}
+
+/// Regression for the actual product failure: a deliberate TUI open on a
+/// detached saved logical session used to stop at `Native TUI недоступен`
+/// because the ordinary inspect is read-only and the idle actor was released.
+/// The corrected path uses the existing `session.prepare`/ensure_backend and
+/// waits for a fresh inspect, then leases exactly the old native thread.
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    {
+        let row = fixture.ui.state.session_mut(&session).unwrap();
+        row.native_session_id = Some("thread-saved".into());
+        row.native_binding_provisional = false;
+    }
+    fixture.ui.draft_changed("draft before open".into());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().expect("explicit open").request_id.clone();
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().initial_input.as_deref(), Some("/"));
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(commands.lock().unwrap().len(), 1, "a duplicate open gesture sends no second inspect");
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().request_id, inspect);
+
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().expected_thread, "thread-saved");
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    assert_eq!(commands.lock().unwrap()[1].op, desk::OP_SESSION_PREPARE);
+
+    // A reply for a superseded prepare request must be ignored.
+    fixture.ui.on_terminal_prepare(
+        &tui_command("stale-prepare", desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply("stale-prepare", desk::OP_SESSION_PREPARE, "rejected", serde_json::json!({})),
+    );
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().request_id, prepare);
+
+    fixture.ui.on_terminal_prepare(
+        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})),
+    );
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::WaitReady);
+
+    fixture.ui.pump_terminal_open();
+    wait_for_command_count(&commands, 3);
+    let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    assert_eq!(commands.lock().unwrap()[2].op, OP_SESSION_INSPECT);
+    let ready = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "gui", "token-0", 1, true);
+    fixture.ui.on_terminal_inspect(&session, &fresh,
+        &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", ready));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Lease);
+    wait_for_command_count(&commands, 4);
+    let lease = commands.lock().unwrap()[3].clone();
+    assert_eq!(lease.op, OP_TERMINAL_LEASE);
+    assert_eq!(lease.payload["owner"], "terminal");
+    assert_eq!(lease.payload["thread_id"], "thread-saved");
+    let lease_id = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+
+    let lease_token = format!("{session}:1:2");
+    fixture.ui.on_terminal_lease(
+        &tui_command(&lease_id, OP_TERMINAL_LEASE, &session),
+        &tui_host_reply(&lease_id, OP_TERMINAL_LEASE, "accepted", serde_json::json!({
+            "owner":"terminal","endpoint":"endpoint-saved","thread_id":"thread-saved",
+            "input_generation":2,"peer_generation":1,"connection_seq":1,
+            "lease_token":lease_token,
+        })),
+    );
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Confirm);
+    wait_for_command_count(&commands, 5);
+    let confirm = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let confirmed = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "terminal", &lease_token, 2, true);
+    fixture.ui.on_terminal_inspect(&session, &confirm,
+        &tui_host_reply(&confirm, OP_SESSION_INSPECT, "accepted", confirmed));
+    wait_for_command_count(&commands, 6);
+    let open = commands.lock().unwrap()[5].clone();
+    assert_eq!(open.op, OP_TERMINAL_OPEN);
+    assert_eq!(open.payload["initial_input"], "/", "the initial slash is delivered once by terminal.open");
+    let open_id = fixture.ui.pending_terminal_remote.as_ref().expect("terminal.open pending").request_id.clone();
+    assert_eq!(fixture.ui.pending_terminal_remote.as_ref().unwrap().kind, RemoteKind::Open);
+
+    fixture.ui.on_terminal_remote_open(
+        &tui_command(&open_id, OP_TERMINAL_OPEN, &session),
+        &tui_host_reply(&open_id, OP_TERMINAL_OPEN, "accepted", serde_json::json!({
+            "terminal_id":"T-saved","renderer_token":"renderer-saved","hosted_alive":true,
+            "snapshot":{"terminal_id":"T-saved","text":"native tui",
+                "cursor_visible":true,"finished":false,"revision":1}
+        })),
+        RemoteKind::Open,
+    );
+    let terminal = fixture.ui.terminal.as_ref().expect("exact hosted terminal");
+    assert_eq!(terminal.session_id, session);
+    assert_eq!(terminal.binding.endpoint, "endpoint-saved");
+    assert_eq!(terminal.binding.thread_id, "thread-saved", "the saved native thread is preserved");
+    assert_eq!(terminal.terminal_id, "T-saved");
+    assert_eq!(fixture.ui.desk.composer(&session), Some("draft before open"));
+    assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "draft before open");
+    let ops: Vec<_> = commands.lock().unwrap().iter().map(|command| command.op.clone()).collect();
+    assert_eq!(ops, vec![
+        OP_SESSION_INSPECT.to_string(), desk::OP_SESSION_PREPARE.to_string(),
+        OP_SESSION_INSPECT.to_string(), OP_TERMINAL_LEASE.to_string(),
+        OP_SESSION_INSPECT.to_string(), OP_TERMINAL_OPEN.to_string(),
+    ], "exactly inspect -> prepare -> fresh inspect -> lease -> confirm -> open; no Send/generation");
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_prepare_rejection_keeps_draft_and_creates_no_replacement_pty() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    fixture.ui.draft_changed("unsent draft".into());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+
+    fixture.ui.on_terminal_prepare(
+        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "rejected", serde_json::json!({})),
+    );
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(!fixture.ui.terminal_open);
+    assert!(fixture.ui.terminal.is_none(), "a failed resume never creates a local replacement PTY");
+    assert_eq!(fixture.ui.desk.composer(&session), Some("unsent draft"));
+    assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "unsent draft");
+    assert!(fixture.ui.status.contains("session.prepare отклонён"));
+    assert!(fixture.ui.status.contains("prepare could not resume this exact thread"));
+    assert_eq!(commands.lock().unwrap().len(), 2, "rejection sends no lease/open and performs no retry");
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_prepare_wait_is_bounded_and_keeps_the_original_history() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    fixture.ui.draft_changed("bounded draft".into());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    fixture.ui.on_terminal_prepare(
+        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})),
+    );
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::WaitReady);
+    if let Some(pending) = fixture.ui.pending_terminal_open.as_mut() {
+        pending.ready_deadline = Instant::now().checked_sub(Duration::from_secs(1));
+        pending.ready_inspect_inflight = true;
+    }
+    fixture.ui.pump_terminal_open();
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(!fixture.ui.terminal_open);
+    assert!(fixture.ui.status.contains("не стал доступен за 30"));
+    assert_eq!(fixture.ui.desk.composer(&session), Some("bounded draft"));
+    assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "bounded draft");
+    assert_eq!(commands.lock().unwrap().len(), 2, "timeout sends no lease/open and does not retry prepare");
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_open_switching_tab_cancels_prepare_without_writing_to_another_session() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    let other = fixture.ui.state.new_session("grok").unwrap();
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    let before_switch = commands.lock().unwrap().len();
+    fixture.ui.select_session(&other);
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(!fixture.ui.terminal_open);
+    let later: Vec<_> = commands.lock().unwrap().iter().skip(before_switch).cloned().collect();
+    assert!(later.iter().all(|command|
+        command.target.get("session_id").and_then(Value::as_str) != Some(session.as_str())),
+        "the abandoned open must not write to the old session after a tab switch");
+    assert!(!later.iter().any(|command| command.op == OP_TERMINAL_LEASE || command.op == OP_TERMINAL_OPEN));
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_open_attaches_an_existing_hosted_pty_without_prepare() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let mut hosted = tui_inspect_view(&session, "thread-hosted", "endpoint-hosted", true, "terminal", "token-hosted", 3, true);
+    hosted["terminal"]["managed_terminal_id"] = serde_json::json!("T-hosted");
+    hosted["terminal"]["hosted_alive"] = serde_json::json!(true);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", hosted));
+    wait_for_command_count(&commands, 2);
+    let seen = commands.lock().unwrap();
+    assert_eq!(seen[1].op, OP_TERMINAL_ATTACH, "an already-hosted exact PTY is attached, not replaced");
+    assert!(!seen.iter().any(|command| command.op == desk::OP_SESSION_PREPARE));
+    assert_eq!(fixture.ui.pending_terminal_remote.as_ref().unwrap().kind, RemoteKind::Attach);
+    drop(seen);
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_prepare_allows_a_new_thread_only_without_a_saved_thread() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    {
+        let row = fixture.ui.state.session_mut(&session).unwrap();
+        row.native_session_id = Some("thread-provisional".into());
+        row.native_binding_provisional = true;
+    }
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let detached = tui_inspect_view(&session, "thread-provisional", "", false, "", "", 0, true);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    fixture.ui.on_terminal_prepare(
+        &tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})),
+    );
+    fixture.ui.pump_terminal_open();
+    wait_for_command_count(&commands, 3);
+    let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let ready = tui_inspect_view(&session, "thread-new", "endpoint-new", true, "gui", "token-new", 1, false);
+    fixture.ui.on_terminal_inspect(&session, &fresh,
+        &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", ready));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Lease);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().launch.as_ref().unwrap().thread_id, "thread-new");
+    wait_for_command_count(&commands, 4);
+    assert_eq!(commands.lock().unwrap()[3].payload["thread_id"], "thread-new");
+    drop(recorder);
+}
+
+#[test]
+fn tui_open_readiness_prepares_only_the_explicit_detached_case() {
+    let detached = tui_inspect_view("A", "thread-saved", "", false, "", "", 0, true);
+    let detached: fractal_execution::presentation::SessionView = serde_json::from_value(detached).unwrap();
+    let no_host = HostedView::default();
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::Inspect, &detached, &no_host, false, false),
+        TerminalOpenReadiness::Prepare,
+        "only a deliberate detached open may start the existing prepare path",
+    );
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::WaitReady, &detached, &no_host, false, false),
+        TerminalOpenReadiness::Waiting,
+        "after prepare ACK the same unready view is a bounded wait, not a second prepare",
+    );
+    assert!(matches!(
+        terminal_open_readiness(TerminalStep::Inspect, &detached, &no_host, false, true),
+        TerminalOpenReadiness::Fail(reason) if reason.contains("ждёт завершения"),
+    ), "a busy turn is not resumed behind its back");
+    assert!(matches!(
+        terminal_open_readiness(TerminalStep::Inspect, &detached, &no_host, true, false),
+        TerminalOpenReadiness::Fail(reason) if reason.contains("из журнала"),
+    ), "journal return never creates a fresh PTY");
+
+    let ready = tui_inspect_view("A", "thread-saved", "endpoint-saved", true, "gui", "token-0", 1, true);
+    let ready: fractal_execution::presentation::SessionView = serde_json::from_value(ready).unwrap();
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::Inspect, &ready, &no_host, false, false),
+        TerminalOpenReadiness::Ready,
+    );
+
+    let empty_endpoint = tui_inspect_view("A", "thread-saved", "", true, "gui", "", 0, true);
+    let empty_endpoint: fractal_execution::presentation::SessionView = serde_json::from_value(empty_endpoint).unwrap();
+    assert!(matches!(
+        terminal_open_readiness(TerminalStep::Inspect, &empty_endpoint, &no_host, false, false),
+        TerminalOpenReadiness::Fail(reason) if reason.contains("пустой endpoint"),
+    ), "a live actor without an endpoint is reported, not repeatedly prepared");
+
+    let mut hosted = tui_inspect_view("A", "thread-saved", "endpoint-saved", true, "terminal", "token-0", 1, true);
+    hosted["terminal"]["managed_terminal_id"] = serde_json::json!("T-hosted");
+    hosted["terminal"]["hosted_alive"] = serde_json::json!(true);
+    let hosted_view = HostedView::from_value(&hosted);
+    let hosted: fractal_execution::presentation::SessionView = serde_json::from_value(hosted).unwrap();
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::Inspect, &hosted, &hosted_view, false, true),
+        TerminalOpenReadiness::Attach,
+        "the already-hosted exact PTY is attached even if an old busy flag is visible",
+    );
+}
+
+#[test]
+fn tui_saved_thread_fence_preserves_materialized_thread_but_allows_new_session() {
+    assert_eq!(terminal_saved_thread(Some("thread-saved"), false), "thread-saved");
+    assert!(terminal_thread_fence_allows("thread-saved", "thread-saved"));
+    assert!(!terminal_thread_fence_allows("thread-saved", "thread-replacement"),
+        "a materialized saved thread cannot be replaced by a newly generated one");
+
+    assert_eq!(terminal_saved_thread(Some("thread-provisional"), true), "", "the owner marks this thread provisional");
+    assert_eq!(terminal_saved_thread(None, false), "");
+    assert_eq!(terminal_saved_thread(Some(""), false), "");
+    assert!(terminal_thread_fence_allows("", "thread-new"));
+}
+
+#[test]
+fn tui_prepare_reply_accepts_only_the_actor_of_this_logical_session() {
+    let accepted = tui_host_reply("prepare", desk::OP_SESSION_PREPARE, "accepted",
+        serde_json::json!({"prepared":["A"]}));
+    assert!(terminal_prepare_result("A", &accepted).is_ok());
+
+    let coordinated = tui_host_reply("prepare", desk::OP_SESSION_PREPARE, "accepted",
+        serde_json::json!({"prepared":["provider:codex"]}));
+    let error = terminal_prepare_result("A", &coordinated).unwrap_err();
+    assert!(error.contains("не запустил actor"), "{error}");
+
+    let rejected = desk::HostReply {
+        request_id: "prepare".into(), op: desk::OP_SESSION_PREPARE.into(), outcome: "rejected".into(),
+        code: "native_unavailable".into(), message: "resume failed".into(), result: serde_json::json!({}),
+    };
+    let error = terminal_prepare_result("A", &rejected).unwrap_err();
+    assert!(error.contains("session.prepare отклонён") && error.contains("resume failed"), "{error}");
+}
+
+#[test]
+#[ignore = "finite owned IPC fixture; technical lead runs outside worker sandbox"]
+fn explicit_tui_empty_history_still_fences_nonprovisional_saved_thread() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    {
+        let row = fixture.ui.state.session_mut(&session).unwrap();
+        row.native_session_id = Some("thread-saved".into());
+        row.native_binding_provisional = false;
+        row.messages.clear();
+    }
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().expected_thread, "thread-saved");
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, false);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    fixture.ui.on_terminal_prepare(&tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})));
+    fixture.ui.pump_terminal_open();
+    wait_for_command_count(&commands, 3);
+    let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let replacement = tui_inspect_view(&session, "thread-replacement", "endpoint-new", true, "gui", "token", 1, false);
+    fixture.ui.on_terminal_inspect(&session, &fresh,
+        &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", replacement));
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(fixture.ui.terminal.is_none());
+    assert!(fixture.ui.status.contains("другой native thread"), "{}", fixture.ui.status);
+    assert_eq!(fixture.ui.state.session(&session).unwrap().native_session_id.as_deref(), Some("thread-saved"));
+    assert_eq!(commands.lock().unwrap().len(), 3, "replacement gets no lease or PTY");
+    drop(recorder);
+}
