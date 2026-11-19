@@ -29,6 +29,16 @@ struct R4 {
 thread_local! { static ST: RefCell<R4> = RefCell::new(R4::default()); }
 
 fn ss(s: &str) -> SharedString { s.into() }
+
+fn memory_notice(text: &str) -> String {
+    if !["Правило исправлено", "Правило доступно", "Правило памяти записано"]
+        .iter().any(|prefix| text.starts_with(prefix)) {
+        return text.to_owned();
+    }
+    text.split(" · ")
+        .filter(|part| !part.trim().starts_with("m-") && !part.trim().starts_with("src-"))
+        .collect::<Vec<_>>().join(" · ")
+}
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::from(Rc::new(VecModel::from(v))) }
 fn rows<T: Clone + 'static>(m: ModelRc<T>) -> Vec<T> { m.iter().collect() }
 
@@ -181,7 +191,7 @@ pub fn project(ui: &AppWindow) {
             "terminal" if st.external_terminal => format!("та же родная сессия {plabel} продолжается во внешнем терминале (аварийный CLI), без обработки Fractal. Ввод этой вкладки заблокирован."),
             "terminal" if st.returning => "возвращаю управление…".into(),
             "terminal" => format!("родной TUI {plabel} работает в этой вкладке: / и /clear вводятся в нём. Ввод композера заблокирован до «Вернуть управление»."),
-            _ if !status.is_empty() => status.to_string(),
+            _ if !status.is_empty() => memory_notice(status.as_str()),
             "idle" => if project.is_empty() { "готов · проект не выбран".into() } else { "готов к следующей задаче".into() },
             _ => "идёт ход".into(),
         }));
@@ -307,8 +317,8 @@ fn build_feed(ui: &AppWindow, src: &ModelRc<EventExample>, opened: &HashSet<Stri
                 push(&mut out, &mut keys, it, String::new());
             }
             "interrupted" => push(&mut out, &mut keys, item("stopped", &e.title, "", ""), String::new()),
-            "notice" | "quota" | "auth" => push(&mut out, &mut keys, item("notice", &e.title, &e.body, ""), String::new()),
-            _ => push(&mut out, &mut keys, item("system", &e.title, "", ""), String::new()),
+            "notice" | "quota" | "auth" => push(&mut out, &mut keys, item("notice", &memory_notice(e.title.as_str()), &memory_notice(e.body.as_str()), ""), String::new()),
+            _ => push(&mut out, &mut keys, item("system", &memory_notice(e.title.as_str()), "", ""), String::new()),
         }
     }
     let mut notice = |title: &str, body: &str, action: &str, link: &str| {
