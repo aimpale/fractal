@@ -579,9 +579,14 @@ fn journal_merges_current_headers_with_the_loaded_paged_catalogue() {
 }
 
 #[test]
-fn r4_bare_slash_edit_enters_the_native_adapter_with_consumed_gui_draft() {
+fn r4_bare_slash_edit_keeps_the_composer_until_an_explicit_tui_pick() {
     Headless::install();
-    let f = ViewerFixture::new();
+    let mut f = ViewerFixture::new();
+    let session_id = f.ui.active_id().unwrap();
+    f.ui.desk.set_commands(&session_id, "available", vec![desk::NativeCommandRow {
+        id: "compact".into(), name: "compact".into(), description: "Native compact".into(),
+        supported: true, reason: String::new(),
+    }]);
     let ui = AppWindow::new().unwrap();
     let state = Rc::new(RefCell::new(f.ui));
     bind_callbacks(&ui, state.clone());
@@ -589,26 +594,33 @@ fn r4_bare_slash_edit_enters_the_native_adapter_with_consumed_gui_draft() {
     state.borrow_mut().sync(&ui);
     let cs = ui.global::<ChatState>();
     cs.invoke_draft_edited("/".into());
-    let request = {
-        let st = state.borrow();
-        let pending = st.pending_terminal_open.as_ref().expect("editing slash alone opens the native adapter without Send");
-        assert_eq!(pending.initial_input.as_deref(), Some("/"), "slash waits for the existing lease ACK path");
-        assert_eq!(pending.draft_before, "", "returning to GUI cannot restore the consumed slash");
-        pending.request_id.clone()
-    };
-    assert!(ui.get_draft().is_empty());
-    assert!(!cs.get_slash_open(), "the local picker is not the native menu");
-    assert!(state.borrow().terminal.is_none(), "the callback cannot start PTY before host admission");
+    assert_eq!(ui.get_draft(), "/");
+    assert_eq!(state.borrow().desk.composer(&session_id), Some("/"));
+    assert!(cs.get_slash_open());
+    assert_eq!(cs.get_slash_items().row_count(), 2);
+    assert!(state.borrow().pending_terminal_open.is_none());
+    assert!(!ui.get_terminal_open());
+    assert!(state.borrow().terminal.is_none());
     cs.invoke_draft_edited("/".into());
-    assert_eq!(state.borrow().pending_terminal_open.as_ref().unwrap().request_id, request, "an open terminal is not opened twice");
+    assert!(state.borrow().pending_terminal_open.is_none(), "repeated edits cannot open the terminal");
+
+    cs.invoke_draft_edited("/co".into());
+    assert_eq!(ui.get_draft(), "/co");
+    assert!(cs.get_slash_open());
+    assert_eq!(cs.get_slash_items().row_count(), 1);
+    assert_eq!(cs.get_slash_items().row_data(0).unwrap().id, "compact");
+    cs.invoke_slash_pick("compact".into());
+    assert_eq!(ui.get_draft(), "/compact ", "a native choice only fills the composer");
+    assert!(!cs.get_slash_open());
+    assert!(state.borrow().pending_terminal_open.is_none());
 
     cs.invoke_draft_edited("/fractal help".into());
     assert_eq!(ui.get_draft(), "/fractal help", "a whole adapter command is preserved");
-    assert_eq!(state.borrow().pending_terminal_open.as_ref().unwrap().request_id, request);
+    assert!(!cs.get_slash_open());
+    assert!(state.borrow().pending_terminal_open.is_none());
 
-    // The existing picker entry uses the same submit path and retains '/'.
-    state.borrow_mut().pending_terminal_open = None;
-    ui.set_terminal_open(false);
+    // Explicitly choosing the terminal still uses its admitted submit path.
+    cs.invoke_draft_edited("/".into());
     cs.invoke_slash_pick("fractal:tui".into());
     let st = state.borrow();
     let picked = st.pending_terminal_open.as_ref().unwrap();
