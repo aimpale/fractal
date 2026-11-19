@@ -840,6 +840,7 @@ impl Host {
                                 }
                             }
                         }
+                        fit_terminal_reply(&mut response);
                         if reply.try_send(response).is_err() {
                             if std::env::var_os("FRACTAL_DEBUG_IPC").is_some() {
                                 eprintln!("fractal host: client reply channel closed");
@@ -1253,13 +1254,36 @@ fn session_id_from(command: &CommandEnvelope) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn hosted_snapshot_json(snapshot: crate::managed_terminal::PtySnapshot, terminal_id: &str, revision: u64) -> serde_json::Value {
+fn hosted_snapshot_json(snapshot: crate::managed_terminal::PtySnapshot, terminal_id: &str, revision: u64, encoding: Option<&str>) -> Result<serde_json::Value, String> {
     // Keep the producer's VT cells, styles, cursor and selection intact, along
     // with every legacy snapshot field. Only host identity is added here.
-    let mut value = serde_json::to_value(snapshot).expect("serializable terminal snapshot");
+    let mut value = crate::terminal_wire::encode_snapshot(&snapshot, encoding)?;
     value["terminal_id"] = terminal_id.into();
     value["revision"] = revision.into();
-    value
+    Ok(value)
+}
+
+#[cfg(windows)]
+fn terminal_cell_encoding(command: &CommandEnvelope) -> Result<Option<&str>, String> {
+    match command.payload.get("cell_encoding") {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) if value == crate::terminal_wire::PACKED_V1 => Ok(Some(value)),
+        _ => Err("unsupported terminal cell_encoding; use packed-v1 or omit the field for legacy cells".into()),
+    }
+}
+
+/// Terminal replies already contain their complete VT projection. Do not let
+/// a redundant ordinary app snapshot turn a valid terminal reply into a lost
+/// oversized IPC frame. The ordinary state remains available through snapshot.
+fn fit_terminal_reply(reply: &mut WireReply) {
+    if !matches!(reply.receipt.op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_SNAPSHOT) { return; }
+    if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() > crate::protocol::MAX_FRAME_BYTES) {
+        reply.snapshot = None;
+    }
+    if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() > crate::protocol::MAX_FRAME_BYTES) {
+        reply.receipt = CommandReceipt::rejected(&reply.receipt.request_id, &reply.receipt.op, reply.receipt.seq,
+            "projection_too_large", "complete terminal reply exceeds the IPC frame; request packed-v1 or a smaller viewport");
+    }
 }
 
 fn sanitized_terminal_receipt(op: &str, receipt: &CommandReceipt) -> CommandReceipt {
@@ -1270,6 +1294,7 @@ fn sanitized_terminal_receipt(op: &str, receipt: &CommandReceipt) -> CommandRece
             if let Some(snapshot) = object.get_mut("snapshot").and_then(serde_json::Value::as_object_mut) {
                 snapshot.remove("text");
                 snapshot.remove("cells");
+                snapshot.remove("cell_data");
             }
         }
     }
@@ -3250,6 +3275,7 @@ impl Host {
 
     #[cfg(windows)]
     fn command_terminal_open(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let encoding = match terminal_cell_encoding(command) { Ok(value) => value, Err(error) => return self.reject(command, "invalid_argument", error) };
         let Some(session_id) = session_id_from(command) else {
             return self.reject(command, "invalid_argument", "session_id missing");
         };
@@ -3281,12 +3307,16 @@ impl Host {
             Ok(spec) => spec,
             Err(error) => return self.reject(command, "native_unavailable", error),
         };
-        let terminal = match ManagedTerminal::start(spec) {
+        let mut terminal = match ManagedTerminal::start(spec) {
             Ok(terminal) => terminal,
             Err(error) => return self.reject(command, "native_unavailable", error),
         };
-        let token = uuid::Uuid::new_v4().to_string();
         let terminal_id = format!("terminal-{session_id}-{}", self.epoch);
+        let projected = match hosted_snapshot_json(terminal.snapshot(), &terminal_id, 1, encoding) {
+            Ok(value) => value,
+            Err(error) => return self.reject(command, if error.starts_with("compact_required") { "compact_required" } else { "projection_too_large" }, error),
+        };
+        let token = uuid::Uuid::new_v4().to_string();
         let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
         if let Some(live) = self.live.get_mut(&session_id) {
             live.hosted = Some(HostedTerminal {
@@ -3310,32 +3340,35 @@ impl Host {
         }
         self.no_clients_since = None;
         self.closing_since = None;
-        let snapshot = self.live.get_mut(&session_id)
-            .and_then(|live| live.hosted.as_mut())
-            .map(|hosted| hosted.terminal.snapshot());
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal opened");
         let mut result = self.hosted_json(&session_id, false);
-        if let Some(snapshot) = snapshot {
-            let revision = self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0);
-            result["snapshot"] = hosted_snapshot_json(snapshot, &terminal_id, revision);
-        }
+        result["snapshot"] = projected;
         receipt.result = result;
         receipt
     }
 
     #[cfg(windows)]
     fn command_terminal_attach(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let encoding = match terminal_cell_encoding(command) { Ok(value) => value, Err(error) => return self.reject(command, "invalid_argument", error) };
         let Some(session_id) = session_id_from(command) else { return self.reject(command, "invalid_argument", "session_id missing"); };
         let Some(terminal_id) = command.payload.get("terminal_id").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "terminal_id missing"); };
         if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted attach requires the current confirmed GUI"); }
-        if let Err(error) = self.bind_gui_owner(&session_id) { return self.reject(command, "stale_client", error); }
         let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
+        let mut projected = None;
         if let Some(live) = self.live.get_mut(&session_id) {
             let Some(hosted) = live.hosted.as_mut() else { return self.reject(command, "not_found", "hosted terminal is not open"); };
             if hosted.terminal_id != terminal_id || !hosted.alive { return self.reject(command, "not_found", "hosted terminal is not live"); }
             if hosted.renderer_owner.as_ref().is_some_and(|owner| owner != &(current.0.to_string(), current.1)) {
                 return self.reject(command, "renderer_busy", "another GUI renderer owns this terminal");
             }
+            projected = match hosted_snapshot_json(hosted.terminal.snapshot(), terminal_id, hosted.revision.saturating_add(1), encoding) {
+                Ok(value) => Some(value),
+                Err(error) => return self.reject(command, if error.starts_with("compact_required") { "compact_required" } else { "projection_too_large" }, error),
+            };
+        }
+        if let Err(error) = self.bind_gui_owner(&session_id) { return self.reject(command, "stale_client", error); }
+        let current = self.client.as_ref().map(|client| client.effective_owner()).unwrap_or(("", 0));
+        if let Some(hosted) = self.live.get_mut(&session_id).and_then(|live| live.hosted.as_mut()) {
             hosted.renderer_owner = (!current.0.is_empty()).then(|| (current.0.to_string(), current.1));
             let token = uuid::Uuid::new_v4().to_string();
             hosted.renderer_token = token;
@@ -3344,14 +3377,10 @@ impl Host {
         if let Some(live) = self.live.get_mut(&session_id) {
             live.hosted_recovery_deadline = None;
         }
-        let snapshot = self.live.get_mut(&session_id)
-            .and_then(|live| live.hosted.as_mut())
-            .map(|hosted| hosted.terminal.snapshot());
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "same hosted terminal attached");
         let mut result = self.hosted_json(&session_id, false);
-        if let Some(snapshot) = snapshot {
-            let revision = self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0);
-            result["snapshot"] = hosted_snapshot_json(snapshot, terminal_id, revision);
+        if let Some(projected) = projected {
+            result["snapshot"] = projected;
         }
         receipt.result = result;
         receipt
@@ -3359,6 +3388,7 @@ impl Host {
 
     #[cfg(windows)]
     fn command_terminal_snapshot(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let encoding = match terminal_cell_encoding(command) { Ok(value) => value, Err(error) => return self.reject(command, "invalid_argument", error) };
         let Some(session_id) = session_id_from(command) else { return self.reject(command, "invalid_argument", "session_id missing"); };
         let Some(terminal_id) = command.payload.get("terminal_id").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "terminal_id missing"); };
         if !self.current_client_valid_for(&session_id) { return self.reject(command, "stale_client", "hosted snapshot requires the current confirmed GUI"); }
@@ -3378,7 +3408,10 @@ impl Host {
         let Some(snapshot) = snapshot else { return self.reject(command, "not_found", "hosted terminal is not open"); };
         let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "hosted terminal snapshot");
         let revision = self.live.get(&session_id).and_then(|live| live.hosted.as_ref()).map(|hosted| hosted.revision).unwrap_or(0);
-        receipt.result = hosted_snapshot_json(snapshot, terminal_id, revision);
+        receipt.result = match hosted_snapshot_json(snapshot, terminal_id, revision, encoding) {
+            Ok(value) => value,
+            Err(error) => return self.reject(command, if error.starts_with("compact_required") { "compact_required" } else { "projection_too_large" }, error),
+        };
         receipt
     }
 
@@ -3389,8 +3422,8 @@ impl Host {
         let Some(token) = command.payload.get("renderer_token").and_then(serde_json::Value::as_str) else { return self.reject(command, "invalid_argument", "renderer_token missing"); };
         let size = command.payload.get("cols").and_then(serde_json::Value::as_u64)
             .zip(command.payload.get("rows").and_then(serde_json::Value::as_u64));
-        let Some((cols, rows)) = size.filter(|&(cols, rows)| (1..=512).contains(&cols) && (1..=256).contains(&rows) && cols * rows <= 16384) else {
-            return self.reject(command, "invalid_argument", "cols must be 1..512, rows 1..256, with at most 16384 visible cells");
+        let Some((cols, rows)) = size.filter(|&(cols, rows)| (1..=512).contains(&cols) && (1..=256).contains(&rows) && cols * rows <= crate::terminal_wire::MAX_VISIBLE_CELLS as u64) else {
+            return self.reject(command, "invalid_argument", "cols must be 1..512, rows 1..256, with at most 32768 visible cells");
         };
         if self.client.is_none() || !self.current_client_valid_for(&session_id) {
             return self.reject(command, "stale_client", "hosted resize requires the current confirmed GUI");

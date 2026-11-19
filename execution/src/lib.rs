@@ -26,6 +26,8 @@ pub mod model;
 #[cfg(windows)]
 pub mod managed_terminal;
 #[cfg(windows)]
+pub mod terminal_wire;
+#[cfg(windows)]
 pub mod native_bridge;
 pub mod native_display;
 #[cfg(windows)]

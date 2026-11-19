@@ -143,7 +143,7 @@ fn hosted_projection_preserves_cursor_selection_styles_and_redacts_cell_content(
         cursor:PtyCursor{line:0,column:0,visible:true,shape:"block".into()},
         selection:Some(PtySelection{start_line:0,start_column:0,end_line:0,end_column:0,is_block:true}),
     };
-    let projected=hosted_snapshot_json(snapshot.clone(),"owned-terminal",9);
+    let projected=hosted_snapshot_json(snapshot.clone(),"owned-terminal",9,None).unwrap();
     assert_eq!(serde_json::from_value::<PtySnapshot>(projected.clone()).unwrap(),snapshot);
     let mut receipt=CommandReceipt::accepted("redact",OP_TERMINAL_ATTACH,1,"attached");
     receipt.result=serde_json::json!({"terminal_id":"owned-terminal","renderer_token":"private-token","snapshot":projected});
@@ -178,6 +178,55 @@ fn terminal_snapshot_observer_retains_read_access_without_renderer_ownership() {
     assert!(f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().renderer_owner.is_none());
 }
 
+#[cfg(windows)]
+#[test]
+fn terminal_packed_negotiation_rejects_oversized_legacy_without_rotating_capability() {
+    let (mut f,session,owner)=hosted_projection_fixture();
+    let resize=f.host.handle_command_with_client(f.command("large-resize",OP_TERMINAL_RESIZE,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","renderer_token":"projection-token","cols":240,"rows":80})),Some(owner.clone()));
+    assert_eq!(resize.receipt.outcome,"accepted");
+    let old_token=f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().renderer_token.clone();
+    for op in [OP_TERMINAL_SNAPSHOT,OP_TERMINAL_ATTACH] {
+        let legacy=f.host.handle_command_with_client(f.command(&format!("large-legacy-{op}"),op,serde_json::json!({"session_id":session}),
+            serde_json::json!({"terminal_id":"terminal-projection"})),Some(owner.clone()));
+        assert_eq!(legacy.receipt.code,"compact_required");
+        assert_eq!(legacy.receipt.outcome,"rejected");
+        assert_eq!(f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().renderer_token,old_token);
+        assert!(legacy.receipt.result.get("cells").is_none(),"legacy rejection presented an empty grid");
+    }
+    let invalid=f.host.handle_command_with_client(f.command("large-unknown-encoding",OP_TERMINAL_ATTACH,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","cell_encoding":"unknown-v2"})),Some(owner.clone()));
+    assert_eq!(invalid.receipt.code,"invalid_argument");
+    assert_eq!(f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().renderer_token,old_token);
+    let query=f.command("repeated-complete-frame",OP_TERMINAL_SNAPSHOT,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","cell_encoding":"packed-v1"}));
+    let first=f.host.handle_command_with_client(query.clone(),Some(owner.clone()));
+    let second=f.host.handle_command_with_client(query,Some(owner.clone()));
+    for reply in [&first,&second] {
+        assert_eq!(reply.receipt.outcome,"accepted");
+        let restored=crate::terminal_wire::expand_snapshot(reply.receipt.result.clone()).unwrap();
+        let restored:crate::managed_terminal::PtySnapshot=serde_json::from_value(restored).unwrap();
+        assert_eq!(restored.cells.len(),240*80);
+        assert!(restored.cursor.line<80 && restored.cursor.column<240);
+    }
+    assert!(second.receipt.result["revision"].as_u64().unwrap()>first.receipt.result["revision"].as_u64().unwrap());
+    assert_eq!(f.host.live.get(&session).unwrap().hosted.as_ref().unwrap().renderer_token,old_token);
+    assert!(f.host.journal.lookup("repeated-complete-frame").is_none());
+    let command=f.command("large-packed-attach",OP_TERMINAL_ATTACH,serde_json::json!({"session_id":session}),
+        serde_json::json!({"terminal_id":"terminal-projection","cell_encoding":"packed-v1"}));
+    let attach=f.host.handle_command_with_client(command.clone(),Some(owner.clone()));
+    assert_eq!(attach.receipt.outcome,"accepted");
+    assert!(crate::terminal_wire::expand_snapshot(attach.receipt.result["snapshot"].clone()).is_ok());
+    let token=attach.receipt.result["renderer_token"].clone();
+    let replay=f.host.handle_command_with_client(command,Some(owner));
+    assert_eq!(replay.receipt.outcome,"accepted");
+    assert_eq!(replay.receipt.result["renderer_token"],token);
+    let stored=f.host.journal.lookup("large-packed-attach").unwrap();
+    assert!(!stored.result_json.contains("cell_data"));
+    assert!(!stored.result_json.contains("renderer_token"));
+    f.no_effect();
+}
+
 struct Fixture {
     host: Host,
     native: Receiver<NativeCommand>,
@@ -185,6 +234,66 @@ struct Fixture {
     bridge_commands: Receiver<BridgeCommand>,
     _bridge_events: Sender<BridgeEvent>,
     _dir: tempfile::TempDir,
+}
+
+/// Explicit measurement, never part of the routine suite. Uses only owned
+/// synthetic ConPTY processes and the actual host response serialization.
+#[cfg(windows)]
+#[test]
+#[ignore = "run explicitly to measure full terminal snapshot/IPC budgets"]
+fn measure_terminal_snapshot_wire_sizes() {
+    let mut measurements=Vec::new();
+    for (cols,rows) in [(120u16,36u16),(160,50),(240,80)] {
+        for dense in [false,true] {
+            let (mut f,session,_owner)=hosted_projection_fixture();
+            let style=if dense {
+                "if(($c%16) -eq 0){$n=($r+[int]($c/16))%32; [void]$b.Append($e+'[0;1;4;38;2;'+($n*7)+';'+($n*3)+';'+($n*5)+';48;5;'+($n+16)+'m')}"
+            } else { "" };
+            let script=format!("$e=[char]27;$cols={cols};$rows={rows};$b=[Text.StringBuilder]::new();for($r=0;$r -lt $rows;$r++){{[void]$b.Append($e+'['+($r+1)+';1H');for($c=0;$c -lt $cols;$c++){{{style};[void]$b.Append([char](65+(($r+$c)%26)))}}}};[void]$b.Append($e+'[0m'+$e+'[1;1HPROBE_DONE');[Console]::Write($b.ToString());Start-Sleep -Seconds 30");
+            let terminal=ManagedTerminal::start(PtySpec{program:"powershell.exe".into(),args:vec!["-NoProfile".into(),"-NonInteractive".into(),"-Command".into(),script],cwd:f.host.home.to_string_lossy().into_owned(),env:vec![],cols,rows}).unwrap();
+            f.host.live.get_mut(&session).unwrap().hosted.as_mut().unwrap().terminal=terminal;
+            let deadline=Instant::now()+Duration::from_secs(15);
+            let snapshot=loop {
+                let snapshot=f.host.live.get_mut(&session).unwrap().hosted.as_mut().unwrap().terminal.snapshot();
+                if snapshot.text.contains("PROBE_DONE"){break snapshot;}
+                assert!(Instant::now()<deadline,"real VT probe did not finish: {cols}x{rows} dense={dense}");
+                std::thread::sleep(Duration::from_millis(30));
+            };
+            assert_eq!(snapshot.cells.len(),cols as usize*rows as usize);
+            // Measure legacy and packed from the exact same current VT frame,
+            // even when legacy is now too large for production admission.
+            let mut legacy=serde_json::to_value(&snapshot).unwrap();
+            legacy["terminal_id"]="terminal-projection".into();legacy["revision"]=123.into();
+            let packed=hosted_snapshot_json(snapshot.clone(),"terminal-projection",123,Some(crate::terminal_wire::PACKED_V1)).unwrap();
+            let restored=crate::terminal_wire::expand_snapshot(packed.clone()).unwrap();
+            assert_eq!(serde_json::from_value::<crate::managed_terminal::PtySnapshot>(restored.clone()).unwrap(),snapshot,
+                "complete VT roundtrip changed text/styles/cursor/selection at {cols}x{rows} dense={dense}");
+            let mut receipt=CommandReceipt::accepted("size-probe",OP_TERMINAL_SNAPSHOT,f.host.seq,"hosted terminal snapshot");
+            receipt.result=legacy.clone();
+            let app_snapshot=crate::protocol::bound_snapshot(f.host.snapshot(Some(f.host.seq))).unwrap();
+            let main_snapshot_bytes=serde_json::to_vec(&app_snapshot).unwrap().len();
+            let reply=f.host.reply(receipt,Some(app_snapshot));
+            let full_ipc_bytes=serde_json::to_vec(&reply).unwrap().len()+1;
+            let mut packed_reply=reply.clone();packed_reply.receipt.result=packed.clone();
+            fit_terminal_reply(&mut packed_reply);
+            let packed_ipc_bytes=serde_json::to_vec(&packed_reply).unwrap().len()+1;
+            assert!(packed_ipc_bytes-1<=crate::protocol::MAX_FRAME_BYTES);
+            let mut busy_reply=packed_reply.clone();
+            busy_reply.snapshot.as_mut().unwrap().notices=vec!["x".repeat(500*1024)];
+            fit_terminal_reply(&mut busy_reply);
+            assert_eq!(busy_reply.receipt.outcome,"accepted");
+            assert_eq!(busy_reply.receipt.result,packed);
+            assert!(serde_json::to_vec(&busy_reply).unwrap().len()<=crate::protocol::MAX_FRAME_BYTES,
+                "large ordinary app state broke the complete terminal response");
+            let mut styles=std::collections::BTreeSet::new();
+            for cell in &snapshot.cells {styles.insert(serde_json::to_string(&(cell.fg.clone(),cell.bg.clone(),cell.flags,cell.underline_color.clone())).unwrap());}
+            measurements.push(serde_json::json!({"cols":cols,"rows":rows,"mode":if dense{"dense_highlight"}else{"ordinary"},"snapshot_bytes":serde_json::to_vec(&legacy).unwrap().len(),"ipc_bytes_with_newline":full_ipc_bytes,"main_snapshot_bytes":main_snapshot_bytes,"text_bytes":snapshot.text.len(),"cells":snapshot.cells.len(),"distinct_styles":styles.len(),"ipc_limit":crate::protocol::MAX_FRAME_BYTES,"exceeds_ipc_limit":full_ipc_bytes-1>crate::protocol::MAX_FRAME_BYTES,"packed_snapshot_bytes":serde_json::to_vec(&packed).unwrap().len(),"packed_ipc_bytes_with_newline":packed_ipc_bytes,"restored_complete_snapshot_equal":true,"source_text_sha256":sha256(&snapshot.text),"restored_text_sha256":sha256(restored["text"].as_str().unwrap()),"source_cells_sha256":sha256(&serde_json::to_string(&snapshot.cells).unwrap()),"restored_cells_sha256":sha256(&serde_json::to_string(&serde_json::from_value::<crate::managed_terminal::PtySnapshot>(restored.clone()).unwrap().cells).unwrap()),"restored_cursor":restored["cursor"],"restored_selection":restored["selection"],"busy_main_snapshot_was_omitted":busy_reply.snapshot.is_none()}));
+            if let Some(path)=std::env::var_os("FRACTAL_TERMINAL_SIZE_REPORT") {std::fs::write(path,serde_json::to_string_pretty(&measurements).unwrap()).unwrap();}
+        }
+    }
+    let report=serde_json::to_string_pretty(&measurements).unwrap();
+    println!("{report}");
+    if let Some(path)=std::env::var_os("FRACTAL_TERMINAL_SIZE_REPORT") {std::fs::write(path,report).unwrap();}
 }
 
 impl Fixture {
