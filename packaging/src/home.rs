@@ -463,6 +463,91 @@ fn owner_staging_path(staging: &Path) -> PathBuf {
     staging.join(OWNER_FILE)
 }
 
+/// Exact bytes of the live authority memory files. Missing files are recorded
+/// as `None` so a newly created WAL/SHM also counts as a change.
+fn fingerprint_memory_dir(dir: &Path) -> Result<BTreeMap<String, Option<(u64, String)>>> {
+    let mut out = BTreeMap::new();
+    for name in [
+        "store.db",
+        "guard.db",
+        "store.db-wal",
+        "store.db-shm",
+        "guard.db-wal",
+        "guard.db-shm",
+    ] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(ReleaseError::new(
+                    "authority_io",
+                    format!("{} is not a regular file", path.display()),
+                ));
+            }
+            Ok(metadata) => {
+                out.insert(
+                    name.to_string(),
+                    Some((metadata.len(), sha256_file(&path)?)),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                out.insert(name.to_string(), None);
+            }
+            Err(error) => {
+                return Err(ReleaseError::new(
+                    "authority_io",
+                    format!("{}: {error}", path.display()),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn memory_owner_id(owner_id: &str) -> Option<String> {
+    if owner_id.is_empty() {
+        None
+    } else if owner_id.starts_with("local:") {
+        Some(owner_id.to_string())
+    } else {
+        Some(format!("local:{owner_id}"))
+    }
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Report only what the already-validated archive state implies: the stable
+/// session ID and its deterministic `noproject/<id>` directory. No old file
+/// names are invented and nothing outside the staged archive is walked.
+fn missing_noproject_diagnostics(staging: &Path) -> String {
+    let Ok(state) = state_value(staging) else {
+        return String::new();
+    };
+    let Ok(rows) = unbound_scratch_paths(&state) else {
+        return String::new();
+    };
+    let mut missing = Vec::new();
+    for (id, _stored) in rows {
+        let rel = format!("{NOPROJECT_DIR}/{id}");
+        if !staging.join(&rel).is_dir() {
+            missing.push(format!("session {id} expects {rel}"));
+        }
+    }
+    if missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; archived state also requires working directories the archive lacks: {}; re-take the backup from the surviving source",
+            missing.join(", ")
+        )
+    }
+}
+
 /// Verify the archive's owner evidence without writing or selecting any owner.
 /// A confirmed record must be byte-identical to the manifest; an archive without
 /// one cannot be published by the standard route.
@@ -572,11 +657,12 @@ fn verify_provenance(
                     ),
                 ));
             }
+            let diagnostics = missing_noproject_diagnostics(staging);
             if !recorded.trusted {
                 return Err(ReleaseError::new(
                     "owner_provenance_missing",
                     format!(
-                        "workbench owner metadata is missing; archive {} has no trustworthy source-home provenance for source key {}",
+                        "workbench owner metadata is missing; archive {} has no trustworthy source-home provenance for source key {}{diagnostics}",
                         manifest.source_home, recorded.source_home_key
                     ),
                 ));
@@ -586,7 +672,7 @@ fn verify_provenance(
                 return Err(ReleaseError::new(
                     "owner_provenance_missing",
                     format!(
-                        "workbench owner metadata is missing; the legacy archive has no verified legacy owner id (manifest {}) for source key {}",
+                        "workbench owner metadata is missing; the legacy archive has no verified legacy owner id (manifest {}) for source key {}{diagnostics}",
                         recorded.legacy_owner_id, recorded.source_home_key
                     ),
                 ));
@@ -969,13 +1055,85 @@ pub fn restore_home_with_legacy(
                     authority_mem.display().to_string(),
                 ));
             }
+            let authority_guard = authority.join("mem").join("guard.db");
+            if !authority_guard.is_file() {
+                return Err(ReleaseError::new(
+                    "authority_guard_missing",
+                    authority_guard.display().to_string(),
+                ));
+            }
+            let authority_before = fingerprint_memory_dir(&authority.join("mem"))?;
+            let backup_before = fingerprint_memory_dir(&backup.join("mem"))?;
+            let snapshot_dir = parent.join(format!(
+                ".fractal-authority-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            if snapshot_dir.exists() {
+                return Err(ReleaseError::new(
+                    "authority_snapshot_exists",
+                    snapshot_dir.display().to_string(),
+                ));
+            }
+            let _snapshot_cleanup = RemoveOnDrop(snapshot_dir.clone());
+            let snapshot = Memory::snapshot_authority_readonly(
+                &authority_mem,
+                &authority_guard,
+                &snapshot_dir,
+            )
+            .map_err(|error| {
+                let text = error.to_string();
+                let code = if text.to_ascii_lowercase().contains("changed") {
+                    "authority_changed_during_snapshot"
+                } else {
+                    "authority_snapshot_failed"
+                };
+                ReleaseError::new(code, text)
+            })?;
+            let authority_after_snapshot = fingerprint_memory_dir(&authority.join("mem"))?;
+            if authority_after_snapshot != authority_before {
+                return Err(ReleaseError::new(
+                    "authority_changed_during_snapshot",
+                    "the live authority changed while its private snapshot was taken; no target was published",
+                ));
+            }
+            // The verified owner.json stays the authority; observed rows only
+            // refuse a mismatch, they never select an owner.
+            let expected_memory_owner = memory_owner_id(&provenance.owner_id);
+            if let Some(expected) = expected_memory_owner {
+                if !snapshot.observed_owner_ids.is_empty()
+                    && !snapshot.observed_owner_ids.contains(&expected)
+                {
+                    return Err(ReleaseError::new(
+                        "owner_provenance_mismatch",
+                        format!(
+                            "workbench owner metadata does not match the verified source: verified owner {expected} is absent from the authority ledger rows {:?}",
+                            snapshot.observed_owner_ids
+                        ),
+                    ));
+                }
+            }
             let restored = staging.join("mem").join(".restored.db");
             let mut report = run_restore_case(
-                &authority_mem,
+                &snapshot.store_path,
                 &staging.join("mem").join("store.db"),
                 &restored,
                 expected,
             )?;
+            let authority_after = fingerprint_memory_dir(&authority.join("mem"))?;
+            if authority_after != authority_before {
+                return Err(ReleaseError::new(
+                    "authority_changed_during_restore",
+                    "the live authority changed during restore; no target was published",
+                ));
+            }
+            let backup_after = fingerprint_memory_dir(&backup.join("mem"))?;
+            if backup_after != backup_before {
+                return Err(ReleaseError::new(
+                    "backup_changed_during_restore",
+                    "the backup changed during restore; no target was published",
+                ));
+            }
             for suffix in ["", "-wal", "-shm"] {
                 let old = staging.join("mem").join(format!("store.db{suffix}"));
                 if old.exists() {

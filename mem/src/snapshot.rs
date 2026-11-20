@@ -1,7 +1,7 @@
 use crate::error::{MemError, Result};
 use crate::model::*;
 use crate::schema;
-use crate::{now_ms, sha256_hex};
+use crate::{new_id, now_ms, sha256_hex};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -312,6 +312,297 @@ pub struct SnapshotInfo {
     pub created_at: i64,
 }
 
+/// Private, non-mutating capture of the live memory authority pair for
+/// packaging/restore. The source is only read as bytes; it is never opened by
+/// SQLite, never hardened and never migrated. `observed_owner_ids` is an
+/// observation of the copied ledger, not an authority: the verified
+/// `owner.json` from native remains the owner source.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AuthoritySnapshot {
+    pub store_path: PathBuf,
+    pub guard_path: PathBuf,
+    pub store_sha256: String,
+    pub guard_sha256: String,
+    pub wal_sha256: String,
+    pub epoch: i64,
+    pub source_fingerprint: String,
+    pub observed_owner_ids: Vec<String>,
+}
+
+const AUTHORITY_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const AUTHORITY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Deterministic test-only handshake used by restore's
+/// `restore_refuses_authority_change_during_snapshot`. No effect unless
+/// `FRACTAL_MEM_AUTHORITY_FAILPOINT=hold-after-copy`: the caller writes the
+/// READY file, waits for the GO file, then continues. Production never sets it.
+fn authority_hold_after_copy() {
+    if std::env::var("FRACTAL_MEM_AUTHORITY_FAILPOINT").as_deref() != Ok("hold-after-copy") {
+        return;
+    }
+    let (Ok(ready), Ok(go)) = (
+        std::env::var("FRACTAL_MEM_AUTHORITY_FAILPOINT_READY"),
+        std::env::var("FRACTAL_MEM_AUTHORITY_FAILPOINT_GO"),
+    ) else {
+        return;
+    };
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let token = (SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).to_string();
+    let _ = std::fs::write(&ready, token.as_bytes());
+    let deadline = std::time::Instant::now() + AUTHORITY_MAX_TIME;
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(&go).map(|value| value.trim() == token).unwrap_or(false) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn authority_changed() -> MemError {
+    MemError::Busy("authority changed during snapshot; retry".into())
+}
+
+fn authority_size(path: &Path) -> Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(MemError::Invalid(format!("authority path is a symlink: {}", path.display())))
+        }
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_authority_file(path: &Path, started: std::time::Instant) -> Result<Option<Vec<u8>>> {
+    let Some(size) = authority_size(path)? else { return Ok(None) };
+    if size > AUTHORITY_MAX_BYTES {
+        return Err(MemError::Incompatible("authority file exceeds 256 MiB".into()));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut chunk = [0_u8; 128 * 1024];
+    loop {
+        if started.elapsed() > AUTHORITY_MAX_TIME {
+            return Err(MemError::Incompatible("authority snapshot time budget exceeded".into()));
+        }
+        let read = file.read(&mut chunk)?;
+        if read == 0 { break; }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 > AUTHORITY_MAX_BYTES {
+            return Err(MemError::Incompatible("authority file exceeds 256 MiB".into()));
+        }
+    }
+    Ok(Some(bytes))
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+fn file_fingerprint(path: &Path) -> Result<serde_json::Value> {
+    match read_authority_file(path, std::time::Instant::now())? {
+        Some(bytes) => Ok(serde_json::json!({"bytes": bytes.len(), "sha256": sha256_hex(&bytes)})),
+        None => Ok(serde_json::Value::Null),
+    }
+}
+
+fn authority_fingerprint(store: &Path, guard: &Path) -> Result<serde_json::Value> {
+    let mut value = serde_json::Map::new();
+    for (name, path) in [
+        ("store", store.to_path_buf()),
+        ("store_wal", sidecar(store, "-wal")),
+        ("store_shm", sidecar(store, "-shm")),
+        ("guard", guard.to_path_buf()),
+        ("guard_wal", sidecar(guard, "-wal")),
+        ("guard_shm", sidecar(guard, "-shm")),
+    ] {
+        value.insert(name.into(), file_fingerprint(&path)?);
+    }
+    Ok(serde_json::Value::Object(value))
+}
+
+fn write_private_copy(stage: &Path, name: &str, db: &[u8], wal: Option<&[u8]>) -> Result<PathBuf> {
+    std::fs::create_dir_all(stage)?;
+    let path = stage.join(name);
+    std::fs::write(&path, db)?;
+    if let Some(wal) = wal {
+        if !wal.is_empty() {
+            std::fs::write(sidecar(&path, "-wal"), wal)?;
+        }
+    }
+    Ok(path)
+}
+
+/// Materialize a consistent single-file snapshot from a private db+wal copy.
+fn vacuum_private_copy(private: &Path, out: &Path) -> Result<()> {
+    let conn = Connection::open(private)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.execute("VACUUM INTO ?1", [out.to_string_lossy().to_string()])?;
+    drop(conn);
+    Ok(())
+}
+
+impl super::Memory {
+    /// Read-only capture of a live `store.db`/`guard.db` pair for restore
+    /// packaging. Only plain file reads touch the source: each database is
+    /// copied with its `-wal` into a private stage, the source fingerprint is
+    /// compared before/after, and only the private copy is opened (read-write,
+    /// private) to run `VACUUM INTO` into `out_dir`. The latest committed WAL
+    /// frames, including a late withdrawal, are materialized; a torn or mixed
+    /// cut is refused, never replaced by an older view. The source, its
+    /// `-shm`, and any backup are never written or ACL-modified.
+    pub fn snapshot_authority_readonly(
+        store: &Path,
+        guard: &Path,
+        out_dir: &Path,
+    ) -> Result<AuthoritySnapshot> {
+        let store = absolute(store)?;
+        let guard = absolute(guard)?;
+        let out_dir = absolute(out_dir)?;
+        let authority_dir = store.parent().ok_or_else(|| MemError::Invalid("authority store has no parent".into()))?;
+        if out_dir == authority_dir || out_dir.starts_with(authority_dir) {
+            return Err(MemError::Invalid(
+                "authority snapshot output must be outside the authority directory".into(),
+            ));
+        }
+        if !store.exists() {
+            return Err(MemError::Invalid("authority store is absent".into()));
+        }
+        let store_out = out_dir.join("store.db");
+        let guard_out = out_dir.join("guard.db");
+        for existing in [&store_out, &guard_out] {
+            if existing.exists() {
+                return Err(MemError::Invalid(format!(
+                    "authority snapshot target exists: {}",
+                    existing.display()
+                )));
+            }
+        }
+        std::fs::create_dir_all(&out_dir)?;
+
+        let started = std::time::Instant::now();
+        let mut last: Option<MemError> = None;
+        for attempt in 0..3 {
+            let before = authority_fingerprint(&store, &guard)?;
+            let db = read_authority_file(&store, started)?
+                .ok_or_else(|| MemError::Invalid("authority store is empty".into()))?;
+            if db.is_empty() {
+                return Err(MemError::Invalid("authority store is empty".into()));
+            }
+            let wal = read_authority_file(&sidecar(&store, "-wal"), started)?;
+            let guard_db = read_authority_file(&guard, started)?;
+            let guard_wal = read_authority_file(&sidecar(&guard, "-wal"), started)?;
+            authority_hold_after_copy();
+            let after = authority_fingerprint(&store, &guard)?;
+            if before != after {
+                last = Some(authority_changed());                if attempt < 2 && started.elapsed() < AUTHORITY_MAX_TIME {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
+                return Err(last.unwrap());
+            }
+            let stage = out_dir.join(format!(".authority-{}", new_id("snap")));
+            let result = (|| -> Result<AuthoritySnapshot> {
+                let private_store = write_private_copy(&stage, "store.db", &db, wal.as_deref())?;
+                vacuum_private_copy(&private_store, &store_out)?;
+                match guard_db {
+                    Some(ref guard_db) if !guard_db.is_empty() => {
+                        let private_guard = write_private_copy(&stage, "guard.db", guard_db, guard_wal.as_deref())?;
+                        vacuum_private_copy(&private_guard, &guard_out)?;
+                    }
+                    _ => {
+                        if guard_out.exists() { std::fs::remove_file(&guard_out)?; }
+                        schema::init_guard(&guard_out)?;
+                    }
+                }
+                let checked = verify_snapshot(&store_out)?;
+                if !checked.ok || checked.schema_version != SCHEMA_VERSION {
+                    return Err(MemError::Verify("authority snapshot failed schema/integrity verification".into()));
+                }
+                let conn = Connection::open(&store_out)?;
+                conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+                let (known, epoch): (i64, i64) = conn
+                    .query_row(
+                        "SELECT withdrawals_known, withdrawal_epoch FROM e1_authority WHERE id=1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .unwrap_or((1, 0));
+                if known != 1 {
+                    return Err(MemError::Incompatible(
+                        "authority snapshot has unknown withdrawal actuality".into(),
+                    ));
+                }
+                let mut owners = Vec::new();
+                {
+                    let mut stmt = conn.prepare(
+                        "SELECT DISTINCT owner_id FROM e1_rule_revisions ORDER BY owner_id",
+                    )?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                    for row in rows { owners.push(row?); }
+                }
+                let guard_check = Connection::open(&guard_out)?;
+                guard_check.busy_timeout(std::time::Duration::from_millis(5000))?;
+                let guard_version: i64 = guard_check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                if guard_version != 0 && guard_version != GUARD_SCHEMA_VERSION {
+                    return Err(MemError::Incompatible(format!(
+                        "authority snapshot guard schema {guard_version} is unsupported"
+                    )));
+                }
+                let guard_integrity: String = guard_check.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+                if guard_integrity != "ok" {
+                    return Err(MemError::Verify("authority snapshot guard integrity check failed".into()));
+                }
+                let guard_epoch: i64 = guard_check
+                    .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='epoch'", [], |row| row.get(0))
+                    .optional()?
+                    .unwrap_or(0);
+                if guard_epoch > epoch {
+                    return Err(MemError::Incompatible(
+                        "authority snapshot cut is mixed: guard epoch is ahead of store".into(),
+                    ));
+                }
+                drop(guard_check);
+                let store_sha256 = crate::sha256_hex(&std::fs::read(&store_out)?);
+                let guard_sha256 = crate::sha256_hex(&std::fs::read(&guard_out)?);
+                let wal_sha256 = wal.as_ref().map(|bytes| crate::sha256_hex(bytes)).unwrap_or_default();
+                let source_fingerprint = serde_json::json!({"before": before, "after": after}).to_string();
+                Ok(AuthoritySnapshot {
+                    store_path: store_out.clone(),
+                    guard_path: guard_out.clone(),
+                    store_sha256,
+                    guard_sha256,
+                    wal_sha256,
+                    epoch,
+                    source_fingerprint,
+                    observed_owner_ids: owners,
+                })
+            })();
+            match result {
+                Ok(snapshot) => {
+                    let _ = std::fs::remove_dir_all(&stage);
+                    return Ok(snapshot);
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&stage);
+                    for leftover in [&store_out, &guard_out] {
+                        let _ = std::fs::remove_file(leftover);
+                    }
+                    last = Some(error);
+                    let retryable = matches!(&last, Some(MemError::Busy(message)) if message.contains("changed"));
+                    if retryable && attempt < 2 && started.elapsed() < AUTHORITY_MAX_TIME {
+                        continue;
+                    }
+                    return Err(last.unwrap());
+                }
+            }
+        }
+        Err(last.unwrap_or_else(authority_changed))
+    }
+}
+
+
 fn absolute(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
@@ -541,5 +832,220 @@ mod restore_controls_tests {
             assert_eq!(load_memory(Memory::open(&target).unwrap().connection(),&root.id).unwrap().status,"active");
             assert_ne!(load_memory(current.connection(),&root.id).unwrap().status,"active");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod authority_readonly_tests {
+    use super::*;
+    use crate::model::*;
+    use crate::Memory;
+    use rusqlite::Connection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    fn ctx(dir: &Path, owner: &str, session: &str, origin: &str, thread: &str) -> E1Context {
+        E1Context {
+            turn: E1TurnIdentity {
+                session_id: session.into(),
+                attempt_id: format!("attempt-{origin}"),
+                origin_id: origin.into(),
+                owner_epoch: 1,
+                client_generation: 1,
+                context_generation: 1,
+            },
+            owner_id: owner.into(),
+            cwd: dir.to_path_buf(),
+            scope: E1Scope::NoProject,
+            native: Some(E1NativeBinding {
+                adapter: "codex".into(),
+                connection_id: "conn-1".into(),
+                thread_id: thread.into(),
+                turn_id: None,
+            }),
+        }
+    }
+
+    fn confirm(memory: &mut Memory, dir: &Path, origin: &str, instruction: &str, condition: &str) -> E1Revision {
+        let mut context = ctx(dir, "owner-a", "session-1", origin, "thread-1");
+        context.turn.origin_id = origin.into();
+        context.turn.attempt_id = format!("attempt-{origin}");
+        memory
+            .e1_rule(&E1RuleCommand {
+                event_id: format!("{origin}/confirm"),
+                context,
+                user_text: format!("Подтверждаю: {instruction}"),
+                change: E1RuleChange::Confirm {
+                    rule: E1RuleText {
+                        instruction: instruction.into(),
+                        condition: condition.into(),
+                        exceptions: vec![],
+                    },
+                },
+            })
+            .unwrap()
+            .revision
+    }
+
+    fn withdraw(memory: &mut Memory, dir: &Path, origin: &str, target: &E1Revision) {
+        let mut context = ctx(dir, "owner-a", "session-1", origin, "thread-1");
+        context.turn.origin_id = origin.into();
+        context.turn.attempt_id = format!("attempt-{origin}");
+        memory
+            .e1_rule(&E1RuleCommand {
+                event_id: format!("{origin}/withdraw"),
+                context,
+                user_text: "Отзываю прежнее требование.".into(),
+                change: E1RuleChange::Withdraw { target: target.clone() },
+            })
+            .unwrap();
+    }
+
+    fn digest(path: &Path) -> String {
+        match std::fs::read(path) {
+            Ok(bytes) => sha256_hex(&bytes),
+            Err(_) => "<absent>".into(),
+        }
+    }
+
+    fn status(conn: &Connection, revision: &E1Revision) -> String {
+        conn.query_row(
+            "SELECT status FROM e1_rule_revisions WHERE memory_id=?1 AND revision=?2",
+            rusqlite::params![revision.memory_id, revision.revision],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn readonly_snapshot_preserves_authority_and_carries_wal_withdrawal() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let authority = tempfile::tempdir().unwrap();
+        let store = authority.path().join("store.db");
+        let guard = authority.path().join("guard.db");
+        let mut memory = Memory::open(&store).unwrap();
+        let a = confirm(&mut memory, authority.path(), "a-origin", "Сначала строка «Итог».", "сводка A");
+        let b = confirm(&mut memory, authority.path(), "b-origin", "Сначала строка «Решения».", "сводка B");
+        withdraw(&mut memory, authority.path(), "w-origin", &a);
+        let wal = sidecar(&store, "-wal");
+        assert!(wal.exists() && std::fs::metadata(&wal).unwrap().len() > 0, "late withdrawal must still be in WAL");
+
+        let watched = [store.clone(), guard.clone(), wal.clone(), sidecar(&store, "-shm")];
+        let before: Vec<String> = watched.iter().map(|path| digest(path)).collect();
+        let out = tempfile::tempdir().unwrap();
+        let snapshot = Memory::snapshot_authority_readonly(&store, &guard, &out.path().join("capture")).unwrap();
+        let after: Vec<String> = watched.iter().map(|path| digest(path)).collect();
+        assert_eq!(before, after, "authority bytes changed during read-only snapshot");
+        assert_eq!(snapshot.wal_sha256, digest(&wal));
+        assert_eq!(snapshot.observed_owner_ids, vec!["owner-a".to_string()]);
+        assert!(snapshot.epoch >= 1);
+
+        let conn = Connection::open(&snapshot.store_path).unwrap();
+        assert_eq!(status(&conn, &a), "superseded");
+        let withdrawn = E1Revision {
+            source_id: a.source_id.clone(),
+            memory_id: a.memory_id.clone(),
+            revision: a.revision + 1,
+        };
+        assert_eq!(status(&conn, &withdrawn), "withdrawn");
+        assert_eq!(status(&conn, &b), "active");
+    }
+
+    #[test]
+    fn guard_epoch_ahead_of_store_is_refused() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let authority = tempfile::tempdir().unwrap();
+        let store = authority.path().join("store.db");
+        let guard = authority.path().join("guard.db");
+        let mut memory = Memory::open(&store).unwrap();
+        let a = confirm(&mut memory, authority.path(), "a-origin", "Сначала строка «Итог».", "сводка A");
+        withdraw(&mut memory, authority.path(), "w-origin", &a);
+        drop(memory);
+        let guard_db = Connection::open(&guard).unwrap();
+        guard_db.execute("UPDATE meta SET value='999' WHERE key='epoch'", []).unwrap();
+        drop(guard_db);
+        let out = tempfile::tempdir().unwrap();
+        let error = Memory::snapshot_authority_readonly(&store, &guard, &out.path().join("capture"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mixed"), "{error}");
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn source_changed_during_snapshot_is_refused() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let authority = tempfile::tempdir().unwrap();
+        let store = authority.path().join("store.db");
+        let guard = authority.path().join("guard.db");
+        let mut memory = Memory::open(&store).unwrap();
+        confirm(&mut memory, authority.path(), "a-origin", "Сначала строка «Итог».", "сводка A");
+        drop(memory);
+
+        let handshake = tempfile::tempdir().unwrap();
+        let ready = handshake.path().join("ready");
+        let go = handshake.path().join("go");
+        // SAFETY: all authority tests are serialized by TEST_LOCK; no other
+        // thread reads or writes the process environment during this test.
+        unsafe {
+            std::env::set_var("FRACTAL_MEM_AUTHORITY_FAILPOINT", "hold-after-copy");
+            std::env::set_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_READY", &ready);
+            std::env::set_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_GO", &go);
+        }
+        let out = tempfile::tempdir().unwrap();
+        let out_dir = out.path().join("capture");
+        let store_thread = store.clone();
+        let guard_thread = guard.clone();
+        let handle = std::thread::spawn(move || {
+            Memory::snapshot_authority_readonly(&store_thread, &guard_thread, &out_dir)
+        });
+        let mut last = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !handle.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "failpoint handshake timed out");
+            if let Ok(token) = std::fs::read_to_string(&ready) {
+                let token = token.trim().to_string();
+                if !token.is_empty() && token != last {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&guard).unwrap();
+                    file.write_all(b"\0").unwrap();
+                    std::fs::write(&go, token.as_bytes()).unwrap();
+                    last = token;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let result = handle.join().unwrap();
+        // SAFETY: see above; TEST_LOCK is still held until this test returns.
+        unsafe {
+            std::env::remove_var("FRACTAL_MEM_AUTHORITY_FAILPOINT");
+            std::env::remove_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_READY");
+            std::env::remove_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_GO");
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("changed"), "{error}");
+        assert!(!out.path().join("capture").join("store.db").exists(), "no partial target may be published");
+    }
+
+    #[test]
+    fn output_inside_authority_and_missing_store_are_refused() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let authority = tempfile::tempdir().unwrap();
+        let store = authority.path().join("store.db");
+        let guard = authority.path().join("guard.db");
+        let mut memory = Memory::open(&store).unwrap();
+        confirm(&mut memory, authority.path(), "a-origin", "Сначала строка «Итог».", "сводка A");
+        drop(memory);
+        let error = Memory::snapshot_authority_readonly(&store, &guard, authority.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside the authority"), "{error}");
+        let out = tempfile::tempdir().unwrap();
+        let error = Memory::snapshot_authority_readonly(&authority.path().join("missing.db"), &guard, &out.path().join("capture"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absent"), "{error}");
     }
 }

@@ -16,8 +16,20 @@ fn read(root: &Path, rel: &str) -> String {
 #[test]
 fn work_start_receipt_names_the_write_claim_and_blocks_dispatch() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let receipt_path = root.join("evidence/native/R9-D1-RECEIPT.json");
-    let receipt_text = fs::read_to_string(&receipt_path).expect("native receipt");
+    // Explicit report dir wins (the clean-source path); the dev tree keeps the
+    // historical evidence location as a fallback only.
+    let (receipt_path, receipt_source) = match std::env::var_os("FRACTAL_TEST_REPORT_DIR") {
+        Some(dir) => {
+            let path = std::path::PathBuf::from(dir).join("R9-D1-RECEIPT.json");
+            (path, "FRACTAL_TEST_REPORT_DIR")
+        }
+        None => (
+            root.join("evidence/native/R9-D1-RECEIPT.json"),
+            "evidence/native fallback",
+        ),
+    };
+    let receipt_text = fs::read_to_string(&receipt_path)
+        .unwrap_or_else(|e| panic!("native receipt {}: {e}", receipt_path.display()));
     let receipt: serde_json::Value = serde_json::from_str(&receipt_text).expect("receipt json");
 
     assert_eq!(receipt["op"], "work.start", "not a work.start receipt");
@@ -60,6 +72,7 @@ fn work_start_receipt_names_the_write_claim_and_blocks_dispatch() {
         "assert!(f.host.state.works.is_empty()",
         "f.bridge_commands.try_recv().is_err()",
         "R9-D1-RECEIPT.json",
+        "FRACTAL_TEST_REPORT_DIR",
     ] {
         assert!(
             body.contains(marker),
@@ -96,7 +109,8 @@ fn work_start_receipt_names_the_write_claim_and_blocks_dispatch() {
     }
 
     let record = serde_json::json!({
-        "receipt": "evidence/native/R9-D1-RECEIPT.json",
+        "receipt": "R9-D1-RECEIPT.json",
+        "receipt_source": receipt_source,
         "receipt_sha256": fractal_control::ids::sha256_hex(receipt_text.as_bytes()),
         "host_sha256": host_sha,
         "host_tests_sha256": tests_sha,

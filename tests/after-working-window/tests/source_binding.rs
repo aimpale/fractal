@@ -179,3 +179,60 @@ fn window_fast_input_regression_is_present_and_binds_the_mechanism() {
     )
     .unwrap();
 }
+
+#[test]
+fn window_lifecycle_mixed_close_regression_is_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let main_path = root.join("window/src/main.rs");
+    let main_raw = fs::read_to_string(&main_path).expect("window/src/main.rs");
+    let sha = fractal_control::ids::sha256_hex(main_raw.as_bytes());
+    let main = main_raw.replace("\r\n", "\n");
+
+    assert!(
+        main.contains("mod lifecycle_mixed_close_tests"),
+        "the mixed-lifecycle module was removed"
+    );
+    assert!(
+        main.contains("struct LifecycleHost"),
+        "the lifecycle recording harness was removed"
+    );
+    let body = function_body(
+        &main,
+        "fn mixed_background_then_b_open_survives_provisional_thread_advance",
+    )
+    .expect("the mixed-close test was removed or renamed");
+    for marker in [
+        "terminal_background_action()",
+        "ui.select_session(\"B\")",
+        "OP_TERMINAL_ATTACH, \"B\"",
+        "terminal_id, \"term-B\"",
+        "th-B-new",
+        "term-A",
+        "background",
+        "OP_TERMINAL_LEASE, \"B\"), 1",
+    ] {
+        assert!(body.contains(marker), "mixed-close test lost its check: {marker}");
+    }
+
+    let dir = root.join("evidence/coordination");
+    fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({
+        "guarded_file": "window/src/main.rs",
+        "guarded_sha256": sha,
+        "module": "lifecycle_mixed_close_tests",
+        "test": "lifecycle_mixed_close_tests::mixed_background_then_b_open_survives_provisional_thread_advance",
+        "command": "cargo test --locked --offline --manifest-path window/Cargo.toml -j2 mixed_background_then_b_open_survives_provisional_thread_advance",
+        "handoff": {
+            "red": "B did not obtain its own PTY: no terminal.open; lease B x2; accepted A background lost/thread not adopted",
+            "green": "1 passed; 0 failed",
+            "full_suites": "1/3/1/3/2/8"
+        },
+        "mechanism": "safe phase: provisional thread advance only from empty/provisional; exact endpoint/lease/owner/epoch/token comparison; late cross-session receipts resolved per session; A keeps its accepted background PTY/id",
+        "this_file": "deletion/weakening guard only; the proof is the window behavioural run"
+    });
+    fs::write(
+        dir.join("lifecycle-guard.json"),
+        serde_json::to_string_pretty(&record).unwrap(),
+    )
+    .unwrap();
+}

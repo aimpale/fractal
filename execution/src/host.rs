@@ -657,6 +657,10 @@ struct ProviderAuthObservation {
 pub struct Host {
     backend_factory: Arc<dyn Fn(PathBuf, crate::queue::Sender<NativeEvent>)->Backend + Send + Sync>,
     home: PathBuf,
+    /// Validated once at startup under the writer lease and used for the whole
+    /// host lifetime. A later on-disk damage cannot switch live writes to a
+    /// synthetic namespace; restart with bad metadata is refused instead.
+    memory_owner: String,
     _lease: File,
     epoch: u64,
     seq: u64,
@@ -733,7 +737,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     // save/open of memory: a genuinely new Workbench gets its own UUID record
     // once; a confirmed existing home without metadata keeps the exact legacy
     // `local:<home_key>`; invalid metadata is a hard error, never a fallback.
-    let _memory_owner = initial_memory_owner(&home, &class)?;
+    let memory_owner = initial_memory_owner(&home, &class)?;
     let mut state = loaded.state;
     // A new host epoch has no Live.hosted object. Durable terminal_alive is
     // historical intent/metadata until this host reconciles an actual PTY.
@@ -755,6 +759,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     }).map(|w| w.session_id.clone());
     let mut host = Host {
         home: home.clone(),
+        memory_owner,
         _lease,
         epoch,
         seq: 0,
@@ -1244,6 +1249,16 @@ fn classify_basis(
 /// existing legacy Workbench falls back to the historical path-derived id.
 /// Invalid/IO/mismatched metadata gets a non-matching sentinel so stored rules
 /// can never resolve through a silently reinterpreted owner.
+/// Host-lifetime owner: the startup-validated identity always wins. Disk is
+/// consulted only when no validated identity exists (diagnostic fallback).
+fn e1_owner_id_from(home: &Path, validated: &str) -> String {
+    if validated.is_empty() {
+        e1_owner_namespace(home)
+    } else {
+        validated.to_string()
+    }
+}
+
 fn e1_owner_namespace(home: &Path) -> String {
     match crate::workbench_owner::owner_id(home) {
         Ok(owner_id) => owner_identity(&owner_id),
@@ -2908,7 +2923,7 @@ impl Host {
     }
 
     fn e1_owner_id(&self) -> String {
-        e1_owner_namespace(&self.home)
+        e1_owner_id_from(&self.home, &self.memory_owner)
     }
 
     /// Host-issued client generation from the confirmed IPC handshake. The

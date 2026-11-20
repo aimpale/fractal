@@ -12,11 +12,14 @@ use fractal_execution::bounded;
 use fractal_execution::journal::Journal;
 use fractal_execution::model::{AppState, Session, StoredAttachment};
 use fractal_execution::store;
+use fractal_mem::{Memory, ProjectRef, RememberRequest};
 use fractal_release::hash::{sha256_bytes, sha256_file};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
+
+static MEMORY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub const OWNER_SCHEMA: &str = "fractal.workbench.owner.v1";
 pub const OWNER_A: &str = "11111111-2222-4333-8444-555555555555";
@@ -163,6 +166,22 @@ fn drop_listed_file(backup: &Path, rel: &str) {
             .unwrap()
             .iter()
             .filter(|file| file["rel"] != rel)
+            .cloned()
+            .collect(),
+    );
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+}
+
+fn drop_listed_prefix(backup: &Path, prefix: &str) {
+    fs::remove_dir_all(backup.join(prefix)).unwrap();
+    let path = backup.join("backup-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["files"] = Value::Array(
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|file| !file["rel"].as_str().unwrap().starts_with(&format!("{prefix}/")))
             .cloned()
             .collect(),
     );
@@ -449,7 +468,35 @@ fn new_separate_workbench_gets_only_its_own_c_and_foreign_db_is_not_adopted() {
 }
 
 #[test]
-fn malformed_owner_metadata_is_refused_with_exact_error_and_sources_preserved() {    let cases = [
+fn incomplete_legacy_archive_reports_missing_noproject_for_its_session() {
+    let dir = tempdir().unwrap();
+    let (home, backup) = legacy_home(dir.path());
+    // Mirror the real old archive: no trustworthy owner provenance and the
+    // managed no-project directory is absent from the archive.
+    drop_listed_prefix(&backup, "noproject/session-old");
+    let path = backup.join("backup-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["provenance"]["trusted"] = json!(false);
+    manifest["provenance"]["legacy_owner_id"] = json!("");
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    let target = dir.path().join("incomplete-target");
+    let error = fractal_release::home::restore_home(&backup, &home, &target, &[]).unwrap_err();
+    assert_eq!(error.code, "owner_provenance_missing", "{error}");
+    assert!(error.detail.contains("session-old"), "{error}");
+    assert!(error.detail.contains("noproject/session-old"), "{error}");
+    assert!(error.detail.contains("re-take the backup"), "{error}");
+    assert!(!target.exists(), "an incomplete archive published a target");
+    assert_eq!(
+        fs::read(home.join("noproject/session-old/notes.txt")).unwrap(),
+        b"old working bytes"
+    );
+    assert!(!home.join("owner.json").exists());
+}
+
+#[test]
+fn malformed_owner_metadata_is_refused_with_exact_error_and_sources_preserved() {
+    let cases = [
         json!({"schema":"wrong","owner_id":OWNER_A,"created_at_ms":1,"origin":{"kind":"new"}}),
         json!({"schema":OWNER_SCHEMA,"owner_id":"not-a-uuid","created_at_ms":1,"origin":{"kind":"new"}}),
         json!({"schema":OWNER_SCHEMA,"owner_id":OWNER_A,"created_at_ms":1,"origin":{"kind":"unknown"}}),
@@ -593,4 +640,235 @@ fn fresh_source_host_init_backup_is_confirmed_and_restore_preserves_uuid_and_rul
             "the rules DB bytes changed across backup/restore"
         );
     }
+}
+
+fn fingerprint_mem(dir: &Path) -> Vec<(String, Option<(u64, String)>)> {
+    let mut out = Vec::new();
+    for name in [
+        "store.db",
+        "guard.db",
+        "store.db-wal",
+        "store.db-shm",
+        "guard.db-wal",
+        "guard.db-shm",
+    ] {
+        let path = dir.join(name);
+        let value = match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                assert!(metadata.is_file(), "{} is not a regular file", path.display());
+                Some((metadata.len(), sha256_file(&path).unwrap()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{}: {error}", path.display()),
+        };
+        out.push((name.to_string(), value));
+    }
+    out
+}
+
+fn memory_request(project: &ProjectRef, text: &str, event: &str, evidence: &str) -> RememberRequest {
+    RememberRequest {
+        project: project.clone(),
+        text: text.into(),
+        evidence: evidence.into(),
+        source_event_id: event.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn restore_home_preserves_authority_store_guard_and_wal_bytes() {
+    let _serial = MEMORY_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempdir().unwrap();
+    let (home, mut state) = base_home(dir.path(), "authority-home");
+    add_conversation(&home, &mut state, "session-auth", "draft", b"authority bytes");
+    store::save(&home, &state).unwrap();
+    write_owner(&home, &new_owner_bytes(OWNER_A));
+    fs::create_dir_all(home.join("mem")).unwrap();
+    let db = home.join("mem").join("store.db");
+
+    let (root_id, independent_id);
+    {
+        let mut memory = match Memory::open(&db) {
+            Ok(memory) => memory,
+            Err(error)
+                if error.to_string().contains("os error 5")
+                    || error.to_string().contains("Access is denied")
+                    || error.to_string().contains("Отказано в доступе") =>
+            {
+                panic!(
+                    "ENVIRONMENT FAILURE: the confined sandbox denies the memory private-copy ACL; run this test outside the ACL-confined sandbox: {error}"
+                );
+            }
+            Err(error) => panic!("memory store could not be created: {error}"),
+        };
+        let project = ProjectRef::for_path(home.join("project"));
+        let root = memory
+            .remember(&memory_request(&project, "Root observation", "root", "user_asserted"))
+            .unwrap();
+        let independent = memory
+            .remember_independent(&memory_request(
+                &project,
+                "Independent confirmed observation",
+                "independent",
+                "user_asserted",
+            ))
+            .unwrap();
+        root_id = root.id;
+        independent_id = independent.id;
+        // Latest withdrawal stays in WAL; no checkpoint here.
+        memory
+            .retract(&root_id, root.revision, "late owner withdrawal")
+            .unwrap();
+    }
+
+    let backup = dir.path().join("authority-backup");
+    fractal_release::home::backup_home(&home, &backup).unwrap();
+    let authority_before = fingerprint_mem(&home.join("mem"));
+    let backup_before = fingerprint_mem(&backup.join("mem"));
+
+    let target = dir.path().join("authority-restored");
+    let report = match fractal_release::home::restore_home(&backup, &home, &target, &[root_id.clone()]) {
+        Ok(report) => report,
+        Err(error)
+            if (error.code == "authority_snapshot_failed"
+                || error.code == "authority_open_failed")
+                && (error.detail.contains("os error 5")
+                    || error.detail.contains("Access is denied")
+                    || error.detail.contains("Отказано в доступе")) =>
+        {
+            assert_eq!(
+                authority_before,
+                fingerprint_mem(&home.join("mem")),
+                "an environment-denied restore still mutated the live authority"
+            );
+            panic!(
+                "ENVIRONMENT FAILURE: the confined sandbox denies the memory private-copy ACL during restore; run this test outside the ACL-confined sandbox: {error}"
+            );
+        }
+        Err(error) => panic!("authority-preserving restore failed: {error}"),
+    };
+    assert!(report.published);
+    assert_eq!(
+        authority_before,
+        fingerprint_mem(&home.join("mem")),
+        "restore mutated the live authority store/guard/WAL"
+    );
+    assert_eq!(
+        backup_before,
+        fingerprint_mem(&backup.join("mem")),
+        "restore mutated the backup store/guard/WAL"
+    );
+
+    let restored = Memory::open_ready(target.join("mem").join("store.db")).unwrap();
+    assert_eq!(
+        fractal_mem::load_memory(restored.connection(), &root_id).unwrap().status,
+        "retracted"
+    );
+    assert_eq!(
+        fractal_mem::load_memory(restored.connection(), &independent_id).unwrap().status,
+        "active"
+    );
+}
+
+#[test]
+fn restore_refuses_authority_change_during_snapshot() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let _serial = MEMORY_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempdir().unwrap();
+    let (home, mut state) = base_home(dir.path(), "changing-authority");
+    add_conversation(&home, &mut state, "session-change", "draft", b"changing bytes");
+    store::save(&home, &state).unwrap();
+    write_owner(&home, &new_owner_bytes(OWNER_A));
+    fs::create_dir_all(home.join("mem")).unwrap();
+    let db = home.join("mem").join("store.db");
+    {
+        let mut memory = match Memory::open(&db) {
+            Ok(memory) => memory,
+            Err(error) if error.to_string().contains("os error 5") => {
+                panic!("ENVIRONMENT FAILURE: memory fixture ACL denied: {error}")
+            }
+            Err(error) => panic!("memory fixture failed: {error}"),
+        };
+        let project = ProjectRef::for_path(home.join("project"));
+        memory
+            .remember(&memory_request(&project, "Root observation", "root", "user_asserted"))
+            .unwrap();
+    }
+    let backup = dir.path().join("changing-backup");
+    fractal_release::home::backup_home(&home, &backup).unwrap();
+    let backup_before = fingerprint_mem(&backup.join("mem"));
+
+    let handshake = tempdir().unwrap();
+    let ready = handshake.path().join("ready");
+    let go = handshake.path().join("go");
+    let guard = home.join("mem").join("guard.db");
+    let guard_before = fs::metadata(&guard).unwrap().len();
+    struct EnvReset;
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("FRACTAL_MEM_AUTHORITY_FAILPOINT");
+                std::env::remove_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_READY");
+                std::env::remove_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_GO");
+            }
+        }
+    }
+    // SAFETY: the two authority tests serialize on MEMORY_ENV_LOCK and no
+    // other test reads these variables concurrently.
+    unsafe {
+        std::env::set_var("FRACTAL_MEM_AUTHORITY_FAILPOINT", "hold-after-copy");
+        std::env::set_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_READY", &ready);
+        std::env::set_var("FRACTAL_MEM_AUTHORITY_FAILPOINT_GO", &go);
+    }
+    let _reset = EnvReset;
+
+    let target = dir.path().join("changing-target");
+    let backup_thread = backup.clone();
+    let home_thread = home.clone();
+    let target_thread = target.clone();
+    let handle = std::thread::spawn(move || {
+        fractal_release::home::restore_home(&backup_thread, &home_thread, &target_thread, &[])
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tokens: Vec<String> = Vec::new();
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "authority failpoint handshake timed out");
+        if let Ok(text) = fs::read_to_string(&ready) {
+            let token = text.trim().to_string();
+            if !token.is_empty() && !tokens.contains(&token) {
+                let mut file = fs::OpenOptions::new().append(true).open(&guard).unwrap();
+                file.write_all(b"\0").unwrap();
+                file.sync_all().unwrap();
+                fs::write(&go, token.as_bytes()).unwrap();
+                tokens.push(token);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let result = handle.join().unwrap();
+    let error = result.expect_err("a changing authority must refuse the snapshot");
+    assert_eq!(error.code, "authority_changed_during_snapshot", "{error}");
+    assert!(tokens.len() >= 1, "failpoint handshake never observed");
+    assert!(!target.exists(), "a refused restore published a target");
+    assert_eq!(
+        fs::metadata(&guard).unwrap().len(),
+        guard_before + tokens.len() as u64,
+        "restore changed the authority beyond the injected mutation"
+    );
+    assert_eq!(
+        backup_before,
+        fingerprint_mem(&backup.join("mem")),
+        "a refused restore changed the backup"
+    );
+    let leftovers: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".fractal-authority-"))
+        .collect();
+    assert!(leftovers.is_empty(), "authority snapshot staging survived: {leftovers:?}");
 }

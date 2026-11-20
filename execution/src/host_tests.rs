@@ -340,6 +340,7 @@ impl Fixture {
             host: Host {
                 backend_factory: factory,
                 home,
+                memory_owner: String::new(),
                 _lease: lease,
                 epoch: 7,
                 seq: 0,
@@ -4708,7 +4709,10 @@ fn work_start_refusal_names_the_write_claim_and_starts_no_worker() {
     document["captured_at_ms"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
     document["host_sha256"] = serde_json::json!(sha("src/host.rs"));
     document["host_tests_sha256"] = serde_json::json!(sha("src/host_tests.rs"));
-    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../evidence/native/R9-D1-RECEIPT.json"),
+    let report_dir = std::env::var_os("FRACTAL_TEST_REPORT_DIR").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("fractal-d1-receipt-{}", std::process::id())));
+    std::fs::create_dir_all(&report_dir).unwrap();
+    std::fs::write(report_dir.join("R9-D1-RECEIPT.json"),
         serde_json::to_string_pretty(&document).unwrap()).unwrap();
     f.no_effect();
 }
@@ -4767,10 +4771,10 @@ fn work_read_accepts_the_addressed_recipient_and_rejects_another_tab() {
 #[test]
 fn work_start_uses_the_real_fgraph_fragment_before_and_after_a_source_change() {
     let before: serde_json::Value = serde_json::from_str(std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../evidence/dependencies/g3-envelope-before.json")).unwrap()
+        env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/g3/envelope-before.json")).unwrap()
         .trim_start_matches('\u{feff}')).unwrap();
     let after: serde_json::Value = serde_json::from_str(std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../evidence/dependencies/g3-envelope-after-change.json")).unwrap()
+        env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/g3/envelope-after-change.json")).unwrap()
         .trim_start_matches('\u{feff}')).unwrap();
     let fragment = &before["fragment"];
     let basis = serde_json::json!([{
@@ -4806,6 +4810,22 @@ fn work_start_uses_the_real_fgraph_fragment_before_and_after_a_source_change() {
     assert_eq!(response.receipt.code, "basis_stale", "receipt: {:?}", response.receipt);
     assert!(response.receipt.message.contains("freshness=STALE") && response.receipt.message.contains("other_source"), "receipt: {}", response.receipt.message);
     assert!(f.bridge_commands.try_recv().is_err(), "stale basis reached control");
+}
+
+#[test]
+fn live_owner_damage_keeps_the_startup_identity_and_repair_restores_every_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let validated = initial_memory_owner(temp.path(), &crate::store::StateClass::Fresh).unwrap();
+    let original = std::fs::read(temp.path().join("owner.json")).unwrap();
+    std::fs::write(temp.path().join("owner.json"), b"damaged").unwrap();
+    // Live host keeps the validated identity, never the invalid sentinel.
+    assert_eq!(e1_owner_id_from(temp.path(), &validated), validated);
+    assert!(!e1_owner_id_from(temp.path(), &validated).starts_with("invalid-owner:"));
+    // Cold restart with bad metadata is refused, not silently reinterpreted.
+    assert!(initial_memory_owner(temp.path(), &crate::store::StateClass::Current).is_err());
+    // Restoring the exact bytes gives the same owner and all its revisions.
+    std::fs::write(temp.path().join("owner.json"), original).unwrap();
+    assert_eq!(initial_memory_owner(temp.path(), &crate::store::StateClass::Current).unwrap(), validated);
 }
 
 #[test]

@@ -18,7 +18,7 @@ pub use host::HostSession;
 pub use legacy::inspect_legacy;
 pub use model::*;
 pub use procedure::{observed_terminal, ObservedTerminal};
-pub use snapshot::SnapshotInfo;
+pub use snapshot::{AuthoritySnapshot, SnapshotInfo};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};

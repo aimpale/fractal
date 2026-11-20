@@ -1239,6 +1239,18 @@ fn terminal_view_lease_matches(
             == normalized_terminal_thread(Some(binding.thread_id.as_str()))
 }
 
+/// The endpoint, lease and generation stay exact. A thread may advance only
+/// from a provisional/empty binding to the durable thread the host actually
+/// started, and never to a thread already owned by another live session.
+/// This keeps the stale-provisional fence from rejecting the confirmed PTY
+/// while still refusing a foreign thread.
+fn terminal_thread_advance_allowed(previous: &str, incoming: &str, provisional: bool, foreign: bool) -> bool {
+    if normalized_terminal_thread(Some(previous)) == normalized_terminal_thread(Some(incoming)) {
+        return true;
+    }
+    !incoming.is_empty() && !foreign && (provisional || previous.is_empty())
+}
+
 fn hosted_lease_releases_gui(
     view: &fractal_execution::presentation::TerminalView,
     raw: &Value,
@@ -4500,7 +4512,24 @@ impl Ui {
             self.cancel_terminal_open("Вкладка изменилась; открытие native TUI отменено, draft сохранён");
             return;
         }
-        if !terminal_view_lease_matches(&view.terminal, "terminal", &binding) {
+        // The lease view may confirm a newer durable thread than the pre-lease
+        // inspect saw (first prepare). Endpoint and lease stay exact; a thread
+        // advance is accepted only from a provisional/empty binding and only
+        // when no other live tab owns that thread.
+        let provisional = self.state.session(session).is_some_and(|item| item.native_binding_provisional);
+        let foreign_thread = self.terminals.iter().any(|(id, terminal)|
+            id != session
+                && normalized_terminal_thread(Some(terminal.binding.thread_id.as_str()))
+                    == normalized_terminal_thread(Some(view.terminal.thread_id.as_str())));
+        let view_confirms_lease = view.terminal.lease == "terminal"
+            && view.terminal.endpoint == binding.endpoint
+            && terminal_thread_advance_allowed(
+                &binding.thread_id,
+                &view.terminal.thread_id,
+                provisional,
+                foreign_thread,
+            );
+        if !view_confirms_lease {
             self.fail_terminal_open("SessionView не подтверждает accepted lease terminal для этой привязки".into());
             return;
         }
@@ -5004,9 +5033,36 @@ impl Ui {
                 self.fail_terminal_open("Host epoch изменился между запросом lease и ответом; hosted terminal не открыт".into());
                 return;
             }
-            if !terminal_lease_matches(host, "terminal", &binding) {
+            let receipt_endpoint = host.result.get("endpoint").and_then(Value::as_str).unwrap_or("");
+            let receipt_thread = host.result.get("thread_id").and_then(Value::as_str).unwrap_or("");
+            let lease_session = self.pending_terminal_open.as_ref()
+                .map(|pending| pending.session_id.clone()).unwrap_or_default();
+            let provisional = self.state.session(&lease_session)
+                .is_some_and(|item| item.native_binding_provisional);
+            let foreign_thread = self.terminals.iter().any(|(id, terminal)|
+                id != &lease_session
+                    && normalized_terminal_thread(Some(terminal.binding.thread_id.as_str()))
+                        == normalized_terminal_thread(Some(receipt_thread)));
+            let lease_ok = host.result.get("owner").and_then(Value::as_str) == Some("terminal")
+                && receipt_endpoint == binding.endpoint
+                && terminal_thread_advance_allowed(
+                    &binding.thread_id,
+                    receipt_thread,
+                    provisional,
+                    foreign_thread,
+                );
+            if !lease_ok {
                 self.fail_terminal_open("Accepted lease terminal не совпадает с endpoint/thread запроса".into());
                 return;
+            }
+            // The receipt is authoritative for the binding the next confirm
+            // inspect must attest; adopt a durable thread advance before it.
+            if !receipt_thread.is_empty() {
+                if let Some(pending) = self.pending_terminal_open.as_mut() {
+                    if let Some(launch) = pending.launch.as_mut() {
+                        launch.thread_id = receipt_thread.to_string();
+                    }
+                }
             }
             let receipt_contract = TerminalContract::from_lease(&host.result);
             let stale = self.pending_terminal_open.as_ref()
@@ -5783,7 +5839,7 @@ impl Ui {
             pending.request_id == command.request_id);
         if !matches { return; }
         let Some(mut pending) = self.pending_terminal_mutation.take() else { return; };
-        if !mutation_reply_matches(&pending, command, self.terminal(), self.client.host_epoch) {
+        if !mutation_reply_matches(&pending, command, self.terminals.get(&pending.session_id), self.client.host_epoch) {
             self.terminal_status = "Lifecycle reply не совпадает с frozen session/terminal/epoch/binding; current view не изменён".into();
             return;
         }
@@ -5815,7 +5871,7 @@ impl Ui {
             pending.request_id == command.request_id);
         if !matches { return; }
         let Some(pending) = self.pending_terminal_verify.take() else { return; };
-        if !verify_reply_matches(&pending, command, self.terminal(), self.client.host_epoch) {
+        if !verify_reply_matches(&pending, command, self.terminals.get(&pending.session_id), self.client.host_epoch) {
             self.terminal_status = "Lifecycle verify reply устарел и не изменяет current view".into();
             return;
         }
@@ -8694,5 +8750,201 @@ mod fast_terminal_input_tests {
         assert!(bytes.ends_with("after-unknown"), "order changed after unknown: {bytes:?}");
         assert!(ui.terminal_status.contains("неизвестн") || ui.status.contains("неизвестн"),
             "unknown outcome was not held honestly: terminal={:?} status={:?}", ui.terminal_status, ui.status);
+    }
+}
+
+// POST-AUDIT-20261119-r21 · mixed-close race: first-prepare binding/thread
+// advance between accepted terminal.lease and the confirming SessionView,
+// with a late A background verify receipt during B's open.
+#[cfg(test)]
+mod lifecycle_mixed_close_tests {
+    use super::*;
+    use fractal_execution::model::CommandReceipt;
+    use fractal_execution::protocol::WireReply;
+    use fractal_execution::viewer::ViewerTransport;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const EPOCH: u64 = 3;
+
+    #[derive(Default)]
+    struct Script {
+        sent: Vec<CommandEnvelope>,
+        inspect_b: usize,
+        lease_b: bool,
+    }
+
+    #[derive(Clone)]
+    struct LifecycleHost { state: Arc<Mutex<Script>> }
+
+    impl LifecycleHost {
+        fn new() -> Self { Self { state: Arc::new(Mutex::new(Script::default())) } }
+        fn sent(&self) -> Vec<CommandEnvelope> { self.state.lock().unwrap().sent.clone() }
+        fn count(&self, op: &str, session: &str) -> usize {
+            self.sent().iter().filter(|c| c.op == op && session_of(c) == session).count()
+        }
+    }
+
+    fn session_of(command: &CommandEnvelope) -> &str {
+        command.target.get("session_id").and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn terminal_view(endpoint: &str, thread: &str, lease: &str, managed: &str, alive: bool, background: bool, available: bool, reason: &str) -> Value {
+        serde_json::json!({
+            "endpoint": endpoint, "thread_id": thread, "cwd": "C:/tmp/mixed-project",
+            "available": available, "lease": lease, "input_generation": 5,
+            "peer_generation": 1, "connection_seq": 1, "lease_token": format!("{endpoint}:tok"),
+            "peer_connected": true, "managed_terminal_id": managed, "hosted_alive": alive,
+            "renderer_available": false, "background": background, "history": true, "reason": reason
+        })
+    }
+
+    fn session_view(session: &str, ready: bool, terminal: Value) -> Value {
+        serde_json::json!({
+            "summary": {"id": session, "project_id": "proj", "title": session, "provider": "codex",
+                "updated_at": 1, "message_count": 0, "draft_revision": 0, "config_revision": 0,
+                "mode": "chat", "work_id": null, "recovery_state": "idle", "terminal_id": "",
+                "terminal_alive": false, "terminal_background": false},
+            "draft": "", "draft_revision": 0, "attachment_refs": [],
+            "config": {"revision": 0, "requested_model": "m", "requested_effort": "high",
+                "requested_mode": null, "effective_model": null, "effective_effort": null,
+                "effective_mode": null, "pending": false, "models": [], "modes": [], "session_trust": true},
+            "runtime": {"outcome": null, "native_background_pending": false, "actor_pinned": null,
+                "scope_hold_reason": null, "owned_active_processes": null, "owned_baseline_processes": null,
+                "session_id": session, "actor_id": null, "attempt_id": null, "connection_epoch": null,
+                "host_epoch": EPOCH, "phase": if ready {"idle"} else {"preparing"}, "busy": false,
+                "ready": ready, "observed_at": 1, "cause": null, "timings": []},
+            "permissions": [], "commands_status": "", "commands": [], "attachment_capabilities": [],
+            "recovery": {"state": "idle", "reason": null, "can_reattach": false, "can_continue": false,
+                "continuation_kind": null, "basis_revision": 0, "outcome": "", "linked_id": "",
+                "source_attempt": ""},
+            "instructions": [], "terminal": terminal
+        })
+    }
+
+    impl ViewerTransport for LifecycleHost {
+        fn call(&self, command: CommandEnvelope, _timeout: Duration) -> std::io::Result<WireReply> {
+            let mut state = self.state.lock().unwrap();
+            state.sent.push(command.clone());
+            let session = session_of(&command).to_string();
+            let result = match command.op.as_str() {
+                OP_SESSION_INSPECT if session == "B" => {
+                    state.inspect_b += 1;
+                    match state.inspect_b {
+                        1 => session_view("B", false, terminal_view("", "", "gui", "", false, false, false, "socket backend is not active")),
+                        2 => session_view("B", true, terminal_view("ep-B", "th-B-old", "gui", "", false, false, true, "")),
+                        _ => session_view("B", true, terminal_view("ep-B", "th-B-new", "terminal", "term-B", true, false, true, "")),
+                    }
+                }
+                OP_SESSION_INSPECT if session == "A" => session_view("A", true,
+                    terminal_view("ep-A", "th-A", "terminal", "term-A", true, true, true, "")),
+                OP_TERMINAL_LEASE if session == "B" => {
+                    state.lease_b = true;
+                    serde_json::json!({
+                        "session_id": "B", "host_epoch": EPOCH, "owner": "terminal",
+                        "endpoint": "ep-B", "thread_id": "th-B-old", "input_generation": 5,
+                        "peer_generation": 1, "connection_seq": 1, "peer_connected": true,
+                        "lease_token": "B:3:5", "history": false
+                    })
+                }
+                OP_TERMINAL_BACKGROUND => serde_json::json!({
+                    "session_id": session, "host_epoch": EPOCH, "owner": "gui",
+                    "terminal_id": format!("term-{session}"), "background": true
+                }),
+                OP_TERMINAL_ATTACH | OP_TERMINAL_OPEN => serde_json::json!({
+                    "terminal_id": format!("term-{session}"), "renderer_token": format!("tok-{session}")
+                }),
+                _ => serde_json::json!({}),
+            };
+            Ok(WireReply {
+                protocol: PROTOCOL, kind: "reply".into(),
+                receipt: CommandReceipt {
+                    request_id: command.request_id.clone(), op: command.op.clone(),
+                    outcome: "accepted".into(), code: String::new(), message: String::new(),
+                    seq: 1, at_ms: 1, result,
+                },
+                snapshot_seq: 1, snapshot: None,
+            })
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        let mut a = fractal_execution::Session::new("codex", "A");
+        a.id = "A".into();
+        a.native_session_id = Some("th-A".into());
+        a.native_binding_provisional = true;
+        a.terminal_id = "term-A".into();
+        a.terminal_alive = true;
+        let mut b = fractal_execution::Session::new("codex", "B");
+        b.id = "B".into();
+        b.native_session_id = Some("th-B-old".into());
+        b.native_binding_provisional = true;
+        let mut project = fractal_execution::Project::default();
+        project.id = "proj".into();
+        project.path = "C:/tmp/mixed-project".into();
+        project.sessions = vec![a, b];
+        let mut state = AppState::default();
+        state.projects = vec![project];
+        state.active_project = Some("proj".into());
+        state.active_session = Some("A".into());
+        Snapshot {
+            protocol: PROTOCOL, kind: "snapshot".into(), home: "C:/tmp/mixed-home".into(),
+            host_epoch: EPOCH, seq: 1, state, catalogs: Default::default(), contexts: Default::default(),
+            connected_sessions: Vec::new(), permissions: Vec::new(), status_line: String::new(),
+            process_label: String::new(), process_text: String::new(), notices: Vec::new(),
+            history_truncated: false, runtime: Default::default(), runtime_truncated: false,
+        }
+    }
+
+    fn pump(ui: &mut Ui, host: &LifecycleHost, want: impl Fn(&Ui, &LifecycleHost) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            ui.poll_host();
+            if want(ui, host) { return true; }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn mixed_background_then_b_open_survives_provisional_thread_advance() {
+        let host = LifecycleHost::new();
+        let viewer = Viewer::over_transport(EPOCH, Box::new(host.clone()), Box::new(host.clone()))
+            .expect("in-memory viewer lanes");
+        let mut ui = Ui::from_snapshot(PathBuf::from("C:/tmp/mixed-home"), viewer, snapshot(), None);
+        ui.select_session("A");
+        let a = RemoteTerminal {
+            session_id: "A".into(), terminal_id: "term-A".into(), renderer_token: "tok-A".into(),
+            binding: TerminalBinding { endpoint: "ep-A".into(), thread_id: "th-A".into() },
+            host_epoch: EPOCH,
+            contract: TerminalContract { input_generation: Some(5), lease_token: Some("ep-A:tok".into()), ..Default::default() },
+            snapshot: terminal::RemoteSnapshot { terminal_id: "term-A".into(), ..Default::default() },
+            background: false,
+        };
+        ui.set_terminal_for_test(a);
+        assert!(ui.terminal_owned_by_active());
+
+        // A is explicitly backgrounded; its verify reply is still in flight
+        // when the user selects B and opens B (mixed lifecycle).
+        ui.terminal_background_action();
+        ui.select_session("B");
+        ui.open_terminal_with_input(None);
+
+        let opened = pump(&mut ui, &host, |ui, _| ui.terminals.contains_key("B"));
+        let status = ui.terminal_status.clone();
+        assert!(opened, "B did not obtain its own PTY in the mixed lifecycle: status={status:?} ops={:?}", host.sent().iter().map(|c| (c.op.clone(), session_of(c).to_string())).collect::<Vec<_>>());
+        assert_eq!(host.count(OP_TERMINAL_ATTACH, "B") + host.count(OP_TERMINAL_OPEN, "B"), 1,
+            "B did not reach exactly one terminal open/attach");
+        let b = ui.terminals.get("B").expect("B terminal");
+        assert_eq!(b.terminal_id, "term-B");
+        assert_eq!(b.binding.endpoint, "ep-B");
+        assert_eq!(b.binding.thread_id, "th-B-new", "confirmed thread was not adopted");
+
+        // A keeps its exact background PTY/id; the late A verify is applied.
+        let a = ui.terminals.get("A").expect("A must keep its PTY");
+        assert_eq!(a.terminal_id, "term-A");
+        assert_eq!(a.binding, TerminalBinding { endpoint: "ep-A".into(), thread_id: "th-A".into() });
+        assert!(a.background, "A's accepted background was lost: ops={:?} status={:?}", host.sent().iter().map(|c| (c.op.clone(), session_of(c).to_string())).collect::<Vec<_>>(), ui.terminal_status);
+        assert_eq!(host.count(OP_TERMINAL_LEASE, "B"), 1, "B lease must not be retried");
     }
 }

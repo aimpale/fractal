@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_local_identity_is_refused_for_ordinary_or_malformed_records() {
-        let temp = tempfile::tempdir().unwrap();
+        let _temp = tempfile::tempdir().unwrap();
         let as_new = OwnerRecord {
             schema: SCHEMA.into(),
             owner_id: "local:00112233445566778899aabb".into(),
