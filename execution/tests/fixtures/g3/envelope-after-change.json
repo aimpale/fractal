@@ -1,0 +1,123 @@
+{
+  "schema": "fgraph.envelope.v1",
+  "version": 1,
+  "command": "impact",
+  "status": "stale",
+  "ok": true,
+  "root": "C:\\fractal-qa\\g3-probe\\proj",
+  "data": "C:\\fractal-qa\\g3-probe\\data",
+  "snapshot": {
+    "schema": "fgraph.snapshot.v1",
+    "status": "STALE",
+    "generation": 1,
+    "build_generation": 2,
+    "root": "C:\\fractal-qa\\g3-probe\\proj",
+    "project_id": "f882cee51e7ae3c9",
+    "policy_hash": "818a48208c3892cb787c2368f724cfcd3c89ec7fbaf84a105f68cd3dd934204c",
+    "extractor": "fgraph-rust-ts-0.27.2+md+slint+toml-v3",
+    "index_schema": 1,
+    "scope_digest": "54a0858123a1410187203e1b45618dd98e07ce6bc4dfd44a2dcc42c2f2f1364a",
+    "files": 3,
+    "created_at_ms": 1795122745716,
+    "index_db_bytes": 32768,
+    "changed_paths": [
+      "src/a.rs"
+    ],
+    "changed": {
+      "added": [],
+      "removed": [],
+      "modified": [
+        "src/a.rs"
+      ]
+    },
+    "stale_reasons": [
+      "raw bytes differ at 1 path(s)"
+    ],
+    "declared_scope": "explicit root c:/fractal-qa/g3-probe/proj; extensions rs,slint,md,markdown,toml; built-in deny and .gitignore applied; policy explicit"
+  },
+  "coverage": {
+    "declared_scope": "explicit root c:/fractal-qa/g3-probe/proj; extensions rs,slint,md,markdown,toml; built-in deny and .gitignore applied; policy explicit",
+    "files_scanned": 3,
+    "files_indexed": 3,
+    "files_parsed": 3,
+    "partial_files": [],
+    "unsupported": [],
+    "generated": [],
+    "external_macros": [],
+    "denied": 0,
+    "skipped_symlinks": 0,
+    "skipped_ignored": 0,
+    "oversize": 0,
+    "unreadable": 0,
+    "unknown_summary": {},
+    "notes": [
+      "declared scope covers 3 selected files; generated/excluded inputs are not represented",
+      "FRESH means the declared raw-byte scope and policy match; it does not mean semantic completeness",
+      "unsupported languages and unresolved syntax are reported separately; they are not absence of dependency",
+      "coverage is from the accepted snapshot; current bytes may differ (STALE)"
+    ],
+    "semantic_completeness": false
+  },
+  "target": {
+    "kind": "file",
+    "requested": "src/a.rs",
+    "path": "src/a.rs",
+    "package": "demo",
+    "ambiguous": []
+  },
+  "consumers": [
+    {
+      "kind": "call",
+      "from": {
+        "path": "src/b.rs",
+        "line": 1
+      },
+      "to": {
+        "path": "src/a.rs",
+        "line": 1,
+        "symbol": "demo::a::alpha"
+      },
+      "status": "resolved",
+      "basis": "call `crate::a::alpha`",
+      "depth": 1,
+      "transitive": false,
+      "via": [],
+      "public": false
+    }
+  ],
+  "contracts": [],
+  "checks": [],
+  "transitive": [],
+  "unknowns": [],
+  "limits": {
+    "depth": 2,
+    "max_edges": 200,
+    "max_unknowns": 100,
+    "edges_total": 1,
+    "unknowns_total": 0,
+    "truncated_edges": false,
+    "truncated_unknowns": false
+  },
+  "fragment": {
+    "schema": "fgraph.fragment.v1",
+    "path": "src/a.rs",
+    "line_start": 1,
+    "line_end": 2,
+    "file_sha256": "a8188d999062546a5ea2c082e10210a5066cea0e1cbf9b276f65d1258560b7f5",
+    "excerpt_sha256": "a8188d999062546a5ea2c082e10210a5066cea0e1cbf9b276f65d1258560b7f5",
+    "excerpt": "﻿pub fn alpha() -> u32 { 2 }\n\r\n",
+    "coverage": "known",
+    "freshness": "STALE",
+    "addressed": true,
+    "usable_as_known": false,
+    "excerpt_truncated": false,
+    "notes": [
+      "index generation is not evidence history and is not a grant"
+    ]
+  },
+  "notes": [
+    "answer is based on the accepted STALE snapshot; changed paths are listed in snapshot.changed_paths",
+    "changed paths: src/a.rs",
+    "checks are suggestions from docs/registry; fgraph did not execute them"
+  ]
+}

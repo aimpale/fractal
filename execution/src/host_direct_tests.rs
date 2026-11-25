@@ -60,12 +60,12 @@ fn direct_link_is_an_actual_record_and_only_a_later_send_delivers_its_reference(
     assert_eq!(record.linked_context.as_ref().unwrap().origin,"linked_history");
     let disk:AppState=serde_json::from_slice(&std::fs::read(store::state_path(&f.host.home)).unwrap()).unwrap();
     assert!(disk.session(&linked).is_some());
-    let (backend,commands)=Backend::test_channel();let mut live=LiveSession::new(&f.host.home);
+    let (backend,commands)=Backend::test_channel();let mut live=LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone());
     live.backend=Some(backend);live.backend_started=true;f.host.live.insert(linked.clone(),live);
     direct_ready(&mut f,&linked);
     let sent=f.host.handle_command(f.command("linked-explicit-send",OP_CHAT_SEND,serde_json::json!({"session_id":linked}),send_payload("new explicit user text")));
     assert_eq!(sent.receipt.outcome,"accepted","{}",sent.receipt.message);
-    let NativeCommand::Prompt{text,..}=commands.try_recv().unwrap() else {panic!("actual prompt missing")};
+    let (NativeCommand::Prompt{text,..} | NativeCommand::PromptInput{text,..})=commands.try_recv().unwrap() else {panic!("actual prompt missing")};
     assert!(text.contains("old task:"));assert!(text.contains("origin=linked_history"));
     assert_eq!(f.host.live.get(&linked).unwrap().turn.ctx.as_ref().unwrap().user_text,"new explicit user text");
 }
@@ -102,7 +102,7 @@ fn direct_unspecified_effort_preserves_only_the_confirmed_choice_of_the_same_mod
         let session=f.host.state.session_mut(&id).unwrap();session.model=wanted_model.into();session.effort=explicit_effort.into();
         let reply=f.host.handle_command(f.command("preserve-native-effort",OP_CHAT_SEND,serde_json::json!({"session_id":id}),send_payload("explicit user message")));
         assert_eq!(reply.receipt.outcome,"accepted","{}",reply.receipt.message);
-        let NativeCommand::Prompt{model,effort,..}=f.native.try_recv().unwrap() else {panic!("native prompt missing")};
+        let (NativeCommand::Prompt{model,effort,..} | NativeCommand::PromptInput{model,effort,..})=f.native.try_recv().unwrap() else {panic!("native prompt missing")};
         assert_eq!(effort,expected,"model={wanted_model}, observed={actual_effort}, requested={explicit_effort}");
         assert_eq!(model,if wanted_model.is_empty(){"fixture-model"}else{wanted_model});f.no_effect();
     }
@@ -132,7 +132,7 @@ fn direct_unknown_retains_claim_until_owned_cleanup_and_never_becomes_native_suc
     let mut f=Fixture::new();let id=f.session();direct_ready(&mut f,&id);
     let reply=f.host.handle_command(f.command("unknown-send",OP_CHAT_SEND,serde_json::json!({"session_id":id}),send_payload("task")));
     let attempt=reply.receipt.result["attempt_id"].as_str().unwrap().to_string();
-    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Prompt{..}));
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Prompt{..}|NativeCommand::PromptInput{..}));
     f.host.apply_native(&id,NativeEvent::TurnDone{attempt_id:attempt.clone(),status:"unknown".into(),detail:"ambiguous RPC outcome".into()});
     assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Retire{attempt_id} if attempt_id==attempt));
     assert!(f.host.writer_active(&id));
@@ -181,7 +181,7 @@ fn direct_count_only_scope_pin_allows_next_explicit_request_but_retains_admissio
     let revision=f.host.state.session(&id).unwrap().draft_revision;
     let next=f.host.handle_command(f.command("pinned-next-explicit",OP_CHAT_SEND,serde_json::json!({"session_id":id}),serde_json::json!({"text":"explicit next input","client_edit_id":"next-edit","expected_draft_revision":revision,"expected_config_revision":0,"attachment_refs":[]})));
     assert_eq!(next.receipt.outcome,"accepted","{}",next.receipt.message);
-    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Prompt{..}));
+    assert!(matches!(f.native.try_recv().unwrap(),NativeCommand::Prompt{..}|NativeCommand::PromptInput{..}));
     let next_attempt=next.receipt.result["attempt_id"].as_str().unwrap().to_string();
     f.host.apply_native(&id,NativeEvent::TurnStarted{turn_id:"turn-2".into(),attempt_id:next_attempt.clone()});
     f.host.apply_native(&id,NativeEvent::NativeTerminal{attempt_id:next_attempt.clone(),status:"completed".into(),native_turn_id:Some("turn-2".into())});
@@ -213,7 +213,7 @@ fn direct_header_change_invalidates_cursor_but_token_delta_does_not() {
 #[test]
 fn direct_activity_filter_is_exact_and_does_not_write_authority() {
     let mut f=Fixture::new();let a=f.session();let b=f.host.state.new_session("grok").unwrap();
-    f.host.live.insert(b.clone(),LiveSession::new(&f.host.home));
+    f.host.live.insert(b.clone(),LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone()));
     let before=std::fs::read(store::state_path(&f.host.home)).unwrap();
     let reply=f.host.handle_command(f.command("activity-b",OP_ACTIVITY_PAGE,serde_json::Value::Null,serde_json::json!({"session_id":b})));
     assert_eq!(reply.receipt.outcome,"accepted");
@@ -225,7 +225,7 @@ fn direct_activity_filter_is_exact_and_does_not_write_authority() {
 #[test]
 fn direct_native_permission_escalation_conflicts_before_allow_and_reject_stays_available() {
     let mut f=Fixture::new();let a=f.session();let b=f.host.state.new_session("codex").unwrap();
-    let mut other=LiveSession::new(&f.host.home);other.turn.attempt_id=Some("other".into());f.host.live.insert(b,other);
+    let mut other=LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone());other.turn.attempt_id=Some("other".into());f.host.live.insert(b,other);
     let request=PermissionRequest{id:"permission".into(),title:"native request".into(),detail:String::new(),options:vec![
         crate::backend::PermissionOption{id:"allow".into(),label:"Allow".into(),kind:"allow_once".into()},
         crate::backend::PermissionOption{id:"deny".into(),label:"Deny".into(),kind:"reject_once".into()}]};

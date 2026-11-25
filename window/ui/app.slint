@@ -1,11 +1,12 @@
 import "../assets/Inter.ttf";
-import { ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 import { NavigationEntry, Glyph, IconButton, NavigationButton, NavigationList, WorkbenchSideBar } from "workbench.slint";
 export { NavigationEntry } from "workbench.slint";
 import "../assets/JetBrainsMono.ttf";
 import { MascotFrames } from "mascot-frames.slint";
 import { EventExample } from "event-samples.slint";
 import { Palette, Copy, Caption, Mono, QuietButton, TextButton } from "ink.slint";
+import { DarkOpal, DarkComposer, DarkWindowControls, DarkLeftRail, DarkRightRail, DarkRailMode, DarkIconButton } from "dark_design/dark_design.slint";
 import { EventFeed } from "event-feed.slint";
 export { Palette } from "ink.slint";
 export { EventState } from "event-feed.slint";
@@ -20,50 +21,6 @@ component Grain inherits Rectangle {
 
 export struct Message { author: string, body: string }
 export struct ChoiceEntry { id: string, title: string, detail: string }
-
-// Accepted composer ink from 9028bf20 (Fractal Preview). Keep its intrinsic
-// sizing and paint isolated from the newer shared TextButton variants.
-component ComposerChoice inherits Rectangle {
-    in property <string> label;
-    in property <bool> selected: false;
-    in property <bool> available: true;
-    in property <bool> filled: false;
-    in property <string> description: "";
-    callback activated();
-    callback focus-entered();
-    height: 32px;
-    preferred-width: measure.preferred-width + 32px;
-    horizontal-stretch: 0;
-    border-radius: 8px;
-    border-width: root.filled && !root.selected ? 1px : 0px;
-    border-color: Palette.line;
-    background: touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : root.selected ? Palette.recess : root.filled ? #EEF1F6.mix(#263041, 1 - Palette.phase) : transparent;
-    opacity: root.available ? 1 : 0.45;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-description: root.description;
-    if root.description != "": Tooltip { text: @markdown("\{root.description}"); }
-    forward-focus: keyboard;
-    keyboard := FocusScope {
-        enabled: root.available;
-        changed has-focus => { if self.has-focus { root.focus-entered(); } }
-        key-pressed(e) => {
-            if e.text == " " || e.text == "\n" || e.text == Key.Return { root.activated(); return accept; }
-            return reject;
-        }
-    }
-    measure := Copy {
-        x: 16px; y: 0px; height: parent.height;
-        width: max(0px, parent.width - 32px);
-        text: root.label; font-size: 13px; font-weight: root.filled ? 530 : 450;
-        color: root.selected || !root.filled ? Palette.fg : Palette.secondary;
-    }
-    if keyboard.has-focus: Rectangle {
-        width: parent.width; height: parent.height; border-radius: 8px;
-        border-width: 1px; border-color: Palette.focus-ring; background: transparent;
-    }
-    touch := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { keyboard.focus(); root.activated(); } }
-}
 
 component ChoiceMenu inherits Rectangle {
     in property <string> heading;
@@ -134,22 +91,24 @@ export component AppWindow inherits Window {
     in-out property <string> model-choice-reason: "Каталог моделей ещё не получен";
     in-out property <string> effort-choice-state: "loading";
     in-out property <string> effort-choice-reason: "Каталог усилий ещё не получен";
-    out property <bool> model-picker-enabled: model-choice.available;
-    out property <bool> effort-picker-enabled: effort-choice.available;
-    out property <float> provider-picker-x: (composer.x + navigation-scroll.x + navigation-scroll.content-x + provider-choice.x + provider-choice.width / 2) / 1px;
-    out property <float> model-picker-x: (composer.x + navigation-scroll.x + navigation-scroll.content-x + model-choice.x + model-choice.width / 2) / 1px;
-    out property <float> effort-picker-x: (composer.x + navigation-scroll.x + navigation-scroll.content-x + effort-choice.x + effort-choice.width / 2) / 1px;
-    out property <float> picker-y: (composer.y + navigation-scroll.y + 16px) / 1px;
+    out property <bool> model-picker-enabled: composer.model-picker-enabled;
+    out property <bool> effort-picker-enabled: composer.effort-picker-enabled;
+    out property <float> provider-picker-x: (composer.x / 1px) + composer.provider-picker-x;
+    out property <float> model-picker-x: (composer.x / 1px) + composer.model-picker-x;
+    out property <float> effort-picker-x: (composer.x / 1px) + composer.effort-picker-x;
+    out property <float> picker-y: (composer.y / 1px) + composer.picker-y;
     out property <float> viewport-width: root.width / 1px;
     out property <float> viewport-height: root.height / 1px;
-    out property <float> provider-picker-width: provider-choice.width / 1px;
-    out property <float> model-picker-width: model-choice.width / 1px;
-    out property <float> effort-picker-width: effort-choice.width / 1px;
+    out property <float> provider-picker-width: composer.provider-picker-width;
+    out property <float> model-picker-width: composer.model-picker-width;
+    out property <float> effort-picker-width: composer.effort-picker-width;
     out property <float> conversation-context-x: (root.left-reserve + root.content-area - 36px) / 1px;
     in property <[NavigationEntry]> navigation-entries;
     in-out property <string> search-query: "";
     in-out property <bool> sidebar-expanded: false;
     in-out property <bool> sidebar-hidden: false;
+    in-out property <bool> left-hidden: false;
+    in-out property <bool> right-hidden: false;
     in-out property <string> right-panel: "";
     callback navigation-picked(string, string);
     callback navigation-toggled(string);
@@ -159,11 +118,11 @@ export component AppWindow inherits Window {
     out property <float> demo-feed-width: event-preview.width / 1px;
     out property <float> demo-feed-height: event-preview.content-height / 1px;
     in-out property <bool> moonlight: true;
-    in-out property <bool> dark: false;
+    in-out property <bool> dark: true;
     in-out property <bool> motion: true;
     in-out property <float> context: 0;
     in-out property <bool> context-known: false;
-    in-out property <float> grain-intensity: 0.06;
+    in-out property <float> grain-intensity: 0.025;
     in-out property <float> grain-seconds: 2.8;
     in property <[image]> grain-tiles: [@image-url("../assets/grain0.png"), @image-url("../assets/grain1.png"), @image-url("../assets/grain2.png"), @image-url("../assets/grain3.png")];
     in-out property <image> grain-a: @image-url("../assets/grain0.png");
@@ -176,7 +135,7 @@ export component AppWindow inherits Window {
     in-out property <int> mascot-frame: 0;
     in-out property <int> active-tab: 0;
     in-out property <[Message]> messages;
-    in-out property <string> draft <=> editor.text;
+    in-out property <string> draft;
     in-out property <string> note: "";
     in-out property <bool> help-open: false;
     in-out property <bool> busy: false;
@@ -211,6 +170,7 @@ export component AppWindow inherits Window {
     private property <bool> permission-details-open: false;
     in property <[ChoiceEntry]> available-models;
     in property <[ChoiceEntry]> available-efforts;
+    in property <[ChoiceEntry]> model-settings;
     in property <[ChoiceEntry]> available-projects;
     in property <[ChoiceEntry]> available-sessions;
     in property <[ChoiceEntry]> open-sessions;
@@ -223,7 +183,10 @@ export component AppWindow inherits Window {
     in-out property <string> catalogue-note: "";
     in-out property <string> recovery-note: "";
     in-out property <bool> recovery-can-continue: false;
+    in-out property <bool> correction-available: false;
+    in-out property <bool> correction-mode: false;
     in-out property <string> effective-line: "";
+    in-out property <string> sent-line: "";
     in-out property <string> commands-note: "";
     in-out property <string> bootstrap-note: "";
     in-out property <string> attach-path: "";
@@ -265,6 +228,7 @@ export component AppWindow inherits Window {
     callback work-disclosure-changed(key: string, expanded: bool);
     callback provider-picked(string); callback new-session(); callback session-close(string);
     callback model-cycle(); callback effort-cycle(); callback model-picked(string); callback effort-picked(string);
+    callback model-setting-toggled(string); callback correct-rule(); callback cancel-correction();
     callback project-open(string); callback session-picked(string);
     callback attach-submit(string); callback attach-remove(string);
     callback project-create(string, string); callback no-project();
@@ -278,12 +242,21 @@ export component AppWindow inherits Window {
     callback reader-open-message(string); callback reader-step(int); callback reader-close();
     callback mode-picked(string);
     callback compact(); callback clear-chat(); callback window-action(int);
-    public function focus-composer() { editor.focus(); }
+    in-out property <bool> terminal-open: false;
+    in-out property <string> terminal-text: "";
+    in-out property <string> terminal-input: "";
+    in-out property <string> terminal-status: "";
+    callback terminal-send(string);
+    callback terminal-raw(string);
+    callback terminal-enter();
+    callback terminal-close();
+    public function focus-composer() { composer.focus-editor(); }
     public function scroll-bottom() { event-preview.scroll-bottom(); }
     public function tail-following() -> bool { event-preview.following; }
-    private property <length> left-reserve: root.width >= 1200px && !root.sidebar-hidden ? 280px : 56px;
-    private property <length> dock: root.right-panel == "observation" && root.width >= 1360px ? 320px : 0px;
-    private property <length> content-area: root.width - root.left-reserve - 44px - root.dock;
+    private property <length> left-reserve: root.left-hidden ? 0px : (root.width >= 1200px && !root.sidebar-hidden ? 280px : 56px);
+    private property <length> right-rail: root.right-hidden ? 0px : 44px;
+    private property <length> dock: root.right-hidden ? 0px : (root.right-panel == "observation" && root.width >= 1360px ? 320px : 0px);
+    private property <length> content-area: root.width - root.left-reserve - root.right-rail - root.dock;
     private property <length> center-width: min(1056px, root.content-area - 48px);
     private property <length> center-x: root.left-reserve + (root.content-area - root.center-width) / 2;
     private property <bool> notice-visible: root.permission-pending || root.recovery-note != "" || root.bootstrap-note != "";
@@ -314,22 +287,21 @@ export component AppWindow inherits Window {
         if root.menu != "" { root.menu-cursor = 0; menu-popup.show(); }
         else { menu-popup.close(); }
     }
-    changed activity-open => { if root.activity-open { root.right-panel = "observation"; } else if root.right-panel == "observation" { root.right-panel = ""; } }
+    changed activity-open => { if root.activity-open { root.right-hidden = false; root.right-panel = "observation"; } else if root.right-panel == "observation" { root.right-panel = ""; } }
 
     private property <string> provider-label: root.provider == "codex" ? "Codex" : root.provider == "grok" ? "Grok" : root.provider;
-    forward-focus: editor;
+    init => { composer.focus-editor(); }
 
     keys := FocusScope {
         width: parent.width; height: parent.height;
         capture-key-pressed(e) => {
-            if e.modifiers.control && (e.text == "i" || e.text == "I" || e.text == "ш" || e.text == "Ш") { root.dark = !root.dark; return accept; }
             if e.modifiers.control && (e.text == "m" || e.text == "M" || e.text == "ь") { root.motion = !root.motion; return accept; }
             if e.modifiers.control && e.modifiers.shift && (e.text == "c" || e.text == "C") { root.compact(); return accept; }
             if e.modifiers.control && e.modifiers.shift && (e.text == "l" || e.text == "L") { root.clear-chat(); return accept; }
-            if e.modifiers.control && (e.text == "l" || e.text == "L") { editor.focus(); return accept; }
+            if e.modifiers.control && (e.text == "l" || e.text == "L") { composer.focus-editor(); return accept; }
             if e.modifiers.control && (e.text == "k" || e.text == "K" || e.text == "л") { root.sidebar-hidden = false; root.sidebar-expanded = true; search-input.focus(); return accept; }
             if e.modifiers.control && (e.text == "b" || e.text == "B" || e.text == "и") { if root.width >= 1200px { root.sidebar-hidden = !root.sidebar-hidden; } else { root.sidebar-expanded = !root.sidebar-expanded; } return accept; }
-            if e.text == Key.Escape { root.menu = ""; root.help-open = false; root.sidebar-expanded = false; editor.focus(); return accept; }
+            if e.text == Key.Escape { root.menu = ""; root.help-open = false; root.sidebar-expanded = false; composer.focus-editor(); return accept; }
             if e.text == Key.PageDown {
                 if root.menu == "projects" { root.project-scroll-y = max(min(0px, root.project-page-height - root.project-content-height), root.project-scroll-y - root.project-page-height * 0.85); return accept; }
                 if root.menu == "attach" { root.attach-scroll-y = max(min(0px, root.attach-page-height - root.attach-content-height), root.attach-scroll-y - root.attach-page-height * 0.85); return accept; }
@@ -343,30 +315,20 @@ export component AppWindow inherits Window {
             return reject;
         }
 
-        // The sea remains confined to the accepted bottom 19%.
-        sea := Rectangle {
-            x: 0px; y: parent.height - self.height; width: parent.width;
-            height: root.height * 0.19 * root.context / 100;
-            clip: true; background: @linear-gradient(180deg, transparent, #9CABBE44);
-            for layer in 3: Image {
-                x: layer == 2 ? -2048px + Math.mod(root.drift * 0.33, 2048) * 1px : -Math.mod(root.drift * (layer == 0 ? 1 : 0.57), 2048) * 1px;
-                y: -32px + layer * 11px; width: root.width + 2048px; height: 240px;
-                source: layer == 0 ? @image-url("../assets/wave0.png") : layer == 1 ? @image-url("../assets/wave1.png") : @image-url("../assets/wave2.png");
-                horizontal-tiling: repeat; image-rendering: pixelated; opacity: 0.85;
-            }
-        }
-        Grain { width: parent.width; height: parent.height; a: root.grain-a; b: root.grain-b; amount: root.grain-intensity; cross: root.grain-mix; }
+        // One shared opal field behind chrome and body; no old-window grain.
+        DarkOpal { x: 0px; y: 0px; width: parent.width; height: parent.height; }
 
         // Session tabs form the chrome. Blank chrome remains a native drag target.
         Rectangle {
-            x: 0px; y: 0px; height: 48px; width: parent.width; background: Palette.recess;
-            WindowMoveArea { x: root.left-reserve; width: parent.width - 180px; height: parent.height; }
-            Rectangle { y: 47px; width: parent.width; height: 1px; background: Palette.line; }
+            x: 0px; y: 0px; height: 48px; width: parent.width; background: transparent;
+            WindowMoveArea { x: root.left-reserve; width: parent.width - 240px; height: parent.height; }
             Image { x: 12px; y: 10px; width: 28px; height: 28px; source: @image-url("../assets/icon.png"); image-fit: contain; }
+            if root.left-hidden: DarkIconButton { x: 44px; y: 4px; icon: "panel-left"; label: "Показать навигацию"; activated => { root.left-hidden = false; } }
             if root.left-reserve == 280px: Copy { x: 48px; y: 0px; height: 48px; text: "Fractal"; font-weight: 600; font-size: 14px; }
-            if root.left-reserve == 280px: IconButton { x: 232px; y: 4px; icon: "panel-left"; label: "Свернуть навигацию"; activated => { root.sidebar-hidden = true; } }
+            if root.left-reserve == 280px: DarkIconButton { x: 208px; y: 4px; width: 32px; height: 40px; icon: "panel-left"; label: "Свернуть навигацию"; activated => { root.sidebar-hidden = true; } }
+            if root.left-reserve == 280px: DarkIconButton { x: 244px; y: 4px; width: 32px; height: 40px; icon: "close"; label: "Скрыть навигацию"; activated => { root.left-hidden = true; } }
             tabs := Flickable {
-                x: root.left-reserve + 8px; y: 6px; width: min(tab-row.preferred-width, root.width - root.left-reserve - 140px); height: 42px;
+                x: root.left-hidden ? 88px : root.left-reserve + 8px; y: 6px; width: min(tab-row.preferred-width, root.width - (root.left-hidden ? 88px : root.left-reserve) - 200px); height: 42px;
                 content-width: tab-row.preferred-width; content-height: 42px;
                 tab-row := HorizontalLayout {
                     x: 0px; y: 0px; width: self.preferred-width; height: 42px; spacing: 0px;
@@ -375,13 +337,13 @@ export component AppWindow inherits Window {
                         private property <bool> closable: root.navigation-open;
                         private property <string> provider-name: session.detail == "codex" ? "Codex" : session.detail == "grok" ? "Grok" : session.detail;
                         width: min(246px, max(126px, tab-label.preferred-width + 44px)); height: 42px;
-                        background: tab.selected ? Palette.bg : transparent;
+                        background: transparent;
                         border-top-left-radius: 10px; border-top-right-radius: 10px;
                         clip: true;
-                        if tab.selected: Grain {
-                            x: -root.left-reserve - 8px - tab.x - tabs.content-x; y: -6px;
-                            width: root.width; height: root.height;
-                            a: root.grain-a; b: root.grain-b; amount: root.grain-intensity; cross: root.grain-mix;
+                        if tab.selected: Rectangle {
+                            x: 0px; y: 0px; width: parent.width; height: 54px;
+                            background: transparent; border-top-left-radius: 10px; border-top-right-radius: 10px;
+                            border-width: 1px; border-color: Palette.glow;
                         }
                         tab-label := Copy {
                             x: 12px; y: 0px; width: parent.width - 44px; height: 42px;
@@ -405,9 +367,19 @@ export component AppWindow inherits Window {
                     QuietButton { width: 32px; height: 42px; label: "+"; available: root.navigation-open; activated => { root.new-session(); } }
                 }
             }
-            QuietButton { x: parent.width - 116px; y: 8px; width: 36px; label: "−"; activated => { root.window-action(0); } }
-            QuietButton { x: parent.width - 78px; y: 8px; width: 36px; label: "□"; activated => { root.window-action(1); } }
-            QuietButton { x: parent.width - 40px; y: 8px; width: 36px; label: "×"; activated => { root.window-action(2); } }
+            DarkIconButton {
+                x: parent.width - 186px; y: 4px; width: 40px; height: 40px;
+                icon: "panel-right";
+                label: root.right-hidden ? "Показать правую рейку" : "Скрыть правую рейку";
+                selected: !root.right-hidden;
+                activated => { root.right-hidden = !root.right-hidden; if root.right-hidden { root.right-panel = ""; } }
+            }
+            DarkWindowControls {
+                x: parent.width - 138px; y: 4px;
+                minimize-requested => { root.window-action(0); }
+                maximize-requested => { root.window-action(1); }
+                close-requested => { root.window-action(2); }
+            }
         }
 
         event-preview := EventFeed {
@@ -437,7 +409,7 @@ export component AppWindow inherits Window {
                     TextButton { label: "Открыть"; activated => { root.reader-open-message(root.reader-position); } }
                     TextButton { label: "← сообщение"; available: root.reader-can-previous-message; activated => { root.reader-step(-2); } }
                     TextButton { label: "сообщение →"; available: root.reader-can-next-message; activated => { root.reader-step(2); } }
-                    TextButton { label: "Закрыть"; activated => { root.reader-close(); editor.focus(); } }
+                    TextButton { label: "Закрыть"; activated => { root.reader-close(); composer.focus-editor(); } }
                 }
                 HorizontalLayout {
                     height: 32px; spacing: 6px;
@@ -471,60 +443,42 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
         }
 
-        // Accepted frameless composer, fading hairline and 32 × 36 side controls.
-        composer := Rectangle {
-            x: root.center-x - 8px; y: root.height - 195px; width: root.center-width + 16px; height: 145px;
-            QuietButton { x: 0px; y: 37px; width: 32px; height: 36px; label: root.attachments.length > 0 ? "+ " + root.attachments.length : "+"; accessible-role: button; accessible-label: "Прикрепить файл"; activated => { root.menu = root.menu == "attach" ? "" : "attach"; } }
-            input-shelter := Rectangle {
-                x: 44px; y: 32px; width: parent.width - 88px; height: 48px; background: transparent; border-radius: 5px;
-                if editor.text == "": Copy { x: 4px; width: parent.width - 8px; height: parent.height; text: "Напишите задачу"; font-size: 21px; color: Palette.secondary; }
-                editor := TextInput {
-                    enabled: root.has-session;
-                    x: 4px; y: 3px; width: parent.width - 8px; height: parent.height - 6px;
-                    font-family: "Inter"; font-size: 21px; color: Palette.fg;
-                    selection-background-color: Palette.fg; selection-foreground-color: Palette.bg;
-                    vertical-alignment: center; single-line: false; wrap: word-wrap;
-                    edited => { root.draft-changed(root.draft); }
-                    key-pressed(e) => {
-                        if e.text == Key.Return && !e.modifiers.shift {
-                            if root.session-busy { return accept; }
-                            root.submit(root.draft); return accept;
-                        }
-                        return reject;
-                    }
-                }
-                Rectangle { y: parent.height + 2px; width: parent.width; height: 1px; background: @linear-gradient(90deg, transparent, Palette.fg.transparentize(editor.has-focus ? 0.35 : 0.7) 7%, Palette.line 65%, transparent); }
-                if editor.has-focus: Rectangle { x: 0px; y: parent.height + 3px; width: 36px; height: 1px; background: #F7F9FC; }
-            }
-            QuietButton { x: parent.width - 36px; y: 37px; width: 32px; height: 36px; label: root.session-busy ? "■" : "↑"; available: root.has-session; strong: true; activated => { if root.session-busy { root.stop(); } else { root.submit(editor.text); editor.focus(); } } }
-            navigation-scroll := Flickable {
-                x: 42px; y: 98px; width: parent.width - 148px; height: 32px;
-                content-width: navigation-row.preferred-width; content-height: 32px;
-                navigation-row := HorizontalLayout {
-                    x: 0px; y: 0px; width: self.preferred-width; height: 32px; spacing: 0px;
-                    provider-choice := ComposerChoice { label: root.provider-label; description: "Выбрать CLI"; available: root.navigation-open; focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); } activated => { root.menu = "providers"; } }
-                    Caption { text: "/"; width: 12px; horizontal-alignment: center; }
-                    model-choice := ComposerChoice {
-                        label: root.selected-model == "" ? "Модель" : root.selected-model;
-                        description: root.available-models.length > 0 ? "Выбрать модель CLI" : root.model-choice-reason;
-                        available: root.navigation-open && root.has-session && root.available-models.length > 0;
-                        focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); }
-                        activated => { root.menu = "models"; }
-                    }
-                    Caption { text: "/"; width: 12px; horizontal-alignment: center; }
-                    effort-choice := ComposerChoice {
-                        label: root.selected-effort == "" ? "Усилие" : root.selected-effort;
-                        description: root.available-efforts.length > 0 ? "Выбрать усилие CLI" : root.effort-choice-reason;
-                        available: root.navigation-open && root.has-session && root.available-efforts.length > 0;
-                        focus-entered => { navigation-scroll.content-x = min(0px, max(navigation-scroll.width - navigation-scroll.content-width, -self.x)); }
-                        activated => { root.menu = "efforts"; }
-                    }
-                }
-            }
-            if root.context-known: Mono { x: parent.width - 94px; y: 104px; width: 90px; text: round(root.context) + " %"; horizontal-alignment: right; color: Palette.secondary; font-size: 11px; }
+        // Accepted dark frameless composer. All real state and side effects stay
+        // in AppWindow; the reusable component only projects them.
+        composer := DarkComposer {
+            x: root.center-x - 8px;
+            y: root.height - 195px;
+            width: root.center-width + 16px;
+            draft <=> root.draft;
+            has-session: root.has-session;
+            busy: root.session-busy;
+            stopping: root.stopping;
+            locked: !root.has-session;
+            can-send: root.navigation-open && root.has-session;
+            placeholder: root.correction-mode ? "Поправка правила: обычная реплика" : "Напишите задачу";
+            provider-label: root.provider-label;
+            model-label: root.selected-model;
+            effort-label: root.selected-effort;
+            model-reason: root.model-choice-reason;
+            effort-reason: root.effort-choice-reason;
+            provider-available: root.navigation-open;
+            model-available: root.navigation-open && root.has-session && root.available-models.length > 0;
+            effort-available: root.navigation-open && root.has-session && root.available-efforts.length > 0;
+            provider-open: root.menu == "providers";
+            model-open: root.menu == "models";
+            effort-open: root.menu == "efforts";
+            context: root.context;
+            context-known: root.context-known;
+            attachments: root.attachments.length;
+            submit(text) => { root.submit(text); }
+            stop => { root.stop(); }
+            attach => { root.menu = root.menu == "attach" ? "" : "attach"; }
+            provider-activated => { root.menu = "providers"; }
+            model-activated => { root.menu = "models"; }
+            effort-activated => { root.menu = "efforts"; }
+            context-activated => { root.menu = "conversation"; }
+            draft-changed(text) => { root.draft-changed(text); }
         }
-        Caption { x: root.center-x + 44px; y: root.height - 32px; text: "Enter — отправить    Shift+Enter — новая строка"; font-size: 10px; color: Palette.tertiary; }
-
         // Session header belongs to the conversation, above its content.
         Rectangle {
             x: root.left-reserve; y: 48px; width: root.content-area; height: 56px;
@@ -555,39 +509,56 @@ export component AppWindow inherits Window {
         }
 
         // The two permanent rails are stable homes, not additional composer controls.
-        if root.left-reserve == 56px: Rectangle {
-            x: 0px; y: 48px; width: 56px; height: root.height - 48px;
-            background: Palette.bg.mix(Palette.surface, 0.25);
-            Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: Palette.line; }
-            IconButton { x: 8px; y: 8px; icon: "panel-left"; label: "Открыть навигацию"; activated => { if root.width >= 1200px { root.sidebar-hidden = false; } else { root.sidebar-expanded = !root.sidebar-expanded; } } }
-            IconButton { x: 8px; y: 56px; icon: "plus"; label: "Новая сессия"; activated => { root.new-session(); editor.focus(); } }
-            IconButton { x: 8px; y: 104px; icon: "search"; label: "Поиск разговоров"; activated => { root.sidebar-expanded = true; search-input.focus(); } }
-            IconButton { x: 8px; y: 152px; icon: "folder"; label: "Проекты"; activated => { root.menu = "projects"; } }
-            IconButton { x: 8px; y: 216px; icon: "history"; label: "Чтение истории"; available: root.has-session; activated => { root.reader-open-message(root.reader-position); } }
-            IconButton { x: 8px; y: parent.height - 96px; icon: "help"; label: "Справка"; activated => { root.menu = "help"; } }
-            IconButton { x: 8px; y: parent.height - 48px; icon: "settings"; label: "Настройки вида"; activated => { root.menu = "settings"; } }
+        if root.left-reserve == 56px: DarkLeftRail {
+            x: 0px; y: 48px; height: root.height - 48px;
+            mode: DarkRailMode.compact;
+            can-create: true;
+            search-enabled: root.navigation-open;
+            history-enabled: root.has-session;
+            mode-requested(mode) => {
+                if mode == DarkRailMode.expanded {
+                    if root.width >= 1200px { root.sidebar-hidden = false; } else { root.sidebar-expanded = true; }
+                } else if mode == DarkRailMode.hidden {
+                    root.left-hidden = true;
+                }
+            }
+            new-session => { root.new-session(); composer.focus-editor(); }
+            projects-requested => { root.menu = "projects"; }
+            history-requested => { root.reader-open-message(root.reader-position); }
+            help-requested => { root.menu = "help"; }
+            settings-requested => { root.menu = "settings"; }
         }
-        Rectangle {
-            x: parent.width - 44px; y: 48px; width: 44px; height: root.height - 48px;
-            background: Palette.bg.mix(Palette.surface, 0.25);
-            Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: Palette.line; }
-            IconButton { x: 2px; y: 8px; icon: "activity"; label: "Наблюдение фоновой работы"; selected: root.right-panel == "observation";
-                activated => { root.right-panel = root.right-panel == "observation" ? "" : "observation"; }
+        if !root.right-hidden: DarkRightRail {
+            x: parent.width - 44px; y: 48px; height: root.height - 48px;
+            mode: DarkRailMode.compact;
+            activity-label: "Наблюдение фоновой работы";
+            activity-requested => {
+                root.right-panel = root.right-panel == "observation" ? "" : "observation";
+            }
+            mode-requested(mode) => {
+                if mode == DarkRailMode.expanded {
+                    root.right-hidden = false;
+                    root.right-panel = "observation";
+                } else if mode == DarkRailMode.hidden {
+                    root.right-hidden = true;
+                    root.right-panel = "";
+                }
             }
         }
         if root.sidebar-expanded && root.left-reserve == 56px: TouchArea {
             x: 280px; y: 48px; width: parent.width - 280px; height: parent.height - 48px;
-            clicked => { root.sidebar-expanded = false; editor.focus(); }
+            clicked => { root.sidebar-expanded = false; composer.focus-editor(); }
         }
         sidebar := WorkbenchSideBar {
             x: 0px; y: 48px; height: root.height - 48px;
+            suppressed: root.left-hidden;
             reference-width: root.sidebar-hidden ? 1199px : root.width; expanded <=> root.sidebar-expanded;
-            NavigationButton { x: 12px; y: 12px; width: parent.width - 24px; icon: "plus"; label: "Новая сессия"; selected: true;
-                activated => { root.new-session(); root.sidebar-expanded = false; editor.focus(); }
+            NavigationButton { x: 12px; y: 12px; width: parent.width - 24px; icon: "plus"; label: "Новая сессия";
+                activated => { root.new-session(); root.sidebar-expanded = false; composer.focus-editor(); }
             }
             Rectangle {
                 x: 12px; y: 60px; width: parent.width - 24px; height: 36px;
-                background: Palette.recess.transparentize(0.5); border-radius: 7px;
+                background: Palette.quiet; border-radius: 7px; border-width: 1px; border-color: Palette.line;
                 Glyph { x: 10px; y: 9px; name: "search"; }
                 if root.search-query == "": Caption { x: 38px; width: parent.width - 72px; height: parent.height; text: "Поиск разговоров"; }
                 search-input := TextInput {
@@ -602,7 +573,7 @@ export component AppWindow inherits Window {
             NavigationList {
                 x: 12px; y: 156px; width: parent.width - 24px; height: max(100px, parent.height - 340px);
                 entries: root.navigation-entries; selected: root.selected-session; selected-project: root.project-path;
-                picked(kind, id) => { root.navigation-picked(kind, id); if kind == "session" { root.sidebar-expanded = false; editor.focus(); } }
+                picked(kind, id) => { root.navigation-picked(kind, id); if kind == "session" { root.sidebar-expanded = false; composer.focus-editor(); } }
                 toggled(id) => { root.navigation-toggled(id); }
             }
             if root.navigation-entries.length == 0: Caption { x: 20px; y: 164px; width: parent.width - 40px; text: root.search-query == "" ? "Список загружается…" : "В загруженном списке нет совпадений"; wrap: word-wrap; }
@@ -617,11 +588,11 @@ export component AppWindow inherits Window {
         // One auxiliary pane at a time, kept alive while its home is closed.
         Rectangle {
             x: parent.width - 364px; y: 48px; width: 320px; height: root.height - 48px;
-            visible: root.right-panel == "observation";
-            background: Palette.bg.mix(Palette.surface, 0.35);
+            visible: !root.right-hidden && root.right-panel == "observation";
+            background: transparent;
             Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: Palette.line; }
             Copy { x: 20px; y: 12px; height: 32px; text: "Наблюдение"; font-weight: 530; font-size: 14px; }
-            IconButton { x: parent.width - 48px; y: 8px; icon: "close"; label: "Закрыть панель"; activated => { root.right-panel = ""; editor.focus(); } }
+            IconButton { x: parent.width - 48px; y: 8px; icon: "close"; label: "Закрыть панель"; activated => { root.right-panel = ""; composer.focus-editor(); } }
             observation-scroll := ScrollView {
                 x: 16px; y: 60px; width: parent.width - 32px; height: parent.height - 76px;
                 visible: root.right-panel == "observation"; horizontal-scrollbar-policy: always-off;
@@ -676,6 +647,12 @@ export component AppWindow inherits Window {
                     Caption { text: root.config-summary; wrap: word-wrap; }
                     if root.available-models.length == 0: Caption { text: root.model-choice-reason; wrap: word-wrap; }
                     if root.available-efforts.length == 0: Caption { text: root.effort-choice-reason; wrap: word-wrap; }
+                    if root.model-settings.length > 0: Copy { text: "Модели для композера"; font-weight: 530; }
+                    if root.model-settings.length > 0: Caption { text: "Включение хранится для этого подключения. Скрытые native-модели сюда не входят."; wrap: word-wrap; }
+                    for model in root.model-settings: TextButton {
+                        label: model.title; multiline: true;
+                        activated => { root.model-setting-toggled(model.id); }
+                    }
                     if root.available-modes.length > 0: TextButton { label: "Режим и права CLI"; available: !root.session-busy && !root.config-request-pending; activated => { root.menu = "modes"; } }
                     TextButton { label: "Команды CLI"; activated => { root.menu = "commands"; } }
                     Rectangle { height: 8px; }
@@ -687,6 +664,8 @@ export component AppWindow inherits Window {
                     for option in root.permission-options: TextButton { label: option.title; multiline: true; activated => { root.permission-option(option.id); } }
                     if root.recovery-note != "": Caption { text: root.recovery-note; wrap: word-wrap; }
                     if root.recovery-can-continue: TextButton { label: root.recovery-action; activated => { root.continue-session(); } }
+                    if root.correction-available && !root.correction-mode: TextButton { label: "Поправить правило"; activated => { root.menu = ""; root.correct-rule(); } }
+                    if root.correction-mode: TextButton { label: "Отменить поправку"; activated => { root.cancel-correction(); } }
                     if root.pinned-stop-available: TextButton { label: "Остановить CLI"; activated => { root.stop(); } }
                     if root.bootstrap-note != "": Caption { text: root.bootstrap-note; wrap: word-wrap; }
                     if root.status != "": Caption { text: root.status; wrap: word-wrap; }
@@ -694,6 +673,7 @@ export component AppWindow inherits Window {
                     Copy { text: "Сведения о разговоре"; font-weight: 530; }
                     if root.project-path != "": Caption { text: root.project-path; wrap: word-wrap; }
                     Caption { text: root.effective-line; wrap: word-wrap; }
+                    Caption { text: root.sent-line; wrap: word-wrap; }
                     if root.modes-line != "": Caption { text: root.modes-line; wrap: word-wrap; }
                     if root.capability-line != "": Caption { text: root.capability-line; wrap: word-wrap; }
                     if root.runtime-line != "": Caption { text: root.runtime-line; wrap: word-wrap; }
@@ -724,16 +704,16 @@ export component AppWindow inherits Window {
                     x: 0px; y: 0px; width: parent.width; height: self.preferred-height; padding: 16px; spacing: 6px;
                     Copy { text: "Проекты"; font-weight: 530; }
                     Caption { text: "Обычный каталог, в том числе без Git. Создание добавляет один новый каталог. Чат без каталога не открывает '.'."; wrap: word-wrap; }
-                    TextButton { label: "Чат без каталога"; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } activated => { root.no-project(); root.menu = ""; editor.focus(); } }
+                    TextButton { label: "Чат без каталога"; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } activated => { root.no-project(); root.menu = ""; composer.focus-editor(); } }
                     Caption { text: "Существующий каталог"; }
                     TextInput {
                         text: root.project-existing; font-family: "Inter"; font-size: 14px; color: Palette.fg; height: 28px; single-line: true;
                         selection-background-color: Palette.fg; selection-foreground-color: Palette.bg;
                         changed has-focus => { if self.has-focus { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } }
                         edited => { root.project-existing = self.text; }
-                        key-pressed(e) => { if e.text == Key.Return { root.open-existing(root.project-existing); root.menu = ""; editor.focus(); return accept; } return reject; }
+                        key-pressed(e) => { if e.text == Key.Return { root.open-existing(root.project-existing); root.menu = ""; composer.focus-editor(); return accept; } return reject; }
                     }
-                    TextButton { label: "Открыть каталог"; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } activated => { root.open-existing(root.project-existing); root.menu = ""; editor.focus(); } }
+                    TextButton { label: "Открыть каталог"; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } activated => { root.open-existing(root.project-existing); root.menu = ""; composer.focus-editor(); } }
                     if root.catalogue-can-more: TextButton { label: "Ещё проекты и сессии"; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } activated => { root.catalogue-more(); } }
                     Caption { text: "Родительский каталог"; }
                     TextInput {
@@ -753,7 +733,7 @@ export component AppWindow inherits Window {
                     TextButton { label: "Создать каталог"; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -self.y)); } activated => { root.project-create(root.project-parent, root.project-new-name); } }
                     for project in root.available-projects: project-entry := VerticalLayout {
                         spacing: 1px;
-                        TextButton { label: project.title; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -project-entry.y)); } activated => { root.project-open(project.id); root.menu = ""; editor.focus(); } }
+                        TextButton { label: project.title; multiline: true; focus-entered => { project-scroll.content-y = min(0px, max(project-scroll.height - project-scroll.content-height, -project-entry.y)); } activated => { root.project-open(project.id); root.menu = ""; composer.focus-editor(); } }
                         if project.detail != "": Caption { text: project.detail; wrap: word-wrap; }
                     }
                 }
@@ -805,7 +785,7 @@ export component AppWindow inherits Window {
                     Caption { text: root.commands-note == "" ? "Выбор подставляет текст. Enter отправляет. Команды Fractal и native различаются." : root.commands-note; wrap: word-wrap; }
                     for command in root.native-commands: command-entry := VerticalLayout {
                         spacing: 1px;
-                        TextButton { label: command.title; multiline: true; focus-entered => { command-scroll.content-y = min(0px, max(command-scroll.height - command-scroll.content-height, -command-entry.y)); } activated => { root.native-insert(command.id); root.menu = ""; editor.focus(); } }
+                        TextButton { label: command.title; multiline: true; focus-entered => { command-scroll.content-y = min(0px, max(command-scroll.height - command-scroll.content-height, -command-entry.y)); } activated => { root.native-insert(command.id); root.menu = ""; composer.focus-editor(); } }
                         if command.detail != "": Caption { text: command.detail; wrap: word-wrap; }
                     }
                 }
@@ -817,9 +797,8 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         padding: 20px; spacing: 12px;
                         Copy { text: root.menu == "settings" ? "Настройки вида" : "Работа в Fractal"; font-size: 14px; font-weight: 530; }
-                        if root.menu == "settings": TextButton { label: root.dark ? "Тема: тёмная" : "Тема: светлая"; activated => { root.dark = !root.dark; } }
                         if root.menu == "settings": TextButton { label: root.motion ? "Движение: включено" : "Движение: выключено"; activated => { root.motion = !root.motion; } }
-                        if root.menu == "help": Caption { text: "Enter — отправить\nShift+Enter — новая строка\nCtrl+L — композер\nCtrl+K — поиск разговоров\nCtrl+I — тема\nCtrl+M — движение\n\nЗакрытая вкладка остаётся в списке разговоров."; wrap: word-wrap; }
+                        if root.menu == "help": Caption { text: "Enter — отправить\nShift+Enter — новая строка\nCtrl+L — композер\nCtrl+K — поиск разговоров\nCtrl+M — движение\n\nЗакрытая вкладка остаётся в списке разговоров."; wrap: word-wrap; }
                         Rectangle { vertical-stretch: 1; }
                         TextButton { label: "Закрыть"; activated => { root.menu = ""; } }
                     }
@@ -827,5 +806,32 @@ export component AppWindow inherits Window {
             }
         }
 
+    }
+    if root.terminal-open: Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #0d1117f2; z: 100;
+        VerticalLayout {
+            padding: 24px; spacing: 10px;
+            HorizontalLayout {
+                Text { text: "Native Codex TUI"; color: #e6edf3; font-size: 15px; font-weight: 530; }
+                Rectangle { horizontal-stretch: 1; }
+                TextButton { label: "Close"; activated => { root.terminal-close(); } }
+            }
+            Text { text: root.terminal-status; color: #9da7b3; wrap: word-wrap; }
+            ScrollView {
+                Text {
+                    text: root.terminal-text; color: #d7e0ea;
+                    font-family: "JetBrains Mono"; font-size: 12px;
+                    width: parent.width; vertical-alignment: top;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit { text <=> root.terminal-input; }
+                TextButton { label: "Input"; activated => { root.terminal-send(root.terminal-input); } }
+                TextButton { label: "Enter"; activated => { root.terminal-enter(); } }
+                TextButton { label: "/"; activated => { root.terminal-raw("/"); } }
+            }
+        }
     }
 }

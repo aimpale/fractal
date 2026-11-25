@@ -2,7 +2,7 @@
 name = "fractal-window"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 description = "Fractal window client for the common execution host"
 
 [[bin]]
@@ -10,13 +10,13 @@ name = "fractal-window"
 path = "src/main.rs"
 
 [dependencies]
-slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg", "renderer-software"] }
+slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg", "renderer-software", "unstable-winit-030"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 fractal-execution = { path = "../execution" }
 
 [build-dependencies]
-slint-build = "=1.18.1"
+slint-build = "=1.19.0"
 
 [profile.release]
 opt-level = 2
@@ -25,4 +25,7 @@ strip = true
 codegen-units = 8
 
 [target.'cfg(target_os = "linux")'.dependencies]
-i-slint-common = { version = "=1.18.1", features = ["fontconfig-dlopen"] }
+i-slint-common = { version = "=1.19.0", features = ["fontconfig-dlopen"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation","Win32_System_Com","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }

@@ -211,7 +211,7 @@ fn print_work(work: &WorkRecord) {
 fn command_host(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let cwd = value(args, "--cwd").map(PathBuf::from);
-    host::run(host::HostOptions { home, cwd }).map_err(CliError::new)
+    host::run(host::HostOptions { home, cwd, recovery_grace: std::time::Duration::from_secs(30) }).map_err(CliError::new)
 }
 
 fn command_status(args: &[String]) -> Result<(), CliError> {
@@ -836,12 +836,14 @@ mod status_tests {
             loop {
                 assert!(Instant::now()<deadline,"status never queried the live owner");
                 match server.incoming.recv_timeout(Duration::from_millis(100)) {
-                    Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply}) => {
+                    Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply,..}) => {
                         assert_eq!(command.op,OP_SNAPSHOT);
                         reply.send(WireReply{protocol:PROTOCOL,kind:"reply".into(),receipt:fractal_execution::CommandReceipt::accepted(&command.request_id,&command.op,4,"fixture"),snapshot_seq:4,snapshot:Some(snapshot)}).unwrap();
                         std::thread::sleep(Duration::from_millis(10));server.stop();break;
                     },
-                    Ok(fractal_execution::ipc::ServerIncoming::Disconnected{..})|Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                    Ok(fractal_execution::ipc::ServerIncoming::Connected{..})
+                    |Ok(fractal_execution::ipc::ServerIncoming::Disconnected{..})
+                    |Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
                     Err(_)=>panic!("fixture server closed"),
                 }
             }
@@ -982,7 +984,7 @@ mod chat_completion_tests {
                     Ok(value) => value, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(error) => panic!("fixture closed: {error}"),
                 };
-                let fractal_execution::ipc::ServerIncoming::Command { command, reply } = incoming else { continue; };
+                let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = incoming else { continue; };
                 let mut receipt = fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, 1, "fixture");
                 let mut current = None;
                 let mut done = false;

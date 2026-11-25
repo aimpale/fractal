@@ -1,13 +1,11 @@
 # Общий вход Fractal и владелец исполнения
 
-Новый состав проходит приёмку по [текущему поручению](../NEXT.md). Этот договор
-описывает реализацию, а не заменяет её финальное runtime-доказательство.
+Состояние продукта, условия приёмки и проверенные результаты доступны через [вход в бумагу main2](../../../main2/repo/paper/ENTRY.md).
 
 `fractal.exe` — общий CLI и demand-started host; `fractal-window.exe` — клиент
 этого же host. Один владелец logical state/journal/native input на явный home,
 один control OwnerLease; [mem](../mem/README.md) не выдаёт control полномочия.
-Slint и native модельные циклы остаются за своими границами. Общего ACP/MCP нет:
-Codex app-server и собственные ACP входы Grok/dsh скрыты за native адаптерами.
+В обычном чате этого среза host соединяется с Codex по app-server. Для dsh и grok он возвращает `native_route_unavailable` до запуска процесса.
 
 ## Пользование
 
@@ -33,17 +31,12 @@ fractal-window.exe --home AUTHORITY --cwd PROJECT
 известные typed операции с explicit target/payload; это не eval и не выдача
 произвольных полномочий. `--request-id` сохраняет один intent при сверке исхода.
 
-Обычный чат поддерживает Codex/Grok/официальный dsh по фактическим native
-capabilities. Каталог/effort/permissions не придумываются по имени провайдера;
-запрошенное и подтверждённое различимы. Подача в stdin не remote ACK.
+Адаптер различает запрошенную настройку, подтверждение провайдера и неизвестный исход. Запись в stdin подтверждает только локальную отправку.
 
 `work start` без selected session остаётся legacy `codex-dsh-private-v1`:
 fresh private read-only Codex и official scoped workspace-write dsh, exact
 whole goal, max 1 assignment, возврат `fractal_result` в тот private thread.
-`from_session` адресует выбранную ordinary Codex session: official dsh
-выполняет цель, результат возвращается в ту же logical session одним
-`turn/start` уже присоединённого thread. Новый thread не открывается.
-Grok и dsh как primary, а также worker кроме dsh, отказываются до grant.
+`from_session` задаёт родительскую logical session и уже присоединённый native thread. По коду доступна пара Codex → dsh. Фейковый стык довёл результат до одного Prompt. Живой возврат при фокусе на другой вкладке остаётся открытой проверкой. Для других пар этот результат не установлен.
 Session trust разрешает делегацию в потолке сессии; без trust нужен
 `--authorize`. Новая session trust не наследует. Обычный чат планом не
 становится. Shared/resumed coordinated origins и reconnect/replay
@@ -102,8 +95,4 @@ recall/capture ещё не подключены; наличие безопасн
 сохраняются отдельно. GitHub/main/private profiles/live homes не нужны для
 сборки или приёмки. Native CLI использует штатную auth/profile самостоятельно.
 
-Назначенный архитектурный договор — dev/sol/execution-architecture-20261113/CONTRACT.md;
-точные кандидаты, версии/coverage, реальные negative/native/GUI proofs и SHA
-поставки фиксируются в dev/sol/ACCEPTANCE-common-cli-ui-20261113.md после приёмки.
-
-Будущий общий target и его жизненный цикл — [tools](../tools/README.md#общая-rust-сборка-и-окончание-хранения).
+Договор от 13 ноября и результаты прежних поставок сохранились в истории dev. Принятые требования и факты main2 доступны через [бумагу проекта](../../../main2/repo/paper/ENTRY.md).

@@ -15,7 +15,9 @@
 use crate::ipc::Client;
 use crate::model::new_id;
 use crate::protocol::{
-    CommandEnvelope, Snapshot, WireReply, OP_CHAT_PERMISSION, OP_CHAT_STOP, OP_SHUTDOWN, OP_SNAPSHOT, OP_WORK_REVOKE, OP_WORK_STOP, PROTOCOL,
+    CommandEnvelope, Snapshot, WireReply, OP_CHAT_PERMISSION, OP_CHAT_STOP, OP_SHUTDOWN, OP_SNAPSHOT,
+    OP_TERMINAL_CLOSE, OP_TERMINAL_WRITE, OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
+    OP_WORK_REVOKE, OP_WORK_STOP, PROTOCOL,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +37,20 @@ const CONTROL_FULL: &str = "viewer control lane full; command was not admitted";
 pub struct Reply {
     pub command: CommandEnvelope,
     pub result: Result<WireReply, String>,
+}
+
+/// Minimal transport seam at the Viewer boundary. Production uses the IPC
+/// [`Client`]; an in-process test can drive the same lanes and the same
+/// production handlers with a recording transport instead of a named pipe.
+#[doc(hidden)]
+pub trait ViewerTransport: Send {
+    fn call(&self, command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply>;
+}
+
+impl ViewerTransport for Client {
+    fn call(&self, command: CommandEnvelope, timeout: Duration) -> std::io::Result<WireReply> {
+        Client::call(self, command, timeout)
+    }
 }
 
 enum Delivered {
@@ -93,7 +109,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn is_control(op: &str) -> bool {
-    matches!(op, OP_CHAT_STOP | OP_CHAT_PERMISSION | OP_WORK_STOP | OP_WORK_REVOKE | OP_SHUTDOWN)
+    matches!(op, OP_CHAT_STOP | OP_CHAT_PERMISSION | OP_WORK_STOP | OP_WORK_REVOKE | OP_SHUTDOWN | OP_TERMINAL_WRITE | OP_TERMINAL_CLOSE | OP_TERMINAL_BACKGROUND | OP_TERMINAL_TERMINATE | OP_WINDOW_CLOSE)
 }
 
 fn epoch_label(epoch: Option<u64>) -> String {
@@ -281,7 +297,7 @@ fn close_and_drain(
 }
 
 fn run_command(
-    client: &Client,
+    client: &dyn ViewerTransport,
     command: CommandEnvelope,
     timeout: Duration,
     gate: &Mutex<LaneGate>,
@@ -300,7 +316,7 @@ fn run_command(
 }
 
 fn poll_snapshot(
-    client: &Client,
+    client: &dyn ViewerTransport,
     jobs: &mpsc::Receiver<CommandEnvelope>,
     gate: &Mutex<LaneGate>,
     broken: &AtomicBool,
@@ -338,7 +354,7 @@ fn poll_snapshot(
 }
 
 fn lane_loop(
-    client: Client,
+    client: Box<dyn ViewerTransport>,
     jobs: mpsc::Receiver<CommandEnvelope>,
     gate: Arc<Mutex<LaneGate>>,
     broken: Arc<AtomicBool>,
@@ -365,7 +381,7 @@ fn lane_loop(
             }
         };
         if let Some(command) = next {
-            if !run_command(&client, command, timeout, &gate, &jobs, &broken) {
+            if !run_command(client.as_ref(), command, timeout, &gate, &jobs, &broken) {
                 break;
             }
             continue;
@@ -374,7 +390,7 @@ fn lane_loop(
             break;
         }
         let Some(latest) = &latest else { continue };
-        if !poll_snapshot(&client, &jobs, &gate, &broken, latest, host_epoch, timeout) {
+        if !poll_snapshot(client.as_ref(), &jobs, &gate, &broken, latest, host_epoch, timeout) {
             break;
         }
     }
@@ -382,7 +398,7 @@ fn lane_loop(
 
 fn spawn_lane(
     name: &str,
-    client: Client,
+    client: Box<dyn ViewerTransport>,
     jobs: mpsc::Receiver<CommandEnvelope>,
     gate: Arc<Mutex<LaneGate>>,
     broken: Arc<AtomicBool>,
@@ -481,7 +497,9 @@ impl Drop for Viewer {
 impl Viewer {
     pub fn start(client: Client) -> Result<Self, String> {
         let host_epoch = client.host_epoch;
-        let control = Client::attach(&client.home, "viewer-control").map_err(|error| format!("control lane attach failed: {}", io_cause(&error)))?;
+        let owner_capability = client.owner_capability.clone();
+        let control = Client::attach_control(&client.home, "viewer-control", &owner_capability)
+            .map_err(|error| format!("control lane attach failed: {}", io_cause(&error)))?;
         if control.host_epoch != host_epoch || host_epoch == 0 {
             return Err(format!(
                 "viewer lanes disagree on host epoch; reattach before a new intent; ordinary {host_epoch} control {}",
@@ -499,11 +517,78 @@ impl Viewer {
         let stop = Arc::new(AtomicBool::new(false));
         spawn_lane(
             "fractal-viewer-query",
-            client,
+            Box::new(client),
             ordinary_rx,
             ordinary_gate.clone(),
             ordinary_broken.clone(),
             Some(latest.clone()),
+            stop.clone(),
+            host_epoch,
+            timeout,
+        )?;
+        if let Err(error) = spawn_lane(
+            "fractal-viewer-control",
+            Box::new(control),
+            control_rx,
+            control_gate.clone(),
+            control_broken.clone(),
+            None,
+            stop.clone(),
+            host_epoch,
+            timeout,
+        ) {
+            stop.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(Self {
+            ordinary: Lane {
+                jobs: ordinary_tx,
+                gate: ordinary_gate,
+                broken: ordinary_broken,
+                closed_error: ORDINARY_CLOSED,
+                full_error: ORDINARY_FULL,
+            },
+            control: Lane {
+                jobs: control_tx,
+                gate: control_gate,
+                broken: control_broken,
+                closed_error: CONTROL_CLOSED,
+                full_error: CONTROL_FULL,
+            },
+            latest,
+            stop,
+            host_epoch,
+        })
+    }
+
+    /// In-process lanes over an arbitrary transport. Used by the window's
+    /// behavioural tests where the sandbox denies the owned named pipe; it
+    /// drives the same production lanes and the same `Ui` handlers.
+    #[doc(hidden)]
+    pub fn over_transport(
+        host_epoch: u64,
+        ordinary: Box<dyn ViewerTransport>,
+        control: Box<dyn ViewerTransport>,
+    ) -> Result<Self, String> {
+        if host_epoch == 0 {
+            return Err("viewer requires a nonzero host epoch".into());
+        }
+        let timeout = configured_command_timeout();
+        let (ordinary_tx, ordinary_rx) = mpsc::sync_channel(LANE_CAPACITY);
+        let (control_tx, control_rx) = mpsc::sync_channel(LANE_CAPACITY);
+        let ordinary_gate = new_gate();
+        let control_gate = new_gate();
+        let ordinary_broken = Arc::new(AtomicBool::new(false));
+        let control_broken = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_lane(
+            "fractal-viewer-query",
+            ordinary,
+            ordinary_rx,
+            ordinary_gate.clone(),
+            ordinary_broken.clone(),
+            None,
             stop.clone(),
             host_epoch,
             timeout,
@@ -751,12 +836,12 @@ mod tests {
                     release = true;
                 }
                 if release {
-                    if let Some(ipc::ServerIncoming::Command { command, reply }) = held.take() {
+                    if let Some(ipc::ServerIncoming::Command { command, reply, .. }) = held.take() {
                         let _ = reply.send(accept(&command));
                     }
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -766,9 +851,10 @@ mod tests {
                         } else if release {
                             let _ = reply.send(accept(&command));
                         } else {
-                            held = Some(ipc::ServerIncoming::Command { command, reply });
+                            held = Some(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, owner_client_id: None, owner_generation: None, command, reply });
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {
                         let _ = seen_tx.send(Seen::Disconnected);
                     }
@@ -776,7 +862,7 @@ mod tests {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            if let Some(ipc::ServerIncoming::Command { command, reply }) = held.take() {
+            if let Some(ipc::ServerIncoming::Command { command, reply, .. }) = held.take() {
                 let _ = reply.send(accept(&command));
             }
             server.stop();
@@ -828,13 +914,13 @@ mod tests {
                 }
                 if release {
                     for item in held.drain(..) {
-                        if let ipc::ServerIncoming::Command { command, reply } = item {
+                        if let ipc::ServerIncoming::Command { command, reply, .. } = item {
                             let _ = reply.send(accept(&command));
                         }
                     }
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -844,16 +930,17 @@ mod tests {
                         } else if release {
                             let _ = reply.send(accept(&command));
                         } else {
-                            held.push(ipc::ServerIncoming::Command { command, reply });
+                            held.push(ipc::ServerIncoming::Command { client_id: "test".into(), client_generation: 1, owner_client_id: None, owner_generation: None, command, reply });
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             for item in held.drain(..) {
-                if let ipc::ServerIncoming::Command { command, reply } = item {
+                if let ipc::ServerIncoming::Command { command, reply, .. } = item {
                     let _ = reply.send(accept(&command));
                 }
             }
@@ -942,7 +1029,7 @@ mod tests {
                     drop(held.take());
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -957,6 +1044,7 @@ mod tests {
                             drop(reply);
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {
                         let _ = seen_tx.send(Seen::Disconnected);
                     }
@@ -1061,7 +1149,7 @@ mod tests {
                     break;
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         let _ = seen_tx.send(Seen::Command { id: command.request_id.clone(), op: command.op.clone() });
                         if command.op == OP_SNAPSHOT {
                             let _ = reply.send(snapshot_reply(&command, epoch));
@@ -1071,6 +1159,7 @@ mod tests {
                             parked.push(reply);
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {
                         let _ = seen_tx.send(Seen::Disconnected);
                     }
@@ -1134,7 +1223,7 @@ mod tests {
                     break;
                 }
                 match server.incoming.recv_timeout(Duration::from_millis(20)) {
-                    Ok(ipc::ServerIncoming::Command { command, reply }) => {
+                    Ok(ipc::ServerIncoming::Command { command, reply, .. }) => {
                         if command.op == OP_SNAPSHOT {
                             if fail_worker.load(Ordering::SeqCst) {
                                 let _ = reply.send(rejected_snapshot(&command));
@@ -1149,6 +1238,7 @@ mod tests {
                             let _ = reply.send(accept(&command));
                         }
                     }
+                    Ok(ipc::ServerIncoming::Connected { .. }) => {}
                     Ok(ipc::ServerIncoming::Disconnected { .. }) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,

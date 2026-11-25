@@ -1,0 +1,251 @@
+import { Choice } from "widgets.slint";
+import { FeedItem } from "feed.slint";
+
+export struct TabInfo { id: int, kind: string, provider: string, title: string, note: string }
+export struct NavItem { id: string, title: string, detail: string, kind: string, active: bool, state: string }
+export struct Track { id: string, title: string, artist: string, length: string, source: string, saved: bool, queued: bool, playing: bool }
+export struct Material { id: string, excerpt: string, source: string, note: string }
+export struct WorkItem { id: string, title: string, provider: string, state: string, mode: string }
+export struct SideMsg { author: string, body: string, mine: bool }
+export struct SettingRow { id: string, section: string, group: string, title: string, detail: string, on: bool, enabled: bool }
+// One quiet provider line: name · status dot · status text · actions.
+export struct ProviderRow { id: string, title: string, detail: string, state: string, status: string }
+// One real decision addressed to this user. A permission request is actionable
+// only in its own session/tab; another tab shows the exact question but cannot
+// answer it. `kind` is "permission" or "recovery"; `options` are the operations
+// the host actually offered, never a guessed action.
+export struct DecisionItem {
+    session: string,
+    work: string,
+    attempt: string,
+    request: string,
+    kind: string,
+    question: string,
+    detail: string,
+    owner: string,
+    operations: string,
+    here: bool,
+    options: [Choice]
+}
+// One contiguous run of real terminal cells with the same resolved style.
+// `cell-count` is the exact column span, so wide glyphs and empty cells keep
+// their real position instead of being re-spaced by the text renderer.
+export struct TermSpan {
+    row: int,
+    column: int,
+    cell-count: int,
+    text: string,
+    fg: color,
+    bg: color,
+    fg-default: bool,
+    bg-default: bool,
+    inverse: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    double-underline: bool,
+    strikeout: bool,
+    dim: bool,
+    hidden: bool,
+    selected: bool,
+    underline-color: color,
+    underline-color-default: bool,
+}
+
+// Everything that belongs to the active chat tab. Rust swaps it on tab change.
+export global ChatState {
+    in-out property <[FeedItem]> feed;
+    in-out property <string> title;
+    in-out property <string> subtitle;
+    in-out property <string> provider-id;
+    in-out property <string> provider-label;
+    // Exact CLI attached to the inline terminal for this tab; empty when none.
+    in-out property <string> terminal-provider;
+    in-out property <string> model-label;
+    in-out property <string> effort-label;
+    in-out property <string> model-id;
+    in-out property <string> effort-id;
+    in-out property <string> mode: "idle";          // idle | running | stopping | terminal
+    in-out property <string> status-label;
+    in-out property <string> status-live;
+    in-out property <string> payer;                 // only for aggregators
+    in-out property <float> context: 38;
+    // False means the host did not report a context size. That is not 0 %.
+    in-out property <bool> context-known: false;
+    in-out property <[Choice]> attachments;
+    in-out property <[Choice]> providers;
+    in-out property <[Choice]> models;
+    in-out property <[Choice]> efforts;
+    in-out property <[Choice]> context-items;
+    in-out property <string> provider-reason;       // why provider change is unavailable now
+    in-out property <string> input-reason;          // why this tab's input is locked
+    in-out property <[Choice]> slash-items;
+    in-out property <bool> slash-open;
+    in-out property <int> slash-cursor;
+    in-out property <string> slash-source;
+    in-out property <bool> empty;
+    callback submit(string);
+    callback stop();
+    callback draft-edited(string);
+    callback provider-picked(string);
+    callback model-picked(string);
+    callback effort-picked(string);
+    callback attach();
+    callback attach-remove(string);
+    callback terminal-key(string, bool, bool, bool, bool);
+    callback terminal-key-name(string, bool, bool, bool, bool);
+    callback context-action(string);
+    callback session-action(string);
+    callback feed-toggle(int);
+    callback feed-act(string, string);
+    callback slash-pick(string);
+    callback configure-models();
+    // grokbot (Sol 18.11): standard E1 terminal view = existing ConPTY + real Codex TUI inside the tab.
+    in-out property <bool> term-inline;       // the TUI owns this tab's input
+    in-out property <string> term-text;       // legacy VT text from the adapter
+    in-out property <string> term-status;
+    in-out property <bool> term-returning;    // "Вернуть управление" pressed, waiting for the bridge
+    // Real row-major grid projected from the owned terminal snapshot. The view
+    // computes the desired geometry from its actual pixel area; Rust owns the
+    // terminal.resize decision and dedupes it.
+    in-out property <int> term-cols: 0;
+    in-out property <int> term-rows: 0;
+    in-out property <int> term-geometry-cols: 0;
+    in-out property <int> term-geometry-rows: 0;
+    in-out property <[TermSpan]> term-spans;
+    in-out property <bool> term-grid: false;
+    in-out property <int> term-cursor-line: 0;
+    in-out property <int> term-cursor-column: 0;
+    in-out property <bool> term-cursor-visible: false;
+    in-out property <string> term-cursor-shape: "";
+    in-out property <length> term-font-size: 12.5px;
+    callback term-input(string);
+    callback term-raw(string);
+    callback terminal-pointer(int, int, int); // phase, row, column; local visible-grid selection only
+    callback term-enter();
+    callback terminal-background();
+}
+
+export global Shell {
+    in-out property <[TabInfo]> tabs;
+    in-out property <int> active: 0;
+    in-out property <string> active-kind: "chat";
+    in-out property <string> left-mode: "expanded";   // expanded | compact | hidden
+    in-out property <string> right-mode: "expanded";
+    in-out property <string> right-panel: "assistant"; // assistant | observe | materials | media
+    in-out property <string> overlay: "";             // "" | journal | settings | diff
+    in-out property <bool> dark: true;    // r4: dark (palette G) is the default; light theme is cancelled
+    in-out property <bool> motion: true;
+    in-out property <bool> maximized: false;
+    in-out property <string> toast: "";
+    in-out property <string> toast-action: "";
+    in-out property <string> confirm-kind: "";
+    in-out property <string> confirm-title;
+    in-out property <string> confirm-body;
+    in-out property <string> confirm-ok;
+    in-out property <[NavItem]> nav;
+    in-out property <[NavItem]> journal;
+    // Exact addressed waiting-user decisions. Empty is not "no work": it means
+    // no right/request currently needs this user's answer.
+    in-out property <[DecisionItem]> decisions;
+    in-out property <[SettingRow]> settings;
+    // Settings v2: sections on the left, one section on the right; providers instead of a model dump.
+    in-out property <string> settings-section: "providers";   // view | providers | assistant | memory | diag
+    in-out property <string> settings-sub: "";                // "" | native:<id> | agg:<id> | agg-new
+    in-out property <[ProviderRow]> natives;
+    in-out property <[ProviderRow]> aggregators;
+    in-out property <[ProviderRow]> agg-candidates;
+    in-out property <string> sub-title;
+    in-out property <string> sub-detail;
+    in-out property <string> sub-status;
+    in-out property <string> sub-state;
+    in-out property <string> sub-path;
+    in-out property <string> sub-payer;
+    in-out property <[SettingRow]> sub-rows;       // native: delegate rights; aggregator: models
+    in-out property <string> agg-search;
+    callback settings-nav(string);
+    callback provider-act(string, string);         // action, id
+    callback agg-search-edited(string);
+    in-out property <[FeedItem]> diff-feed;
+    in-out property <string> diff-title;
+    in-out property <string> assistant-label: "Grok";
+    in-out property <string> memory-detail;
+    in-out property <bool> delete-available: false;
+    callback window-action(string);   // min | max | close
+    callback drag();
+    callback resize(string);
+    callback tab-select(int);
+    callback tab-close(int);
+    callback new-tab(string);
+    callback nav-open(string);
+    callback journal-action(string, string);
+    callback journal-refresh();
+    callback decision-action(string, string, string); // session, request, kind:operation | open
+    callback setting-toggled(string, bool);
+    callback demo(string);
+    callback toast-act();
+    callback confirm-result(bool);
+    callback persist();
+}
+
+export global MediaState {
+    in-out property <bool> has-now: false;
+    in-out property <bool> playing: false;
+    in-out property <string> now-title;
+    in-out property <string> now-artist;
+    in-out property <string> now-source;
+    in-out property <float> progress;
+    in-out property <string> elapsed;
+    in-out property <[Track]> queue;
+    in-out property <[Track]> collection;
+    callback play(string);
+    callback toggle();
+    callback next();
+    callback queue-add(string);
+    callback collect(string);
+    callback remove(string, string);
+}
+
+export global WebState {
+    in-out property <string> url;
+    in-out property <string> site: "demo";    // r4: "demo" (local page) | "xai" (example surface)
+    in-out property <length> page-scroll: 0px; // r4: viewport-y of the example page (scene "xai-scrolled")
+    in-out property <string> title;
+    in-out property <bool> chrome: true;
+    in-out property <bool> split: false;      // chat beside the page, for the ACTIVE web tab only
+    in-out property <bool> ask: false;        // one-time choice "page only / beside chat" not made yet
+    in-out property <float> ratio: 0.56;      // page share of the split, one value per window
+    in-out property <[string]> paragraphs;
+    in-out property <[Track]> tracks;
+    in-out property <string> selection;
+    in-out property <string> target-label;
+    in-out property <[Choice]> targets;
+    in-out property <string> note;
+    callback select(int, int, int);
+    callback sel-action(string);
+    callback target-picked(string);
+    callback chrome-toggle();
+    callback split-toggle();
+    callback choose(bool);
+    callback ratio-done(float);
+    callback go(string);
+}
+
+export global SideState {
+    in-out property <bool> open: false;
+    in-out property <string> title;
+    in-out property <string> meta;
+    in-out property <string> mode-label;
+    in-out property <bool> input-enabled: true;
+    in-out property <string> input-reason;
+    in-out property <[SideMsg]> msgs;
+    in-out property <[SideMsg]> assistant;
+    in-out property <[WorkItem]> works;
+    in-out property <[Material]> materials;
+    in-out property <string> assistant-context;
+    callback send(string);
+    callback close();
+    callback assistant-send(string);
+    callback open-work(string);
+    callback material-act(string, string);
+}

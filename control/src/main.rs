@@ -11,14 +11,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const DEFAULT_CODEX_EXE: &str = r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe";
-const DEFAULT_CODEX_HOME: &str = r"C:\Users\admin\.codex-arch";
-const DEFAULT_DSH_CMD: &str = r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd";
-const DEFAULT_DSH_HOME: &str = r"C:\dsdev";
-const DEFAULT_NATIVE_PATCH: &str = r"C:\dsdev\profiles\headless\dsh-architect-20261109.patch.yml";
-const DEFAULT_LOCAL_PATCH: &str =
-    r"C:\Users\admin\fractal\dev\sol\control-backend-20261112\native-master.patch.yml";
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "help" {
@@ -59,16 +51,17 @@ fn print_usage() {
                    [--scope TEXT] [--max-assignments N] [--no-continuation]\n\
                    [--authority TEXT] [--model MODEL] [--effort EFFORT]\n\
                    [--timeout-secs N] [--expect TOKEN ...] [--extra TEXT | --extra-file FILE]\n\
-                   [--codex-exe PATH] [--codex-home PATH] [--dsh-cmd PATH] [--dsh-home PATH]\n\
-                   [--native-patch PATH] [--local-patch PATH] [--proof-dir DIR]\n\
-                   [--sandbox read-only|workspace-write|danger-full-access]\n\
+                   --codex-exe PATH --dsh-cmd PATH --native-patch PATH --local-patch PATH\n\
+                   [--codex-home PATH] [--dsh-home PATH] [--proof-dir DIR]\n\
+                   [--sandbox read-only]\n\
                    [--approval-policy on-request|never|...]\n\
-                   [--dsh-permission-mode workspace-write|danger-full-access]\n\
+                   --dsh-permission-mode workspace-write\n\
            status  --home DIR\n\
            inspect --home DIR --work WORK_ID\n\
            revoke  --home DIR --work WORK_ID [--reason TEXT]\n\
            version\n\
          \n\
+         If a home flag is omitted, start uses the corresponding CODEX_HOME or DSH_HOME.\n\
          Observer commands (status/inspect) never acquire the owner lease and never start work.",
         env!("CARGO_PKG_VERSION")
     );
@@ -88,8 +81,6 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         return Err("task text is empty".into());
     }
     if !cwd.is_dir() { return Err("project cwd is unavailable; no fallback or implicit creation".into()); }
-    std::fs::create_dir_all(&home)
-        .map_err(|e| format!("cannot create control home: {e}"))?;
     let scope = value(args, "--scope").unwrap_or_else(|| "synthetic control proof".into());
     let max_assignments = value(args, "--max-assignments")
         .map(|v| v.parse::<u32>().map_err(|_| "--max-assignments must be an integer".to_string()))
@@ -103,10 +94,8 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         )
     });
     let codex = CodexConfig {
-        exe: PathBuf::from(value(args, "--codex-exe").unwrap_or_else(|| DEFAULT_CODEX_EXE.into())),
-        home: PathBuf::from(
-            value(args, "--codex-home").unwrap_or_else(|| DEFAULT_CODEX_HOME.into()),
-        ),
+        exe: PathBuf::from(required(args, "--codex-exe")?),
+        home: native_home(args, "--codex-home", "CODEX_HOME")?,
         cwd: cwd.clone(),
         model: value(args, "--model"),
         effort: value(args, "--effort"),
@@ -115,16 +104,12 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
             .unwrap_or_else(|| "on-request".into()),
     };
     let dsh = DshConfig {
-        cmd: PathBuf::from(value(args, "--dsh-cmd").unwrap_or_else(|| DEFAULT_DSH_CMD.into())),
-        home: PathBuf::from(value(args, "--dsh-home").unwrap_or_else(|| DEFAULT_DSH_HOME.into())),
+        cmd: PathBuf::from(required(args, "--dsh-cmd")?),
+        home: native_home(args, "--dsh-home", "DSH_HOME")?,
         cwd: cwd.clone(),
         additional_dirs: Vec::new(),
-        native_patch: PathBuf::from(
-            value(args, "--native-patch").unwrap_or_else(|| DEFAULT_NATIVE_PATCH.into()),
-        ),
-        local_patch: PathBuf::from(
-            value(args, "--local-patch").unwrap_or_else(|| DEFAULT_LOCAL_PATCH.into()),
-        ),
+        native_patch: PathBuf::from(required(args, "--native-patch")?),
+        local_patch: PathBuf::from(required(args, "--local-patch")?),
         permission_mode: value(args, "--dsh-permission-mode")
             .unwrap_or_else(|| "read-only".into()),
         approval_policy: "never".into(),
@@ -177,6 +162,11 @@ fn command_start(args: &[String]) -> Result<ExitCode, String> {
         addressed: None,
         stop: None,
     };
+    if runtime_config.codex.sandbox != "read-only" {
+        return Err("runtime preflight: native_policy_does_not_match_scoped_grant".into());
+    }
+    runtime_config.codex.validate().map_err(|e| format!("runtime preflight: {e}"))?;
+    runtime_config.dsh.validate().map_err(|e| format!("runtime preflight: {e}"))?;
     let mut owner = Owner::open(&home).map_err(|e| format!("cannot acquire owner: {e}"))?;
     for note in owner.diagnostics() {
         eprintln!("owner: {note}");
@@ -262,6 +252,14 @@ fn command_revoke(args: &[String]) -> Result<ExitCode, String> {
 
 fn required(args: &[String], name: &str) -> Result<String, String> {
     value(args, name).ok_or_else(|| format!("missing required {name}"))
+}
+
+fn native_home(args: &[String], flag: &str, environment: &str) -> Result<PathBuf, String> {
+    value(args, flag)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(environment).map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| format!("missing required {flag} or {environment}"))
 }
 
 fn value(args: &[String], name: &str) -> Option<String> {

@@ -79,36 +79,90 @@ pub fn stage_file(home: &Path, session_id: &str, staged_rel: &str) -> Result<Pat
     Ok(home.join("attachments").join(session_id).join(parts[2]))
 }
 
-pub fn owned_scratch(home: &Path, session_id: &str) -> Result<PathBuf, String> {
+/// No-project working files live inside the managed Workbench so a whole-home
+/// backup contains them and a restored home keeps the same conversation ID.
+pub const NOPROJECT_DIR: &str = "noproject";
+/// The pre-workbench sibling layout, kept only for one verified migration.
+pub const LEGACY_NOPROJECT_DIR: &str = "fractal-noproject-scratch";
+
+/// Both accepted locations for one session. The current in-home directory and
+/// the single old home-adjacent directory keyed by the SHA-256 of this home.
+/// Neither path is checked for existence: an offline restore must be able to
+/// name them after the original home has moved.
+pub fn scratch_paths(home: &Path, session_id: &str) -> Result<(PathBuf, PathBuf), String> {
     use sha2::{Digest, Sha256};
     if !safe_component(session_id) { return Err("session id is not an owned path component".into()); }
-    let home = crate::owned_io::directory(home, false).map_err(|e| format!("authority home identity: {e}"))?;
+    let base = if home.is_absolute() { home.to_path_buf() }
+        else { std::env::current_dir().map_err(|e| format!("authority home identity: {e}"))?.join(home) };
+    let home = std::fs::canonicalize(&base).unwrap_or(base);
     let parent = home.parent().ok_or_else(|| "authority home has no scratch parent".to_string())?;
     let key = format!("{:x}", Sha256::digest(normal_text(&home).as_bytes()));
-    Ok(parent.join("fractal-noproject-scratch").join(key).join(session_id))
+    Ok((
+        home.join(NOPROJECT_DIR).join(session_id),
+        parent.join(LEGACY_NOPROJECT_DIR).join(key).join(session_id),
+    ))
 }
-fn normal_text(path: &Path) -> String {
+pub fn owned_scratch(home: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let home = crate::owned_io::directory(home, false).map_err(|e| format!("authority home identity: {e}"))?;
+    Ok(scratch_paths(&home, session_id)?.0)
+}
+pub fn legacy_scratch(home: &Path, session_id: &str) -> Result<PathBuf, String> {
+    Ok(scratch_paths(home, session_id)?.1)
+}
+pub fn normal_text(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_start_matches(r"\\?\").to_ascii_lowercase()
 }
-/// Compare the complete home-bound namespace before touching the stored path.
+/// Resolve the stored no-project directory without writing anything.
+///
+/// Only two complete namespaces are accepted: `<home>/noproject/<id>` and the
+/// one old home-adjacent directory whose key is the SHA-256 of this same home.
+/// A path for another home, another ID, or an unrelated directory is refused.
+/// The legacy form stays readable in place; the release utility carries it into
+/// the Workbench during an explicit backup/restore.
 pub fn scratch_matches(home: &Path, session_id: &str, scratch: &str) -> Result<PathBuf, String> {
-    let expected = owned_scratch(home, session_id)?;
     let given = Path::new(scratch);
-    if !scratch_shape_ok(session_id, scratch) || normal_text(given) != normal_text(&expected) {
+    if !scratch_shape_ok(session_id, scratch) {
         return Err("scratch path is not the home-owned no-project directory".into());
     }
-    crate::owned_io::directory(&expected, false).map_err(|e| format!("owned scratch unavailable: {e}"))
+    let expected = owned_scratch(home, session_id)?;
+    if normal_text(given) == normal_text(&expected) {
+        return crate::owned_io::directory(&expected, false)
+            .map_err(|e| format!("owned scratch unavailable: {e}"));
+    }
+    let legacy = legacy_scratch(home, session_id)?;
+    if normal_text(given) != normal_text(&legacy) {
+        return Err("scratch path is not the home-owned no-project directory".into());
+    }
+    if legacy.is_dir() {
+        return crate::owned_io::directory(&legacy, false)
+            .map_err(|e| format!("legacy owned scratch unavailable: {e}"));
+    }
+    // A restore already rewrote the data into the current layout while the
+    // stored string still names this same home and ID.
+    if expected.is_dir() {
+        return crate::owned_io::directory(&expected, false)
+            .map_err(|e| format!("owned scratch unavailable: {e}"));
+    }
+    Err("legacy owned scratch unavailable: the verified old directory is absent".into())
 }
 pub fn scratch_shape_ok(session_id: &str, scratch: &str) -> bool {
     let path=Path::new(scratch);
-    if !path.is_absolute() || path.components().any(|c| matches!(c,Component::ParentDir|Component::CurDir)) { return false; }
-    let mut parts=path.components().rev();
-    match (parts.next(),parts.next(),parts.next()) {
-        (Some(Component::Normal(id)),Some(Component::Normal(key)),Some(Component::Normal(dir))) => {
-            let key=key.to_string_lossy();
-            id==session_id && safe_component(session_id) && dir=="fractal-noproject-scratch"
-                && key.len()==64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+    if !safe_component(session_id) || !path.is_absolute() || path.components().any(|c| matches!(c,Component::ParentDir|Component::CurDir)) { return false; }
+    let parts: Vec<_> = path.components().collect();
+    let Some(Component::Normal(id)) = parts.last() else { return false };
+    if id.to_string_lossy() != session_id { return false; }
+    match parts.get(parts.len().wrapping_sub(2)) {
+        Some(Component::Normal(dir)) if dir.to_string_lossy() == NOPROJECT_DIR => true,
+        // Legacy: .../fractal-noproject-scratch/<home-sha256>/<session-id>.
+        Some(Component::Normal(key)) => {
+            let key = key.to_string_lossy();
+            key.len() == 64
+                && key.bytes().all(|b| b.is_ascii_hexdigit())
+                && matches!(
+                    parts.get(parts.len().wrapping_sub(3)),
+                    Some(Component::Normal(dir)) if dir.to_string_lossy() == LEGACY_NOPROJECT_DIR
+                )
         }
-        _=>false,
+        _ => false,
     }
 }

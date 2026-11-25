@@ -6,6 +6,7 @@ use fractal_execution::{model, diagnostics, backend, handoff, memory};
 
 use backend::{Backend, Command, Event};
 use handoff::{MemoryHooks, NormalizedEvent, ToolRecord, TurnContext, TurnOutcome};
+use handoff::E1Memory as _;
 use std::path::Path;
 use sha2::{Digest, Sha256};
 use std::sync::mpsc;
@@ -149,6 +150,48 @@ fn verify_existing_native_project_boundary() {
     other.after_turn(&ctx,&TurnOutcome{status:"unknown".into(),detail:"no native dispatch".into(),assistant_text:String::new(),tool_calls:vec![],context_used:0,context_size:0,duration_ms:0,turn_id:String::new(),turn_id_source:"none".into()});
     let report=serde_json::json!({"crossProjectLeak":false,"validProjectAccess":true,"nativeLaunched":false});
     std::fs::write(root.join("boundary.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "live owned Codex socket app-server; explicit fresh home and installed 0.169.1"]
+fn socket_backend_reaches_thread_ready_without_a_model_turn() {
+    let root = std::path::PathBuf::from(
+        std::env::var("FRACTAL_SOCKET_PROBE_HOME").expect("explicit fresh probe home required"),
+    );
+    let exe = std::env::var("FRACTAL_SOCKET_PROBE_EXE").expect("exact Codex executable required");
+    assert!(root.is_absolute() && !root.exists(), "a fresh probe home is required");
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+    unsafe { std::env::set_var("FRACTAL_CODEX_SOCKET", "1"); }
+    unsafe { std::env::set_var("FRACTAL_CODEX_EXE", &exe); }
+    unsafe { std::env::set_var("FRACTAL_CODEX_HOME", root.join("codex")); }
+    let (tx, rx) = backend::event_channel();
+    let backend = Backend::spawn(root.clone(), tx);
+    backend.send(Command::Connect {
+        provider: "codex".into(),
+        cwd: root.to_string_lossy().into(),
+        model: String::new(),
+        effort: String::new(),
+        resume: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut endpoint = None;
+    let thread = loop {
+        assert!(Instant::now() < deadline, "socket session did not become ready");
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Event::Socket { endpoint: value }) => endpoint = Some(value),
+            Ok(Event::SessionReady { native_id }) => break native_id,
+            Ok(Event::Error(error)) => panic!("native error: {error}"),
+            Ok(Event::Disconnected(error)) => panic!("native disconnected: {error}"),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("event channel: {error}"),
+        }
+    };
+    assert!(endpoint.as_deref().is_some_and(|value| value.starts_with("unix://")));
+    assert!(!thread.is_empty());
+    let report = serde_json::json!({"mode":"live_socket_no_model_turn","endpoint":endpoint,"thread":thread,"exe":exe});
+    std::fs::write(root.join("socket-probe.json"), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    backend.shutdown();
+    println!("SOCKET_BACKEND_PROBE {}", report);
 }
 
 #[test]
@@ -608,4 +651,184 @@ fn native_probe_scope_requires_an_existing_single_project_authority() {
     assert!(!limited_project_scope(&[root],true,true,dir.path()));
     let missing=dir.path().join("missing");
     assert!(!limited_project_scope(&[missing.to_string_lossy().into()],true,false,&missing));
+}
+
+/// Deterministic local fixture for the E1 seam. It never opens a native
+/// process, model, network or user database; the ignored tests above remain the
+/// only live-route probes. This keeps "local fixture" and "live path" evidence
+/// visibly separate in one file.
+struct LocalE1Memory {
+    current: Option<(handoff::E1Revision, handoff::E1RuleText)>,
+    receipts: std::collections::HashMap<String, handoff::E1RuleReceipt>,
+    log: Vec<&'static str>,
+    prepared_for: Option<handoff::E1TurnIdentity>,
+}
+
+impl LocalE1Memory {
+    fn new() -> Self {
+        Self { current: None, receipts: std::collections::HashMap::new(), log: Vec::new(), prepared_for: None }
+    }
+}
+
+impl handoff::E1Memory for LocalE1Memory {
+    fn e1_rule(&mut self, command: &handoff::E1RuleCommand) -> Result<handoff::E1RuleReceipt, String> {
+        if let Some(previous) = self.receipts.get(&command.event_id) {
+            return Ok(previous.clone());
+        }
+        self.log.push("rule");
+        let receipt = match &command.change {
+            handoff::E1RuleChange::Confirm { rule } => {
+                rule.validate()?;
+                let revision = handoff::E1Revision {
+                    source_id: command.context.owner_id.clone(),
+                    memory_id: "mem-local".into(),
+                    revision: 1,
+                };
+                self.current = Some((revision.clone(), rule.clone()));
+                handoff::E1RuleReceipt { event_id: command.event_id.clone(), revision, status: "committed".into(), previous: None }
+            }
+            handoff::E1RuleChange::Correct { target, instruction } => {
+                let Some((current, mut text)) = self.current.clone() else {
+                    return Err("conflict: no current rule".into());
+                };
+                if current != *target {
+                    return Err("conflict: target revision is not current".into());
+                }
+                text.instruction = instruction.clone();
+                let revision = handoff::E1Revision { revision: target.revision + 1, ..target.clone() };
+                self.current = Some((revision.clone(), text));
+                handoff::E1RuleReceipt { event_id: command.event_id.clone(), revision, status: "committed".into(), previous: Some(target.clone()) }
+            }
+            handoff::E1RuleChange::Withdraw { target } => {
+                if self.current.as_ref().map(|(revision, _)| revision) != Some(target) {
+                    return Err("conflict: target revision is not current".into());
+                }
+                self.current = None;
+                handoff::E1RuleReceipt { event_id: command.event_id.clone(), revision: target.clone(), status: "withdrawn".into(), previous: Some(target.clone()) }
+            }
+        };
+        self.receipts.insert(command.event_id.clone(), receipt.clone());
+        Ok(receipt)
+    }
+
+    fn e1_prepare(&mut self, context: &handoff::E1Context) -> Option<handoff::E1Packet> {
+        self.log.push("prepare");
+        let (revision, text) = self.current.clone()?;
+        self.prepared_for = Some(context.turn.clone());
+        Some(handoff::E1Packet {
+            packet_id: "packet-local".into(),
+            owner_id: context.owner_id.clone(),
+            visibility: context.scope.clone(),
+            revisions: vec![revision],
+            text: text.render(),
+        })
+    }
+
+    fn e1_admit(&mut self, context: &handoff::E1Context, packet: &handoff::E1Packet) -> Result<(), String> {
+        self.log.push("admit");
+        if self.prepared_for.as_ref() != Some(&context.turn) {
+            return Err("prepared identity does not match this admission".into());
+        }
+        let Some((current, _)) = self.current.clone() else {
+            return Err("rule is withdrawn".into());
+        };
+        if packet.revisions.first() != Some(&current) {
+            return Err("packet revision is not current".into());
+        }
+        if packet.owner_id != context.owner_id || packet.visibility != context.scope {
+            return Err("packet addressee does not match the turn".into());
+        }
+        if context.native.as_ref().is_none_or(|native| native.thread_id.is_empty()) {
+            return Err("native thread is not confirmed".into());
+        }
+        packet.validate()
+    }
+}
+
+fn local_e1_context(attempt: &str, generation: u64) -> handoff::E1Context {
+    handoff::E1Context {
+        turn: handoff::E1TurnIdentity {
+            session_id: "local-session".into(),
+            attempt_id: attempt.into(),
+            origin_id: "local-origin".into(),
+            owner_epoch: 7,
+            client_generation: generation,
+            context_generation: 1,
+        },
+        owner_id: "local:fixture".into(),
+        cwd: std::path::PathBuf::from(r"C:\local-fixture"),
+        scope: handoff::E1Scope::NoProject,
+        native: Some(handoff::E1NativeBinding {
+            adapter: "codex".into(),
+            connection_id: "local-session/1".into(),
+            thread_id: "thread-local".into(),
+            turn_id: None,
+        }),
+    }
+}
+
+#[test]
+fn e1_local_fixture_proves_prepare_admit_write_and_r2_replacement() {
+    let mut memory = LocalE1Memory::new();
+    let context = local_e1_context("attempt-r1", 1);
+    let rule = handoff::E1RuleText {
+        instruction: "Сначала строка «Итог», затем короткие пункты.".into(),
+        condition: "во внутрикомандной сводке".into(),
+        exceptions: vec!["для учебного разбора оставляй шаги".into()],
+    };
+    let confirmed = memory.e1_rule(&handoff::E1RuleCommand {
+        event_id: context.event_id("confirm"),
+        context: context.clone(),
+        user_text: "Подтверждаю правило".into(),
+        change: handoff::E1RuleChange::Confirm { rule: rule.clone() },
+    }).unwrap();
+    assert_eq!(confirmed.revision.revision, 1);
+    let packet = memory.e1_prepare(&context).unwrap();
+    assert!(packet.validate().is_ok());
+    assert!(packet.text.contains("для учебного разбора оставляй шаги"));
+
+    // A prepared memo from another client generation must fail closed.
+    let stale = local_e1_context("attempt-r1", 2);
+    assert!(memory.e1_admit(&stale, &packet).is_err(), "stale generation admitted");
+    assert!(memory.e1_admit(&context, &packet).is_ok());
+
+    let corrected = memory.e1_rule(&handoff::E1RuleCommand {
+        event_id: "local-origin/correct".into(),
+        context: context.clone(),
+        user_text: "Поправка".into(),
+        change: handoff::E1RuleChange::Correct {
+            target: confirmed.revision.clone(),
+            instruction: "Сначала строка «Риски», затем короткие пункты.".into(),
+        },
+    }).unwrap();
+    assert_eq!(corrected.revision.revision, 2);
+    assert_eq!(corrected.previous.as_ref().unwrap().revision, 1);
+    let replacement = memory.e1_prepare(&context).unwrap();
+    assert!(replacement.text.contains("«Риски»"));
+    assert!(!replacement.text.contains("«Итог»"));
+    assert!(replacement.text.contains("во внутрикомандной сводке"));
+    assert!(memory.e1_admit(&context, &replacement).is_ok());
+    assert_eq!(memory.log, ["rule", "prepare", "admit", "admit", "rule", "prepare", "admit"]);
+
+    // The actor-side fence is the final write-time gate: the same sealed
+    // admission that was valid when queued is refused after a withdrawal.
+    let fence = backend::E1Fence::new(None);
+    fence.set_identity(7, 1, 1);
+    let epoch = fence.bump_memory_epoch();
+    let admission = handoff::E1Admission::from_packet("attempt-r1", "local-origin", &replacement, 7, 1, 1, epoch);
+    assert!(fence.check(&admission).is_ok());
+    fence.bump_memory_epoch();
+    assert!(fence.check(&admission).is_err(), "withdrawal after admission must drop the memo");
+
+    println!("E1_LOCAL_FIXTURE {}", serde_json::json!({
+        "mode": "local_fixture",
+        "nativeProcesses": 0,
+        "modelCalls": 0,
+        "r1": confirmed.revision.revision,
+        "r2": corrected.revision.revision,
+        "staleGenerationAdmit": "rejected",
+        "replacementAdmit": "accepted",
+        "writeTimeFence": "withdrawal-rejected",
+        "sequence": memory.log,
+    }));
 }

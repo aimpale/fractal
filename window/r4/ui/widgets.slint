@@ -1,0 +1,207 @@
+import { Palette, Motion, Copy, Caption, Mono, Glyph, Label, Icon } from "theme.slint";
+
+export struct Choice { id: string, title: string, detail: string, enabled: bool }
+
+// Text button sized by its label. "quiet" = no fill at rest; "soft" = quiet
+// fill; "strong" = ink fill; "danger" = destructive ink.
+export component Btn inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <string> kind: "quiet";
+    in property <bool> enabled: true;
+    in property <bool> selected: false;
+    in property <string> hint: "";
+    in property <length> font-size: 12.5px;
+    in property <bool> start: false; // left-aligned content (rail rows)
+    callback activated();
+    height: 30px;
+    min-width: 30px;
+    preferred-width: (root.has-icon ? 22px : 0px) + (root.label == "" ? 14px : txt.preferred-width + 24px);
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.hint;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    property <color> ink: root.kind == "strong" ? Palette.on-primary : root.kind == "danger" ? Palette.danger : (root.selected ? Palette.fg : Palette.secondary);
+    background: !root.enabled ? (root.kind == "soft" || root.kind == "strong" ? Palette.quiet : transparent)
+        : touch.pressed ? (root.kind == "strong" ? Palette.primary.darker(0.3) : Palette.pressed)
+        : touch.has-hover ? (root.kind == "strong" ? Palette.primary.brighter(0.25 * (1 - Palette.phase) + 0.08 * Palette.phase) : Palette.hover)
+        : root.kind == "strong" ? Palette.primary : root.kind == "soft" ? Palette.quiet : root.selected ? Palette.hover : transparent;
+    border-width: root.kind == "outline" || root.selected ? 1px : 0px;
+    border-color: root.selected && root.kind != "outline" ? Palette.glow : Palette.line;
+    drop-shadow-blur: root.kind == "strong" || root.selected ? 10px : 0px; drop-shadow-color: Palette.glow-soft;
+    animate background { duration: Palette.hover-time; }
+    opacity: root.enabled ? 1 : 0.5;
+    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    forward-focus: fs;
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => { if e.text == " " || e.text == Key.Return { root.activated(); return accept; } return reject; }
+    }
+    HorizontalLayout {
+        padding-left: root.label == "" ? 7px : 12px; padding-right: root.label == "" ? 7px : 12px; spacing: 6px;
+        alignment: root.start ? LayoutAlignment.start : LayoutAlignment.center;
+        if root.has-icon: Icon { source: root.icon; tint: root.ink; size: 16px; }
+        txt := Copy { text: root.label; color: root.ink; font-size: root.font-size; font-weight: root.kind == "strong" || root.selected ? 560 : 470; horizontal-alignment: center; }
+    }
+    if fs.has-focus: Rectangle { x: -2px; y: -2px; width: parent.width + 4px; height: parent.height + 4px; border-radius: 9px; border-width: 1.5px; border-color: Palette.focus-ring; }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : not-allowed; clicked => { root.activated(); } }
+}
+
+export component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> hint;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> size: 32px;
+    in property <length> glyph: 16px;
+    in property <int> badge: 0;
+    callback activated();
+    width: root.size; height: root.size;
+    border-radius: 7px;
+    accessible-role: button; accessible-label: root.hint; accessible-enabled: root.enabled;
+    background: !root.enabled ? transparent : touch.pressed ? Palette.pressed : touch.has-hover ? Palette.hover : root.active ? Palette.hover : transparent;
+    animate background { duration: Palette.hover-time; }
+    opacity: root.enabled ? 1 : 0.45;
+    Tooltip { text: @markdown("\{root.hint}"); }
+    forward-focus: fs;
+    fs := FocusScope { enabled: root.enabled; key-pressed(e) => { if e.text == " " || e.text == Key.Return { root.activated(); return accept; } return reject; } }
+    Glyph { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: root.glyph; height: root.glyph; source: root.icon; tint: root.active ? Palette.fg : Palette.secondary; }
+    if root.badge > 0: Rectangle { x: parent.width - 11px; y: 3px; width: 8px; height: 8px; border-radius: 4px; background: Palette.accent; }
+    if fs.has-focus: Rectangle { x: -1px; y: -1px; width: parent.width + 2px; height: parent.height + 2px; border-radius: 8px; border-width: 1.5px; border-color: Palette.focus-ring; }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.activated(); } }
+}
+
+// Composer selector: visible name + chevron; disabled state keeps the name readable.
+export component Picker inherits Rectangle {
+    in property <string> label;
+    in property <string> caption: "";
+    in property <bool> enabled: true;
+    in property <string> hint: "";
+    in property <bool> emphasis: false;
+    in property <bool> open: false;
+    callback activated();
+    height: 28px;
+    preferred-width: row.preferred-width;
+    min-width: 40px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    accessible-role: combobox; accessible-label: root.caption + " " + root.label; accessible-description: root.hint; accessible-enabled: root.enabled;
+    background: root.open ? Palette.hover : (root.enabled && touch.has-hover) ? Palette.hover : transparent;
+    animate background { duration: Palette.hover-time; }
+    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    forward-focus: fs;
+    fs := FocusScope { enabled: root.enabled; key-pressed(e) => { if e.text == " " || e.text == Key.Return || e.text == Key.DownArrow { root.activated(); return accept; } return reject; } }
+    row := HorizontalLayout {
+        padding-left: 8px; padding-right: 6px; spacing: 4px;
+        Copy { text: root.label; font-size: 12.5px; color: root.enabled ? (root.emphasis ? Palette.fg : Palette.secondary) : Palette.tertiary.transparentize(0.25); font-weight: root.emphasis ? 560 : 470; min-width: 20px; }
+        Icon { size: 12px; source: @image-url("../assets/lucide/chevron-down.svg"); tint: root.enabled ? Palette.secondary : Palette.tertiary.transparentize(0.4); }
+    }
+    if fs.has-focus: Rectangle { x: -1px; y: -1px; width: parent.width + 2px; height: parent.height + 2px; border-radius: 8px; border-width: 1.5px; border-color: Palette.focus-ring; }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : not-allowed; clicked => { root.activated(); } }
+}
+
+// Popup content: no grain, chrome tone, keyboard cursor, reasons for disabled rows.
+export component Menu inherits Rectangle {
+    in property <string> heading;
+    in property <[Choice]> entries;
+    in property <string> selected;
+    in property <string> footer: "";
+    in-out property <int> cursor: 0;
+    callback picked(string);
+    callback footer-activated();
+    width: 300px;
+    height: colv.preferred-height;
+    background: Palette.chrome;
+    border-radius: 10px;
+    border-width: 1px; border-color: Palette.line.mix(Palette.edge, 1 - Palette.phase);
+    drop-shadow-blur: 18px; drop-shadow-color: #10182833; drop-shadow-offset-y: 4px;
+    // r4: enter = fade + 4px rise, 160ms ease-out (Fluent "enter/exit", shadcn popover fade-in/zoom-in pattern).
+    property <length> shift: Motion.rise;
+    opacity: 0;
+    init => { self.opacity = 1; self.shift = 0px; }
+    animate opacity { duration: Motion.base; easing: ease-out; }
+    animate shift { duration: Motion.base; easing: cubic-bezier(0.2, 0, 0, 1); }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.DownArrow { root.cursor = Math.min(root.entries.length - 1, root.cursor + 1); return accept; }
+            if e.text == Key.UpArrow { root.cursor = Math.max(0, root.cursor - 1); return accept; }
+            if e.text == Key.Return || e.text == " " { if root.entries[root.cursor].enabled { root.picked(root.entries[root.cursor].id); } return accept; }
+            return reject;
+        }
+    }
+    colv := VerticalLayout {
+        y: root.shift;
+        padding: 8px; spacing: 2px;
+        if root.heading != "": HorizontalLayout { padding-left: 10px; height: 26px; Label { text: root.heading; } }
+        for e[i] in root.entries: Rectangle {
+            height: max(34px, inner.preferred-height + 12px);
+            border-radius: 7px;
+            background: (t.has-hover && e.enabled) || i == root.cursor ? Palette.hover : transparent;
+            animate background { duration: Motion.fast; }
+            accessible-role: list-item; accessible-label: e.title; accessible-enabled: e.enabled;
+            inner := VerticalLayout {
+                padding-left: 10px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 2px;
+                HorizontalLayout { spacing: 8px;
+                    Copy { text: e.title; color: e.enabled ? Palette.fg : Palette.tertiary; font-weight: e.id == root.selected ? 600 : 460; }
+                    if e.id == root.selected: Copy { text: "✓"; color: Palette.fg; horizontal-stretch: 0; width: 14px; }
+                }
+                if e.detail != "": Caption { text: e.detail; font-size: 11px; wrap: word-wrap; overflow: clip; color: e.enabled ? Palette.secondary : Palette.tertiary; }
+            }
+            t := TouchArea { mouse-cursor: e.enabled ? pointer : not-allowed; clicked => { if e.enabled { root.picked(e.id); } } }
+        }
+        if root.footer != "": Rectangle { height: 1px; background: Palette.line; }
+        if root.footer != "": Rectangle {
+            height: 32px; border-radius: 7px; background: ft.has-hover ? Palette.hover : transparent;
+            Caption { x: 10px; text: root.footer; font-size: 12px; }
+            ft := TouchArea { mouse-cursor: pointer; clicked => { root.footer-activated(); } }
+        }
+    }
+}
+
+// Native-feeling caption buttons drawn as geometry (no font dependency).
+export component WinBtn inherits Rectangle {
+    in property <int> kind; // 0 minimize, 1 maximize, 2 restore, 3 close
+    in property <string> hint;
+    callback activated();
+    width: 46px; height: 40px;
+    accessible-role: button; accessible-label: root.hint;
+    background: touch.pressed ? (root.kind == 3 ? #C42B1CCC : Palette.pressed) : touch.has-hover ? (root.kind == 3 ? Palette.close-hover : Palette.hover) : transparent;
+    property <color> ink: root.kind == 3 && touch.has-hover ? #FFFFFF : Palette.fg;
+    Tooltip { text: @markdown("\{root.hint}"); }
+    if root.kind == 0: Rectangle { x: (parent.width - 10px) / 2; y: parent.height / 2; width: 10px; height: 1px; background: root.ink; }
+    if root.kind == 1: Rectangle { x: (parent.width - 10px) / 2; y: (parent.height - 10px) / 2; width: 10px; height: 10px; border-width: 1px; border-color: root.ink; border-radius: 1.5px; }
+    if root.kind == 2: Rectangle { x: (parent.width - 10px) / 2 + 2px; y: (parent.height - 10px) / 2 - 2px; width: 8px; height: 8px; border-width: 1px; border-color: root.ink; border-radius: 1.5px; }
+    if root.kind == 2: Rectangle { x: (parent.width - 10px) / 2; y: (parent.height - 10px) / 2; width: 8px; height: 8px; border-width: 1px; border-color: root.ink; border-radius: 1.5px; background: root.background.alpha > 0 ? root.background : Palette.chrome; }
+    if root.kind == 3: Path { x: (parent.width - 10px) / 2; y: (parent.height - 10px) / 2; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; stroke: root.ink; stroke-width: 1px; commands: "M 0 0 L 10 10 M 10 0 L 0 10"; }
+    touch := TouchArea { mouse-cursor: default; clicked => { root.activated(); } }
+}
+
+export component Switch inherits Rectangle {
+    in-out property <bool> on;
+    in property <string> label;
+    in property <string> detail: "";
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    height: max(36px, colv.preferred-height + 8px);
+    accessible-role: switch; accessible-label: root.label; accessible-checked: root.on;
+    forward-focus: fs;
+    fs := FocusScope { enabled: root.enabled; key-pressed(e) => { if e.text == " " || e.text == Key.Return { root.on = !root.on; root.toggled(root.on); return accept; } return reject; } }
+    HorizontalLayout { spacing: 12px;
+        colv := VerticalLayout { alignment: center; spacing: 2px;
+            Copy { text: root.label; wrap: word-wrap; overflow: clip; color: root.enabled ? Palette.fg : Palette.tertiary; }
+            if root.detail != "": Caption { text: root.detail; font-size: 11px; wrap: word-wrap; overflow: clip; }
+        }
+        Rectangle { width: 34px; horizontal-stretch: 0;
+            Rectangle { y: (parent.height - 18px) / 2; width: 34px; height: 18px; border-radius: 9px; background: root.on ? Palette.fg : Palette.tertiary.transparentize(0.55); opacity: root.enabled ? 1 : 0.5;
+                animate background { duration: 140ms; }
+                Rectangle { x: root.on ? 18px : 2px; y: 2px; width: 14px; height: 14px; border-radius: 7px; background: root.on ? Palette.bg : Palette.surface; animate x { duration: 140ms; } }
+            }
+            if fs.has-focus: Rectangle { y: (parent.height - 22px) / 2; x: -2px; width: 38px; height: 22px; border-radius: 11px; border-width: 1.5px; border-color: Palette.focus-ring; }
+        }
+    }
+    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.on = !root.on; root.toggled(root.on); fs.focus(); } }
+}

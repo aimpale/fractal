@@ -133,7 +133,7 @@ impl SourcePair {
             }
         }
         self.verify()?;
-        let conn = Connection::open_with_flags(scratch.path().join(COPY_NAME), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let mut conn = Connection::open_with_flags(scratch.path().join(COPY_NAME), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.busy_timeout(Duration::from_millis(250))?;
         let started = self.started;
         conn.progress_handler(1000, Some(move || started.elapsed() > MAX_TIME))?;
@@ -204,7 +204,7 @@ impl SourcePair {
             }
             self.verify()?;
             let flags = if writable { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
-            let conn = Connection::open_with_flags(scratch.path().join(COPY_NAME), flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            let mut conn = Connection::open_with_flags(scratch.path().join(COPY_NAME), flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
             conn.busy_timeout(Duration::from_millis(250))?;
             let started = self.started;
             conn.progress_handler(1000, Some(move || started.elapsed() > MAX_TIME))?;

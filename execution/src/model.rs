@@ -107,6 +107,23 @@ pub struct ObservedOutcome {
     pub cause: Option<crate::presentation::SafeCause>,
 }
 
+/// Last ordinary turn actually handed to a native adapter. `stage` is one of
+/// `queued`, `written`, `accepted`, `terminal`, or `not-sent`; the model,
+/// effort and cwd are the exact values used for that turn, not the later
+/// requested selection or the adapter-reported effective values.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SentTurn {
+    pub attempt_id: String,
+    pub stage: String,
+    pub model: String,
+    pub effort: String,
+    pub cwd: String,
+    pub connection_id: String,
+    pub native_thread_id: String,
+    pub native_turn_id: String,
+    pub observed_at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Project {
@@ -124,6 +141,21 @@ pub struct Session {
     pub title: String,
     pub provider: String,
     pub native_session_id: Option<String>,
+    /// Previous native thread addresses remain readable in the journal after a
+    /// /clear or binding replacement.
+    #[serde(default)]
+    pub native_thread_history: Vec<String>,
+    /// The current native thread was created provisionally and has received no
+    /// written ordinary input yet. Such a binding is never resumed blindly.
+    #[serde(default)]
+    pub native_binding_provisional: bool,
+    /// Durable current hosted-terminal metadata. Raw VT/token is never stored.
+    #[serde(default)]
+    pub terminal_id: String,
+    #[serde(default)]
+    pub terminal_alive: bool,
+    #[serde(default)]
+    pub terminal_background: bool,
     pub model: String,
     pub effort: String,
     pub messages: Vec<ChatMessage>,
@@ -133,6 +165,11 @@ pub struct Session {
     pub draft_restore_guard: Option<DraftRestoreGuard>,
     pub linked_context: Option<LinkedContext>,
     pub last_outcome: Option<ObservedOutcome>,
+    /// Exact facts of the last ordinary input handed to native. Kept separate
+    /// from `model`/`effort` (the current selection) and from the adapter's
+    /// effective values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent: Option<SentTurn>,
     /// A native session-wide approval may outlive this process binding.
     pub permission_scope_expanded: bool,
     pub config_revision: u64,
@@ -162,6 +199,15 @@ pub struct Session {
     /// Direct-user trust for this logical session only. New sessions start false.
     #[serde(default)]
     pub session_trust: bool,
+    /// E1 context generation. It changes when the native binding or the
+    /// restored compatible context changes, so an old admission cannot be
+    /// continued under a different context.
+    #[serde(default)]
+    pub context_generation: u64,
+    /// Observed native context loss reason (e.g. contextCompaction). Empty
+    /// means no observed loss for the current generation.
+    #[serde(default)]
+    pub context_lost_reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -174,6 +220,16 @@ pub struct ChatMessage {
     pub status: String,
     pub meta: String,
     pub updated_at: u64,
+    /// Native moderation.display policy for this assistant item. Empty means
+    /// legacy/absent policy; `raw` is the bounded native display object.
+    #[serde(default)]
+    pub display_mode: String,
+    #[serde(default)]
+    pub display_raw: Option<String>,
+    /// E1 origin assigned once to this accepted direct reply (or addressed
+    /// operation). Empty for legacy records and non-user rows.
+    #[serde(default)]
+    pub origin_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -398,6 +454,11 @@ impl Session {
             title: title.to_string(),
             provider: provider.to_string(),
             native_session_id: None,
+            native_thread_history: Vec::new(),
+            native_binding_provisional: false,
+            terminal_id: String::new(),
+            terminal_alive: false,
+            terminal_background: false,
             model,
             effort,
             messages: Vec::new(),
@@ -407,6 +468,7 @@ impl Session {
             draft_restore_guard: None,
             linked_context: None,
             last_outcome: None,
+            last_sent: None,
             permission_scope_expanded: false,
             config_revision: 0,
             requested_mode: String::new(),
@@ -423,6 +485,8 @@ impl Session {
             continuation_attempt: String::new(),
             continuation_linked: String::new(),
             session_trust: false,
+            context_generation: 0,
+            context_lost_reason: String::new(),
         }
     }
 
@@ -478,6 +542,9 @@ impl ChatMessage {
             status: "done".into(),
             meta: String::new(),
             updated_at: now_ms(),
+            display_mode: String::new(),
+            display_raw: None,
+            origin_id: String::new(),
         }
     }
 }

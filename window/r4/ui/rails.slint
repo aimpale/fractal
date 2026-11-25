@@ -1,0 +1,240 @@
+import { Palette, Copy, Caption, Mono, Glyph, Label, Icon, Hair, Grain } from "theme.slint";
+import { Btn, IconBtn, Choice, Menu } from "widgets.slint";
+import { Shell, ChatState, MediaState, SideState, NavItem, Track, SideMsg, WorkItem, Material } from "state.slint";
+import { MascotFrames } from "mascot-frames.slint";
+
+component NavRow inherits Rectangle {
+    in property <NavItem> item;
+    callback activated();
+    height: item.kind == "group" ? 30px : 44px;
+    border-radius: 8px;
+    background: item.kind == "group" ? transparent : item.active ? Palette.hover : t.has-hover ? Palette.quiet : transparent;
+    border-width: item.active ? 1px : 0px; border-color: Palette.glow;
+    drop-shadow-blur: item.active ? 10px : 0px; drop-shadow-color: Palette.glow-soft;
+    accessible-role: button; accessible-label: item.title;
+    if item.kind == "group": HorizontalLayout { padding-left: 12px; padding-top: 10px; Label { text: item.title; } }
+    if item.kind != "group": VerticalLayout {
+        padding-left: 12px; padding-right: 10px; padding-top: 5px; padding-bottom: 5px; spacing: 1px;
+        HorizontalLayout { spacing: 6px;
+            Copy { text: item.title; font-size: 12.5px; font-weight: item.active ? 560 : 460; }
+            if item.state == "running": Rectangle { width: 6px; horizontal-stretch: 0; Rectangle { y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: Palette.accent; } }
+        }
+        Caption { text: item.detail; font-size: 11px; color: Palette.tertiary; }
+    }
+    t := TouchArea { enabled: item.kind != "group"; mouse-cursor: pointer; clicked => { root.activated(); } }
+}
+
+export component LeftRail inherits Rectangle {
+    in property <bool> compact: false;
+    // PROBE G: no own fill in dark; the shared opal field shows through. Light stays transparent via the token.
+    background: Palette.phase > 0.5 ? transparent : Palette.rail-left;
+    if !root.compact: VerticalLayout {
+        padding-left: 12px; padding-right: 10px; padding-top: 14px; padding-bottom: 12px; spacing: 2px;
+        HorizontalLayout { padding-left: 12px; height: 28px; Copy { text: "Fractal"; font-size: 13px; font-weight: 650; letter-spacing: 0.4px; } }
+        Btn { start: true; label: "Новый чат"; has-icon: true; icon: @image-url("../assets/lucide/plus.svg"); hint: "Новая беседа без проекта · Ctrl+T"; activated => { Shell.new-tab("chat"); } }
+        Btn { start: true; label: "Журнал сессий"; has-icon: true; icon: @image-url("../assets/glyphs/journal.svg"); selected: Shell.overlay == "journal"; hint: "Все сессии: открыть, вернуть закрытые, удалить"; activated => { Shell.overlay = Shell.overlay == "journal" ? "" : "journal"; } }
+        Rectangle { height: 8px; }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: navcol.preferred-height;
+            navcol := VerticalLayout { spacing: 1px; alignment: start;
+                for n in Shell.nav: NavRow { item: n; activated => { Shell.nav-open(n.id); } }
+            }
+        }
+        Hair { height: 9px; }
+        Btn { start: true; label: "Настройки"; has-icon: true; icon: @image-url("../assets/lucide/settings-2.svg"); selected: Shell.overlay == "settings"; hint: "Вид, поставщики, ассистент, память и диагностика"; activated => { Shell.overlay = Shell.overlay == "settings" ? "" : "settings"; } }
+        Btn { start: true; label: "Свернуть панель"; has-icon: true; icon: @image-url("../assets/glyphs/chevrons-left.svg"); hint: "Оставить только значки · Ctrl+B скрывает полностью"; activated => { Shell.left-mode = "compact"; Shell.persist(); } }
+    }
+    if root.compact: VerticalLayout {
+        padding-top: 12px; padding-bottom: 12px; spacing: 6px; alignment: start;
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/lucide/plus.svg"); hint: "Новый чат"; activated => { Shell.new-tab("chat"); } } }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/journal.svg"); hint: "Журнал сессий"; active: Shell.overlay == "journal"; activated => { Shell.overlay = Shell.overlay == "journal" ? "" : "journal"; } } }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/lucide/settings-2.svg"); hint: "Настройки"; active: Shell.overlay == "settings"; activated => { Shell.overlay = Shell.overlay == "settings" ? "" : "settings"; } } }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/chevrons-right.svg"); hint: "Развернуть панель"; activated => { Shell.left-mode = "expanded"; Shell.persist(); } } }
+    }
+}
+
+component PanelTab inherits Rectangle {
+    in property <string> id; in property <string> label; in property <image> icon; in property <int> badge: 0;
+    height: 34px; border-radius: 8px;
+    background: Shell.right-panel == root.id ? Palette.hover : t.has-hover ? Palette.quiet : transparent;
+    accessible-role: tab; accessible-label: root.label;
+    HorizontalLayout { padding-left: 10px; padding-right: 10px; spacing: 10px;
+        Icon { source: root.icon; tint: Shell.right-panel == root.id ? Palette.fg : Palette.secondary; }
+        Copy { text: root.label; font-size: 12.5px; font-weight: Shell.right-panel == root.id ? 560 : 460; color: Shell.right-panel == root.id ? Palette.fg : Palette.secondary; }
+        if root.badge > 0: Caption { text: root.badge; font-size: 11px; horizontal-stretch: 0; color: Palette.accent; }
+    }
+    t := TouchArea { mouse-cursor: pointer; clicked => { Shell.right-panel = root.id; Shell.persist(); } }
+}
+
+component TrackRow inherits Rectangle {
+    in property <Track> track; in property <string> list;
+    height: 40px; border-radius: 7px;
+    background: t.has-hover ? Palette.quiet : transparent;
+    HorizontalLayout { padding-left: 4px; padding-right: 2px; spacing: 6px;
+        IconBtn { size: 26px; glyph: 12px; icon: track.playing && MediaState.playing ? @image-url("../assets/glyphs/pause.svg") : @image-url("../assets/glyphs/play.svg"); hint: track.playing && MediaState.playing ? "Пауза" : "Слушать"; activated => { if track.playing { MediaState.toggle(); } else { MediaState.play(track.id); } } }
+        VerticalLayout { alignment: center; spacing: 0px;
+            Copy { text: track.title; font-size: 12px; font-weight: track.playing ? 600 : 460; }
+            Caption { text: track.artist + " · " + track.length; font-size: 10.5px; color: Palette.tertiary; }
+        }
+        IconBtn { size: 24px; glyph: 11px; icon: @image-url("../assets/lucide/x.svg"); hint: root.list == "queue" ? "Убрать из очереди" : "Убрать из коллекции"; activated => { MediaState.remove(root.list, track.id); } }
+    }
+    t := TouchArea { mouse-cursor: default; }
+}
+
+component MiniChat inherits VerticalLayout {
+    in property <[SideMsg]> msgs;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <string> reason: "";
+    callback send(string);
+    spacing: 8px;
+    Flickable { vertical-stretch: 1; content-height: mcol.preferred-height;
+        mcol := VerticalLayout { spacing: 8px; alignment: start;
+            for m in root.msgs: HorizontalLayout { alignment: m.mine ? end : start;
+                Rectangle { background: m.mine ? Palette.bubble : transparent; border-radius: 9px; border-width: m.mine ? 1px : 0px; border-color: Palette.edge; width: min(mb.preferred-width, root.width - 8px); height: mb.preferred-height;
+                    mb := VerticalLayout { padding: m.mine ? 8px : 2px; spacing: 2px;
+                        if !m.mine: Label { text: m.author; }
+                        Text { text: m.body; wrap: word-wrap; font-size: 12.5px; color: Palette.fg; width: min(self.preferred-width, root.width - 24px); }
+                    }
+                }
+            }
+        }
+    }
+    if !root.enabled: Caption { text: root.reason; wrap: word-wrap; overflow: clip; font-size: 11.5px; color: Palette.warn; }
+    Rectangle { height: 1px; background: Palette.line; }
+    HorizontalLayout { spacing: 6px; height: 34px;
+        Rectangle {
+            if inp.text == "": Caption { x: 2px; width: parent.width; height: parent.height; text: root.enabled ? root.placeholder : "Ввод недоступен"; color: Palette.tertiary; }
+            inp := TextInput { x: 2px; width: parent.width - 4px; height: parent.height; vertical-alignment: center; font-family: "Inter"; font-size: 13px; color: Palette.fg; enabled: root.enabled; single-line: true;
+                selection-background-color: Palette.fg; selection-foreground-color: Palette.bg;
+                accepted => { if self.text != "" { root.send(self.text); self.text = ""; } } }
+        }
+        IconBtn { icon: @image-url("../assets/lucide/arrow-up.svg"); hint: "Отправить в эту беседу"; enabled: root.enabled && inp.text != ""; activated => { root.send(inp.text); inp.text = ""; } }
+    }
+}
+
+export component RightRail inherits Rectangle {
+    in property <bool> compact: false;
+    in property <int> mascot-frame;
+    in property <length> mascot-size: 168px;
+    // PROBE G: no own fill in dark; the shared opal field shows through.
+    background: Palette.phase > 0.5 ? transparent : Palette.rail-right;
+    if !root.compact: VerticalLayout {
+        padding-left: 12px; padding-right: 14px; padding-top: 10px; padding-bottom: 12px; spacing: 2px;
+        // Mascot keeps its approved character; transparent frames sit directly on the page grain (no own grain square).
+        HorizontalLayout { alignment: center; height: root.mascot-size;
+            Rectangle { width: root.mascot-size; height: root.mascot-size;
+                Image { width: parent.width; height: parent.height; source: MascotFrames.light[root.mascot-frame]; image-fit: contain; opacity: 1 - Palette.phase; }
+                Image { width: parent.width; height: parent.height; source: MascotFrames.dark[root.mascot-frame]; image-fit: contain; opacity: Palette.phase; }
+            }
+        }
+        HorizontalLayout { alignment: center; height: 20px; Caption { text: Shell.assistant-label == "" ? "Ассистент · не подключён" : "Ассистент: " + Shell.assistant-label; font-size: 11px; color: Palette.tertiary; } }
+        Rectangle { height: 6px; }
+        PanelTab { id: "assistant"; label: "Ассистент"; icon: @image-url("../assets/glyphs/sparkle.svg"); }
+        PanelTab { id: "observe"; label: "Наблюдение"; icon: @image-url("../assets/glyphs/scan.svg"); badge: SideState.works.length; }
+        PanelTab { id: "materials"; label: "Материалы"; icon: @image-url("../assets/glyphs/bookmark.svg"); badge: SideState.materials.length; }
+        PanelTab { id: "media"; label: "Медиа"; icon: @image-url("../assets/glyphs/music.svg"); }
+        Hair { height: 13px; }
+        Rectangle { vertical-stretch: 1;
+            if Shell.right-panel == "assistant": MiniChat {
+                width: parent.width; height: parent.height;
+                msgs: SideState.assistant; placeholder: "Спросить ассистента…";
+                send(t) => { SideState.assistant-send(t); }
+            }
+            if Shell.right-panel == "observe": VerticalLayout { width: parent.width; height: parent.height; spacing: 4px; alignment: start;
+                Caption { text: "Фоновые задачи этой и других вкладок. Не блокируют смену исполнителя."; wrap: word-wrap; overflow: clip; font-size: 11px; color: Palette.tertiary; }
+                // Observation is read-only by construction: opening it changes no
+                // selected tab and transfers no terminal/composer input lease.
+                if Shell.decisions.length > 0: VerticalLayout { spacing: 2px;
+                    Label { text: "ОЖИДАЮТ ОТВЕТА · " + Shell.decisions.length; }
+                    for d in Shell.decisions: Rectangle { height: od.preferred-height + 10px; border-radius: 7px; background: Palette.quiet;
+                        od := VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 5px; padding-bottom: 5px; spacing: 1px;
+                            Copy { text: d.question; font-size: 12px; font-weight: 500; }
+                            Caption { text: d.owner; font-size: 10.5px; color: Palette.tertiary; wrap: word-wrap; }
+                            Caption { text: "session " + d.session + " · request " + d.request + " · " + (d.here ? "ответ ниже в ленте вкладки" : "ответ только в его вкладке"); font-size: 10px; color: Palette.tertiary; wrap: word-wrap; }
+                        }
+                    }
+                }
+                HorizontalLayout { spacing: 5px; alignment: start;
+                    if ChatState.mode == "running" || ChatState.mode == "stopping": Btn { label: "Стоп"; kind: "danger"; enabled: ChatState.mode != "stopping"; hint: "Остановить текущий ход этой вкладки; capability host проверяется"; activated => { ChatState.session-action("stop"); } }
+                    if ChatState.mode == "running" || ChatState.mode == "stopping": Caption { text: "вкладка не переключается"; font-size: 10px; color: Palette.tertiary; vertical-alignment: center; }
+                }
+                Rectangle { height: 4px; }
+                for w in SideState.works: Rectangle { height: 48px; border-radius: 8px; background: wt.has-hover ? Palette.quiet : transparent;
+                    VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 1px;
+                        HorizontalLayout { spacing: 6px;
+                            Rectangle { width: 7px; horizontal-stretch: 0; Rectangle { y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 3.5px; background: w.state == "готово" ? Palette.ok : w.state == "ошибка" ? Palette.danger : Palette.accent; } }
+                            Copy { text: w.title; font-size: 12.5px; }
+                        }
+                        Caption { text: w.provider + " · " + w.state + " · " + w.mode; font-size: 10.5px; color: Palette.tertiary; }
+                    }
+                    wt := TouchArea { mouse-cursor: pointer; clicked => { SideState.open-work(w.id); } }
+                }
+            }
+            if Shell.right-panel == "materials": VerticalLayout { width: parent.width; height: parent.height; spacing: 6px; alignment: start;
+                if SideState.materials.length == 0: Caption { text: "Пусто. Выделите текст на странице и нажмите «Сохранить в материалы»."; wrap: word-wrap; overflow: clip; font-size: 11.5px; }
+                for m in SideState.materials: Rectangle { height: mm.preferred-height; border-radius: 8px; background: Palette.quiet;
+                    mm := VerticalLayout { padding: 8px; spacing: 3px;
+                        Text { text: "«" + m.excerpt + "»"; wrap: word-wrap; font-size: 12px; color: Palette.fg; max-height: 52px; overflow: elide; }
+                        Caption { text: m.source; font-size: 10.5px; color: Palette.tertiary; }
+                        HorizontalLayout { spacing: 2px; alignment: start;
+                            Btn { label: "Прикрепить"; height: 24px; font-size: 11.5px; hint: "Добавить вложением в черновик активной беседы. Не отправляет."; activated => { SideState.material-act("attach", m.id); } }
+                            Btn { label: "Убрать"; height: 24px; font-size: 11.5px; activated => { SideState.material-act("remove", m.id); } }
+                        }
+                    }
+                }
+            }
+            if Shell.right-panel == "media": VerticalLayout { width: parent.width; height: parent.height; spacing: 4px; alignment: start;
+                if MediaState.has-now: VerticalLayout { spacing: 4px;
+                    Label { text: MediaState.playing ? "ИГРАЕТ" : "НА ПАУЗЕ"; }
+                    Copy { text: MediaState.now-title; font-weight: 560; }
+                    Caption { text: MediaState.now-artist + " · " + MediaState.now-source; font-size: 11px; }
+                    Rectangle { height: 10px; Rectangle { y: 4px; height: 3px; width: parent.width; border-radius: 1.5px; background: Palette.recess;
+                        Rectangle { x: 0; height: 3px; width: parent.width * MediaState.progress; border-radius: 1.5px; background: Palette.fg; } } }
+                    HorizontalLayout { spacing: 4px; alignment: start;
+                        Btn { has-icon: true; icon: MediaState.playing ? @image-url("../assets/glyphs/pause.svg") : @image-url("../assets/glyphs/play.svg"); label: MediaState.playing ? "Пауза" : "Играть"; activated => { MediaState.toggle(); } }
+                        Btn { has-icon: true; icon: @image-url("../assets/glyphs/skip.svg"); label: "Дальше"; enabled: MediaState.queue.length > 0; activated => { MediaState.next(); } }
+                    }
+                }
+                if !MediaState.has-now: Caption { text: "Ничего не играет. Запустите трек из коллекции или со страницы."; wrap: word-wrap; overflow: clip; font-size: 11.5px; }
+                Rectangle { height: 6px; }
+                Label { text: "ОЧЕРЕДЬ · " + MediaState.queue.length; }
+                for t in MediaState.queue: TrackRow { track: t; list: "queue"; }
+                Rectangle { height: 6px; }
+                Label { text: "КОЛЛЕКЦИЯ · " + MediaState.collection.length; }
+                Caption { text: "Хранит ссылки, не файлы. Остаётся после перезапуска."; font-size: 10.5px; color: Palette.tertiary; wrap: word-wrap; overflow: clip; }
+                for t in MediaState.collection: TrackRow { track: t; list: "collection"; }
+            }
+        }
+        Btn { start: true; label: "Свернуть панель"; has-icon: true; icon: @image-url("../assets/glyphs/chevrons-right.svg"); hint: "Оставить только значки · Ctrl+Shift+B скрывает полностью"; activated => { Shell.right-mode = "compact"; Shell.persist(); } }
+    }
+    if root.compact: VerticalLayout {
+        padding-top: 12px; padding-bottom: 12px; spacing: 6px; alignment: start;
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/sparkle.svg"); hint: "Ассистент"; active: Shell.right-panel == "assistant"; activated => { Shell.right-panel = "assistant"; Shell.right-mode = "expanded"; Shell.persist(); } } }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/scan.svg"); hint: "Наблюдение: фоновые задачи"; badge: SideState.works.length; active: Shell.right-panel == "observe"; activated => { Shell.right-panel = "observe"; Shell.right-mode = "expanded"; Shell.persist(); } } }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/bookmark.svg"); hint: "Материалы"; active: Shell.right-panel == "materials"; activated => { Shell.right-panel = "materials"; Shell.right-mode = "expanded"; Shell.persist(); } } }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/music.svg"); hint: "Медиа: очередь и коллекция"; badge: MediaState.playing ? 1 : 0; active: Shell.right-panel == "media"; activated => { Shell.right-panel = "media"; Shell.right-mode = "expanded"; Shell.persist(); } } }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout { alignment: center; IconBtn { icon: @image-url("../assets/glyphs/chevrons-left.svg"); hint: "Развернуть панель"; activated => { Shell.right-mode = "expanded"; Shell.persist(); } } }
+    }
+}
+
+// Sub-agent session sliding out of the right rail. Own draft, own input rule.
+export component SidePanel inherits Rectangle {
+    background: Palette.surface;
+    border-width: 1px; border-color: Palette.line.mix(Palette.edge, 1 - Palette.phase);
+    drop-shadow-blur: 24px; drop-shadow-color: #10182830;
+    VerticalLayout { padding: 16px; spacing: 10px;
+        HorizontalLayout { spacing: 8px;
+            VerticalLayout { spacing: 2px;
+                Copy { text: SideState.title; font-size: 14px; font-weight: 600; }
+                Caption { text: SideState.meta; font-size: 11.5px; }
+            }
+            IconBtn { icon: @image-url("../assets/lucide/x.svg"); hint: "Скрыть панель (сессия продолжает работу)"; activated => { SideState.close(); } }
+        }
+        HorizontalLayout { alignment: start; Rectangle { border-radius: 6px; background: Palette.quiet; height: 22px; width: ml.preferred-width + 16px; ml := Caption { x: 8px; text: SideState.mode-label; font-size: 11px; } } }
+        MiniChat { vertical-stretch: 1; msgs: SideState.msgs; placeholder: "Написать этой сессии…"; enabled: SideState.input-enabled; reason: SideState.input-reason; send(t) => { SideState.send(t); } }
+    }
+}

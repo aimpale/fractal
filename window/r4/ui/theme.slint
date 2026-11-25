@@ -1,0 +1,150 @@
+// Moon Silver tokens. Light values are the approved 0eb1a6f palette; the dark
+// side is tuned separately (not a plain inversion) and diff/warning hues keep
+// their meaning in both themes.
+export global Palette {
+    in-out property <float> phase: 0;      // 0 = light, 1 = dark (animated by Rust)
+    // COLOR PROBE: dark base colours settable at start (--probe-bg=RRGGBB), probe only.
+    in-out property <color> dk-bg: #121618;           // PROBE G: Юрий base (shared opalescent field)
+    in-out property <color> dk-surface: #191D1F;
+    in-out property <color> dk-recess: #202426;
+    in-out property <color> dk-chrome: #151514;       // kept for menus/popups; chrome strip is transparent in dark
+    in-out property <color> dk-bubble: #25292A;
+    in-out property <color> dk-term-bg: #0C0F10;
+    in-out property <color> dk-term-head: #181B1C;
+    in-out property <color> dk-tertiary: #7F9CA0;
+    in-out property <color> dk-rail-left: #151614;    // SWAP: warm, was right
+    in-out property <color> dk-rail-right: #111617;   // SWAP: cool, was left
+    in-out property <color> dk-line: #4D626C59;       // zone dividers, 35% alpha
+    in-out property <color> dk-term-line: #4D626CB3;  // term/diff outline, 70% as in E
+    in-out property <color> dk-strong-line: #4D626CD9; // window edge / chrome split, 85%
+    // PROBE G (not for delivery): one shared opalescent bg; rails/chrome strip transparent in dark;
+    // 35% #4D626C dividers, 70% term outline, teal accents. Palette.chrome stays for menus.
+    out property <color> bg: #E6EAF0.mix(dk-bg, 1 - phase);
+    out property <color> surface: #F2F4F7.mix(dk-surface, 1 - phase);
+    out property <color> recess: #D8DEE8.mix(dk-recess, 1 - phase);
+    out property <color> chrome: #D5DBE5.mix(dk-chrome, 1 - phase);
+    out property <color> bubble: #DCE1EA.mix(dk-bubble, 1 - phase);
+    out property <color> quiet: #1A203009.mix(#9FE3D30A, 1 - phase);
+    out property <color> fg: #1A2030.mix(#E6F1F0, 1 - phase);
+    out property <color> secondary: #5E697C.mix(#93ADB1, 1 - phase);
+    out property <color> tertiary: #6E788A.mix(dk-tertiary, 1 - phase);
+    out property <color> line: #1A203024.mix(dk-line, 1 - phase);
+    out property <color> term-line: #1A203024.mix(dk-term-line, 1 - phase);
+    out property <color> strong-line: #1A203045.mix(dk-strong-line, 1 - phase);
+    out property <color> focus-ring: fg.transparentize(0.35);
+    out property <color> hover: #1A203010.mix(#9FE3D312, 1 - phase);
+    out property <color> pressed: #1A20301C.mix(#9FE3D322, 1 - phase);
+    out property <color> accent: #34507A.mix(#9FE3D3, 1 - phase);
+    out property <color> danger: #C04545.mix(#E58585, 1 - phase);
+    out property <color> danger-bg: #C0454517.mix(#D0565A1C, 1 - phase);
+    out property <color> ok: #2F8F5B.mix(#5FD3A8, 1 - phase);
+    out property <color> ok-bg: #2F8F5B19.mix(#3FBF9A1A, 1 - phase);
+    out property <color> warn: #8A5A12.mix(#E3B566, 1 - phase);
+    out property <color> warn-bg: #E3A33A1F.mix(#E3B5661A, 1 - phase);
+    out property <color> term-bg: #EEF1F5.mix(dk-term-bg, 1 - phase);
+    out property <color> term-head: #DCE2EB.mix(dk-term-head, 1 - phase);
+    out property <color> term-fg: #1A2030.mix(#E6F1F0, 1 - phase);
+    out property <color> term-sel: #34507A40.mix(#9FE3D340, 1 - phase);
+    out property <color> term-cursor: #1A2030.mix(#9FE3D3, 1 - phase);
+    out property <color> close-hover: #C42B1C;
+    // r3 additions; their light values are "nothing" (transparent / old colours), so the light theme is unchanged.
+    out property <color> edge: #1A203000.mix(#9FE3D338, 1 - phase);        // thin glowing border of glass surfaces
+    out property <color> glow: #9FE3D300.mix(#9FE3D378, 1 - phase);        // active element outline
+    out property <color> glow-soft: #9FE3D300.mix(#9FE3D32A, 1 - phase);   // halo around active elements
+    out property <color> primary: #1A2030.mix(#9FE3D3, 1 - phase);         // "strong" button fill
+    out property <color> on-primary: #E6EAF0.mix(#121618, 1 - phase);
+    out property <color> meter: #1A2030.mix(#7DEAED, 1 - phase);           // context indicator fill
+    out property <color> rail-left: dk-rail-left.transparentize(1 - phase);
+    out property <color> rail-right: dk-rail-right.transparentize(1 - phase);
+    out property <duration> hover-time: 140ms;
+    out property <duration> press-time: 90ms;
+    // r4 DS: diff tokens (VS Code diffEditor.inserted/removedLineBackground convention), muted for palette G.
+    out property <color> add-bg: #2F8F5B14.mix(#5FD3A81A, 1 - phase);        // added line background
+    out property <color> del-bg: #C045450F.mix(#E5858517, 1 - phase);        // removed line background
+    out property <color> add-gutter: #2F8F5B24.mix(#5FD3A82B, 1 - phase);    // added line number column
+    out property <color> del-gutter: #C045451C.mix(#E5858526, 1 - phase);    // removed line number column
+    out property <color> add-fg: #2F8F5B.mix(#7FDDB8, 1 - phase);            // + sign and counter
+    out property <color> del-fg: #C04545.mix(#E99A96, 1 - phase);            // - sign and counter
+    out property <color> gutter-fg: #6E788A.mix(#5E7478, 1 - phase);         // line numbers
+    // r4 DS: overlay scrollbar
+    out property <color> scroll-thumb: #1A203030.mix(#93ADB140, 1 - phase);
+    out property <color> scroll-thumb-hover: #1A203055.mix(#93ADB170, 1 - phase);
+}
+
+// r4 DS motion tokens. Durations follow Material 3 short tokens (100-200ms) and Fluent 2 guidance
+// (fast, ease-out on enter, fade for top-level pages). `on` is off with --still / Ctrl+M: then
+// movement and fades are instant, colour feedback on hover stays (as VS Code reduceMotion does).
+export global Motion {
+    in-out property <bool> on: true;
+    out property <duration> fast: root.on ? 120ms : 0ms;   // hover fills, toggles, chevrons
+    out property <duration> base: root.on ? 160ms : 0ms;   // popups, menus, nav indicator, page fade
+    out property <duration> slow: root.on ? 220ms : 0ms;   // panels, diff collapse, side panel
+    out property <length> rise: root.on ? 4px : 0px;       // enter offset for popups and toasts
+}
+
+// Shared ambient state so the active tab can carry the same grain as the page.
+export global Ambient {
+    in-out property <image> grain-a: @image-url("../assets/grain0.png");
+    in-out property <image> grain-b: @image-url("../assets/grain1.png");
+    in-out property <float> mix: 0;
+    in-out property <float> amount: 0.06;
+    in-out property <bool> on: true;
+}
+
+export component Grain inherits Rectangle {
+    in property <float> scale: 1;
+    if Ambient.on: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: Ambient.grain-a; horizontal-tiling: repeat; vertical-tiling: repeat; opacity: Ambient.amount * root.scale * (1 - Ambient.mix) * (1 - Palette.phase); }
+    if Ambient.on: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: Ambient.grain-b; horizontal-tiling: repeat; vertical-tiling: repeat; opacity: Ambient.amount * root.scale * Ambient.mix * (1 - Palette.phase); }
+}
+
+// r3 dark (teal) theme: very quiet filament texture on the page; absent in the light theme.
+export component Filaments inherits Rectangle {
+    in property <float> amount: 0;
+    if Palette.phase > 0.001: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: @image-url("../assets/filaments.png");
+        horizontal-tiling: repeat; vertical-tiling: repeat; opacity: root.amount * Palette.phase; }
+}
+
+// PROBE G: one shared non-repeating opalescent field (2560x1600), cover, no tiling; dark only.
+export component Opal inherits Rectangle {
+    if Palette.phase > 0.5: Image {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        source: @image-url("../assets/opal.png");
+        image-fit: cover;
+    }
+}
+
+export component Copy inherits Text {
+    font-weight: 450;
+    color: Palette.fg;
+    font-family: "Inter";
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+export component Caption inherits Copy { color: Palette.secondary; font-size: 12px; }
+export component Label inherits Copy { color: Palette.tertiary; font-size: 10.5px; letter-spacing: 0.9px; font-weight: 550; }
+export component Mono inherits Copy { font-family: "JetBrains Mono"; font-size: 12px; }
+
+export component Glyph inherits Image {
+    in property <color> tint: Palette.secondary;
+    width: 16px; height: 16px;
+    colorize: root.tint;
+    image-fit: contain;
+}
+
+// Centred glyph usable inside layouts (layouts own x/y of their children).
+export component Icon inherits Rectangle {
+    in property <image> source;
+    in property <color> tint: Palette.secondary;
+    in property <length> size: 16px;
+    width: root.size; horizontal-stretch: 0;
+    min-height: root.size;
+    Glyph { x: 0; y: (parent.height - root.size) / 2; width: root.size; height: root.size; source: root.source; tint: root.tint; }
+}
+// Hairline usable in layouts.
+export component Hair inherits Rectangle {
+    in property <bool> vertical: false;
+    background: transparent;
+    min-height: 1px; min-width: 1px;
+    Rectangle { x: root.vertical ? (parent.width - 1px) / 2 : 0; y: root.vertical ? 0 : (parent.height - 1px) / 2; width: root.vertical ? 1px : parent.width; height: root.vertical ? parent.height : 1px; background: Palette.line; }
+}

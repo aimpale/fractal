@@ -99,6 +99,12 @@ pub struct SessionSummary {
     pub mode: String,
     pub work_id: Option<String>,
     pub recovery_state: String,
+    #[serde(default)]
+    pub terminal_id: String,
+    #[serde(default)]
+    pub terminal_alive: bool,
+    #[serde(default)]
+    pub terminal_background: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,12 +249,46 @@ pub struct PermissionView {
     pub request: PermissionRequest,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalView {
+    pub endpoint: String,
+    pub thread_id: String,
+    pub cwd: String,
+    pub available: bool,
+    pub lease: String,
+    #[serde(default)]
+    pub input_generation: u64,
+    #[serde(default)]
+    pub peer_generation: u64,
+    #[serde(default)]
+    pub connection_seq: u64,
+    #[serde(default)]
+    pub lease_token: String,
+    #[serde(default)]
+    pub peer_connected: bool,
+    #[serde(default)]
+    pub managed_terminal_id: String,
+    #[serde(default)]
+    pub hosted_alive: bool,
+    #[serde(default)]
+    pub renderer_available: bool,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub recovery_deadline_ms: Option<u64>,
+    pub history: bool,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionView {
     pub summary: SessionSummary,
     pub draft: String,
     pub draft_revision: u64,
     pub attachment_refs: Vec<AttachmentRef>,
+    /// Exact facts of the most recent attempt handed to native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<crate::model::SentTurn>,
     pub config: ConfigView,
     pub runtime: RuntimeView,
     pub permissions: Vec<PermissionView>,
@@ -257,6 +297,8 @@ pub struct SessionView {
     pub attachment_capabilities: Vec<CapabilityView>,
     pub recovery: RecoveryView,
     pub instructions: Vec<InstructionDelivery>,
+    #[serde(default)]
+    pub terminal: TerminalView,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -426,6 +468,7 @@ mod tests {
             id: format!("s{n}"), project_id: None, title: format!("t{n}"), provider: "codex".into(),
             updated_at: n as u64, message_count: 0, draft_revision: 0, config_revision: 0,
             mode: "chat".into(), work_id: None, recovery_state: "idle".into(),
+            terminal_id: String::new(), terminal_alive: false, terminal_background: false,
         }).collect();
         let first = page_items(&items, 3, "all", None).unwrap();
         assert!(!first.complete);

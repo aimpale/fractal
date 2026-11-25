@@ -7,6 +7,7 @@
 pub mod build;
 pub mod extract;
 pub mod fallback;
+pub mod fragment;
 pub mod index;
 pub mod model;
 pub mod policy;

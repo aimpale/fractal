@@ -1,9 +1,10 @@
-//! One-process-per-provider adapters for Codex app-server and ACP (Grok/dsh).
+//! One-process-per-provider adapters for the Codex app-server.
 //!
-//! Verified against the installed CLIs on this Windows host on 2026-11-12:
-//! Codex CLI 0.167.1 app-server, Grok Build 1.0.77 `agent stdio`, and
-//! DeepSeek Harness 0.2.2-rc.1 `--profile acp`. The adapters only speak each
-//! CLI's own protocol; they do not create a second model loop or read auth.
+//! Verified against the installed CLI on this Windows host on 2026-11-12:
+//! Codex CLI 0.167.1 app-server. The adapter only speaks the CLI's own
+//! protocol; it does not create a second model loop or read auth. The dsh and
+//! grok live-chat routes are not connected in this slice: `start_live` refuses
+//! them before a process exists, and their adapters arrive as separate diffs.
 //!
 //! The backend owns its child processes and stdin. A reader thread per child
 //! forwards newline-delimited JSON to the owner thread; the UI only sees typed
@@ -14,7 +15,7 @@ use crate::diagnostics::{
 };
 use crate::model::{choose_effort, Choice, ModelChoice};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ pub enum Event {
         /// `current_*` came from a native current value, not from the request.
         observed: bool,
     },
-    /// Advertised ACP commands for this binding. `unknown` is not an empty menu.
+    /// Advertised native commands for this binding. `unknown` is not an empty menu.
     Commands {
         status: String,
         commands: Vec<OfferedCommand>,
@@ -120,6 +121,10 @@ pub enum Event {
         executable: String,
         profile: String,
     },
+    /// The host-owned private socket endpoint for the native TUI handoff.
+    Socket {
+        endpoint: String,
+    },
     Efforts {
         model: String,
         efforts: Vec<Choice>,
@@ -131,6 +136,13 @@ pub enum Event {
     AssistantStart {
         id: String,
     },
+    /// Native moderation.display policy for one item. Missing/null policy is
+    /// emitted as show with empty raw; malformed/unknown keeps the native raw.
+    AssistantDisplay {
+        id: String,
+        mode: String,
+        raw: Option<String>,
+    },
     AssistantDelta {
         id: String,
         delta: String,
@@ -138,6 +150,13 @@ pub enum Event {
     AssistantDone {
         id: String,
         text: String,
+    },
+    /// Observed native context compaction for the current thread. The host
+    /// deduplicates by thread+item across GUI/bridge subscriptions.
+    ContextCompacted {
+        thread_id: String,
+        item_id: String,
+        source: String,
     },
     Tool {
         evidence: Option<ToolEvidence>,
@@ -148,9 +167,43 @@ pub enum Event {
     },
     Notice(String),
     Error(String),
+    /// Exact writer observation emitted at the successful ordinary serialization
+    /// point, before any later native status/ACK can be confused with it.
+    WriterObserved {
+        stage: String,
+        attempt_id: String,
+        thread_id: String,
+        components: Option<TurnComponents>,
+    },
     TurnStarted {
         turn_id: String,
         attempt_id: String,
+    },
+    /// Exact response to the pending `turn/start`, carrying the components that
+    /// survived the final fence and were actually serialized to native.
+    TurnAccepted {
+        turn_id: String,
+        attempt_id: String,
+        components: Option<TurnComponents>,
+    },
+    /// The ordinary input was definitely not written (for example, no native
+    /// thread was available before serialization). This is not an unknown
+    /// outcome and may release a staged mark.
+    TurnUnwritten {
+        attempt_id: String,
+        reason: String,
+        memo_packet_id: Option<String>,
+        mark_event_id: Option<String>,
+    },
+    /// An E1 block was deliberately omitted before the write, for example
+    /// because the native thread changed. The ordinary text continues.
+    E1Omission {
+        attempt_id: String,
+        reason: String,
+        expected_thread_id: Option<String>,
+        actual_thread_id: Option<String>,
+        packet_id: Option<String>,
+        mark_event_id: Option<String>,
     },
     TurnDone {
         attempt_id: String,
@@ -182,6 +235,16 @@ pub enum Event {
     Disconnected(String),
     Retired { attempt_id: String, confirmed: bool },
     NativeTerminal { attempt_id: String, status: String, native_turn_id: Option<String> },
+    /// Read-only native account observation for provider.status. No account ID,
+    /// email, token or profile contents are carried.
+    ProviderAccount {
+        provider: String,
+        auth: String,
+        reason: Option<String>,
+        source: String,
+        observed_at: u64,
+        connection_epoch: u64,
+    },
     OwnedActivity { baseline: Option<u32>, active: Option<u32> },
     ToolActivity { id: Option<String>, pending: bool },
 }
@@ -208,6 +271,45 @@ pub enum Command {
         attempt_id: String,
         text: String,
         reference: String,
+        model: String,
+        effort: String,
+        expected_mode: String,
+    },
+    /// The sealed E1 memo. The actor composes it with `text` only after the
+    /// fence check at `turn/start` serialization; a stale memo is dropped whole.
+    PromptWithMemo {
+        attempt_id: String,
+        text: String,
+        memo: crate::handoff::E1Admission,
+        fence: E1Fence,
+        mark: Option<fractal_mem::E1WithdrawalMark>,
+        expected_thread_id: String,
+        gate: Arc<Mutex<()>>,
+        model: String,
+        effort: String,
+        expected_mode: String,
+    },
+    /// Every production ordinary GUI/TUI write: one identity/fence even when
+    /// memo and mark are both absent.
+    PromptInput {
+        attempt_id: String,
+        text: String,
+        memo: Option<crate::handoff::E1Admission>,
+        mark: Option<fractal_mem::E1WithdrawalMark>,
+        fence: E1Fence,
+        input: InputIdentity,
+        model: String,
+        effort: String,
+        expected_mode: String,
+    },
+    /// A withdrawal mark without an admitted memo. The mark is metadata for the
+    /// exact ACK; its text is composed by the actor.
+    PromptWithMark {
+        attempt_id: String,
+        text: String,
+        mark: fractal_mem::E1WithdrawalMark,
+        expected_thread_id: String,
+        gate: Arc<Mutex<()>>,
         model: String,
         effort: String,
         expected_mode: String,
@@ -251,6 +353,162 @@ pub struct OfferedMode {
 pub fn event_channel() -> (crate::queue::Sender<Event>, crate::queue::Receiver<Event>) {
     crate::queue::channel(2048, 32 * 1024 * 1024, crate::queue::serialized_cost,
         |_| Event::Disconnected("native event queue overflow; partial state unknown, no replay".into()))
+}
+
+#[derive(Debug, Default)]
+struct E1FenceState {
+    owner_epoch: AtomicU64,
+    client_generation: AtomicU64,
+    context_generation: AtomicU64,
+}
+
+/// A small local fence shared by the host and the native actor. The host sets
+/// the identity for the accepted input and bumps `memory_epoch` on every rule
+/// commit/withdraw; the actor re-checks the sealed admission at the actual
+/// `turn/start` serialization. This is the short final admission boundary.
+#[derive(Clone, Debug)]
+pub struct E1Fence {
+    state: Arc<E1FenceState>,
+    /// Owner-wide memory epoch. Every tab of the same authority shares this
+    /// value, so a withdrawal in one tab invalidates a memo queued in another.
+    memory_epoch: Arc<AtomicU64>,
+    /// Irreversible Closing fence. Once set, no queued ordinary input may write.
+    closing: Arc<AtomicBool>,
+    /// Serializes a rule commit + epoch publication with the actor's final
+    /// fence check + input serialization + bounded transport write.
+    gate: Arc<Mutex<()>>,
+    home: Option<PathBuf>,
+}
+
+/// Identity captured for every ordinary GUI/TUI write. It is deliberately
+/// independent from optional memo/mark preparation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputIdentity {
+    pub attempt_id: String,
+    pub owner_epoch: u64,
+    pub client_generation: u64,
+    pub context_generation: u64,
+    pub connection_id: String,
+    pub thread_id: String,
+}
+
+impl E1Fence {
+    pub fn new(home: Option<PathBuf>) -> Self {
+        Self::with_epoch_gate(
+            home,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(())),
+        )
+    }
+
+    pub fn with_epoch(home: Option<PathBuf>, memory_epoch: Arc<AtomicU64>) -> Self {
+        Self::with_epoch_gate(home, memory_epoch, Arc::new(Mutex::new(())))
+    }
+
+    pub fn with_epoch_gate(
+        home: Option<PathBuf>,
+        memory_epoch: Arc<AtomicU64>,
+        gate: Arc<Mutex<()>>,
+    ) -> Self {
+        Self {
+            state: Arc::new(E1FenceState::default()),
+            memory_epoch,
+            closing: Arc::new(AtomicBool::new(false)),
+            gate,
+            home,
+        }
+    }
+
+    pub fn set_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Final write fence for every GUI/TUI ordinary input. Memory epoch is
+    /// intentionally not part of this check: optional memo can be dropped
+    /// while the ordinary input still belongs to its owner.
+    pub fn check_input(&self, input: &InputIdentity) -> Result<(), String> {
+        if self.is_closing() {
+            return Err("input owner is Closing".into());
+        }
+        if input.attempt_id.trim().is_empty() {
+            return Err("input attempt is missing".into());
+        }
+        if self.state.owner_epoch.load(Ordering::SeqCst) != input.owner_epoch {
+            return Err("owner epoch changed after input admission".into());
+        }
+        if self.state.client_generation.load(Ordering::SeqCst) != input.client_generation {
+            return Err("input generation changed after admission".into());
+        }
+        if self.state.context_generation.load(Ordering::SeqCst) != input.context_generation {
+            return Err("context generation changed after admission".into());
+        }
+        Ok(())
+    }
+
+    pub fn gate(&self) -> Arc<Mutex<()>> {
+        self.gate.clone()
+    }
+
+    pub fn set_identity(&self, owner_epoch: u64, client_generation: u64, context_generation: u64) {
+        self.state.owner_epoch.store(owner_epoch, Ordering::SeqCst);
+        self.state.client_generation.store(client_generation, Ordering::SeqCst);
+        self.state.context_generation.store(context_generation, Ordering::SeqCst);
+    }
+
+    pub fn set_context_generation(&self, context_generation: u64) {
+        self.state.context_generation.store(context_generation, Ordering::SeqCst);
+    }
+
+    /// The client that owned the accepted ordinary input has gone before the
+    /// actor wrote the turn. A queued memo must no longer be admitted; the
+    /// ordinary turn itself may still be written.
+    pub fn invalidate_client(&self) {
+        self.state.client_generation.store(0, Ordering::SeqCst);
+    }
+
+    pub fn client_generation(&self) -> u64 {
+        self.state.client_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn context_generation(&self) -> u64 {
+        self.state.context_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_memory_epoch(&self) -> u64 {
+        self.memory_epoch.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    pub fn memory_epoch(&self) -> u64 {
+        self.memory_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Fail closed unless the exact admitted identity is still current at the
+    /// moment the actor serializes `turn/start`.
+    pub fn check(&self, admission: &crate::handoff::E1Admission) -> Result<(), String> {
+        if self.state.owner_epoch.load(Ordering::SeqCst) != admission.owner_epoch {
+            return Err("owner epoch changed after admission".into());
+        }
+        if self.state.client_generation.load(Ordering::SeqCst) != admission.client_generation {
+            return Err("client generation changed after admission".into());
+        }
+        if self.state.context_generation.load(Ordering::SeqCst) != admission.context_generation {
+            return Err("context generation changed after admission".into());
+        }
+        if self.memory_epoch.load(Ordering::SeqCst) != admission.memory_epoch {
+            return Err("memory revision changed or rule withdrawn after admission".into());
+        }
+        Ok(())
+    }
+
+    pub fn observe(&self, stage: &str, fields: Value) {
+        if let Some(home) = &self.home {
+            crate::handoff::e1_observe(home, stage, fields);
+        }
+    }
 }
 
 pub struct Backend {
@@ -378,19 +636,35 @@ struct Proc {
     spawned_at: Instant,
     spawn_ms: u64,
     dropped: Arc<AtomicU64>,
+    /// Present only for the socket transport: this backend owns the exact
+    /// socket file and the directory it created.
+    socket_path: Option<PathBuf>,
+    socket_endpoint: Option<String>,
+    #[cfg(windows)]
+    ws_writer: Option<Arc<Mutex<WsWriter>>>,
+    #[cfg(windows)]
+    ws_reader: Option<JoinHandle<()>>,
+    ws_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Proc {
     fn retire(&mut self) -> bool {
         self.closed=true;
+        if let Some(stop) = &self.ws_stop { stop.store(true, Ordering::SeqCst); }
+        #[cfg(windows)]
+        if let Some(reader) = self.ws_reader.take() { let _ = reader.join(); }
+        #[cfg(windows)]
+        { self.ws_writer = None; }
         self.stdin.close();
         if self.child.kill_tree().is_err(){return false;}
         let deadline=Instant::now()+Duration::from_secs(2);
         loop {
-            match self.child.active_process_count(){Ok(0)=>return true,Err(_)=>return false,_=>{}}
+            match self.child.active_process_count(){Ok(0)=>break,Err(_)=>return false,_=>{}}
             if Instant::now()>=deadline{return false;}
             thread::sleep(Duration::from_millis(10));
         }
+        self.release_socket();
+        true
     }
     fn observe_activity(&mut self,tx:&crate::queue::Sender<Event>,baseline:bool) {
         let active=self.child.active_process_count().ok();
@@ -403,6 +677,16 @@ impl Proc {
     fn write(&mut self, msg: &Value) -> Result<(), String> {
         let mut text = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         text.push('\n');
+        #[cfg(windows)]
+        if let Some(writer) = &self.ws_writer {
+            // The socket write is synchronous: Ok means the frame was written,
+            // not merely queued. The final E1 fence check happened immediately
+            // before this call on the same actor.
+            let mut writer = writer.lock().unwrap_or_else(|error| error.into_inner());
+            return writer
+                .send_line(text.trim_end_matches('\n'))
+                .map_err(|error| format!("socket possibly sent; no retry: {error}"));
+        }
         self.stdin.write(text.into_bytes(), Duration::from_secs(2))
             .map_err(|e| format!("stdin possibly sent; no retry: {e}"))
     }
@@ -425,8 +709,23 @@ impl Proc {
     fn kill(&mut self) {
         if self.closed { return; }
         self.closed = true;
+        if let Some(stop) = &self.ws_stop { stop.store(true, Ordering::SeqCst); }
+        #[cfg(windows)]
+        if let Some(reader) = self.ws_reader.take() { let _ = reader.join(); }
+        #[cfg(windows)]
+        { self.ws_writer = None; }
         self.stdin.close();
         let _ = self.child.kill_tree();
+        self.release_socket();
+    }
+
+    fn release_socket(&mut self) {
+        #[cfg(windows)]
+        if let Some(path) = self.socket_path.take() {
+            // Exact file, then the directory only if it is empty. A foreign
+            // file in a reused path is never deleted.
+            crate::native_socket::release_socket(&path);
+        }
     }
 }
 
@@ -438,42 +737,36 @@ impl Drop for Proc {
 
 enum Live {
     Codex(Codex),
-    Acp(Acp),
 }
 
 impl Live {
     fn epoch(&self) -> u64 {
         match self {
             Live::Codex(c) => c.proc.epoch,
-            Live::Acp(a) => a.proc.epoch,
         }
     }
 
     fn provider(&self) -> &str {
         match self {
             Live::Codex(_) => "codex",
-            Live::Acp(a) => &a.provider,
         }
     }
 
     fn dropped(&self) -> &Arc<AtomicU64> {
         match self {
             Live::Codex(c) => &c.proc.dropped,
-            Live::Acp(a) => &a.proc.dropped,
         }
     }
 
     fn turn_active(&self) -> bool {
         match self {
             Live::Codex(c) => c.busy || c.current_attempt.is_some(),
-            Live::Acp(a) => a.busy || a.current_attempt.is_some(),
         }
     }
 
     fn kill(&mut self) {
         match self {
             Live::Codex(c) => c.proc.kill(),
-            Live::Acp(a) => a.proc.kill(),
         }
     }
 }
@@ -555,16 +848,11 @@ impl DiagEmitter {
 
 enum Pending {
     CodexInit,
+    CodexAccount,
     CodexModels,
     CodexThread,
     CodexTurn,
     CodexInterrupt,
-    AcpInit,
-    AcpNew,
-    AcpResume,
-    AcpPrompt,
-    AcpSetConfig,
-    AcpSetMode,
 }
 
 /// Diagnostic identity is captured in the existing pending RPC entry before
@@ -574,23 +862,46 @@ struct PendingRequest {
     kind: Pending,
     epoch: u64,
     attempt: Option<String>,
+    /// Actual components of the `turn/start` request that was serialized.
+    /// This is empty for non-turn RPCs and is the only source for exact ACK.
+    components: Option<TurnComponents>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TurnComponents {
+    /// Memo that survived the final fence at the actual write.
+    pub memo: Option<crate::handoff::E1Admission>,
+    /// Withdrawal mark included in the actual input text.
+    pub mark: Option<fractal_mem::E1WithdrawalMark>,
+    /// Actual native thread that received the serialized request.
+    pub thread_id: String,
+    pub input_sha256: String,
+    pub input_bytes: u64,
 }
 
 impl PendingRequest {
     fn capture(kind: Pending, epoch: u64, current_attempt: Option<String>) -> Self {
+        Self::capture_with_components(kind, epoch, current_attempt, None)
+    }
+
+    fn capture_with_components(
+        kind: Pending,
+        epoch: u64,
+        current_attempt: Option<String>,
+        components: Option<TurnComponents>,
+    ) -> Self {
         let attempt = if pending_stage(&kind) == DiagStage::Turn {
             current_attempt.filter(|attempt| !attempt.is_empty())
         } else {
             None
         };
-        Self { kind, epoch, attempt }
+        Self { kind, epoch, attempt, components }
     }
 }
 
 enum PermissionKind {
     CodexCommand { allowed: Vec<String> },
     CodexPermission { params: Value },
-    Acp,
 }
 
 struct PermissionEntry {
@@ -621,65 +932,13 @@ struct Codex {
     model_efforts: HashMap<String, Vec<Choice>>,
     permissions: HashMap<String, PermissionEntry>,
     timing: Timing,
+    /// Captured by the next `turn/start` request and moved into its pending RPC.
+    turn_components: Option<TurnComponents>,
 }
 
-struct Acp {
-    proc: Proc,
-    provider: String,
-    cwd: String,
-    next_id: i64,
-    pending: HashMap<i64, PendingRequest>,
-    session_id: Option<String>,
-    current_attempt: Option<String>,
-    busy: bool,
-    cancel_pending: bool,
-    cancel_deadline: Option<Instant>,
-    selected_model: String,
-    selected_effort: String,
-    actual_model: String,
-    actual_effort: String,
-    resume: Option<String>,
-    resume_id: Option<String>,
-    models: Vec<ModelChoice>,
-    efforts: Vec<Choice>,
-    model_config_id: String,
-    effort_config_id: String,
-    config_options_present: bool,
-    mode_config_id: String,
-    actual_mode: String,
-    mode_choices: Vec<OfferedMode>,
-    mode_route: String,
-    inflight_mode: Option<(i64,String,String)>,
-    expected_mode: String,
-    pending_prompt: Option<String>,
-    pending_reference: Option<String>,
-    pending_configs: VecDeque<(String, String)>,
-    inflight_config: Option<(String, String)>,
-    permissions: HashMap<String, PermissionEntry>,
-    assistant_counter: u64,
-    current_assistant: Option<String>,
-    thought_counter: u64,
-    current_thought: Option<String>,
-    current_thought_text: String,
-    tool_titles: HashMap<String, String>,
-    timing: Timing,
-}
-
-fn close_live(l: &mut Live) {
-    if let Live::Acp(a) = l {
-        if let Some(session_id) = a.session_id.clone() {
-            let id = a.next_id;
-            a.next_id += 1;
-            let _ = a.proc.write(&acp_message(json!({
-                "id": id,
-                "method": "session/close",
-                "params": {"sessionId": session_id}
-            })));
-            // dsh flushes persistence during session/close; give it a bounded
-            // moment before the process tree is terminated.
-            thread::sleep(Duration::from_millis(750));
-        }
-    }
+fn close_live(_l: &mut Live) {
+    // The common close seam is kept for every future adapter. Codex has no
+    // protocol-level close handshake: the caller retires/kills its owned tree.
 }
 
 fn run(
@@ -724,7 +983,6 @@ fn owner_loop(
     loop {
         let writer_fault = live.as_ref().is_some_and(|l| match l {
             Live::Codex(c) => c.proc.stdin.fault.get().is_some(),
-            Live::Acp(a) => a.proc.stdin.fault.get().is_some(),
         });
         if event_tx.is_closed() || writer_fault {
             if let Some(mut connection) = live.take() {
@@ -767,7 +1025,6 @@ fn owner_loop(
         if let Some(l) = live.as_mut() {
             let deadline = match l {
                 Live::Codex(c) => c.cancel_deadline,
-                Live::Acp(a) => a.cancel_deadline,
             };
             if let Some(d) = deadline {
                 if Instant::now() >= d {
@@ -775,10 +1032,6 @@ fn owner_loop(
                         Live::Codex(c) => {
                             c.cancel_deadline = None;
                             c.current_attempt.clone().unwrap_or_default()
-                        }
-                        Live::Acp(a) => {
-                            a.cancel_deadline = None;
-                            a.current_attempt.clone().unwrap_or_default()
                         }
                     };
                     let _ = event_tx.send(Event::StopUnknown { attempt_id });
@@ -788,7 +1041,7 @@ fn owner_loop(
 
         let saturated = proto_n == DRAIN_BUDGET || diag_n == DRAIN_BUDGET;
         if let Some(actor)=live.as_mut() {
-            let proc=match actor {Live::Codex(c)=>&mut c.proc,Live::Acp(a)=>&mut a.proc};
+            let proc=match actor {Live::Codex(c)=>&mut c.proc};
             if proc.activity_checked.elapsed()>=Duration::from_millis(200){proc.observe_activity(&event_tx,false);}
         }
         let wait = if saturated {
@@ -840,7 +1093,7 @@ fn owner_loop(
                         &mut diag,
                     ) {
                         Ok(mut l) => {
-                            match &mut l {Live::Codex(c)=>c.proc.prepare_only=prepare_only,Live::Acp(a)=>a.proc.prepare_only=prepare_only}
+                            match &mut l {Live::Codex(c)=>c.proc.prepare_only=prepare_only}
                             live=Some(l);
                         },
                         Err(e) => {
@@ -995,7 +1248,6 @@ fn handle_wire(
             };
             let exit = match l {
                 Live::Codex(c) => c.proc.try_exit_code(),
-                Live::Acp(a) => a.proc.try_exit_code(),
             };
             let mut eof = Diagnostic::new(&provider, epoch);
             eof.stage = stage;
@@ -1033,6 +1285,11 @@ fn start_live(
     diag: &mut DiagEmitter,
 ) -> Result<Live, String> {
     let p = provider.to_ascii_lowercase();
+    // A route that is not connected refuses before any spawn. This is a typed
+    // adapter refusal, not a silent substitution of another CLI.
+    if let Some(reason) = native_route_unavailable(&p) {
+        return Err(format!("{p}: {reason}"));
+    }
     let _ = event_tx.send(Event::Status(format!("Запуск {p}…")));
     let proc = match spawn_proc(&p, cwd, epoch, home, proto_tx, diag_tx, dropped_readers) {
         Ok(proc) => proc,
@@ -1045,6 +1302,9 @@ fn start_live(
             return Err(error);
         }
     };
+    if let Some(endpoint) = proc.socket_endpoint.clone() {
+        let _ = event_tx.send(Event::Socket { endpoint });
+    }
     diag.stage(
         event_tx,
         &p,
@@ -1078,6 +1338,7 @@ fn start_live(
                 model_efforts: HashMap::new(),
                 permissions: HashMap::new(),
                 timing: Timing::default(),
+                turn_components: None,
             };
             let params = json!({
                 "clientInfo": {
@@ -1089,56 +1350,6 @@ fn start_live(
             });
             send_codex_request(&mut c, "initialize", params, Pending::CodexInit)?;
             Ok(Live::Codex(c))
-        }
-        "grok" | "dsh" => {
-            let mut a = Acp {
-                proc,
-                provider: p.clone(),
-                cwd: cwd.to_string(),
-                next_id: 1,
-                pending: HashMap::new(),
-                session_id: None,
-                current_attempt: None,
-                busy: false,
-                cancel_pending: false,
-                cancel_deadline: None,
-                selected_model: model.to_string(),
-                selected_effort: effort.to_string(),
-                actual_model: String::new(),
-                actual_effort: String::new(),
-                resume_id: resume.clone(),
-                resume,
-                models: Vec::new(),
-                efforts: Vec::new(),
-                model_config_id: "model".into(),
-                effort_config_id: "reasoning_effort".into(),
-                config_options_present:false,mode_config_id:String::new(),actual_mode:String::new(),mode_choices:Vec::new(),mode_route:String::new(),inflight_mode:None,expected_mode:String::new(),
-                pending_prompt: None,
-                pending_reference: None,
-                pending_configs: VecDeque::new(),
-                inflight_config: None,
-                permissions: HashMap::new(),
-                assistant_counter: 0,
-                current_assistant: None,
-                thought_counter: 0,
-                current_thought: None,
-                current_thought_text: String::new(),
-                tool_titles: HashMap::new(),
-                timing: Timing::default(),
-            };
-            let params = json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
-                },
-                "clientInfo": {
-                    "name": "fractal-window-prototype",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            });
-            send_acp_request(&mut a, "initialize", params, Pending::AcpInit)?;
-            Ok(Live::Acp(a))
         }
         _ => Err(format!("неизвестный провайдер: {provider}")),
     }
@@ -1159,41 +1370,117 @@ fn parse_launch_arg(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-// Select the native profile only for the Codex child. Never inspect or copy
-// profile/auth contents and never change the parent or other providers' env.
+fn codex_profile_from(
+    args: &[String],
+    fractal_home: Option<&str>,
+    inherited_home: Option<&str>,
+) -> String {
+    parse_launch_arg(args, "--codex-home")
+        .filter(|value| !value.is_empty())
+        .or_else(|| fractal_home.filter(|value| !value.is_empty()).map(str::to_string))
+        .or_else(|| inherited_home.filter(|value| !value.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "default".into())
+}
+
+fn codex_profile(args: &[String]) -> String {
+    let fractal = std::env::var("FRACTAL_CODEX_HOME").ok();
+    let inherited = std::env::var("CODEX_HOME").ok();
+    codex_profile_from(args, fractal.as_deref(), inherited.as_deref())
+}
+
+fn codex_executable() -> String {
+    if let Ok(executable) = std::env::var("FRACTAL_CODEX_EXE") {
+        if !executable.is_empty() {
+            return executable;
+        }
+    }
+    if let Some(found) = crate::install::find_executable("codex.exe") {
+        return found.to_string_lossy().into_owned();
+    }
+    let fallback = std::env::var("FRACTAL_CODEX_CMD").unwrap_or_default();
+    if !fallback.is_empty() && Path::new(&fallback).is_file() {
+        return fallback;
+    }
+    if let Some(found) = crate::install::find_executable("codex.cmd") {
+        return found.to_string_lossy().into_owned();
+    }
+    String::new()
+}
+
+fn grok_executable() -> String {
+    std::env::var("FRACTAL_GROK_EXE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| crate::install::find_executable("grok.exe").map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
+fn dsh_executable() -> String {
+    std::env::var("FRACTAL_DSH_CMD")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            crate::install::find_executable("dsh.cmd")
+                .or_else(|| crate::install::find_executable("dsh.exe"))
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
+// Select the native profile only for the Codex child. The child gets an
+// explicit profile only for argv/FRACTAL_CODEX_HOME; inherited CODEX_HOME is
+// left untouched. Mutating the parent env or other providers is forbidden.
 fn configure_codex_home(
     cmd: &mut ProcessCommand, provider: &str, args: &[String], configured: Option<OsString>,
 ) {
     if provider != "codex" { return; }
-    let home = parse_launch_arg(args, "--codex-home").map(OsString::from).or(configured);
-    if let Some(home) = home.filter(|home| !home.is_empty()) {
+    let home = parse_launch_arg(args, "--codex-home")
+        .filter(|value| !value.is_empty())
+        .map(OsString::from)
+        .or_else(|| configured.filter(|value| !value.is_empty()));
+    if let Some(home) = home {
         cmd.env("CODEX_HOME", home);
+    }
+}
+
+/// One launch identity selector for spawn, binding and provider.status. The
+/// profile order is argv `--codex-home` > `FRACTAL_CODEX_HOME` > inherited
+/// `CODEX_HOME` > `default`; Codex executable fallback is shared too.
+pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, String) {
+    match provider {
+        "codex" => (codex_executable(), codex_profile(args)),
+        "grok" => {
+            (grok_executable(), "none".into())
+        }
+        "dsh" => {
+            // This source has no connected native dsh profile.
+            (dsh_executable(), "none".into())
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// Providers whose live-chat route is deliberately not connected in this
+/// slice. `None` means the caller may attempt the ordinary route. A refusal
+/// happens before any process is spawned and names no substitute CLI.
+pub fn native_route_unavailable(provider: &str) -> Option<String> {
+    match provider.to_ascii_lowercase().as_str() {
+        "dsh" | "grok" => Some(
+            "маршрут не подключён; native process was not started".into(),
+        ),
+        _ => None,
     }
 }
 
 /// Executable path and profile selector for this host lifetime. The profile
 /// value is the selector string, never profile or auth contents.
 pub fn provider_identity(provider: &str) -> (String, String) {
-    match provider {
-        "codex" => {
-            let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
-            });
-            let profile = std::env::var("FRACTAL_CODEX_HOME").unwrap_or_else(|_| "default".into());
-            (exe, profile)
-        }
-        "grok" => {
-            let exe = std::env::var("FRACTAL_GROK_EXE").unwrap_or_else(|_| r"C:\Users\admin\.grok\bin\grok.exe".into());
-            (exe, "none".into())
-        }
-        "dsh" => {
-            let exe = std::env::var("FRACTAL_DSH_CMD").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd".into()
-            });
-            (exe, "acp".into())
-        }
-        _ => (String::new(), String::new()),
-    }
+    provider_identity_with_args(provider, &std::env::args().collect::<Vec<_>>())
+}
+
+/// Actual executable/profile a read-only provider.status observation refers to.
+pub fn provider_status_identity(provider: &str) -> (String, String) {
+    provider_identity(provider)
 }
 
 /// Prepare-only fact for a provider that has no independent warm stage.
@@ -1218,48 +1505,18 @@ fn spawn_proc(
     diag_tx: &SyncSender<Wire>,
     dropped_readers: &Arc<AtomicU64>,
 ) -> Result<Proc, String> {
+    let socket_mode = std::env::var("FRACTAL_CODEX_SOCKET")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut cmd = match provider {
         "codex" => {
-            let exe = std::env::var("FRACTAL_CODEX_EXE").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe".into()
-            });
-            if Path::new(&exe).is_file() {
-                let mut c = ProcessCommand::new(exe);
-                c.args(["app-server", "--listen", "stdio://"]);
-                c
-            } else {
-                let fallback = std::env::var("FRACTAL_CODEX_CMD")
-                    .unwrap_or_else(|_| r"C:\Users\admin\AppData\Roaming\npm\codex.cmd".into());
-                if !Path::new(&fallback).is_file() {
-                    return Err(format!("Codex CLI не найден: {exe} / {fallback}"));
-                }
-                let mut c = ProcessCommand::new(fallback);
-                c.args(["app-server", "--listen", "stdio://"]);
-                c
-            }
-        }
-        "grok" => {
-            let exe = std::env::var("FRACTAL_GROK_EXE")
-                .unwrap_or_else(|_| r"C:\Users\admin\.grok\bin\grok.exe".into());
+            let exe = codex_executable();
             if !Path::new(&exe).is_file() {
-                return Err(format!("Grok CLI не найден: {exe}"));
+                return Err(format!("Codex CLI не найден: {exe}"));
             }
             let mut c = ProcessCommand::new(exe);
-            c.args(["agent", "--no-leader", "stdio"]);
-            c
-        }
-        "dsh" => {
-            let script = std::env::var("FRACTAL_DSH_CMD").unwrap_or_else(|_| {
-                r"C:\Users\admin\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd".into()
-            });
-            if !Path::new(&script).is_file() {
-                return Err(format!("dsh CLI не найден: {script}"));
-            }
-            let mut c = ProcessCommand::new("cmd.exe");
-            c.arg("/c").arg(&script).args(["--profile", "acp"]);
-            if std::env::var_os("DSH_HOME").is_none() && Path::new(r"C:\dsdev").is_dir() {
-                c.env("DSH_HOME", r"C:\dsdev");
-            }
+            if socket_mode { c.arg("app-server"); }
+            else { c.args(["app-server", "--listen", "stdio://"]); }
             c
         }
         _ => return Err(format!("неизвестный провайдер: {provider}")),
@@ -1273,6 +1530,10 @@ fn spawn_proc(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(windows)]
+    if provider == "codex" && socket_mode {
+        return spawn_codex_socket(cmd, provider, cwd, epoch, home, proto_tx, diag_tx, dropped_readers);
+    }
     spawn_command(cmd, provider, cwd, epoch, home, proto_tx, diag_tx, dropped_readers)
 }
 
@@ -1338,11 +1599,170 @@ fn spawn_command(
         prepare_only:false,prepared:false,baseline_processes:None,last_processes:None,activity_checked:Instant::now(),
         epoch,
         child,
-        stdin: BoundedWriter::spawn_with_limit(stdin, 1024 * 1024),
+        stdin: BoundedWriter::spawn_with_limit(stdin, crate::attachments::NATIVE_STDIN_FRAME_BYTES),
         closed: false,
         spawned_at: Instant::now(),
         spawn_ms,
         dropped: dropped_readers.clone(),
+        socket_path: None,
+        #[cfg(windows)] ws_writer: None,
+        #[cfg(windows)] ws_reader: None,
+        socket_endpoint: None,
+        ws_stop: None,
+    })
+}
+
+/// The exact Codex app-server on a private Windows AF_UNIX socket. The WS
+/// reader and writer share one connection; the reader holds the lock only for
+/// a bounded idle timeout, so writes are never permanently starved.
+#[cfg(windows)]
+struct WsWriter {
+    shared: crate::native_socket::SharedWs,
+    buffer: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl WsWriter {
+    fn send_line(&mut self, text: &str) -> Result<(), String> {
+        self.shared.send_text(text)
+    }
+}
+
+#[cfg(windows)]
+impl std::io::Write for WsWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=position).collect();
+            let text = std::str::from_utf8(&line[..line.len() - 1])
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            self.shared.send_text(text).map_err(std::io::Error::other)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn spawn_codex_socket(
+    cmd: ProcessCommand,
+    provider: &str,
+    cwd: &str,
+    epoch: u64,
+    home: &Path,
+    proto_tx: &crate::queue::Sender<Wire>,
+    diag_tx: &SyncSender<Wire>,
+    dropped_readers: &Arc<AtomicU64>,
+) -> Result<Proc, String> {
+    use crate::native_socket::{self, SharedWs};
+    let started = Instant::now();
+    let socket_path = native_socket::prepare_socket_for(home, epoch)?;
+    let url = native_socket::socket_url(&socket_path);
+    let fail_cleanup = |child: &mut fractal_control::process::OwnedProcess| {
+        let _ = child.kill_tree();
+        native_socket::release_socket(&socket_path);
+    };
+    let program = resolve_image(cmd.get_program())?;
+    let cwd_path = cmd
+        .get_current_dir()
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?);
+    let mut spec = NativeProcessSpec::new(
+        program,
+        std::fs::canonicalize(cwd_path).map_err(|error| format!("native cwd: {error}"))?,
+    );
+    spec.args(["app-server".to_string(), "--listen".to_string(), url.clone()]);
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value { spec.env(key, value); }
+        else { spec.env_remove(key); }
+    }
+    let mut child = OwnedProcess::spawn(&spec, provider)
+        .map_err(|error| format!("не удалось запустить {provider}: {error}"))?;
+    let spawn_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if let Some(mut stdout) = child.take_stdout() {
+        thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            while stdout.read(&mut buffer).map(|read| read > 0).unwrap_or(false) {}
+        });
+    }
+    if let Some(stderr) = child.take_stderr() {
+        let stderr_diag = diag_tx.clone();
+        let stderr_dropped = dropped_readers.clone();
+        thread::spawn(move || {
+            pump_stderr(stderr, epoch, &stderr_diag, &stderr_dropped, None);
+        });
+    }
+    let _ = child.take_stdin();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket_path.exists() {
+        if child.try_wait().ok().flatten().is_some() {
+            fail_cleanup(&mut child);
+            return Err("codex app-server exited before publishing its socket".into());
+        }
+        if Instant::now() >= deadline {
+            fail_cleanup(&mut child);
+            return Err(format!("socket not published within 10s: {}", socket_path.display()));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let shared = loop {
+        match SharedWs::connect(&socket_path, Duration::from_millis(60)) {
+            Ok(shared) => break shared,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                fail_cleanup(&mut child);
+                return Err(format!("websocket attach failed: {error}"));
+            }
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = shared.clone();
+    let reader_stop = stop.clone();
+    let proto = proto_tx.clone();
+    let reader_handle = thread::spawn(move || loop {
+        if reader_stop.load(Ordering::SeqCst) { break; }
+        match reader.read_value() {
+            Ok(Some(value)) => {
+                if proto.send(Wire::Json(epoch, value)).is_err() { break; }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = proto.send(Wire::Closed(epoch));
+                break;
+            }
+        }
+    });
+    let writer = Arc::new(Mutex::new(WsWriter { shared: shared.clone(), buffer: Vec::new() }));
+    // Confirm the WS client can actually receive before declaring the binding
+    // ready; the first `initialize` follows through the same framed transport.
+    Ok(Proc {
+        prepare_only: false,
+        prepared: false,
+        baseline_processes: None,
+        last_processes: None,
+        activity_checked: Instant::now(),
+        epoch,
+        child,
+        stdin: BoundedWriter::spawn_with_limit(
+            WsWriter { shared: shared.clone(), buffer: Vec::new() },
+            1024 * 1024,
+        ),
+        closed: false,
+        spawned_at: Instant::now(),
+        spawn_ms,
+        dropped: dropped_readers.clone(),
+        socket_path: Some(socket_path),
+        socket_endpoint: Some(url),
+        ws_writer: Some(writer),
+        ws_reader: Some(reader_handle),
+        ws_stop: Some(stop),
     })
 }
 
@@ -1666,14 +2086,6 @@ fn codex_message(msg: Value) -> Value {
     msg
 }
 
-fn acp_message(msg: Value) -> Value {
-    let mut msg = msg;
-    if let Value::Object(ref mut map) = msg {
-        map.insert("jsonrpc".into(), json!("2.0"));
-    }
-    msg
-}
-
 fn send_codex_request(
     c: &mut Codex,
     method: &str,
@@ -1682,7 +2094,13 @@ fn send_codex_request(
 ) -> Result<(), String> {
     let id = c.next_id;
     c.next_id += 1;
-    c.pending.insert(id, PendingRequest::capture(pending, c.proc.epoch, c.current_attempt.clone()));
+    let components = c.turn_components.take();
+    c.pending.insert(id, PendingRequest::capture_with_components(
+        pending,
+        c.proc.epoch,
+        c.current_attempt.clone(),
+        components,
+    ));
     c.proc
         .write(&codex_message(json!({"id": id, "method": method, "params": params})))
 }
@@ -1695,22 +2113,55 @@ fn send_codex_notification(c: &mut Codex, method: &str, params: Option<Value>) -
     c.proc.write(&codex_message(msg))
 }
 
-fn send_acp_request(
-    a: &mut Acp,
-    method: &str,
-    params: Value,
-    pending: Pending,
-) -> Result<(), String> {
-    let id = a.next_id;
-    a.next_id += 1;
-    a.pending.insert(id, PendingRequest::capture(pending, a.proc.epoch, a.current_attempt.clone()));
-    a.proc
-        .write(&acp_message(json!({"id": id, "method": method, "params": params})))
+/// Compose independently optional E1 blocks with the ordinary request text.
+/// A skipped memo or mark leaves the other block and the user text intact.
+pub(crate) fn compose_turn_input(memo: Option<&str>, mark: Option<&str>, text: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(memo) = memo.filter(|value| !value.is_empty()) {
+        parts.push(memo);
+    }
+    if let Some(mark) = mark.filter(|value| !value.is_empty()) {
+        parts.push(mark);
+    }
+    if !text.is_empty() {
+        parts.push(text);
+    }
+    parts.join("\n\n")
 }
 
-fn send_acp_notification(a: &mut Acp, method: &str, params: Value) -> Result<(), String> {
-    a.proc
-        .write(&acp_message(json!({"method": method, "params": params})))
+/// Validate the serialized turn against its actual carrier before a native
+/// write is attempted. Stdio includes the newline; WebSocket sends JSON text.
+pub(crate) fn admit_codex_input(
+    frame: &crate::attachments::CodexStdioFrame<'_>,
+    socket: bool,
+) -> Result<usize, String> {
+    if !socket {
+        return crate::attachments::admit_codex_stdio_frame(frame);
+    }
+    #[cfg(windows)]
+    {
+        let line = crate::attachments::codex_stdio_frame(frame)?;
+        let bytes = line.len() - 1;
+        let config = tungstenite::protocol::WebSocketConfig::default();
+        let limit = config.max_frame_size.unwrap_or(usize::MAX)
+            .min(crate::native_bridge::DEFAULT_MAX_MESSAGE_BYTES);
+        if bytes > limit {
+            return Err(format!("Composed turn is {bytes} bytes; the local socket frame limit is {limit}."));
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(windows))]
+    { Err("This build has no native Codex socket route.".into()) }
+}
+
+fn e1_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 fn turn_failed(tx: &crate::queue::Sender<Event>, attempt_id: &str, detail: impl Into<String>) {
@@ -1738,6 +2189,39 @@ fn emit_write_failed(
 }
 
 fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
+    // The sealed memo is extracted before the ordinary router so every existing
+    // command arm keeps its shape. Only the Codex prompt arm uses it.
+    let mut e1_memo: Option<(crate::handoff::E1Admission, E1Fence)> = None;
+    let mut e1_mark: Option<fractal_mem::E1WithdrawalMark> = None;
+    let mut e1_expected_thread: Option<String> = None;
+    let mut e1_gate: Option<Arc<Mutex<()>>> = None;
+    let mut e1_input: Option<InputIdentity> = None;
+    let mut e1_fence: Option<E1Fence> = None;
+    let cmd = match cmd {
+        Command::PromptInput { attempt_id, text, memo, mark, fence, input, model, effort, expected_mode } => {
+            e1_memo = memo.map(|memo| (memo, fence.clone()));
+            e1_mark = mark;
+            e1_expected_thread = Some(input.thread_id.clone());
+            e1_gate = Some(fence.gate());
+            e1_input = Some(input);
+            e1_fence = Some(fence);
+            Command::Prompt { attempt_id, text, model, effort, expected_mode }
+        }
+        Command::PromptWithMemo { attempt_id, text, memo, fence, mark, expected_thread_id, gate, model, effort, expected_mode } => {
+            e1_memo = Some((memo, fence));
+            e1_mark = mark;
+            e1_expected_thread = Some(expected_thread_id);
+            e1_gate = Some(gate);
+            Command::Prompt { attempt_id, text, model, effort, expected_mode }
+        }
+        Command::PromptWithMark { attempt_id, text, mark, expected_thread_id, gate, model, effort, expected_mode } => {
+            e1_mark = Some(mark);
+            e1_expected_thread = Some(expected_thread_id);
+            e1_gate = Some(gate);
+            Command::Prompt { attempt_id, text, model, effort, expected_mode }
+        }
+        other => other,
+    };
     if let Command::Bind{model,effort,resume}=cmd {
         match l {
             Live::Codex(c)=>{
@@ -1745,28 +2229,20 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 c.selected_model=model;c.selected_effort=effort;c.resume=resume;c.proc.prepare_only=false;
                 if c.proc.prepared {begin_codex_session(c,tx);}
             }
-            Live::Acp(a)=>{
-                if !a.proc.prepare_only {let _=tx.send(Event::Error("actor already has a native binding".into()));return;}
-                a.selected_model=model;a.selected_effort=effort;a.resume_id=resume.clone();a.resume=resume;a.proc.prepare_only=false;
-                if a.proc.prepared {begin_acp_session(a,tx);}
-            }
         }
         return;
     }
     if let Command::Retire{attempt_id}=cmd {
-        let confirmed=match l { Live::Codex(c)=>c.proc.retire(), Live::Acp(a)=>a.proc.retire() };
+        let confirmed=match l { Live::Codex(c)=>c.proc.retire() };
         let _=tx.send(Event::Retired{attempt_id,confirmed});
         return;
     }
-    let cmd=match cmd {
-        Command::SlashPrompt{attempt_id,text,reference,model,effort,expected_mode}=>{
-            if let Live::Acp(a)=l { a.pending_reference=Some(reference); }
-            else { turn_failed(tx,&attempt_id,"this native route has no advertised slash prompt path"); return; }
-            Command::Prompt{attempt_id,text,model,effort,expected_mode}
-        }
-        command @ Command::Prompt{..}=>{ if let Live::Acp(a)=l { a.pending_reference=None; } command }
-        command=>command,
-    };
+    if let Command::SlashPrompt{attempt_id,..}=cmd {
+        // The connected adapter advertises no slash-prompt route. The typed
+        // refusal keeps the input out of the ordinary prompt path.
+        turn_failed(tx,&attempt_id,"this native route has no advertised slash prompt path");
+        return;
+    }
     match (l, cmd) {
         (
             Live::Codex(c),
@@ -1785,6 +2261,12 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 return;
             }
             let Some(thread_id) = c.thread_id.clone() else {
+                let _ = tx.send(Event::TurnUnwritten {
+                    attempt_id: attempt_id.clone(),
+                    reason: "no native thread before turn/start".into(),
+                    memo_packet_id: e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone()),
+                    mark_event_id: e1_mark.as_ref().map(|mark| mark.event_id.clone()),
+                });
                 turn_failed(tx, &attempt_id, "сессия Codex не готова");
                 return;
             };
@@ -1805,20 +2287,158 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             if model_unconfirmed||effort_unconfirmed {
                 let _=tx.send(Event::ConfigUnconfirmed{model:model_unconfirmed,effort:effort_unconfirmed});
             }
+            // The actor owns the final block composition. Memo and mark are
+            // independent optional blocks, so a stale memo does not drop a
+            // valid mark and vice versa. The gate covers the final fence check,
+            // serialization and bounded stdin write. It is released before any
+            // RPC response is awaited.
+            let gate_guard = e1_gate.as_ref().map(|gate| gate.lock().unwrap());
+            if let (Some(input), Some(fence)) = (&e1_input, &e1_fence) {
+                let fence_error = fence.check_input(input).err().or_else(|| {
+                    (c.thread_id.as_deref() != Some(input.thread_id.as_str()))
+                        .then(|| "native thread changed after input admission".to_string())
+                });
+                if let Some(reason) = fence_error {
+                    let _ = tx.send(Event::TurnUnwritten {
+                        attempt_id: attempt_id.clone(),
+                        reason,
+                        memo_packet_id: e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone()),
+                        mark_event_id: e1_mark.as_ref().map(|mark| mark.event_id.clone()),
+                    });
+                    return;
+                }
+            }
+            let expected_thread = e1_expected_thread.take();
+            let thread_matches = expected_thread.as_deref()
+                .is_none_or(|expected| Some(expected) == c.thread_id.as_deref());
+            if !thread_matches {
+                let packet_id = e1_memo.as_ref().map(|(admission, _)| admission.packet_id.clone());
+                let mark_event_id = e1_mark.as_ref().map(|mark| mark.event_id.clone());
+                let _ = tx.send(Event::E1Omission {
+                    attempt_id: attempt_id.clone(),
+                    reason: "native thread changed before turn/start".into(),
+                    expected_thread_id: expected_thread.clone(),
+                    actual_thread_id: c.thread_id.clone(),
+                    packet_id: packet_id.clone(),
+                    mark_event_id: mark_event_id.clone(),
+                });
+                e1_memo = None;
+                e1_mark = None;
+            }
+            let memo = e1_memo.take();
+            let written_mark = e1_mark.take();
+            let mut admitted = None;
+            if let Some((admission, fence)) = memo {
+                match fence.check(&admission) {
+                    Ok(()) => {
+                        admitted = Some((admission, fence));
+                    }
+                    Err(reason) => {
+                        let _ = tx.send(Event::Notice(format!(
+                            "Память: памятка не подана, отправлен обычный текст ({reason})"
+                        )));
+                        fence.observe(
+                            "memo-dropped",
+                            json!({
+                                "attempt_id": attempt_id.clone(),
+                                "reason": reason,
+                                "packet_id": admission.packet_id,
+                                "revision_key": admission.revision_key,
+                            }),
+                        );
+                    }
+                }
+            }
+            let input_text = compose_turn_input(
+                admitted.as_ref().map(|(admission, _)| admission.text.as_str()),
+                written_mark.as_ref().map(|mark| mark.text.as_str()),
+                &text,
+            );
+            let input_bytes = input_text.len() as u64;
+            let input_sha256 = e1_digest(&input_text);
+            #[cfg(windows)]
+            let socket = c.proc.ws_writer.is_some();
+            #[cfg(not(windows))]
+            let socket = false;
+            let admitted_size = u64::try_from(c.next_id)
+                .map_err(|_| "Native request sequence exhausted.".to_string())
+                .and_then(|id| admit_codex_input(&crate::attachments::CodexStdioFrame {
+                id,
+                thread_id: &thread_id,
+                model: &model,
+                effort: &effort,
+                input_text: &input_text,
+            }, socket));
+            if let Err(reason) = admitted_size {
+                c.current_attempt = None;
+                let _ = tx.send(Event::TurnUnwritten {
+                    attempt_id: attempt_id.clone(),
+                    reason: reason.clone(),
+                    memo_packet_id: admitted.as_ref().map(|(memo, _)| memo.packet_id.clone()),
+                    mark_event_id: written_mark.as_ref().map(|mark| mark.event_id.clone()),
+                });
+                turn_failed(tx, &attempt_id, reason);
+                return;
+            }
             let params = json!({
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": text, "text_elements": []}],
+                "threadId": thread_id.clone(),
+                "input": [{"type": "text", "text": input_text, "text_elements": []}],
                 "model": model,
                 "effort": effort
             });
+            c.turn_components = Some(TurnComponents {
+                memo: admitted.as_ref().map(|(admission, _)| admission.clone()),
+                mark: written_mark,
+                thread_id: thread_id.clone(),
+                input_sha256: input_sha256.clone(),
+                input_bytes,
+            });
             let sent_at = Instant::now();
-            if let Err(e) = send_codex_request(c, "turn/start", params, Pending::CodexTurn) {
+            // send_codex_request consumes turn_components; keep the immutable
+            // actual address/composition for both success and uncertain write.
+            let writer_thread = thread_id.clone();
+            let writer_components = c.turn_components.clone();
+            let sent = send_codex_request(c, "turn/start", params, Pending::CodexTurn);
+            drop(gate_guard);
+            if let Some((admission, fence)) = &admitted {
+                let stage = if sent.is_ok() { "written" } else { "possibly-submitted" };
+                fence.observe(
+                    stage,
+                    json!({
+                        "attempt_id": admission.attempt_id.clone(),
+                        "thread_id": thread_id,
+                        "input_bytes": input_bytes,
+                        "input_sha256": input_sha256,
+                        "packet_id": admission.packet_id.clone(),
+                        "revision_key": admission.revision_key.clone(),
+                        "origin_id": admission.origin_id.clone(),
+                        "owner_epoch": admission.owner_epoch,
+                        "client_generation": admission.client_generation,
+                        "context_generation": admission.context_generation,
+                        "memory_epoch": admission.memory_epoch,
+                        "error": sent.as_ref().err().map(|error| error.to_string()),
+                    }),
+                );
+            }
+            if let Err(e) = sent {
                 c.current_attempt = None;
+                let _ = tx.send(Event::WriterObserved {
+                    stage: "possibly-submitted".into(),
+                    attempt_id: attempt_id.clone(),
+                    thread_id: writer_thread,
+                    components: writer_components,
+                });
                 emit_write_failed(tx, diag, "codex", c.proc.epoch, DiagStage::Turn,
                     Some(attempt_id.clone()));
                 let _ = tx.send(Event::TurnDone { attempt_id:attempt_id.clone(), status:"unknown".into(), detail:format!("turn/start possibly sent; no retry: {e}") });
             } else {
                 c.timing.turn_at = Some(sent_at);
+                let _ = tx.send(Event::WriterObserved {
+                    stage: "written".into(),
+                    attempt_id: attempt_id.clone(),
+                    thread_id: writer_thread,
+                    components: writer_components,
+                });
                 let _ = tx.send(Event::Status("Ход отправлен".into()));
             }
         }
@@ -1877,150 +2497,11 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         (Live::Codex(c), Command::Permission { id, option }) => {
             respond_codex_permission(c, &id, &option, tx);
         }
-        (
-            Live::Acp(a),
-            Command::Prompt {
-                attempt_id,
-                text,
-                model,
-                effort,
-                expected_mode,
-            },
-        ) => {
-            if a.busy {
-                let _ = tx.send(Event::Error(
-                    "ход уже идёт; ввод сохранён, дождитесь завершения или нажмите Stop".into(),
-                ));
-                return;
-            }
-            if a.session_id.is_none() {
-                turn_failed(tx, &attempt_id, "ACP-сессия не готова");
-                return;
-            }
-            a.selected_model = model.clone();
-            a.selected_effort = effort.clone();
-            a.pending_prompt = Some(text);
-            a.expected_mode=expected_mode;
-            a.pending_configs.clear();
-            a.current_attempt = Some(attempt_id.clone());
-            a.cancel_pending = false;
-            if model != a.current_model_value() {
-                a.pending_configs
-                    .push_back((a.model_config_id.clone(), model));
-            }
-            if effort != a.current_effort_value() {
-                a.pending_configs
-                    .push_back((a.effort_config_id.clone(), effort));
-            }
-            acp_send_next(a, tx, diag);
-        }
-        (Live::Acp(a), Command::Cancel { attempt_id }) => {
-            if a.current_attempt.as_deref() != Some(attempt_id.as_str()) {
-                let _ = tx.send(Event::Notice(
-                    "остановка относится к другому ходу; ничего не отправлено".into(),
-                ));
-                return;
-            }
-            let permission_ids: Vec<_> = a.permissions.keys().cloned().collect();
-            for id in permission_ids {
-                respond_acp_permission(a, &id, "cancelled", tx);
-            }
-            if a.pending_prompt.is_some() && !a.busy {
-                a.pending_prompt = None;
-                a.pending_configs.clear();
-                a.current_attempt = None;
-                a.cancel_pending = false;
-                let _ = tx.send(Event::TurnDone {
-                    attempt_id,
-                    status: "cancelled".into(),
-                    detail: "Отменено до отправки prompt".into(),
-                });
-                return;
-            }
-            if !a.busy || a.session_id.is_none() {
-                a.cancel_pending = true;
-                let _ = tx.send(Event::StopPending { attempt_id });
-                let _ = tx.send(Event::Notice(
-                    "Остановка будет запрошена сразу после подтверждения хода".into(),
-                ));
-                return;
-            }
-            let Some(session_id) = a.session_id.clone() else {
-                let _ = tx.send(Event::Error("не найдена ACP-сессия".into()));
-                return;
-            };
-            if let Err(e) = send_acp_notification(
-                a,
-                "session/cancel",
-                json!({"sessionId": session_id}),
-            ) {
-                let _ = tx.send(Event::Error(format!("session/cancel: {e}")));
-            } else {
-                a.cancel_deadline = Some(Instant::now() + Duration::from_secs(10));
-                let _ = tx.send(Event::StopPending { attempt_id });
-            }
-        }
-        (Live::Acp(a), Command::SetConfig { model, effort }) => {
-            a.selected_model = model;
-            a.selected_effort = effort;
-        }
-        (Live::Acp(a), Command::ModelSelected { model }) => {
-            if let Some(m) = a.models.iter().find(|m| m.id == model) {
-                a.selected_model = model.clone();
-                if !m.efforts.iter().any(|e| e.id == a.selected_effort) {
-                    a.selected_effort = m.default_effort.clone();
-                }
-                let _ = tx.send(Event::Efforts {
-                    model,
-                    efforts: m.efforts.clone(),
-                    default_effort: a.selected_effort.clone(),
-                });
-            }
-        }
-        (Live::Acp(a), Command::Permission { id, option }) => {
-            respond_acp_permission(a, &id, &option, tx);
-        }
-        (Live::Acp(a), Command::SetMode { mode_id }) => {
-            let Some(session_id) = a.session_id.clone() else {
-                let _ = tx.send(Event::Error("session/set_mode refused: ACP session is not ready".into()));
-                return;
-            };
-            if a.busy||a.current_attempt.is_some()||!a.mode_choices.iter().any(|m|m.id==mode_id)||a.mode_route.is_empty() {
-                let _=tx.send(Event::Error("native mode is busy, no longer offered, or has no supported route; no request was sent".into()));return;
-            }
-            let config_id=a.mode_config_id.clone();
-            let params=if a.mode_route=="session/set_config_option" {
-                json!({"sessionId":session_id,"configId":config_id,"value":mode_id})
-            } else {json!({"sessionId":session_id,"modeId":mode_id})};
-            a.inflight_mode=Some((a.next_id,config_id,mode_id));
-            let _=tx.send(Event::ModePending(true));
-            let method=a.mode_route.clone();
-            if let Err(error) = send_acp_request(a, &method, params, Pending::AcpSetMode) {
-                a.inflight_mode=None;
-                let _=tx.send(Event::ModePending(false));
-                let _=tx.send(Event::ModeCurrent{id:String::new()});
-                let _ = tx.send(Event::Error(format!("native mode request: {error}")));
-            }
-        }
         (Live::Codex(_), Command::SetMode { .. }) => {
             let _ = tx.send(Event::Error("codex mode change has no verified set_mode path; nothing was sent".into()));
         }
         _ => {}
     }
-}
-
-impl Acp {
-    fn current_model_value(&self) -> String {
-        self.actual_model.clone()
-    }
-    fn current_effort_value(&self) -> String {
-        self.actual_effort.clone()
-    }
-}
-
-fn confirm_acp_prompt(a: &mut Acp, tx: &crate::queue::Sender<Event>) {
-    let Some(attempt_id) = a.current_attempt.clone() else { return };
-    let _ = tx.send(Event::TurnStarted { turn_id: attempt_id.clone(), attempt_id });
 }
 
 fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
@@ -2030,6 +2511,21 @@ fn codex_command_evidence(item: &Value) -> Option<ToolEvidence> {
 
 /// Success is only a top-level exit code of 0 with no nested failure.
 /// Nested `rc` / `isError` / partial / unknown never promote `success`.
+fn send_display_policy(tx: &crate::queue::Sender<Event>, id: &str, item: &Value) {
+    if id.is_empty() {
+        return;
+    }
+    let policy = crate::native_display::parse_display(item);
+    let mode = match policy.mode {
+        crate::native_display::Mode::Show => "show",
+        crate::native_display::Mode::Hide => "hide",
+        crate::native_display::Mode::Block => "block",
+        crate::native_display::Mode::Unknown => "unknown",
+    };
+    let raw = policy.raw.as_ref().and_then(|raw| serde_json::to_string(raw).ok());
+    let _ = tx.send(Event::AssistantDisplay { id: id.into(), mode: mode.into(), raw });
+}
+
 fn command_evidence(item: &Value, source: &str, terminal: bool) -> Option<ToolEvidence> {
     let status = item.get("status").and_then(Value::as_str).unwrap_or("");
     if !terminal || matches!(status, "pending" | "running" | "in_progress" | "inProgress") { return None; }
@@ -2083,88 +2579,6 @@ fn nested_problem(value: &Value) -> bool {
     false
 }
 
-fn acp_send_next(a: &mut Acp, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
-    if a.inflight_mode.is_some() {return;}
-    if a.pending_prompt.is_some()&&!a.expected_mode.is_empty()&&a.actual_mode!=a.expected_mode {
-        let attempt=a.current_attempt.take().unwrap_or_default();a.pending_prompt=None;a.pending_reference=None;a.pending_configs.clear();
-        turn_failed(tx,&attempt,"native mode changed or is unconfirmed after configuration; prompt was not sent");return;
-    }
-    if let Some((config_id, value)) = a.pending_configs.pop_front() {
-        let Some(session_id) = a.session_id.clone() else {
-            let attempt = a.current_attempt.take().unwrap_or_default();
-            a.pending_prompt = None;
-            turn_failed(tx, &attempt, "ACP-сессия не готова");
-            return;
-        };
-        let params = json!({
-            "sessionId": session_id,
-            "configId": config_id,
-            "value": value
-        });
-        a.inflight_config = Some((config_id.clone(), value.clone()));
-        if let Err(e) = send_acp_request(a, "session/set_config_option", params, Pending::AcpSetConfig)
-        {
-            let attempt = a.current_attempt.take().unwrap_or_default();
-            a.pending_prompt = None;
-            a.pending_configs.clear();
-            a.inflight_config = None;
-            emit_write_failed(tx, diag, &a.provider, a.proc.epoch, DiagStage::Turn,
-                Some(attempt.clone()));
-            turn_failed(tx, &attempt, format!("set_config_option: {e}"));
-        }
-        return;
-    }
-    let Some(text) = a.pending_prompt.take() else {
-        return;
-    };
-    let Some(session_id) = a.session_id.clone() else {
-        let attempt = a.current_attempt.take().unwrap_or_default();
-        turn_failed(tx, &attempt, "ACP-сессия не готова");
-        return;
-    };
-    let mut prompt=vec![json!({"type":"text","text":text})];
-    if let Some(reference)=a.pending_reference.take().filter(|r|!r.is_empty()) {
-        prompt.push(json!({"type":"text","text":reference}));
-    }
-    let params = json!({
-        "sessionId": session_id,
-        "prompt": prompt
-    });
-    let sent_at = Instant::now();
-    match send_acp_request(a, "session/prompt", params, Pending::AcpPrompt) {
-        Ok(()) => {
-            a.busy = true;
-            a.current_assistant = None;
-            a.current_thought = None;
-            a.current_thought_text.clear();
-            a.timing.turn_at = Some(sent_at);
-            // A successful pipe write is dispatch, not a remote receipt. The
-            // matching successful v1 prompt response confirms delivery below.
-            if a.cancel_pending {
-                a.cancel_pending = false;
-                if let Some(session_id) = a.session_id.clone() {
-                    if let Err(e) = send_acp_notification(
-                        a,
-                        "session/cancel",
-                        json!({"sessionId": session_id}),
-                    ) {
-                        let _ = tx.send(Event::Error(format!("session/cancel: {e}")));
-                    } else {
-                        a.cancel_deadline = Some(Instant::now() + Duration::from_secs(10));
-                    }
-                }
-            }
-            let _ = tx.send(Event::Status("Ход отправлен".into()));
-        }
-        Err(e) => {
-            let attempt = a.current_attempt.take().unwrap_or_default();
-            emit_write_failed(tx, diag, &a.provider, a.proc.epoch, DiagStage::Turn,
-                Some(attempt.clone()));
-            turn_failed(tx, &attempt, format!("session/prompt: {e}"));
-        }
-    }
-}
-
 /// An oversized stdout record was drained. It is not a successful response and
 /// it must not leave a turn or pending RPC waiting forever.
 fn resolve_rejected(live: &mut Live, bytes: u64, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
@@ -2203,23 +2617,6 @@ fn close_turn_unknown(live: &mut Live, tx: &crate::queue::Sender<Event>, diag: &
                 detail: detail.into(),
             });
         }
-        Live::Acp(a) => {
-            let attempt = a.current_attempt.take().unwrap_or_default();
-            let timing = a.timing.turn_at.take();
-            let provider = a.provider.clone();
-            let epoch = a.proc.epoch;
-            emit_turn_timing(tx, diag, &provider, epoch, timing, Some(attempt.clone()), false);
-            a.busy = false;
-            a.pending_prompt = None;
-            a.pending_configs.clear();
-            a.cancel_deadline = None;
-            a.cancel_pending = false;
-            let _ = tx.send(Event::TurnDone {
-                attempt_id: attempt,
-                status: "unknown".into(),
-                detail: detail.into(),
-            });
-        }
     }
 }
 
@@ -2243,29 +2640,62 @@ fn handle_json(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &
 fn pending_label(p: &Pending) -> String {
     match p {
         Pending::CodexInit => "initialize",
+        Pending::CodexAccount => "account/read",
         Pending::CodexModels => "model/list",
         Pending::CodexThread => "thread/start|resume",
         Pending::CodexTurn => "turn/start",
         Pending::CodexInterrupt => "turn/interrupt",
-        Pending::AcpInit => "initialize",
-        Pending::AcpNew => "session/new",
-        Pending::AcpResume => "session/load|resume",
-        Pending::AcpPrompt => "session/prompt",
-        Pending::AcpSetConfig => "session/set_config_option",
-        Pending::AcpSetMode => "session/set_mode",
     }
     .into()
 }
 
 fn pending_stage(p: &Pending) -> DiagStage {
     match p {
-        Pending::CodexInit | Pending::AcpInit => DiagStage::Handshake,
+        Pending::CodexInit | Pending::CodexAccount => DiagStage::Handshake,
         Pending::CodexModels => DiagStage::Catalog,
-        Pending::CodexThread | Pending::AcpNew | Pending::AcpResume | Pending::AcpSetMode => DiagStage::Session,
-        Pending::CodexTurn | Pending::CodexInterrupt | Pending::AcpPrompt | Pending::AcpSetConfig => {
-            DiagStage::Turn
-        }
+        Pending::CodexThread => DiagStage::Session,
+        Pending::CodexTurn | Pending::CodexInterrupt => DiagStage::Turn,
     }
+}
+
+/// A bounded account/read classification. Account identifiers, email, plan,
+/// token and profile contents are deliberately not read or emitted.
+fn classify_account_read(result: &Value) -> (String, Option<String>) {
+    let account = result.get("account");
+    if account.is_some_and(|account| !account.is_null()) {
+        return ("ok".into(), None);
+    }
+    match result.get("requiresOpenaiAuth").and_then(Value::as_bool) {
+        Some(true) => (
+            "login_required".into(),
+            Some("native account read: OpenAI login required".into()),
+        ),
+        Some(false) => (
+            "ok".into(),
+            Some("native account read: no OpenAI auth required".into()),
+        ),
+        None => (
+            "unknown".into(),
+            Some("native account read returned no account".into()),
+        ),
+    }
+}
+
+/// Only a bounded enum or HTTP-style auth code is treated as an auth error.
+/// Arbitrary provider messages are not used.
+fn is_auth_error(err: &Value, code: Option<i32>) -> bool {
+    if code == Some(401) {
+        return true;
+    }
+    let data = err.get("data");
+    if data.and_then(Value::as_str) == Some("unauthorized") {
+        return true;
+    }
+    let kind = data
+        .and_then(|data| data.get("codexErrorInfo"))
+        .or_else(|| data.and_then(|data| data.get("kind")))
+        .and_then(Value::as_str);
+    matches!(kind, Some("unauthorized"))
 }
 
 /// Only a bounded integer is taken from a protocol error. The arbitrary
@@ -2332,20 +2762,13 @@ fn emit_turn_timing(
 fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let pending = match l {
         Live::Codex(c) => c.pending.remove(&id),
-        Live::Acp(a) => a.pending.remove(&id),
     };
-    let Some(PendingRequest { kind: pending, epoch, attempt }) = pending else {
+    let Some(PendingRequest { kind: pending, epoch, attempt, components }) = pending else {
         return;
     };
-    if matches!(pending,Pending::AcpSetMode) {
-        if let Live::Acp(a)=&*l {
-            if !a.inflight_mode.as_ref().is_some_and(|(request,_,_)|*request==id) {return;}
-        }
-    }
     let error = v.get("error");
     let active_attempt = match &*l {
         Live::Codex(c) => c.current_attempt.as_deref(),
-        Live::Acp(a) => a.current_attempt.as_deref(),
     };
     let retired = epoch != l.epoch()
         || (pending_stage(&pending) == DiagStage::Turn
@@ -2366,10 +2789,9 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
         emit_rpc_error(tx, diag, &provider, epoch, &pending, code, attempt, false);
         let safe_text = safe_rpc_error_text(&pending, code);
         match pending {
-            Pending::CodexInit | Pending::AcpInit => {
+            Pending::CodexInit => {
                 let duration = match l {
                     Live::Codex(c) => c.proc.spawned_at.elapsed(),
-                    Live::Acp(a) => a.proc.spawned_at.elapsed(),
                 };
                 diag.stage(
                     tx,
@@ -2384,68 +2806,52 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 let _ = tx.send(Event::Disconnected("инициализация не удалась".into()));
                 l.kill();
             }
+            Pending::CodexAccount => {
+                let c = match l { Live::Codex(c) => c };
+                let auth_error = is_auth_error(err, code);
+                let _ = tx.send(Event::ProviderAccount {
+                    provider: "codex".into(),
+                    auth: if auth_error { "login_required".into() } else { "unknown".into() },
+                    reason: Some(if auth_error {
+                        "native account read: unauthorized".into()
+                    } else if let Some(code) = code {
+                        format!("native account read failed (code {code})")
+                    } else {
+                        "native account read failed".into()
+                    }),
+                    source: "native-account-read".into(),
+                    observed_at: crate::model::now_ms(),
+                    connection_epoch: c.proc.epoch,
+                });
+            }
             Pending::CodexTurn => {
-                if let Live::Codex(c) = l {
-                    let attempt = c.current_attempt.take().unwrap_or_default();
-                    let timing = c.timing.turn_at.take();
-                    emit_turn_timing(tx, diag, "codex", c.proc.epoch, timing,
-                        Some(attempt.clone()), false);
-                    c.busy = false;
-                    c.turn_id = None;
-                    c.cancel_deadline = None;
-                    let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
-                }
-            }
-            Pending::AcpPrompt => {
-                if let Live::Acp(a) = l {
-                    let attempt = a.current_attempt.take().unwrap_or_default();
-                    let timing = a.timing.turn_at.take();
-                    emit_turn_timing(tx, diag, &a.provider, a.proc.epoch, timing,
-                        Some(attempt.clone()), false);
-                    a.busy = false;
-                    a.pending_prompt = None;
-                    a.cancel_deadline = None;
-                    let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
-                }
-            }
-            Pending::AcpSetConfig => {
-                if let Live::Acp(a) = l {
-                    let attempt = a.current_attempt.take().unwrap_or_default();
-                    let timing = a.timing.turn_at.take();
-                    emit_turn_timing(tx, diag, &a.provider, a.proc.epoch, timing,
-                        Some(attempt.clone()), false);
-                    a.pending_prompt = None;
-                    a.pending_configs.clear();
-                    a.inflight_config = None;
-                    // A transport error after the request was written is not
-                    // proof the option was never submitted. Do not replay it.
-                    turn_failed(tx, &attempt, format!("{safe_text}; possibly sent, no retry"));
-                }
-            }
-            Pending::AcpSetMode => {
-                if let Live::Acp(a)=l {a.inflight_mode=None;a.actual_mode.clear();}
-                let _=tx.send(Event::ModeCurrent{id:String::new()});
-                let _=tx.send(Event::ModePending(false));
-                let _ = tx.send(Event::Error(format!("{safe_text}; mode outcome unknown, no replay")));
+                let c = match l { Live::Codex(c) => c };
+                let attempt = c.current_attempt.take().unwrap_or_default();
+                let timing = c.timing.turn_at.take();
+                emit_turn_timing(tx, diag, "codex", c.proc.epoch, timing,
+                    Some(attempt.clone()), false);
+                c.busy = false;
+                c.turn_id = None;
+                c.cancel_deadline = None;
+                let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
             }
             Pending::CodexThread => {
-                if let Live::Codex(c) = l {
-                    if c.resume_attempted && !c.resume_fallback_done {
-                        c.resume_fallback_done = true;
-                        c.resume_attempted = false;
-                        // A generic resume RPC error is not proof that the thread is
-                        // missing or that the previous effect did not happen.
-                        let _ = tx.send(Event::Notice(
-                            "native Codex resume failed; generic error is not NotFound; no fresh thread and no replay".into(),
-                        ));
-                        let _ = tx.send(Event::Error("codex_resume_unconfirmed".into()));
-                        let _ = tx.send(Event::Disconnected(
-                            "resume outcome unknown; no silent fresh session".into(),
-                        ));
-                        return;
-                    }
-                    let _ = tx.send(Event::Error(safe_text));
+                let c = match l { Live::Codex(c) => c };
+                if c.resume_attempted && !c.resume_fallback_done {
+                    c.resume_fallback_done = true;
+                    c.resume_attempted = false;
+                    // A generic resume RPC error is not proof that the thread is
+                    // missing or that the previous effect did not happen.
+                    let _ = tx.send(Event::Notice(
+                        "native Codex resume failed; generic error is not NotFound; no fresh thread and no replay".into(),
+                    ));
+                    let _ = tx.send(Event::Error("codex_resume_unconfirmed".into()));
+                    let _ = tx.send(Event::Disconnected(
+                        "resume outcome unknown; no silent fresh session".into(),
+                    ));
+                    return;
                 }
+                let _ = tx.send(Event::Error(safe_text));
             }
             _ => {
                 let _ = tx.send(Event::Error(safe_text));
@@ -2460,6 +2866,19 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             c.timing.init_at = Some(Instant::now());
             diag.stage(tx, "codex", c.proc.epoch, DiagStage::Handshake, handshake, None, true);
             let _ = send_codex_notification(c, "initialized", None);
+            // Read-only native account fact on the already initialized
+            // connection. Never request a token refresh and never expose
+            // account identifiers or secrets.
+            if let Err(error) = send_codex_request(c, "account/read", json!({}), Pending::CodexAccount) {
+                let _ = tx.send(Event::ProviderAccount {
+                    provider: "codex".into(),
+                    auth: "unknown".into(),
+                    reason: Some(format!("account/read not written: {}", error.chars().take(160).collect::<String>())),
+                    source: "native-account-read".into(),
+                    observed_at: crate::model::now_ms(),
+                    connection_epoch: c.proc.epoch,
+                });
+            }
             let _ = tx.send(Event::Capabilities {
                 provider: "codex".into(),
                 capabilities: json!({
@@ -2476,16 +2895,32 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                     }
                 }),
             });
-            let params = json!({"includeHidden": true, "limit": 100});
+            // The ordinary picker is public-only. Hidden catalog rows are
+            // native implementation detail (for example automatic review) and
+            // are never offered as a user model.
+            c.models.clear();
+            c.model_efforts.clear();
+            let params = json!({"includeHidden": false, "limit": 100});
             if let Err(e) = send_codex_request(c, "model/list", params, Pending::CodexModels) {
                 let _ = tx.send(Event::Error(e));
             }
+        }
+        (Live::Codex(c), Pending::CodexAccount) => {
+            let (auth, reason) = classify_account_read(&result);
+            let _ = tx.send(Event::ProviderAccount {
+                provider: "codex".into(),
+                auth: auth.into(),
+                reason,
+                source: "native-account-read".into(),
+                observed_at: crate::model::now_ms(),
+                connection_epoch: c.proc.epoch,
+            });
         }
         (Live::Codex(c), Pending::CodexModels) => {
             parse_codex_models_page(c, &result);
             let cursor = result.get("nextCursor").and_then(|v| v.as_str());
             if let Some(cursor) = cursor {
-                let params = json!({"includeHidden": true, "limit": 100, "cursor": cursor});
+                let params = json!({"includeHidden": false, "limit": 100, "cursor": cursor});
                 if let Err(e) = send_codex_request(c, "model/list", params, Pending::CodexModels) {
                     let _ = tx.send(Event::Error(e));
                 }
@@ -2545,7 +2980,12 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             let attempt_id = c.current_attempt.clone().unwrap_or_default();
             let _ = tx.send(Event::TurnStarted {
                 turn_id: id.to_string(),
+                attempt_id: attempt_id.clone(),
+            });
+            let _ = tx.send(Event::TurnAccepted {
+                turn_id: id.to_string(),
                 attempt_id,
+                components,
             });
             if c.cancel_pending {
                 c.cancel_pending = false;
@@ -2565,143 +3005,11 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             ));
             c.cancel_deadline = Some(Instant::now() + Duration::from_secs(10));
         }
-        (Live::Acp(a), Pending::AcpInit) => {
-            let handshake = a.proc.spawned_at.elapsed();
-            a.timing.init_at = Some(Instant::now());
-            diag.stage(tx, &a.provider, a.proc.epoch, DiagStage::Handshake, handshake, None, true);
-            let capabilities = result.get("agentCapabilities").cloned().unwrap_or(Value::Null);
-            let _ = tx.send(Event::Capabilities {
-                provider: a.provider.clone(),
-                capabilities: json!({
-                    "protocol": "acp-v1/stdio",
-                    "agentInfo": result.get("agentInfo").cloned().unwrap_or(Value::Null),
-                    "agentCapabilities": capabilities,
-                    "adapter": {
-                        "model_catalog": "session configOptions",
-                        "streaming": "session/update agent_message_chunk",
-                        "tool_lifecycle": "session/update tool_call/tool_call_update",
-                        "permissions": "session/request_permission",
-                        "resume": "session/resume",
-                        "stop": "session/cancel",
-                        "usage": "session/update usage_update when provided"
-                    }
-                }),
-            });
-            apply_grok_initialize_models(a, &result);
-            a.proc.prepared=true;
-            if a.proc.prepare_only {let _=tx.send(Event::Prepared{provider:a.provider.clone(),stage:"initialized".into()});}
-            else {begin_acp_session(a,tx);}
-
-        }
-        (Live::Acp(a), Pending::AcpNew | Pending::AcpResume) => {
-            let session_id = result
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| a.resume_id.clone());
-            let Some(session_id) = session_id else {
-                let _ = tx.send(Event::Error("ACP не вернул sessionId".into()));
-                return;
-            };
-            a.session_id = Some(session_id.clone());
-            a.resume_id = None;
-            if let Some(started) = a.timing.init_at {
-                diag.stage(tx, &a.provider, a.proc.epoch, DiagStage::Session,
-                    started.elapsed(), None, true);
-            }
-            apply_acp_config(a, &result);
-            emit_acp_modes(a, &result, tx);
-            a.proc.observe_activity(tx,true);
-            let _ = tx.send(Event::SessionReady {
-                native_id: session_id.to_string(),
-            });
-            emit_acp_catalog(a, tx);
-            let _ = tx.send(Event::Status("ACP готов".into()));
-        }
-        (Live::Acp(a), Pending::AcpSetConfig) => {
-            let requested = a.inflight_config.take();
-            apply_acp_config(a, &result);
-            emit_acp_modes(a,&result,tx);
-            emit_acp_catalog(a, tx);
-            let confirmed = match &requested {
-                Some((id, value)) => option_current(&result, id).as_deref() == Some(value.as_str()),
-                None => false,
-            };
-            if !confirmed {
-                let attempt = a.current_attempt.take().unwrap_or_default();
-                a.pending_prompt = None;
-                a.pending_configs.clear();
-                turn_failed(tx, &attempt, "config currentValue missing or mismatched; prompt was not sent");
-                return;
-            }
-            let _ = tx.send(Event::Notice(format!(
-                "параметры: {} / {}",
-                a.actual_model, a.actual_effort
-            )));
-            acp_send_next(a, tx, diag);
-        }
-        (Live::Acp(a), Pending::AcpSetMode) => {
-            let Some((_,config_id,wanted))=a.inflight_mode.take() else {return;};
-            let _=tx.send(Event::ModePending(false));
-            if !config_id.is_empty() {
-                apply_acp_config(a,&result);emit_acp_modes(a,&result,tx);emit_acp_catalog(a,tx);
-                if option_current(&result,&config_id).as_deref()!=Some(wanted.as_str()) {
-                    let _=tx.send(Event::ModeCurrent{id:String::new()});
-                    let _=tx.send(Event::Error("native mode currentValue missing or mismatched; no prompt or replay".into()));
-                    a.actual_mode.clear();
-                }
-            } else if let Some(current)=result.get("currentModeId").and_then(Value::as_str).filter(|s|!s.is_empty()) {
-                a.actual_mode=current.to_string();let _=tx.send(Event::ModeCurrent{id:a.actual_mode.clone()});
-            } else if a.actual_mode!=wanted {
-                // v1 set_mode may ACK with {}. Only its typed current-mode
-                // notification supplies the observed effective choice.
-                let _=tx.send(Event::Notice("native mode request acknowledged; awaiting current_mode_update".into()));
-                return;
-            }
-            acp_send_next(a,tx,diag);
-        }
-        (Live::Acp(a), Pending::AcpPrompt) => {
-            confirm_acp_prompt(a, tx);
-            let turn_started = a.timing.turn_at.take();
-            let stop = result
-                .get("stopReason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            a.busy = false;
-            a.cancel_deadline = None;
-            a.cancel_pending = false;
-            a.current_assistant = None;
-            a.current_thought = None;
-            a.current_thought_text.clear();
-            let attempt_id = a.current_attempt.take().unwrap_or_default();
-            emit_turn_timing(tx, diag, &a.provider, a.proc.epoch, turn_started,
-                Some(attempt_id.clone()), true);
-            let status = match stop {
-                "cancelled" => "cancelled",
-                "refusal" => "refused",
-                "max_tokens" => "max_tokens",
-                "end_turn" => "completed",
-                _ => "unknown",
-            };
-            a.proc.observe_activity(tx,false);
-            let _=tx.send(Event::NativeTerminal{attempt_id:attempt_id.clone(),status:status.into(),native_turn_id:None});
-            let _ = tx.send(Event::TurnDone {
-                attempt_id,
-                status: status.into(),
-                detail: stop.into(),
-            });
-        }
         _ => {}
     }
 }
 
 impl Codex {
-    fn proc_cwd(&self) -> String {
-        self.cwd.clone()
-    }
-}
-
-impl Acp {
     fn proc_cwd(&self) -> String {
         self.cwd.clone()
     }
@@ -2718,6 +3026,14 @@ fn parse_codex_models_page(c: &mut Codex, result: &Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if id.is_empty() {
+            continue;
+        }
+        let hidden = m.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+        if hidden {
+            // A refresh may move a previously public row to hidden. Remove it
+            // from the ordinary catalog rather than retaining a stale entry.
+            c.models.retain(|existing| existing.id != id);
+            c.model_efforts.remove(id);
             continue;
         }
         let mut efforts = Vec::new();
@@ -2743,12 +3059,7 @@ fn parse_codex_models_page(c: &mut Codex, result: &Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let hidden = m.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
-        let label = format!(
-            "{}{}",
-            m.get("displayName").and_then(|v| v.as_str()).unwrap_or(id),
-            if hidden { " · hidden" } else { "" }
-        );
+        let label = m.get("displayName").and_then(|v| v.as_str()).unwrap_or(id).to_string();
         let model = ModelChoice {
             id: id.to_string(),
             label,
@@ -2798,32 +3109,6 @@ fn begin_codex_session(c:&mut Codex,tx:&crate::queue::Sender<Event>) {
                 if let Err(e) = send_codex_request(c, method, params, Pending::CodexThread) {
                     let _ = tx.send(Event::Error(e));
                 }
-}
-fn begin_acp_session(a:&mut Acp,tx:&crate::queue::Sender<Event>) {
-            let resume = a.resume.take();
-            let (method, params) = if let Some(session_id) = resume {
-                (
-                    "session/resume",
-                    json!({
-                        "sessionId": session_id,
-                        "cwd": a.proc_cwd(),
-                        "mcpServers": []
-                    }),
-                )
-            } else {
-                (
-                    "session/new",
-                    json!({"cwd": a.proc_cwd(), "mcpServers": []}),
-                )
-            };
-            let pending = if method == "session/new" {
-                Pending::AcpNew
-            } else {
-                Pending::AcpResume
-            };
-            if let Err(e) = send_acp_request(a, method, params, pending) {
-                let _ = tx.send(Event::Error(e));
-            }
 }
 
 fn codex_str<'a>(result: &'a Value, key: &str) -> Option<&'a str> {
@@ -2897,302 +3182,11 @@ fn emit_codex_catalog(c: &Codex, tx: &crate::queue::Sender<Event>) {
     });
 }
 
-fn parse_options(value: &Value) -> Vec<Choice> {
-    let mut out = Vec::new();
-    let Some(arr) = value.as_array() else {
-        return out;
-    };
-    for o in arr {
-        if let Some(children) = o.get("options").and_then(|v| v.as_array()) {
-            let group = o.get("group").and_then(|v| v.as_str()).unwrap_or("");
-            for child in children {
-                let v = child.get("value").and_then(Value::as_str).unwrap_or("").to_string();
-                if v.is_empty() {
-                    continue;
-                }
-                let name = child
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(v.as_str())
-                    .to_string();
-                out.push(Choice {
-                    id: v,
-                    label: if group.is_empty() {
-                        name
-                    } else {
-                        format!("{group} / {name}")
-                    },
-                    detail: child
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            }
-        } else {
-            let v = o.get("value").and_then(Value::as_str).unwrap_or("").to_string();
-            if v.is_empty() {
-                continue;
-            }
-            let name = o.get("name").and_then(|v| v.as_str()).unwrap_or(v.as_str()).to_string();
-            out.push(Choice {
-                id: v,
-                label: name,
-                detail: o
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            });
-        }
-    }
-    out
-}
-
-fn value_to_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn apply_grok_initialize_models(a: &mut Acp, result: &Value) {
-    if a.provider != "grok" {
-        return;
-    }
-    let Some(list) = result
-        .get("_meta")
-        .and_then(|m| m.get("modelState"))
-        .and_then(|m| m.get("availableModels"))
-        .and_then(|v| v.as_array())
-    else {
-        return;
-    };
-    let mut models = Vec::new();
-    let mut efforts = Vec::new();
-    for m in list {
-        let id = m.get("modelId").and_then(|v| v.as_str()).unwrap_or("");
-        if id.is_empty() {
-            continue;
-        }
-        let meta = m.get("_meta").cloned().unwrap_or(Value::Null);
-        let mut model_efforts = Vec::new();
-        if let Some(arr) = meta.get("reasoningEfforts").and_then(|v| v.as_array()) {
-            for e in arr {
-                let eid = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                if eid.is_empty() {
-                    continue;
-                }
-                model_efforts.push(Choice {
-                    id: eid.to_string(),
-                    label: e
-                        .get("label")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(eid)
-                        .to_string(),
-                    detail: e
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            }
-        }
-        if efforts.is_empty() {
-            efforts = model_efforts.clone();
-        }
-        let default_effort = meta
-            .get("reasoningEffort")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        models.push(ModelChoice {
-            id: id.to_string(),
-            label: m.get("name").and_then(|v| v.as_str()).unwrap_or(id).to_string(),
-            detail: m
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            efforts: model_efforts,
-            default_effort,
-        });
-    }
-    if !models.is_empty() {
-        for m in &mut models {
-            if m.efforts.is_empty() {
-                m.efforts = efforts.clone();
-            }
-            if m.default_effort.is_empty() {
-                m.default_effort = a.actual_effort.clone();
-            }
-        }
-        if a.models.is_empty() {
-            a.models = models;
-            if let Some(current) = result
-                .get("_meta")
-                .and_then(|m| m.get("modelState"))
-                .and_then(|m| m.get("currentModelId"))
-                .and_then(|v| v.as_str())
-            {
-                a.actual_model = current.to_string();
-                if a.selected_model.is_empty() {
-                    a.selected_model = current.to_string();
-                }
-            }
-            if a.efforts.is_empty() {
-                a.efforts = efforts;
-            }
-        }
-    }
-}
-
-fn apply_acp_config(a: &mut Acp, result: &Value) {
-    let options = result
-        .get("configOptions")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .or_else(|| {
-            result
-                .get("_meta")
-                .and_then(|m| m.get("x.ai/sessionConfig"))
-                .and_then(|v| v.get("options"))
-                .and_then(|v| v.as_array())
-                .cloned()
-        });
-    let Some(options) = options else {
-        return;
-    };
-    a.config_options_present=true;
-    a.mode_config_id.clear();a.actual_mode.clear();a.mode_choices.clear();a.mode_route.clear();
-    if let Some(option)=options.iter().find(|o|o.get("category").and_then(Value::as_str)==Some("mode")||o.get("id").and_then(Value::as_str)==Some("mode")) {
-        if option.get("type").and_then(Value::as_str)==Some("select") {
-            if let (Some(id),Some(current))=(option.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()),option.get("currentValue").and_then(Value::as_str)) {
-                a.mode_config_id=id.to_string();a.actual_mode=current.to_string();
-                let choices=parse_options(option.get("options").unwrap_or(&Value::Null));
-                a.mode_choices=choices.into_iter().map(|c|OfferedMode{id:c.id,name:c.label,description:c.detail}).collect();
-                if !a.mode_choices.is_empty() {a.mode_route="session/set_config_option".into();}
-            }
-        }
-    }
-    let mut model_values: Vec<Choice> = Vec::new();
-    let mut efforts = Vec::new();
-    let mut current_model = None;
-    let mut current_effort = None;
-    for o in &options {
-        let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let category = o.get("category").and_then(|v| v.as_str()).unwrap_or("");
-        let current = o.get("currentValue").and_then(Value::as_str).map(str::to_string);
-        if id == a.model_config_id || id == "model" || (a.model_config_id == "model" && category == "model") {
-            if !id.is_empty() { a.model_config_id = id.to_string(); }
-            model_values = parse_options(o.get("options").unwrap_or(&Value::Null));
-            current_model = current.clone();
-        }
-        if id == a.effort_config_id || id == "reasoning_effort" || (a.effort_config_id == "reasoning_effort" && category == "thought_level") {
-            if !id.is_empty() { a.effort_config_id = id.to_string(); }
-            efforts = parse_options(o.get("options").unwrap_or(&Value::Null));
-            current_effort = current.clone();
-        }
-    }
-    if !model_values.is_empty() {
-        let default_effort = current_effort.clone().unwrap_or_default();
-        let models: Vec<ModelChoice> = model_values
-            .into_iter()
-            .map(|m| ModelChoice {
-                id: m.id,
-                label: m.label,
-                detail: m.detail,
-                efforts: efforts.clone(),
-                default_effort: default_effort.clone(),
-            })
-            .collect();
-        a.models = models;
-        if let Some(current) = current_model.filter(|v| !v.is_empty()) {
-            a.actual_model = current;
-        }
-        if a.selected_model.is_empty() && !a.actual_model.is_empty() {
-            a.selected_model = a.actual_model.clone();
-        }
-    }
-    if !efforts.is_empty() {
-        a.efforts = efforts;
-        if let Some(current) = current_effort.filter(|v| !v.is_empty()) {
-            a.actual_effort = current;
-        }
-        if a.selected_effort.is_empty() && !a.actual_effort.is_empty() {
-            a.selected_effort = a.actual_effort.clone();
-        }
-    }
-}
-
-fn option_current(result: &Value, config_id: &str) -> Option<String> {
-    let options = result.get("configOptions").and_then(Value::as_array)
-        .or_else(|| result.pointer("/_meta/x.ai/sessionConfig/options").and_then(Value::as_array))?;
-    let option = options.iter().find(|option| option.get("id").and_then(Value::as_str) == Some(config_id))?;
-    option.get("currentValue").and_then(Value::as_str).map(str::to_string)
-}
-
-fn emit_acp_commands(update: &Value, tx: &crate::queue::Sender<Event>) {
-    let Some(list) = update.get("availableCommands").and_then(Value::as_array) else {
-        let _ = tx.send(Event::Commands { status: "unknown".into(), commands: Vec::new() });
-        return;
-    };
-    let mut commands = Vec::new();
-    for item in list {
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if name.is_empty() || name.contains(['/', '\\', '\n', '\r', ' ']) {
-            continue;
-        }
-        commands.push(OfferedCommand {
-            id: name.to_string(),
-            name: name.to_string(),
-            description: item.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
-            input_hint: item.pointer("/input/hint").and_then(Value::as_str).map(str::to_string),
-        });
-    }
-    let _ = tx.send(Event::Commands { status: "advertised".into(), commands });
-}
-
-fn emit_acp_modes(a: &mut Acp, result: &Value, tx: &crate::queue::Sender<Event>) {
-    if a.config_options_present {
-        let _=tx.send(Event::Modes{current_id:a.actual_mode.clone(),available:a.mode_choices.clone(),route:a.mode_route.clone()});return;
-    }
-    let Some(modes) = result.get("modes") else { return; };
-    let current_id = modes.get("currentModeId").and_then(Value::as_str).unwrap_or("").to_string();
-    let mut available = Vec::new();
-    if let Some(list) = modes.get("availableModes").and_then(Value::as_array) {
-        for item in list {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-            if id.is_empty() { continue; }
-            available.push(OfferedMode {
-                id: id.to_string(),
-                name: item.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
-                description: item.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
-            });
-        }
-    }
-    a.actual_mode=current_id.clone();a.mode_choices=available.clone();a.mode_config_id.clear();
-    a.mode_route=if available.is_empty() {String::new()}else{"session/set_mode".into()};
-    let _ = tx.send(Event::Modes { current_id, available, route:a.mode_route.clone() });
-}
-
-fn emit_acp_catalog(a: &Acp, tx: &crate::queue::Sender<Event>) {
-    let _ = tx.send(Event::Catalog {
-        provider: a.provider.clone(),
-        models: a.models.clone(),
-        efforts: a.efforts.clone(),
-        current_model: a.actual_model.clone(),
-        current_effort: a.actual_effort.clone(),
-        observed: !a.actual_model.is_empty() || !a.actual_effort.is_empty(),
-    });
-}
-
 fn handle_notification(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = v.get("params").cloned().unwrap_or(Value::Null);
     match l {
         Live::Codex(c) => handle_codex_notification(c, method, &params, tx, diag),
-        Live::Acp(a) => handle_acp_notification(a, method, &params, tx),
     }
 }
 
@@ -3234,6 +3228,26 @@ fn handle_codex_notification(
     tx: &crate::queue::Sender<Event>,
     diag: &mut DiagEmitter,
 ) {
+    // A second client (the native TUI) can start a new thread after `/clear`.
+    // The notification carries the new native ID; rebind before the ordinary
+    // thread filter drops it as "another thread".
+    if method == "thread/started" {
+        let id = p
+            .get("threadId")
+            .and_then(Value::as_str)
+            .or_else(|| p.get("thread").and_then(|thread| thread.get("id")).and_then(Value::as_str));
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            if c.thread_id.as_deref() != Some(id) {
+                c.thread_id = Some(id.to_string());
+                c.turn_id = None;
+                c.busy = false;
+                c.current_attempt = None;
+                let _ = tx.send(Event::SessionReady { native_id: id.to_string() });
+                let _ = tx.send(Event::Status("Native thread switched by another client".into()));
+            }
+        }
+        return;
+    }
     if p.get("threadId").and_then(Value::as_str).is_some_and(|id| c.thread_id.as_deref() != Some(id)) { return; }
     if method.starts_with("item/") && p.get("turnId").and_then(Value::as_str) != c.turn_id.as_deref() { return; }
     if method.starts_with("item/") {
@@ -3321,6 +3335,7 @@ fn handle_codex_notification(
             if !matches!(typ,""|"agentMessage"|"reasoning"|"userMessage"|"hookPrompt") {emit_tool_activity(tx,id,true);}
             match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                 "agentMessage" => {
+                    send_display_policy(tx, id, &item);
                     let _ = tx.send(Event::AssistantStart { id: id.into() });
                 }
                 "reasoning" => {
@@ -3389,7 +3404,17 @@ fn handle_codex_notification(
             let item = p.get("item").cloned().unwrap_or(Value::Null);
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if typ == "agentMessage" {
+            if typ == "contextCompaction" {
+                let thread_id = p.get("threadId").and_then(Value::as_str).unwrap_or("");
+                if !id.is_empty() && !thread_id.is_empty() {
+                    let _ = tx.send(Event::ContextCompacted {
+                        thread_id: thread_id.into(),
+                        item_id: id.into(),
+                        source: "item/completed".into(),
+                    });
+                }
+            } else if typ == "agentMessage" {
+                send_display_policy(tx, id, &item);
                 let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 let _ = tx.send(Event::AssistantDone {
                     id: id.into(),
@@ -3537,212 +3562,9 @@ fn handle_codex_notification(
     }
 }
 
-fn handle_acp_notification(a: &mut Acp, method: &str, p: &Value, tx: &crate::queue::Sender<Event>) {
-    if method == "session/update" {
-        if p.get("sessionId").and_then(Value::as_str) != a.session_id.as_deref() { return; }
-        let update = p.get("update").cloned().unwrap_or(Value::Null);
-        handle_acp_update(a, &update, tx);
-    } else if method == "_x.ai/session_notification" {
-        let update = p.get("update").cloned().unwrap_or(Value::Null);
-        let kind = update
-            .get("sessionUpdate")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if kind == "turn_completed" && a.busy && a.cancel_deadline.is_some() {
-            // The explicit prompt response is authoritative; this only keeps
-            // the cancel window from becoming a false unknown.
-            a.cancel_deadline = Some(Instant::now() + Duration::from_secs(30));
-        }
-    } else if method == "_x.ai/models/update" {
-        let mut fake = Value::Object(Default::default());
-        fake["configOptions"] = json!([]);
-        // Grok's update has availableModels but no configOptions; preserve the
-        // current menu and let config_option_update drive changes.
-        let _ = &mut fake;
-        if let Some(arr) = p.get("availableModels").and_then(|v| v.as_array()) {
-            let mut models = Vec::new();
-            for m in arr {
-                let id = m.get("modelId").and_then(|v| v.as_str()).unwrap_or("");
-                if id.is_empty() {
-                    continue;
-                }
-                models.push(ModelChoice {
-                    id: id.into(),
-                    label: m.get("name").and_then(|v| v.as_str()).unwrap_or(id).into(),
-                    detail: m
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .into(),
-                    efforts: a.efforts.clone(),
-                    default_effort: a.selected_effort.clone(),
-                });
-            }
-            if !models.is_empty() {
-                a.models = models;
-                if a.selected_model.is_empty() && !a.actual_model.is_empty() {
-                    a.selected_model = a.actual_model.clone();
-                }
-                emit_acp_catalog(a, tx);
-            }
-        }
-    }
-}
-
 fn emit_tool_activity(tx:&crate::queue::Sender<Event>,id:&str,pending:bool) {
     let id=(!id.is_empty()&&id.len()<=512).then(||id.to_string());
     let _=tx.send(Event::ToolActivity{id,pending});
-}
-
-fn handle_acp_update(a: &mut Acp, u: &Value, tx: &crate::queue::Sender<Event>) {
-    let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "agent_message_chunk" => {
-            let text = u
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if text.is_empty() {
-                return;
-            }
-            let id = u
-                .get("messageId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| a.current_assistant.clone())
-                .unwrap_or_else(|| {
-                    a.assistant_counter += 1;
-                    crate::model::new_id("acp-assistant")
-                });
-            if a.current_assistant.as_deref() != Some(id.as_str()) {
-                a.current_assistant = Some(id.clone());
-                a.current_thought = None;
-                a.current_thought_text.clear();
-                let _ = tx.send(Event::AssistantStart { id: id.clone() });
-            }
-            let _ = tx.send(Event::AssistantDelta {
-                id,
-                delta: text.to_string(),
-            });
-        }
-        "agent_thought_chunk" => {
-            let text = u
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if text.is_empty() {
-                return;
-            }
-            let id = a
-                .current_thought
-                .clone()
-                .unwrap_or_else(|| {
-                    a.thought_counter += 1;
-                    a.current_thought_text.clear();
-                    crate::model::new_id("thought")
-                });
-            a.current_thought = Some(id.clone());
-            a.current_thought_text.push_str(text);
-            let _ = tx.send(Event::Tool {
-                evidence: None,
-                id,
-                title: "thought".into(),
-                detail: truncate(&a.current_thought_text, 2400),
-                status: "running".into(),
-            });
-        }
-        "tool_call" | "tool_call_update" => {
-            a.current_thought = None;
-            a.current_thought_text.clear();
-            let call = u.get("toolCall").cloned().unwrap_or_else(|| u.clone());
-            let id = call
-                .get("toolCallId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool");
-            let title = call
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let status = call
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("running");
-            let actual_id=call.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-            let pending=!matches!(status,"completed"|"done"|"failed"|"error"|"cancelled"|"rejected"|"denied");
-            emit_tool_activity(tx,actual_id,pending);
-            let detail = call
-                .get("content")
-                .map(|v| v.to_string())
-                .or_else(|| call.get("rawInput").map(|v| v.to_string()))
-                .unwrap_or_default();
-            a.tool_titles.insert(id.to_string(), title.clone());
-            let _ = tx.send(Event::Tool {
-                evidence: command_evidence(&call, &format!("{}/tool_call/exitCode", a.provider), !pending),
-                id: id.into(),
-                title,
-                detail: truncate(&detail, 1600),
-                status: status.into(),
-            });
-        }
-        "config_option_update" => {
-            apply_acp_config(a, u);
-            emit_acp_modes(a,u,tx);
-            emit_acp_catalog(a, tx);
-        }
-        "usage_update" => {
-            let used = u.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
-            let size = u.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            let _ = tx.send(Event::Context { used, size });
-        }
-        "session_info_update" => {
-            let title = u
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if !title.is_empty() {
-                let _ = tx.send(Event::Notice(format!("сессия: {title}")));
-            }
-        }
-        "available_commands_update" => emit_acp_commands(u, tx),
-        "current_mode_update" => {
-            if a.config_options_present {return;}
-            let id = u.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
-            a.actual_mode=id.to_string();
-            if id.is_empty() {
-                let _ = tx.send(Event::ModeCurrent { id: String::new() });
-            } else {
-                let _ = tx.send(Event::ModeCurrent { id: id.to_string() });
-            }
-        }
-        "user_message_chunk" => {}
-        "plan" => {
-            let entries = u
-                .get("entries")
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-            let _ = tx.send(Event::Tool {
-                evidence: None,
-                id: "plan".into(),
-                title: "plan".into(),
-                detail: truncate(&entries, 2000),
-                status: "info".into(),
-            });
-        }
-        "" => {}
-        other => {
-            let _ = tx.send(Event::Tool {
-                evidence: None,
-                id: format!("event-{other}"),
-                title: other.into(),
-                detail: truncate(&u.to_string(), 1200),
-                status: "info".into(),
-            });
-        }
-    }
 }
 
 fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>) {
@@ -3819,66 +3641,6 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event
                 }
             }
         }
-        Live::Acp(a) => {
-            if method == "session/request_permission" {
-                if params.get("sessionId").and_then(Value::as_str) != a.session_id.as_deref() { return; }
-                let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
-                let title = call
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Запрос разрешения")
-                    .to_string();
-                let detail = serde_json::to_string_pretty(&call).unwrap_or_else(|_| "неизвестная операция".into());
-                let mut options = Vec::new();
-                if let Some(list) = params.get("options").and_then(|v| v.as_array()) {
-                    for o in list {
-                        let oid = o.get("optionId").and_then(|v| v.as_str()).unwrap_or("");
-                        if oid.is_empty() {
-                            continue;
-                        }
-                        options.push(PermissionOption {
-                            id: oid.to_string(),
-                            kind: o.get("kind").and_then(Value::as_str).unwrap_or("").into(),
-                            label: o
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(oid)
-                                .to_string(),
-                        });
-                    }
-                }
-                if options.is_empty() {
-                    options.push(PermissionOption {
-                        id: "cancelled".into(),
-                        label: "Отменить".into(),
-                        kind: "reject_once".into(),
-                    });
-                }
-                let key = id.to_string();
-                a.permissions.insert(
-                    key.clone(),
-                    PermissionEntry {
-                        id: id.clone(),
-                        kind: PermissionKind::Acp,
-                        method: method.clone(),
-                    },
-                );
-                let _ = tx.send(Event::Permission(PermissionRequest {
-                    id: key,
-                    title,
-                    detail,
-                    options,
-                }));
-            } else {
-                let _ = tx.send(Event::Notice(format!(
-                    "необработанный запрос ACP: {method}"
-                )));
-                let _ = a.proc.write(&acp_message(json!({
-                    "id": id,
-                    "error": {"code": -32601, "message": format!("unsupported: {method}")}
-                })));
-            }
-        }
     }
 }
 
@@ -3902,7 +3664,6 @@ fn respond_codex_permission(c: &mut Codex, key: &str, option: &str, tx: &crate::
                 json!({"permissions": {}, "scope": "turn"})
             }
         }
-        PermissionKind::Acp => json!({}),
     };
     let msg = codex_message(json!({"id": entry.id, "result": result}));
     let method = entry.method.clone();
@@ -3961,26 +3722,6 @@ fn codex_approval_options(method: &str, params: &Value) -> Vec<PermissionOption>
     options
 }
 
-fn respond_acp_permission(a: &mut Acp, key: &str, option: &str, tx: &crate::queue::Sender<Event>) {
-    let Some(entry) = a.permissions.get(key) else {
-        let _ = tx.send(Event::Error("запрос разрешения уже неактуален".into()));
-        return;
-    };
-    let result = if option == "cancelled" {
-        json!({"outcome": {"outcome": "cancelled"}})
-    } else {
-        json!({"outcome": {"outcome": "selected", "optionId": option}})
-    };
-    let msg = acp_message(json!({"id": entry.id, "result": result}));
-    if let Err(e) = a.proc.write(&msg) {
-        let _ = tx.send(Event::Error(format!("ответ на разрешение: {e}")));
-    } else {
-        a.permissions.remove(key);
-        let _ = tx.send(Event::PermissionResolved { id: key.into() });
-        let _ = tx.send(Event::Notice(format!("разрешение: {option}")));
-    }
-}
-
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -4018,6 +3759,7 @@ pub(crate) mod test_support {
             model_efforts: HashMap::new(),
             permissions: HashMap::new(),
             timing: Timing::default(),
+            turn_components: None,
         }
     }
 
@@ -4110,31 +3852,85 @@ pub(crate) mod test_support {
         events.extend(diag.drain().into_iter().map(Event::Diagnostic));
         events
     }
-
-    /// Sibling-test wrapper that does not require access to private Codex
-    /// fields.
-    pub(crate) fn run_codex_active_turn_fixture_events(
-        home: &Path,
-        stdout_lines: &[&str],
-        stderr_lines: &[&str],
-        epoch: u64,
-        turn_id: &str,
-        attempt: &str,
-    ) -> Vec<Event> {
-        let turn_id = turn_id.to_string();
-        let attempt = attempt.to_string();
-        run_codex_fixture_events(home, stdout_lines, stderr_lines, epoch, move |c| {
-            c.thread_id = Some("thread-1".into());
-            c.turn_id = Some(turn_id);
-            c.current_attempt = Some(attempt);
-            c.busy = true;
-        })
-    }
 }
 
 #[cfg(test)]
+#[allow(irrefutable_let_patterns)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_serialized_turn_is_unwritten_and_keeps_its_request_id() {
+        let mut actor = test_support::test_codex(unreachable_proc());
+        actor.thread_id = Some("actual-thread".into());
+        let original_id = actor.next_id;
+        let mut live = Live::Codex(actor);
+        let (tx, rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        // Newlines double in the JSON string; testing the raw prompt length misses this boundary.
+        handle_command(&mut live, Command::Prompt {
+            attempt_id: "large-attempt".into(),
+            text: "\n".repeat(crate::attachments::NATIVE_STDIN_FRAME_BYTES / 2),
+            model: "m".into(),
+            effort: "low".into(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnUnwritten {attempt_id, ..} if attempt_id == "large-attempt")));
+        assert!(!events.iter().any(|event| matches!(event, Event::WriterObserved { .. })));
+        let Live::Codex(actor) = live else { unreachable!() };
+        assert_eq!(actor.next_id, original_id);
+        assert!(!actor.pending.contains_key(&original_id));
+        assert!(actor.current_attempt.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn socket_turn_above_stdio_limit_uses_websocket_payload_length() {
+        let text = "x".repeat(crate::attachments::NATIVE_STDIN_FRAME_BYTES);
+        let frame = crate::attachments::CodexStdioFrame {
+            id: 17, thread_id: "t", model: "m", effort: "low", input_text: &text,
+        };
+        assert!(admit_codex_input(&frame, false).is_err());
+        let wire = codex_message(json!({"id": 17, "method":"turn/start", "params":{
+            "threadId":"t", "model":"m", "effort":"low",
+            "input":[{"type":"text","text":text,"text_elements":[]}]
+        }}));
+        assert_eq!(admit_codex_input(&frame, true).unwrap(), serde_json::to_vec(&wire).unwrap().len());
+    }
+
+    #[test]
+    fn codex_uncertain_write_observes_actual_writer_address_not_old_context() {
+        use fractal_control::transport::FaultKind;
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.thread_id = Some("thread-actual".into());
+        c.selected_model = "m".into();
+        c.selected_effort = "low".into();
+        c.actual_model = "m".into();
+        c.actual_effort = "low".into();
+        c.proc.stdin.fault.fail(FaultKind::WriteFailed, 0);
+        let (tx, rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut Live::Codex(c), Command::Prompt {
+            attempt_id: "attempt-writer".into(),
+            text: "task".into(),
+            model: "m".into(),
+            effort: "low".into(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        let observed = events.iter().find_map(|event| match event {
+            Event::WriterObserved { stage, attempt_id, thread_id, components } => Some((stage, attempt_id, thread_id, components)),
+            _ => None,
+        }).expect("uncertain write did not emit writer observation");
+        assert_eq!(observed.0, "possibly-submitted");
+        assert_eq!(observed.1, "attempt-writer");
+        assert_eq!(observed.2, "thread-actual");
+        assert_eq!(observed.3.as_ref().map(|components| components.thread_id.as_str()), Some("thread-actual"));
+        assert!(events.iter().any(|event| matches!(event, Event::TurnDone { status, .. } if status == "unknown")));
+        assert!(!events.iter().any(|event| matches!(event, Event::TurnStarted { .. } | Event::TurnAccepted { .. })));
+        assert!(!events.iter().any(|event| matches!(event, Event::Status(text) if text == "Ход отправлен")));
+    }
 
     #[test]
     fn codex_approval_uses_only_reported_supported_decisions_and_rejects_unoffered_reply() {
@@ -4188,14 +3984,9 @@ mod tests {
 
     #[test]
     fn foreign_or_unattributable_native_updates_do_not_enter_current_turn() {
+        // Consumer boundary: only an update attributable to the bound native
+        // thread and turn may start an assistant message or a delta.
         let (tx, rx) = event_channel();
-        let mut acp = test_acp();
-        let update = json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":"current reply"}});
-        handle_acp_notification(&mut acp, "session/update", &json!({"sessionId":"foreign","update":update}), &tx);
-        handle_acp_notification(&mut acp, "session/update", &json!({"update":update}), &tx);
-        assert!(rx.try_recv().is_err());
-        handle_acp_notification(&mut acp, "session/update", &json!({"sessionId":"s","update":update}), &tx);
-        assert!(rx.try_iter().any(|event| matches!(event, Event::AssistantDelta { delta, .. } if delta == "current reply")));
         let mut codex = test_support::test_codex(unreachable_proc());
         codex.thread_id = Some("thread".into());
         codex.turn_id = Some("turn".into());
@@ -4208,6 +3999,235 @@ mod tests {
     }
 
     #[test]
+    fn account_read_classification_stays_bounded_and_secret_free() {
+        assert_eq!(classify_account_read(&json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true})).0, "ok");
+        assert_eq!(classify_account_read(&json!({"account":null,"requiresOpenaiAuth":true})).0, "login_required");
+        assert_eq!(classify_account_read(&json!({"account":null,"requiresOpenaiAuth":false})).0, "ok");
+        assert_eq!(classify_account_read(&json!({})).0, "unknown");
+        assert!(is_auth_error(&json!({"code":401}), Some(401)));
+        assert!(is_auth_error(&json!({"data":{"codexErrorInfo":"unauthorized"}}), None));
+        assert!(is_auth_error(&json!({"data":"unauthorized"}), None));
+        assert!(!is_auth_error(&json!({"data":{"message":"unauthorized"}}), Some(-32603)));
+    }
+
+    #[test]
+    fn stale_bare_input_fence_is_unwritten_before_any_write() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.thread_id = Some("thread-1".into());
+        c.current_attempt = Some("attempt-1".into());
+        let fence = E1Fence::with_epoch(None, Arc::new(AtomicU64::new(0)));
+        fence.set_identity(1, 2, 1);
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::PromptInput {
+            attempt_id: "attempt-1".into(),
+            text: "stale bare input".into(),
+            memo: None,
+            mark: None,
+            fence,
+            input: InputIdentity {
+                attempt_id: "attempt-1".into(),
+                owner_epoch: 1,
+                client_generation: 1,
+                context_generation: 1,
+                connection_id: "session/1".into(),
+                thread_id: "thread-1".into(),
+            },
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnUnwritten { attempt_id, .. } if attempt_id == "attempt-1")));
+        let Live::Codex(c) = &live else { unreachable!() };
+        assert!(c.pending.is_empty(), "stale input reached the pending/write RPC");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_prompt_input_does_not_reach_mock_wire_and_control_does() {
+        let home = test_home("fractal-input-barrier");
+        let marker = home.join("wire.txt");
+        let marker_py = marker.to_string_lossy().replace('\\', "/");
+        let body = format!(
+            "import sys\nf=open(r'{marker_py}','a')\nfor line in sys.stdin:\n f.write(line); f.flush()\n"
+        );
+        let mut peer = python_peer(&home, &body);
+        peer.creation_flags(CREATE_NO_WINDOW);
+        let (proto_tx, _proto_rx) = wire_channel();
+        let (diag_tx, _diag_rx) = mpsc::sync_channel(DIAG_WIRE_CAPACITY);
+        let mut codex = test_support::test_codex(spawn_command(
+            peer, "codex", &home.to_string_lossy(), 1, &home,
+            &proto_tx, &diag_tx, &Arc::new(AtomicU64::new(0)),
+        ).unwrap());
+        codex.thread_id = Some("thread-1".into());
+        codex.current_attempt = Some("attempt-1".into());
+        let fence = E1Fence::with_epoch(None, Arc::new(AtomicU64::new(0)));
+        fence.set_identity(1, 9, 1);
+        let mut live = Live::Codex(codex);
+        let (tx, _rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        let identity = |generation: u64| InputIdentity {
+            attempt_id: "attempt-1".into(),
+            owner_epoch: 1,
+            client_generation: generation,
+            context_generation: 1,
+            connection_id: "session/1".into(),
+            thread_id: "thread-1".into(),
+        };
+        handle_command(&mut live, Command::PromptInput {
+            attempt_id: "attempt-1".into(),
+            text: "STALE-MUST-NOT-WRITE".into(),
+            memo: None,
+            mark: None,
+            fence: fence.clone(),
+            input: identity(8),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!marker.exists() || std::fs::read_to_string(&marker).unwrap().is_empty());
+        handle_command(&mut live, Command::PromptInput {
+            attempt_id: "attempt-1".into(),
+            text: "VALID-CONTROL".into(),
+            memo: None,
+            mark: None,
+            fence,
+            input: identity(9),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = String::new();
+        while Instant::now() < deadline {
+            seen = std::fs::read_to_string(&marker).unwrap_or_default();
+            if seen.contains("VALID-CONTROL") { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(seen.contains("VALID-CONTROL"), "control never reached mock wire: {seen:?}");
+        assert!(!seen.contains("STALE-MUST-NOT-WRITE"), "stale input reached mock wire: {seen:?}");
+        if let Live::Codex(c) = &mut live { c.proc.kill(); }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn plain_prompt_without_e1_blocks_does_not_emit_thread_omission() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.thread_id = Some("thread-1".into());
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::Prompt {
+            attempt_id: "attempt-1".into(),
+            text: "ordinary".into(),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &tx, &mut diag);
+        assert!(!rx.try_iter().any(|event| matches!(event, Event::E1Omission { .. })));
+    }
+
+    #[test]
+    fn turn_input_composes_memo_and_mark_independently() {
+        assert_eq!(
+            compose_turn_input(Some("memo"), Some("mark"), "user"),
+            "memo\n\nmark\n\nuser"
+        );
+        assert_eq!(
+            compose_turn_input(None, Some("mark"), "user"),
+            "mark\n\nuser"
+        );
+        assert_eq!(
+            compose_turn_input(Some("memo"), None, "user"),
+            "memo\n\nuser"
+        );
+    }
+
+    #[test]
+    fn matched_account_read_emits_bounded_provider_observation() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.pending.insert(1, PendingRequest::capture(Pending::CodexAccount, c.proc.epoch, None));
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_response(
+            &mut live,
+            1,
+            json!({"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}),
+            &tx,
+            &mut diag,
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        let account = events.iter().find_map(|event| match event {
+            Event::ProviderAccount { auth, source, .. } => Some((auth.clone(), source.clone())),
+            _ => None,
+        }).expect("account observation");
+        assert_eq!(account, ("ok".into(), "native-account-read".into()));
+    }
+
+    #[test]
+    fn account_read_auth_error_is_login_required_not_unknown() {
+        for (error, expected) in [
+            (json!({"id":1,"error":{"code":401}}), "login_required"),
+            (json!({"id":1,"error":{"code":-32603}}), "unknown"),
+        ] {
+            let (tx, rx) = event_channel();
+            let mut c = test_support::test_codex(unreachable_proc());
+            c.pending.insert(1, PendingRequest::capture(Pending::CodexAccount, c.proc.epoch, None));
+            let mut live = Live::Codex(c);
+            let mut diag = DiagEmitter::new();
+            handle_response(&mut live, 1, error, &tx, &mut diag);
+            let auth = rx.try_iter().find_map(|event| match event {
+                Event::ProviderAccount { auth, .. } => Some(auth),
+                _ => None,
+            }).expect("account observation");
+            assert_eq!(auth, expected);
+        }
+    }
+
+    #[test]
+    fn matched_turn_response_exposes_actual_pending_components() {
+        let (tx, rx) = event_channel();
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.current_attempt = Some("attempt-1".into());
+        let components = TurnComponents {
+            memo: None,
+            mark: None,
+            thread_id: "thread-1".into(),
+            input_sha256: "actual-input-sha".into(),
+            input_bytes: 17,
+        };
+        c.pending.insert(1, PendingRequest::capture_with_components(
+            Pending::CodexTurn,
+            c.proc.epoch,
+            Some("attempt-1".into()),
+            Some(components),
+        ));
+        let mut live = Live::Codex(c);
+        let mut diag = DiagEmitter::new();
+        handle_response(
+            &mut live,
+            1,
+            json!({"id":1,"result":{"turn":{"id":"turn-1"}}}),
+            &tx,
+            &mut diag,
+        );
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Event::TurnStarted { turn_id, .. } if turn_id == "turn-1")));
+        let accepted = events.iter().find_map(|event| match event {
+            Event::TurnAccepted { components: Some(components), .. } => Some(components),
+            _ => None,
+        }).expect("exact ACK with pending components");
+        assert_eq!(accepted.input_sha256, "actual-input-sha");
+        assert_eq!(accepted.input_bytes, 17);
+        assert_eq!(accepted.thread_id, "thread-1");
+        assert!(accepted.memo.is_none() && accepted.mark.is_none());
+    }
+
+    #[test]
     fn missing_or_unknown_native_terminal_is_unknown_and_permission_failure_stays_pending() {
         let (tx, rx) = event_channel();
         let mut c = test_support::test_codex(unreachable_proc());
@@ -4216,18 +4236,19 @@ mod tests {
         let mut diag = DiagEmitter::new();
         handle_codex_notification(&mut c, "turn/completed", &json!({"turn":{"id":"t"}}), &tx, &mut diag);
         assert!(rx.try_iter().any(|e| matches!(e, Event::TurnDone { status, .. } if status == "unknown")));
-        for result in [json!({}), json!({"stopReason":"future-stop-reason"})] {
-            let mut a = test_acp();
-            a.current_attempt = Some("a".into());
-            a.pending.insert(1, PendingRequest::capture(Pending::AcpPrompt, a.proc.epoch, Some("a".into())));
-            let mut live = Live::Acp(a);
-            handle_response(&mut live, 1, json!({"id":1,"result":result}), &tx, &mut diag);
-            assert!(rx.try_iter().any(|e| matches!(e, Event::TurnDone { status, .. } if status == "unknown")));
-        }
         c.permissions.insert("p".into(), PermissionEntry { id:json!(9), kind:PermissionKind::CodexCommand { allowed:vec!["accept".into()] }, method:"approval".into() });
         respond_codex_permission(&mut c, "p", "accept", &tx);
         assert!(c.permissions.contains_key("p"));
         assert!(!rx.try_iter().any(|e| matches!(e, Event::PermissionResolved { .. })));
+    }
+
+    #[test]
+    fn codex_launch_profile_order_is_argv_then_fractal_then_inherited() {
+        let argv = vec!["fractal".into(), "--codex-home".into(), "argv-profile".into()];
+        assert_eq!(codex_profile_from(&argv, Some("fractal-profile"), Some("inherited-profile")), "argv-profile");
+        assert_eq!(codex_profile_from(&[], Some("fractal-profile"), Some("inherited-profile")), "fractal-profile");
+        assert_eq!(codex_profile_from(&[], None, Some("inherited-profile")), "inherited-profile");
+        assert_eq!(codex_profile_from(&[], None, None), "default");
     }
 
     #[test]
@@ -4329,14 +4350,26 @@ mod tests {
             model_efforts: HashMap::new(),
             permissions: HashMap::new(),
             timing: Timing::default(),
+            turn_components: None,
         };
         parse_codex_models_page(
             &mut c,
-            &json!({"data":[{"id":"m1","displayName":"Model 1","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}]}),
+            &json!({"data":[
+                {"id":"m1","displayName":"Model 1","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]},
+                {"id":"auto-review","displayName":"Auto Review","hidden":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}
+            ]}),
         );
+        assert_eq!(c.models.len(), 1, "hidden native rows never enter the ordinary picker");
         let m = &c.models[0];
+        assert_eq!(m.id, "m1");
+        assert_eq!(m.label, "Model 1", "hidden marker is not part of a public label");
         assert_eq!(m.efforts.len(), 2);
         assert_eq!(m.default_effort, "low");
+        parse_codex_models_page(
+            &mut c,
+            &json!({"data":[{"id":"m1","displayName":"Model 1","hidden":true,"defaultReasoningEffort":"low","supportedReasoningEfforts":[]}]}),
+        );
+        assert!(c.models.is_empty(), "a row that becomes hidden is removed from the public catalog");
     }
 
     #[test]
@@ -4352,147 +4385,29 @@ mod tests {
         assert_eq!(policy,"unknown");assert!(!confirmed_limited);assert!(!reason.contains("arbitrary-private"));
     }
 
-    fn test_acp() -> Acp {
-        Acp {
-            proc: unreachable_proc(),
-            provider: "dsh".into(),
-            cwd: ".".into(),
-            next_id: 1,
-            pending: HashMap::new(),
-            session_id: Some("s".into()),
-            current_attempt: None,
-            busy: false,
-            cancel_pending: false,
-            cancel_deadline: None,
-            selected_model: String::new(),
-            selected_effort: String::new(),
-            actual_model: String::new(),
-            actual_effort: String::new(),
-            resume: None,
-            resume_id: None,
-            models: Vec::new(),
-            efforts: Vec::new(),
-            model_config_id: "model".into(),
-            effort_config_id: "reasoning_effort".into(),
-            config_options_present:false,mode_config_id:String::new(),actual_mode:String::new(),mode_choices:Vec::new(),mode_route:String::new(),inflight_mode:None,expected_mode:String::new(),
-            pending_prompt: None,
-                pending_reference: None,
-            pending_configs: VecDeque::new(),
-            inflight_config: None,
-            permissions: HashMap::new(),
-            assistant_counter: 0,
-            current_assistant: None,
-            thought_counter: 0,
-            current_thought: None,
-            current_thought_text: String::new(),
-            tool_titles: HashMap::new(),
-            timing: Timing::default(),
-        }
-    }
-
     #[test]
-    fn acp_config_flattens_groups_and_keeps_opaque_values() {
-        let mut a = test_acp();
-        apply_acp_config(
-            &mut a,
-            &json!({"configOptions":[
-                {"id":"model","category":"model","currentValue":"g1","options":[
-                    {"group":"G","name":"G","options":[{"value":"g1","name":"one"},{"value":"g2","name":"two"}]}
-                ]},
-                {"id":"reasoning_effort","category":"thought_level","currentValue":"high","options":[
-                    {"value":"low","name":"Low"},{"value":"high","name":"High"}
-                ]}
-            ]}),
-        );
-        assert_eq!(a.models.len(), 2);
-        assert_eq!(a.models[0].id, "g1");
-        assert_eq!(a.models[0].label, "G / one");
-        assert_eq!(a.models[0].efforts.len(), 2);
-        assert_eq!(a.selected_effort, "high");
-    }
-
-    #[test]
-    fn acp_modes_prefer_actual_config_options_and_do_not_infer_permission_scope() {
-        let mut a=test_acp();a.models.push(ModelChoice{id:"from-init".into(),label:String::new(),detail:String::new(),efforts:vec![],default_effort:String::new()});
-        let (tx,rx)=event_channel();
-        emit_acp_modes(&mut a,&json!({"modes":{"currentModeId":"ask","availableModes":[{"id":"ask"},{"id":"code"}]}}),&tx);
-        assert!(matches!(rx.try_recv().unwrap(),Event::Modes{route,..} if route=="session/set_mode"),"initialize models do not mean configOptions were offered");
-        let full=json!({"configOptions":[{"id":"opaque.mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"code"},{"value":7}]}],"modes":{"currentModeId":"legacy-stale","availableModes":[{"id":"legacy-stale"}]}});
-        apply_acp_config(&mut a,&full);emit_acp_modes(&mut a,&full,&tx);
-        let Event::Modes{current_id,available,route}=rx.try_recv().unwrap() else {panic!("mode menu missing")};
-        assert_eq!(current_id,"ask");assert_eq!(route,"session/set_config_option");assert_eq!(available.len(),2);assert_eq!(a.mode_config_id,"opaque.mode");
-        handle_acp_update(&mut a,&json!({"sessionUpdate":"current_mode_update","currentModeId":"legacy-stale"}),&tx);assert!(rx.try_recv().is_err());
-        apply_acp_config(&mut a,&json!({"configOptions":[]}));emit_acp_modes(&mut a,&full,&tx);
-        assert!(matches!(rx.try_recv().unwrap(),Event::Modes{current_id,available,route} if current_id.is_empty()&&available.is_empty()&&route.is_empty()));
-    }
-
-    #[test]
-    fn acp_config_mode_uses_exact_wire_id_and_requires_native_current_value() {
-        let home=test_home("fractal-acp-native-mode");
-        let body=r#"import json,sys
-r=json.loads(sys.stdin.readline())
-assert r['method']=='session/set_config_option'
-assert r['params']=={'sessionId':'s','configId':'opaque.mode','value':'code'}
-print(json.dumps({'id':r['id'],'result':{'configOptions':[{'id':'opaque.mode','category':'mode','type':'select','currentValue':'code','options':[{'value':'ask'},{'value':'code'}]}]}}),flush=True)
-"#;
-        let mut peer=python_peer(&home,body);#[cfg(windows)] peer.creation_flags(CREATE_NO_WINDOW);
-        let (proto_tx,proto_rx)=wire_channel();let (diag_tx,diag_rx)=mpsc::sync_channel(DIAG_WIRE_CAPACITY);
-        let proc=spawn_command(peer,"grok",&home.to_string_lossy(),8,&home,&proto_tx,&diag_tx,&Arc::new(AtomicU64::new(0))).unwrap();
-        let mut a=test_acp();a.proc=proc;
-        apply_acp_config(&mut a,&json!({"configOptions":[{"id":"opaque.mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"code"}]}]}));
-        let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();let mut actor=Live::Acp(a);
-        handle_command(&mut actor,Command::SetMode{mode_id:"code".into()},&tx,&mut diag);
-        let Live::Acp(a)=&actor else {unreachable!()};assert_eq!(a.actual_mode,"ask","request labels cannot change observed mode");
-        let mut live=Some(actor);let deadline=Instant::now()+Duration::from_secs(4);
-        let mut observed=false;
-        while Instant::now()<deadline&&!observed {
-            if let Ok(wire)=proto_rx.recv_timeout(Duration::from_millis(50)){handle_wire(&mut live,wire,&mut diag,&tx);}
-            while let Ok(wire)=diag_rx.try_recv(){handle_wire(&mut live,wire,&mut diag,&tx);}
-            for event in rx.try_iter() {
-                if matches!(event,Event::Modes{ref current_id,ref route,..} if current_id=="code"&&route=="session/set_config_option"){observed=true;}
-                assert!(!matches!(event,Event::TurnStarted{..}|Event::NativeTerminal{..}),"mode selection started a model");
-            }
-        }
-        assert!(observed,"native currentValue did not reach the mode consumer");drop(live);
-        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn stale_native_mode_response_cannot_overwrite_the_current_request() {
-        let mut a=test_acp();a.inflight_mode=Some((8,"opaque.mode".into(),"code".into()));a.actual_mode="ask".into();
-        a.pending.insert(7,PendingRequest::capture(Pending::AcpSetMode,a.proc.epoch,None));
-        let mut live=Live::Acp(a);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
-        handle_response(&mut live,7,json!({"error":{"code":-1}}),&tx,&mut diag);
-        let Live::Acp(a)=live else {unreachable!()};assert_eq!(a.actual_mode,"ask");assert_eq!(a.inflight_mode.unwrap().0,8);assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn acp_prompt_waits_for_mode_rpc_even_if_the_old_effective_choice_matches() {
-        let home=test_home("fractal-mode-settlement");let mut a=test_acp();a.proc=readable_stdin_peer(&home,9);
-        a.actual_mode="code".into();a.actual_model="m".into();a.next_id=2;
-        a.inflight_mode=Some((1,"opaque.mode".into(),"code".into()));
-        a.pending.insert(1,PendingRequest::capture(Pending::AcpSetMode,9,None));
-        let mut live=Live::Acp(a);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
-        handle_command(&mut live,Command::Prompt{attempt_id:"guarded".into(),text:"user text".into(),model:"m".into(),effort:String::new(),expected_mode:"code".into()},&tx,&mut diag);
-        let Live::Acp(a)=&live else {unreachable!()};assert_eq!(a.next_id,2);assert!(!a.busy);assert!(a.pending_prompt.is_some());
-        handle_response(&mut live,1,json!({"result":{"configOptions":[{"id":"opaque.mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"code"}]}]}}),&tx,&mut diag);
-        let Live::Acp(a)=&live else {unreachable!()};assert!(a.busy);assert_eq!(a.next_id,3);assert!(a.pending.get(&2).is_some_and(|p|matches!(p.kind,Pending::AcpPrompt)));
-        assert!(!rx.try_iter().any(|e|matches!(e,Event::TurnDone{..})));drop(live);
-        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn dependent_model_config_mode_change_rejects_before_the_native_prompt() {
-        let home=test_home("fractal-dependent-mode-guard");let mut a=test_acp();a.proc=readable_stdin_peer(&home,9);
-        a.actual_mode="code".into();a.actual_model="old-model".into();
-        let mut live=Live::Acp(a);let (tx,rx)=event_channel();let mut diag=DiagEmitter::new();
-        handle_command(&mut live,Command::Prompt{attempt_id:"guarded".into(),text:"user text".into(),model:"new-model".into(),effort:String::new(),expected_mode:"code".into()},&tx,&mut diag);
-        handle_response(&mut live,1,json!({"result":{"configOptions":[
-            {"id":"model","currentValue":"new-model","options":[{"value":"new-model"}]},
-            {"id":"opaque.mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"code"}]}]}}),&tx,&mut diag);
-        let Live::Acp(a)=&live else {unreachable!()};assert_eq!(a.next_id,2,"dependent ACK sent an unintended prompt");assert!(!a.busy);assert!(a.pending_prompt.is_none());
-        assert!(rx.try_iter().any(|e|matches!(e,Event::TurnDone{attempt_id,status,..} if attempt_id=="guarded"&&status=="failed")));drop(live);
-        assert_eq!(home.parent(),Some(std::env::temp_dir().as_path()));std::fs::remove_dir_all(home).unwrap();
+    fn stale_native_response_cannot_overwrite_the_current_request() {
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.proc.epoch = 8;
+        c.thread_id = Some("thread".into());
+        c.current_attempt = Some("current-attempt".into());
+        c.busy = true;
+        // A response captured for a previous connection epoch may still be in
+        // the pending map. It must not change the current request's state.
+        c.pending.insert(7, PendingRequest::capture(Pending::CodexTurn, 7, Some("stale-attempt".into())));
+        c.next_id = 8;
+        let mut live = Live::Codex(c);
+        let (tx, rx) = event_channel();
+        let mut diag = DiagEmitter::new();
+        handle_response(&mut live, 7, json!({"id":7,"error":{"code":-1}}), &tx, &mut diag);
+        let Live::Codex(c) = live else { unreachable!() };
+        assert_eq!(c.current_attempt.as_deref(), Some("current-attempt"));
+        assert!(c.busy);
+        assert_eq!(c.next_id, 8);
+        assert!(rx.try_recv().is_err());
+        let event = diag.drain().into_iter().find(|event| event.source == DiagSource::Rpc).unwrap();
+        assert_eq!(event.epoch, 7);
+        assert!(event.history_only);
     }
 
     #[test]
@@ -4519,74 +4434,6 @@ print(json.dumps({'id':r['id'],'result':{'configOptions':[{'id':'opaque.mode','c
             }
             other => panic!("catalog event missing: {other:?}"),
         }
-    }
-
-    #[test]
-    fn acp_config_mismatch_does_not_send_the_queued_prompt() {
-        let mut actor = test_acp();
-        actor.pending_prompt = Some("please".into());
-        actor.current_attempt = Some("attempt-1".into());
-        actor.inflight_config = Some(("model".into(), "g2".into()));
-        actor.pending.insert(4, PendingRequest::capture(Pending::AcpSetConfig, actor.proc.epoch, Some("attempt-1".into())));
-        let mut live = Live::Acp(actor);
-        let (tx, rx) = event_channel();
-        let (diag_tx, _diag_rx) = crate::diagnostics::diag_bus(4);
-        let mut diag = DiagEmitter::from_bus(diag_tx);
-        handle_response(&mut live, 4, json!({"id":4,"result":{"configOptions":[
-            {"id":"model","currentValue":"g1","options":[{"value":"g1","name":"one"},{"value":"g2","name":"two"}]}
-        ]}}), &tx, &mut diag);
-        let events: Vec<_> = rx.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(event, Event::TurnDone { status, detail, .. } if status == "failed" && detail.contains("mismatched"))));
-        let Live::Acp(actor) = live else { panic!("acp"); };
-        assert!(actor.pending_prompt.is_none());
-        assert_eq!(actor.actual_model, "g1");
-    }
-
-    #[test]
-    fn advertised_commands_and_modes_reach_events() {
-        let mut actor = test_acp();
-        let (tx, rx) = event_channel();
-        handle_acp_update(&mut actor, &json!({"sessionUpdate":"available_commands_update","availableCommands":[
-            {"name":"review","description":"Review","input":{"hint":"path"}}
-        ]}), &tx);
-        handle_acp_update(&mut actor, &json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}), &tx);
-        let events: Vec<_> = rx.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(event, Event::Commands { status, commands } if status == "advertised" && commands.iter().any(|c| c.name == "review"))));
-        assert!(events.iter().any(|event| matches!(event, Event::ModeCurrent { id } if id == "ask")));
-    }
-
-    #[test]
-    fn acp_permission_preserves_opaque_choice_kind_and_full_operation() {
-        let mut live = Live::Acp(test_acp());
-        let (tx, rx) = event_channel();
-        handle_server_request(&mut live, json!({"id":71,"method":"session/request_permission","params":{
-            "sessionId":"s","toolCall":{"toolCallId":"t","title":"Read","kind":"read",
-                "rawInput":{"path":"C:/scoped/probe.txt"}},
-            "options":[{"optionId":"opaque-yes","name":"This time","kind":"allow_once"},
-                {"optionId":"opaque-no","name":"Skip","kind":"reject_once"}]
-        }}), &tx);
-        let Event::Permission(permission) = rx.try_recv().unwrap() else { panic!("missing permission") };
-        assert_eq!(permission.options[0].id, "opaque-yes");
-        assert_eq!(permission.options[0].kind, "allow_once");
-        assert_eq!(permission.options[1].kind, "reject_once");
-        assert!(permission.detail.contains("C:/scoped/probe.txt"));
-    }
-
-    #[test]
-    fn acp_stop_during_configuration_never_dispatches_the_queued_prompt() {
-        let mut a = test_acp();
-        a.current_attempt = Some("attempt".into());
-        a.pending_prompt = Some("must not run".into());
-        a.pending_configs.push_back(("model".into(), "later".into()));
-        let mut live = Live::Acp(a);
-        let (tx, rx) = event_channel();
-        let mut diag = DiagEmitter::new();
-        handle_command(&mut live, Command::Cancel { attempt_id: "attempt".into() }, &tx, &mut diag);
-        assert!(matches!(rx.try_recv().unwrap(), Event::TurnDone { status, .. } if status == "cancelled"));
-        let Live::Acp(a) = &mut live else { unreachable!() };
-        assert!(a.current_attempt.is_none() && a.pending_prompt.is_none() && a.pending_configs.is_empty());
-        acp_send_next(a, &tx, &mut diag);
-        assert!(rx.try_recv().is_err());
     }
 
     fn test_home(tag: &str) -> PathBuf {
@@ -4924,15 +4771,16 @@ print(json.dumps({'id':r['id'],'result':{'configOptions':[{'id':'opaque.mode','c
             let Live::Codex(c) = &mut live else { unreachable!() };
             c.timing.init_at = Some(Instant::now() - Duration::from_millis(30));
         }
-        handle_response(&mut live, 2, json!({"id":2,"result":{"data":[]}}), &tx, &mut diag);
+        handle_response(&mut live, 2, json!({"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}), &tx, &mut diag);
+        handle_response(&mut live, 3, json!({"id":3,"result":{"data":[]}}), &tx, &mut diag);
         {
             let Live::Codex(c) = &mut live else { unreachable!() };
             c.timing.catalog_at = Some(Instant::now() - Duration::from_millis(20));
         }
         handle_response(
             &mut live,
-            3,
-            json!({"id":3,"result":{"thread":{"id":"t"}}}),
+            4,
+            json!({"id":4,"result":{"thread":{"id":"t"}}}),
             &tx,
             &mut diag,
         );
@@ -5083,73 +4931,76 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
     }
 
     #[test]
-    fn sol_late_rpc_config_after_cancel_keeps_its_send_attempt() {
-        let home = test_home("diag-rpc-config-origin");
-        let mut acp = test_acp();
-        acp.proc = readable_stdin_peer(&home, 9);
-        let mut live = Live::Acp(acp);
-        let (tx, _rx) = event_channel();
+    fn late_turn_rpc_after_a_new_attempt_keeps_its_send_attempt() {
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.proc.epoch = 8;
+        c.thread_id = Some("thread".into());
+        c.current_attempt = Some("new-attempt".into());
+        c.next_id = 8;
+        c.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, 8, Some("old-attempt".into())));
+        let mut live = Live::Codex(c);
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
-        handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
-            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
-        handle_command(&mut live, Command::Cancel { attempt_id:"old-attempt".into() }, &tx, &mut diag);
-        handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
-            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
-        if let Live::Acp(a) = &live {
-            assert!(a.pending.contains_key(&1) && a.pending.contains_key(&2));
-            assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"));
-        }
-        let _ = diag.drain();
         handle_response(&mut live, 1, json!({"id":1,"error":{
-            "code":-32603,"message":"SECRET_OLD_CONFIG"}}), &tx, &mut diag);
+            "code":-32603,"message":"SECRET_OLD_TURN"}}), &tx, &mut diag);
         let event = diag.drain().into_iter().find(|event| event.source == DiagSource::Rpc).unwrap();
-        assert_eq!(event.epoch, 9);
+        assert_eq!(event.epoch, 8);
         assert_eq!(event.attempt.as_deref(), Some("old-attempt"),
-            "old configuration RPC was attributed to the newer attempt");
+            "old RPC was attributed to the newer attempt");
         assert!(event.history_only);
-        if let Live::Acp(a) = &live {
-            assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"),
-                "retired config failure ended a new attempt");
-            assert_eq!(a.pending_prompt.as_deref(), Some("synthetic new request"));
-        }
-        drop(live);
-        let _ = std::fs::remove_dir_all(home);
+        assert!(rx.try_iter().all(|event| !matches!(event, Event::Error(_))));
+        let Live::Codex(c) = &live else { unreachable!() };
+        assert_eq!(c.current_attempt.as_deref(), Some("new-attempt"),
+            "retired failure ended a new attempt");
     }
 
     #[test]
-    fn root_retired_config_success_does_not_advance_a_new_attempt() {
-        let home = test_home("diag-rpc-old-success");
-        let mut acp = test_acp();
-        acp.proc = readable_stdin_peer(&home, 9);
-        let mut live = Live::Acp(acp);
-        let (tx, _rx) = event_channel();
+    fn retired_turn_success_does_not_advance_a_new_attempt() {
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.proc.epoch = 8;
+        c.thread_id = Some("thread".into());
+        c.current_attempt = Some("new-attempt".into());
+        c.next_id = 8;
+        c.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, 8, Some("old-attempt".into())));
+        c.pending.insert(2, PendingRequest::capture(Pending::CodexTurn, 8, Some("new-attempt".into())));
+        let mut live = Live::Codex(c);
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
-        handle_command(&mut live, Command::Prompt { attempt_id:"old-attempt".into(),
-            text:"synthetic old request".into(), model:"model-a".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
-        handle_command(&mut live, Command::Cancel { attempt_id:"old-attempt".into() }, &tx, &mut diag);
-        handle_command(&mut live, Command::Prompt { attempt_id:"new-attempt".into(),
-            text:"synthetic new request".into(), model:"model-b".into(), effort:"low".into(),expected_mode:String::new() }, &tx, &mut diag);
-        let next = match &live { Live::Acp(a) => a.next_id, _ => unreachable!() };
-        handle_response(&mut live, 1, json!({"id":1,"result":{}}), &tx, &mut diag);
-        if let Live::Acp(a) = &live {
-            assert_eq!(a.next_id, next, "old config ACK dispatched a new native request");
-            assert_eq!(a.current_attempt.as_deref(), Some("new-attempt"));
-            assert_eq!(a.pending_prompt.as_deref(), Some("synthetic new request"));
-            assert!(a.pending.contains_key(&2), "current configuration lost its response owner");
-        }
-        drop(live);
-        let _ = std::fs::remove_dir_all(home);
+        handle_response(&mut live, 1, json!({"id":1,"result":{"turn":{"id":"old-turn"}}}), &tx, &mut diag);
+        let Live::Codex(c) = &live else { unreachable!() };
+        assert_eq!(c.next_id, 8, "retired success dispatched a new native request");
+        assert_eq!(c.current_attempt.as_deref(), Some("new-attempt"));
+        assert_eq!(c.turn_id, None);
+        assert!(!c.busy);
+        assert!(c.pending.contains_key(&2), "current request lost its response owner");
+        assert!(!rx.try_iter().any(|event| matches!(event, Event::TurnStarted{..}|Event::TurnAccepted{..})));
     }
 
     #[test]
-    fn sol_rpc_without_a_proven_turn_origin_is_history_only() {
-        let (tx, _rx) = event_channel();
+    fn turn_error_without_a_proven_origin_stays_history() {
+        let mut c = test_support::test_codex(unreachable_proc());
+        c.proc.epoch = 8;
+        c.thread_id = Some("thread".into());
+        c.current_attempt = Some("active-attempt".into());
+        c.busy = true;
+        // A turn-stage error arrived without the exact attempt that would prove
+        // it belongs to the open turn. It is history, not the current cause.
+        c.pending.insert(1, PendingRequest::capture(Pending::CodexTurn, 8, None));
+        let mut live = Live::Codex(c);
+        let (tx, rx) = event_channel();
         let mut diag = DiagEmitter::new();
-        emit_rpc_error(&tx, &mut diag, "grok", 8, &Pending::AcpSetConfig, Some(-32603), None, true);
-        let event = diag.drain().pop().unwrap();
+        handle_response(&mut live, 1, json!({"id":1,"error":{
+            "code":-32603,"message":"SECRET_UNPROVEN"}}), &tx, &mut diag);
+        let event = diag.drain().into_iter().find(|event| event.source == DiagSource::Rpc)
+            .expect("history fact");
         assert_eq!(event.epoch, 8);
         assert!(event.attempt.is_none());
         assert!(event.history_only, "unproven RPC origin became a current connection cause");
+        assert!(!event.summary().contains("SECRET_UNPROVEN"));
+        assert!(rx.try_iter().all(|event| !matches!(event, Event::Error(_))));
+        let Live::Codex(c) = &live else { unreachable!() };
+        assert_eq!(c.current_attempt.as_deref(), Some("active-attempt"));
+        assert!(c.busy);
     }
 
     #[test]
@@ -5173,7 +5024,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
             &proto_tx, &diag_tx, &dropped).unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         let writer = thread::spawn(move || {
-            let result = proc.write(&json!({"jsonrpc":"2.0","id":1,"method":"session/prompt",
+            let result = proc.write(&json!({"jsonrpc":"2.0","id":1,"method":"fixture/prompt",
                 "params":{"text":"q".repeat(512 * 1024)}}));
             let _ = done_tx.send((result, proc));
         });
@@ -5599,6 +5450,31 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[test]
+    fn start_live_refuses_unconnected_routes_before_spawn() {
+        assert!(native_route_unavailable("codex").is_none());
+        for provider in ["dsh", "grok"] {
+            let (event_tx, event_rx) = event_channel();
+            let (proto_tx, _proto_rx) = wire_channel();
+            let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
+            let mut diag = DiagEmitter::new();
+            let home = std::env::temp_dir();
+            let result = start_live(
+                provider, ".", "", "", None, 1, &home, &proto_tx, &diag_tx,
+                &Arc::new(AtomicU64::new(0)), &event_tx, &mut diag,
+            );
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("{provider} started a live route"),
+            };
+            assert!(error.contains(provider), "{error}");
+            assert!(error.contains("маршрут не подключён"), "{error}");
+            assert!(!error.contains("CLI не найден"), "refusal waited for an executable: {error}");
+            assert!(!event_rx.try_iter().any(|event| matches!(event, Event::Status(text) if text.starts_with("Запуск"))),
+                "{provider} announced a launch before the refusal");
+        }
+    }
+
     fn unreachable_proc() -> Proc {
         let mut spec = NativeProcessSpec::new(resolve_image(std::ffi::OsStr::new("cmd.exe")).unwrap(), std::env::current_dir().unwrap());
         spec.args(["/c", "exit", "0"]);
@@ -5607,7 +5483,10 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         child.wait_timeout(Duration::from_secs(2)).unwrap();
         Proc { prepare_only:false,prepared:false,baseline_processes:None,last_processes:None,activity_checked:Instant::now(),epoch: 0, child, stdin: BoundedWriter::spawn(stdin), closed: false,
             spawned_at: Instant::now(), spawn_ms: 0,
-            dropped: Arc::new(AtomicU64::new(0)) }
+            dropped: Arc::new(AtomicU64::new(0)),
+            socket_path: None,
+        #[cfg(windows)] ws_writer: None,
+        #[cfg(windows)] ws_reader: None, socket_endpoint: None, ws_stop: None }
     }
 
     #[test]

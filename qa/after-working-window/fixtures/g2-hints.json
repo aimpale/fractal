@@ -1,0 +1,42 @@
+{
+  "registered": {
+    "event_id": "attempt-1/tool/call-1",
+    "command": "cargo test --offline",
+    "cwd": "C:/synthetic/checkout-a",
+    "cause": "type:missing-file",
+    "source_revision": "rev-4",
+    "withdrawn": false
+  },
+  "same": {
+    "event_id": "attempt-1/tool/call-1",
+    "command": "cargo test --offline",
+    "cwd": "C:/synthetic/checkout-a",
+    "cause": "type:missing-file",
+    "source_revision": "rev-4",
+    "withdrawn": false
+  },
+  "other_cause": {
+    "event_id": "attempt-1/tool/call-9",
+    "command": "cargo test --offline",
+    "cwd": "C:/synthetic/checkout-a",
+    "cause": "type:mismatch",
+    "source_revision": "rev-4",
+    "withdrawn": false
+  },
+  "other_cwd": {
+    "event_id": "attempt-1/tool/call-1",
+    "command": "cargo test --offline",
+    "cwd": "C:/synthetic/checkout-b",
+    "cause": "type:missing-file",
+    "source_revision": "rev-4",
+    "withdrawn": false
+  },
+  "withdrawn": {
+    "event_id": "attempt-1/tool/call-1",
+    "command": "cargo test --offline",
+    "cwd": "C:/synthetic/checkout-a",
+    "cause": "type:missing-file",
+    "source_revision": "rev-4",
+    "withdrawn": true
+  }
+}

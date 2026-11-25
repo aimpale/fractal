@@ -4,6 +4,6 @@ fn main() {
         let path=std::path::Path::new("assets/app.res").canonicalize().unwrap();
         println!("cargo:rustc-link-arg={}", path.display());
     }
-    slint_build::compile_with_config("ui/app.slint", slint_build::CompilerConfiguration::new()
+    slint_build::compile_with_config("r4/ui/app.slint", slint_build::CompilerConfiguration::new().with_edition((1, 19))
         .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles)).unwrap();
 }

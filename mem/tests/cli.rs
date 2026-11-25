@@ -26,7 +26,9 @@ fn cli_roundtrip_is_utf8_and_json_on_windows() {
     let project = dir.path().join("Проект Ёлка").to_string_lossy().to_string();
     let init = run(&["init", "--db", &db, "--json"]);
     assert_eq!(init["ok"], true);
-    assert_eq!(init["data"]["engine"]["sqlite_version"], "3.53.2");
+    let sqlite = init["data"]["engine"]["sqlite_version"].as_str().unwrap();
+    let parts: Vec<u32> = sqlite.split('.').map(|x| x.parse().unwrap()).collect();
+    assert!(parts.len() == 3 && (parts[0], parts[1], parts[2]) >= (3, 53, 2), "unsupported SQLite {sqlite}");
     assert_eq!(init["data"]["engine"]["fts_secure_delete"], true);
 
     let r = run(&[

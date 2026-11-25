@@ -1,0 +1,18 @@
+{
+  "unknown_context": null,
+  "known_zero": 0.0,
+  "answer_receipt": { "model": "receipt-a", "effort": "low" },
+  "composer_after_switch": { "model": "composer-b", "effort": "high" },
+  "new_reply_receipt": { "model": "composer-b", "effort": "high" },
+  "addressed": {
+    "work_id": "work-1",
+    "session_id": "session-1",
+    "attempt_id": "attempt-1",
+    "request_id": "request-1",
+    "owner_id": "user-sol",
+    "operation": "разрешить запись"
+  },
+  "not_user_decisions": ["worker-busy", "other-agent-waiting", "missing-continuation"],
+  "attached_cli": "Codex",
+  "other_composer_cli": "Grok"
+}

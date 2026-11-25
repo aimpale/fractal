@@ -1,0 +1,8 @@
+# Architect's per-run headless overlay. No credential values or permission overrides.
+- id: credentials
+  disabled: false
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: max

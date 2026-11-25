@@ -235,6 +235,275 @@ CREATE TABLE IF NOT EXISTS meta (
 INSERT OR IGNORE INTO meta(key, value) VALUES('epoch', '0');
 "#;
 
+/// E1 rule ledger. Additive on schema v4: `memories.scope` cannot store
+/// `NoProject` without rebuilding that CHECK, and these rows must not enter
+/// project/global FTS recall. Existing v4 readers ignore unknown tables.
+pub const E1_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS e1_authority (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    withdrawals_known INTEGER NOT NULL,
+    withdrawal_epoch INTEGER NOT NULL,
+    reason TEXT NOT NULL
+);
+INSERT OR IGNORE INTO e1_authority(id, withdrawals_known, withdrawal_epoch, reason)
+    VALUES (1, 1, 0, '');
+
+CREATE TABLE IF NOT EXISTS e1_sources (
+    source_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    origin_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS e1_rule_revisions (
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    owner_id TEXT NOT NULL,
+    visibility TEXT NOT NULL,
+    project_id TEXT,
+    status TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    exceptions_json TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    origin_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    previous_revision INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (memory_id, revision),
+    CHECK (visibility IN ('noproject', 'project')),
+    CHECK (status IN ('active', 'superseded', 'withdrawn')),
+    CHECK ((visibility = 'noproject' AND project_id IS NULL) OR (visibility = 'project' AND project_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_e1_rules_owner
+    ON e1_rule_revisions(owner_id, visibility, status);
+
+CREATE TABLE IF NOT EXISTS e1_bases (
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    basis_id TEXT NOT NULL,
+    event_uid TEXT NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (memory_id, revision, basis_id)
+);
+
+CREATE TABLE IF NOT EXISTS e1_receipts (
+    event_id TEXT PRIMARY KEY,
+    payload_sha256 TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    source_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    previous_memory_id TEXT,
+    previous_revision INTEGER,
+    previous_source_id TEXT,
+    owner_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS e1_outbox (
+    event_id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    ack_state TEXT NOT NULL,
+    acked_at INTEGER,
+    ack_ground TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS e1_fences (
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    client_generation INTEGER NOT NULL,
+    context_generation INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS e1_delivery_admits (
+    attempt_id TEXT PRIMARY KEY,
+    packet_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    client_generation INTEGER NOT NULL,
+    context_generation INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL DEFAULT '',
+    revisions_json TEXT NOT NULL,
+    packet_text TEXT NOT NULL DEFAULT '',
+    ground TEXT NOT NULL DEFAULT 'local-admit-before-native-write',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS e1_native_deliveries (
+    attempt_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    visibility TEXT NOT NULL,
+    project_id TEXT,
+    session_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    revisions_json TEXT NOT NULL,
+    packet_id TEXT NOT NULL,
+    ground TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    CHECK (ground = 'native-accepted')
+);
+CREATE INDEX IF NOT EXISTS idx_e1_native_deliveries_recipient
+    ON e1_native_deliveries(owner_id, visibility, session_id, thread_id);
+
+CREATE TABLE IF NOT EXISTS e1_mark_deliveries (
+    event_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    visibility TEXT NOT NULL,
+    project_id TEXT,
+    session_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    context_generation INTEGER NOT NULL,
+    attempt_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    retired_json TEXT NOT NULL,
+    withdrawn_json TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (event_id, owner_id, session_id, thread_id, context_generation)
+);
+"#;
+
+pub(crate) fn ensure_e1(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(E1_SQL)?;
+    add_column(&tx, "e1_outbox", "ack_ground", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(&tx, "e1_delivery_admits", "connection_id", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(&tx, "e1_delivery_admits", "packet_text", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(
+        &tx,
+        "e1_delivery_admits",
+        "ground",
+        "TEXT NOT NULL DEFAULT 'local-admit-before-native-write'",
+    )?;
+    widen_mark_recipient(&tx)?;
+    preserve_mark_stage_receipts(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Older stores keyed a withdrawal mark only by `event_id`, so a second
+/// native thread could not confirm the same receipt. Rows are copied forward.
+fn widen_mark_recipient(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let pk_count: i64 = tx.query_row(
+        "SELECT count(*) FROM pragma_table_info('e1_mark_deliveries') WHERE pk>0",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_generation: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('e1_mark_deliveries') WHERE name='context_generation')",
+        [],
+        |row| row.get(0),
+    )?;
+    if pk_count > 1 && has_generation {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE e1_mark_deliveries_next (
+            event_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            visibility TEXT NOT NULL,
+            project_id TEXT,
+            session_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            context_generation INTEGER NOT NULL,
+            attempt_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            retired_json TEXT NOT NULL,
+            withdrawn_json TEXT NOT NULL,
+            condition TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (event_id, owner_id, session_id, thread_id, context_generation)
+        );",
+    )?;
+    if has_generation {
+        tx.execute_batch(
+            "INSERT INTO e1_mark_deliveries_next(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+             context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, context_generation, \
+             attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries;",
+        )?;
+    } else {
+        tx.execute_batch(
+            "INSERT INTO e1_mark_deliveries_next(event_id, owner_id, visibility, project_id, session_id, thread_id, \
+             context_generation, attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at) \
+             SELECT event_id, owner_id, visibility, project_id, session_id, thread_id, 0, \
+             attempt_id, turn_id, retired_json, withdrawn_json, condition, text, created_at FROM e1_mark_deliveries;",
+        )?;
+    }
+    tx.execute_batch(
+        "DROP TABLE e1_mark_deliveries; \
+         ALTER TABLE e1_mark_deliveries_next RENAME TO e1_mark_deliveries;",
+    )?;
+    Ok(())
+}
+
+/// Older stage ids are `{event}/mark/{digest}`. Append generation 0 so the
+/// receipt stays addressable and does not collide with a later generation.
+fn preserve_mark_stage_receipts(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let mut stmt = tx.prepare("SELECT event_id FROM e1_outbox WHERE kind='mark'")?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for id in ids {
+        let Some(next) = legacy_mark_stage_id(&id) else {
+            continue;
+        };
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM e1_outbox WHERE event_id=?1)",
+            [&next],
+            |row| row.get(0),
+        )?;
+        if taken {
+            continue;
+        }
+        tx.execute(
+            "UPDATE e1_outbox SET event_id=?1 WHERE event_id=?2 AND kind='mark'",
+            rusqlite::params![next, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn legacy_mark_stage_id(event_id: &str) -> Option<String> {
+    let marker = "/mark/";
+    let index = event_id.rfind(marker)?;
+    let rest = &event_id[index + marker.len()..];
+    if rest.len() == 64 && rest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(format!("{event_id}/0"))
+    } else {
+        None
+    }
+}
+
+fn add_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str, decl: &str) -> Result<()> {
+    let found: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
+        [column],
+        |row| row.get(0),
+    )?;
+    if !found {
+        tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+    }
+    Ok(())
+}
+
 pub fn preflight(path: &std::path::Path) -> Result<()> {
     let mut source = checked_main(path, Instant::now())?;
     source.verify()
@@ -399,6 +668,7 @@ pub(crate) fn open_store_validated(path: &Path) -> Result<Connection> {
          PRAGMA temp_store=MEMORY;",
     )?;
     migrate(&mut conn)?;
+    ensure_e1(&mut conn)?;
     // FTS5 secure-delete is a persistent configuration command, not a CREATE
     // option. Set it on every open; it is idempotent and stored in the FTS config.
     conn.execute(

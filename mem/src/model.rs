@@ -595,6 +595,190 @@ pub struct RestoreReport {
     pub ok: bool,
 }
 
+/// E1 visibility. `NoProject` is not `Scope::Global`: a no-project chat may
+/// receive only this owner's confirmed no-project rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum E1Scope {
+    NoProject,
+    Project { project_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1TurnIdentity {
+    pub session_id: String,
+    pub attempt_id: String,
+    pub origin_id: String,
+    pub owner_epoch: u64,
+    pub client_generation: u64,
+    pub context_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1NativeBinding {
+    pub adapter: String,
+    pub connection_id: String,
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1Context {
+    pub turn: E1TurnIdentity,
+    pub owner_id: String,
+    pub cwd: PathBuf,
+    pub scope: E1Scope,
+    pub native: Option<E1NativeBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1Revision {
+    pub source_id: String,
+    pub memory_id: String,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleText {
+    pub instruction: String,
+    pub condition: String,
+    pub exceptions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum E1RuleChange {
+    Confirm { rule: E1RuleText },
+    Correct { target: E1Revision, instruction: String },
+    Withdraw { target: E1Revision },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleCommand {
+    pub event_id: String,
+    pub context: E1Context,
+    pub user_text: String,
+    pub change: E1RuleChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleReceipt {
+    pub event_id: String,
+    pub revision: E1Revision,
+    pub status: String,
+    pub previous: Option<E1Revision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1Packet {
+    pub packet_id: String,
+    pub owner_id: String,
+    pub visibility: E1Scope,
+    pub revisions: Vec<E1Revision>,
+    pub text: String,
+}
+
+/// One active rule the current owner may address in this scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleCandidate {
+    pub revision: E1Revision,
+    pub instruction: String,
+    pub condition: String,
+    pub exceptions: Vec<String>,
+}
+
+/// Read-only content selection. `Unique` carries the current revision only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum E1WithdrawMatch {
+    Unique(E1Revision),
+    None,
+    Ambiguous,
+    Truncated,
+}
+
+/// Active rules for one owner and scope. An incomplete envelope is not a short list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1RuleCandidates {
+    pub complete: bool,
+    pub rules: Vec<E1RuleCandidate>,
+    pub withdraw_match: E1WithdrawMatch,
+}
+
+/// Historical rule row. Delivery uses only an `active` row while withdrawal
+/// actuality is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1StoredRevision {
+    pub identity: E1Revision,
+    pub status: String,
+    pub instruction: String,
+    pub condition: String,
+    pub exceptions: Vec<String>,
+    pub previous: Option<E1Revision>,
+    pub basis_event_uids: Vec<String>,
+}
+
+/// Service observation that an outbox row was acknowledged. This is not a
+/// native thread/turn ACK; that outcome stays with execution.
+pub const E1_SERVICE_OUTBOX_ACK: &str = "service-outbox";
+
+/// Local admit recorded before a native write. It binds the exact packet to
+/// the recipient and is not itself a native ACK.
+pub const E1_LOCAL_ADMIT_GROUND: &str = "local-admit-before-native-write";
+
+/// Native acceptance of one written attempt. This is the delivery fact.
+pub const E1_NATIVE_ACCEPTED: &str = "native-accepted";
+
+/// Approved wording for the heading withdrawal in the E1 brief. The producer
+/// uses this sentence only for that stored condition. Selection does not
+/// search this sentence. Another rule is rendered from its own address.
+pub const E1_WITHDRAWAL_MARK_TEXT: &str = "Прежнее требование к заголовку внутрикомандных сводок отозвано. Форму ответа определяй по текущей задаче.";
+
+/// Correction of one native receipt. `delivered` is the revision this
+/// recipient was given. `current` is the active revision of the same rule.
+/// `condition` is the stored condition; a natural scope phrase is not a new one.
+/// Host glue is the existing `e1_prepare` text. This DTO is the address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1AddressedCorrection {
+    pub event_id: String,
+    pub delivered: E1Revision,
+    pub current: E1Revision,
+    pub condition: String,
+    pub instruction: String,
+    pub text: String,
+}
+
+/// The only repeat basis. A relaunch, an empty search, or a new GUI instance
+/// is not this basis.
+pub const E1_MARK_CONTEXT_LOST: &str = "context-lost";
+
+/// Native acceptance of an attempt that already has a local admit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1DeliveryConfirm {
+    pub turn_id: String,
+    pub packet_id: String,
+    pub revisions: Vec<E1Revision>,
+}
+
+/// Cancellation of one delivered revision. `retired` was delivered; `withdrawn`
+/// is the withdrawal receipt's revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1WithdrawalMark {
+    pub event_id: String,
+    pub retired: E1Revision,
+    pub withdrawn: E1Revision,
+    pub condition: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E1LateAck {
+    pub event_id: String,
+    pub ack_state: String,
+    pub current: bool,
+    /// `service-outbox`. Distinct from native acceptance of a thread or turn.
+    pub ground: String,
+}
+
 pub fn parse_scope(s: &str) -> Scope {
     Scope::parse(s).unwrap_or(Scope::Project)
 }

@@ -67,7 +67,12 @@ pub fn execute(options: &CliOptions) -> (Envelope, i32) {
     let mut env = match options.command.as_str() {
         "index" => run_index(&ctx),
         "status" => run_status(&ctx),
-        "impact" => run_impact(&ctx, options),
+        "impact" => {
+            let mut env = run_impact(&ctx, options);
+            let requested = options.target.clone().unwrap_or_default();
+            attach_fragment(&mut env, &ctx, &requested);
+            env
+        }
         other => {
             let mut env = Envelope::fail("unknown", "UNKNOWN_COMMAND", format!("unknown command {other:?}"));
             env.root = Some(ctx.root_display.clone());
@@ -860,6 +865,73 @@ fn compare_manifest(old: &crate::model::SnapshotManifest, current: &scan::ScanOu
     change
 }
 
+fn fragment_path(env: &Envelope, requested: &str) -> Option<String> {
+    if let Some(target) = &env.target {
+        if matches!(target.kind.as_str(), "package" | "ambiguous") {
+            return None;
+        }
+        if let Some(path) = &target.path {
+            if !path.trim().is_empty() {
+                return Some(path.clone());
+            }
+        }
+    }
+    let req = requested.trim().replace('\\', "/");
+    if req.is_empty() || req.contains("::") {
+        return None;
+    }
+    if req.contains('/') || req.contains('.') {
+        Some(req)
+    } else {
+        None
+    }
+}
+
+fn usable_snapshot(env: &Envelope, ctx: &Context) -> Option<index::Latest> {
+    if env.snapshot.is_none() {
+        return None;
+    }
+    if let Some(err) = &env.error {
+        match err.code.as_str() {
+            "SCOPE_CHANGED" | "POLICY_MISMATCH" | "ROOT_MISMATCH" | "NO_INDEX"
+            | "SCHEMA_MISMATCH" | "INDEX_CORRUPT" => return None,
+            _ => {}
+        }
+    }
+    let latest = index::open_latest(&ctx.data).ok()?;
+    if !projection_matches_root(&latest, &ctx.root) || !projection_matches_authority(&latest, ctx) {
+        return None;
+    }
+    Some(latest)
+}
+
+fn attach_fragment(env: &mut Envelope, ctx: &Context, requested: &str) {
+    let Some(path) = fragment_path(env, requested) else {
+        return;
+    };
+    let latest = usable_snapshot(env, ctx);
+    let read = match scan::read_for_fragment(&ctx.root, &ctx.policy, &path) {
+        Ok(read) => read,
+        Err(_) => return,
+    };
+    let snapshot_sha = latest.as_ref().and_then(|latest| {
+        let wanted = if read.rel.is_empty() { path.as_str() } else { read.rel.as_str() };
+        latest
+            .manifest
+            .files
+            .iter()
+            .find(|file| scan::rel_key(&file.rel) == scan::rel_key(wanted))
+            .map(|file| file.sha256.clone())
+    });
+    env.fragment = Some(crate::fragment::from_source(
+        &read,
+        snapshot_sha.as_deref(),
+        latest.is_some(),
+        0,
+        0,
+    ));
+}
+
 fn fallback_pattern(requested: &str) -> String {
     let req = requested.trim();
     if let Some((_, name)) = req.rsplit_once("::") {
@@ -915,6 +987,18 @@ pub fn human(env: &Envelope) -> String {
         if !t.ambiguous.is_empty() {
             out.push_str(&format!("ambiguous: {}\n", t.ambiguous.join(", ")));
         }
+    }
+    if let Some(fragment) = &env.fragment {
+        out.push_str(&format!(
+            "fragment: {} {} lines {}-{} {} addressed={} usable={}\n",
+            fragment.path,
+            fragment.coverage,
+            fragment.line_start,
+            fragment.line_end,
+            fragment.freshness,
+            fragment.addressed,
+            fragment.usable_as_known
+        ));
     }
     if !env.consumers.is_empty() {
         out.push_str("consumers:\n");

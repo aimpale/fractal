@@ -1,14 +1,6 @@
 # fractal-control
 
-Control is the authority/runtime kernel used by the [common execution host](../execution/README.md):
-native Codex can delegate an authorized whole goal to official dsh, receive its
-durable result, and continue the same work/native thread. The host owns the
-native connection; the window and common CLI are clients. CLIs retain their
-loops, tools and auth. No universal ACP/MCP or second primary of one session.
-
-The former standalone invoice proof is dated evidence, not the general command
-contract. Current delivery/acceptance is in [NEXT](../NEXT.md). New host/native
-integration must pass its own exact-candidate proof; this README is not that proof.
+Control records assignments and addressed results for the [execution host](../execution/README.md). The selected-session route binds the return to the original native thread. A test with an inert worker exercised the real RunOutcome through one Prompt. A live return with another tab in focus is still unverified. Current decisions and acceptance evidence are available through the [main2 entry](../../../main2/repo/paper/ENTRY.md).
 
 ## Supported scope
 
@@ -105,12 +97,13 @@ CONTROL_HOME**, never the active execution home. Rust checks share the one targe
 and writer assigned by the current task; executable delivery is outside target.
 
 ```powershell
-cargo test --locked --manifest-path control\Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
-cargo build --release --locked --manifest-path control\Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
+cargo test --locked --manifest-path control\Cargo.toml --target-dir target
+cargo build --release --locked --manifest-path control\Cargo.toml --target-dir target
 fractal-control start --home CONTROL_HOME --project invoice --cwd PROJECT `
   --task-file TASK --extra-file INSTRUCTIONS `
+  --codex-exe CODEX_EXE --codex-home CODEX_HOME `
+  --dsh-cmd DSH_CMD --dsh-home DSH_HOME `
+  --native-patch NATIVE_PATCH --local-patch LOCAL_PATCH `
   --dsh-permission-mode workspace-write --timeout-secs 180 `
   --model MODEL --effort EFFORT --expect 304.30
 fractal-control status --home CONTROL_HOME
@@ -118,9 +111,10 @@ fractal-control inspect --home CONTROL_HOME --work WORK_ID
 fractal-control revoke --home CONTROL_HOME --work WORK_ID
 ```
 
-Executable/native home/patch paths can be supplied; defaults address the
-installed Windows CLIs. Homes are passed to native CLI only. Control does not
-open/copy/hash their auth/profile contents.
+Supply both executable paths and both patch paths for each start. If a home flag is
+omitted, start takes the corresponding `CODEX_HOME` or `DSH_HOME` from the
+launch environment. Explicit home flags take precedence. Control passes the
+selected homes to the native CLIs without opening their auth or profile files.
 
 Public seam: Owner, StartRequest/ExecutionPolicy, RuntimeConfig/Runtime,
 read-only Store/InspectView, Notification::envelope(). The latter has typed

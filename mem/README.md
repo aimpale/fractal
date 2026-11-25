@@ -12,24 +12,15 @@ retraction / forget, с проектным scope по умолчанию.
 - `rusqlite 0.40.2` с `bundled`/`hooks` (фактический `libsqlite3-sys 0.38.2`, SQLite 3.53.2); hooks ограничивает SQL работы private preflight по времени.
 - `serde 1.0.229`, `serde_json 1.0.154`, `sha2 0.10.9`; существующий `tempfile 3.27.0` используется и production staging, без новой установки.
 - Продуктовая запись — только в явно выбранный новый дом. По умолчанию CLI берёт
-  `%LOCALAPPDATA%\Fractal\mem\store.db`; для проверок используйте `--db` и дом
-  `C:\Users\admin\fractal\dev\mem-runtime`. Старые `~/.fractalmem` и реальные
-  старые базы не открываются и не импортируются автоматически.
+  `%LOCALAPPDATA%\Fractal\mem\store.db`. Для изолированной проверки выберите временную базу через `--db`. Старые `~/.fractalmem` и реальные базы не импортируются автоматически.
 - Отдельного daemon, шины, графа, embeddings/reranker и Python в продуктовой
   логике нет.
 
-Новый safety состав09d0aa проходит единый gate текущего [execution](../execution/README.md).
-Ancestor7d6b8:98tests/1costignored/release/5CLI smoke; Root12 independent checks
-сохранности DB/WAL/SHM, correction и forget snapshots. Последняя redaction-дельта
-не получает эти результаты автоматически; итог — текущая Root приёмка в NEXT.
-Сборки всех модулей используют один назначенный target/писателя, не отдельную
-полную копию кэша для каждого worktree. Старые команды ниже — пример отдельного
-standalone использования; в активном ходе target берётся из task/STATE.
+Прогоны версий 09d0aa и 7d6b8 относятся к прежней линии разработки. Действующие решения и границы проверок main2 доступны через [вход в бумагу](../../../main2/repo/paper/ENTRY.md). Следующий пример запускается из корня repo с отдельной тестовой базой.
 
 ```powershell
-cargo build --release --locked --manifest-path mem/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
-$memCli = 'C:\Users\admin\fractal\dev\build-cache\rust\release\fractal-mem.exe'
+cargo build --release --locked --manifest-path mem/Cargo.toml --target-dir target
+$memCli = Join-Path (Get-Location) "target/release/fractal-mem.exe"
 & $memCli init --db C:\...\mem-runtime\store.db --json
 & $memCli remember --db ... --project C:\work\p --text "..." --json
 & $memCli recall --db ... --project C:\work\p --query "..." --json

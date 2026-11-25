@@ -1,0 +1,499 @@
+import { ListView } from "std-widgets.slint";
+import { DarkPalette, DarkText, DarkCaption, DarkLabel, DarkRailMode } from "tokens.slint";
+import { DarkGlyph, DarkIconButton, DarkNavButton, DarkTextButton } from "controls.slint";
+
+export struct DarkRailEntry {
+    id: string,
+    title: string,
+    detail: string,
+    icon: string,
+    kind: string,
+    depth: int,
+    selected: bool,
+    expanded: bool,
+    busy: bool,
+}
+
+export struct DarkActivityEntry {
+    id: string,
+    title: string,
+    detail: string,
+    state: string,
+}
+
+component RailEntryRow inherits Rectangle {
+    in property <DarkRailEntry> entry;
+    callback picked(string, string);
+    callback toggled(string);
+    height: root.entry.kind == "group" ? 30px : 44px;
+    border-radius: 8px;
+    background: root.entry.kind != "group" && root.entry.selected
+        ? DarkPalette.hover
+        : touch.has-hover ? DarkPalette.quiet
+        : transparent;
+    border-width: root.entry.kind != "group" && root.entry.selected ? 1px : 0px;
+    border-color: DarkPalette.glow;
+    if root.entry.kind == "group": DarkLabel {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.entry.title;
+    }
+    if root.entry.kind != "group": VerticalLayout {
+        padding-left: root.entry.depth > 0 ? 48px : 34px;
+        padding-right: 10px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 1px;
+        DarkText {
+            text: root.entry.title;
+            font-size: 12.5px;
+            font-weight: root.entry.selected ? 530 : 450;
+            color: root.entry.selected ? DarkPalette.fg : DarkPalette.fg;
+        }
+        if root.entry.detail != "": DarkCaption {
+            text: root.entry.detail;
+            font-size: 11px;
+            color: DarkPalette.tertiary;
+        }
+    }
+    if root.entry.kind != "group": DarkGlyph {
+        x: root.entry.depth > 0 ? 28px : 10px;
+        y: 13px;
+        width: 16px;
+        height: 16px;
+        name: root.entry.icon == "" ? (root.entry.kind == "project" ? (root.entry.expanded ? "down" : "right") : "message") : root.entry.icon;
+        tint: root.entry.selected ? DarkPalette.fg : DarkPalette.secondary;
+    }
+    if root.entry.busy: Rectangle {
+        x: parent.width - 22px;
+        y: (parent.height - 6px) / 2;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: DarkPalette.accent;
+    }
+    touch := TouchArea {
+        enabled: root.entry.kind != "group";
+        mouse-cursor: pointer;
+        clicked => { root.picked(root.entry.kind, root.entry.id); }
+    }
+    if root.entry.kind == "project": TouchArea {
+        x: 0px;
+        width: 30px;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(root.entry.id); }
+    }
+}
+
+component ActivityRow inherits Rectangle {
+    in property <DarkActivityEntry> entry;
+    callback picked(string);
+    height: 52px;
+    border-radius: 7px;
+    background: touch.has-hover ? DarkPalette.quiet : transparent;
+    VerticalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 2px;
+        HorizontalLayout {
+            height: 18px;
+            spacing: 6px;
+            Rectangle {
+                width: 7px;
+                horizontal-stretch: 0;
+                Rectangle {
+                    y: (parent.height - 7px) / 2;
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 4px;
+                    background: root.entry.state == "done" ? DarkPalette.fg
+                        : root.entry.state == "error" ? DarkPalette.close-hover
+                        : DarkPalette.accent;
+                }
+            }
+            DarkText {
+                text: root.entry.title;
+                font-size: 12.5px;
+                font-weight: 530;
+            }
+        }
+        DarkCaption {
+            text: root.entry.detail;
+            font-size: 11px;
+            color: DarkPalette.tertiary;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(root.entry.id); }
+    }
+}
+
+// Left navigation rail. The parent stores left-mode separately from right-mode
+// and answers every request; expanded, compact and hidden are explicit states.
+export component DarkLeftRail inherits Rectangle {
+    in property <DarkRailMode> mode: DarkRailMode.expanded;
+    in property <[DarkRailEntry]> entries;
+    in-out property <string> search-text;
+    in property <string> search-placeholder: "Поиск разговоров";
+    in property <string> empty-note: "Список разговоров ещё не получен";
+    in property <bool> can-create: true;
+    in property <bool> search-enabled: true;
+    in property <bool> history-enabled: true;
+    in property <bool> projects-enabled: true;
+    callback mode-requested(DarkRailMode);
+    callback new-session();
+    callback search-changed(string);
+    callback entry-picked(string, string);
+    callback entry-toggled(string);
+    callback history-requested();
+    callback projects-requested();
+    callback help-requested();
+    callback settings-requested();
+    out property <bool> expanded: root.mode == DarkRailMode.expanded;
+    out property <bool> compact: root.mode == DarkRailMode.compact;
+    out property <bool> shown: root.mode != DarkRailMode.hidden;
+    width: root.expanded ? 280px : root.compact ? 56px : 0px;
+    visible: root.shown;
+    clip: true;
+    background: transparent;
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: DarkPalette.line;
+    }
+
+    expanded-layer := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        visible: root.expanded;
+        DarkNavButton {
+            x: 12px;
+            y: 12px;
+            width: parent.width - 76px;
+            icon: "plus";
+            label: "Новая сессия";
+            available: root.can-create;
+            activated => { root.new-session(); }
+        }
+        DarkIconButton {
+            x: parent.width - 56px;
+            y: 18px;
+            width: 24px;
+            height: 24px;
+            icon: "chevrons-left";
+            label: "Свернуть навигацию";
+            activated => { root.mode-requested(DarkRailMode.compact); }
+        }
+        DarkIconButton {
+            x: parent.width - 30px;
+            y: 18px;
+            width: 24px;
+            height: 24px;
+            icon: "close";
+            label: "Скрыть навигацию";
+            activated => { root.mode-requested(DarkRailMode.hidden); }
+        }
+
+        Rectangle {
+            x: 12px;
+            y: 60px;
+            width: parent.width - 24px;
+            height: 36px;
+            background: DarkPalette.quiet;
+            border-width: 1px;
+            border-color: DarkPalette.line;
+            border-radius: 7px;
+            DarkGlyph {
+                x: 10px;
+                y: 9px;
+                name: "search";
+            }
+            if root.search-text == "": DarkCaption {
+                x: 38px;
+                width: parent.width - 72px;
+                height: parent.height;
+                text: root.search-placeholder;
+            }
+            search := TextInput {
+                enabled: root.search-enabled;
+                x: 38px;
+                y: 0px;
+                width: parent.width - 72px;
+                height: 36px;
+                text <=> root.search-text;
+                font-family: "Inter";
+                font-size: 13px;
+                color: DarkPalette.fg;
+                vertical-alignment: center;
+                single-line: true;
+                edited => { root.search-changed(self.text); }
+            }
+            DarkCaption {
+                x: parent.width - 34px;
+                width: 28px;
+                height: parent.height;
+                text: "⌃K";
+                font-size: 10px;
+            }
+        }
+        DarkText {
+            x: 20px;
+            y: 116px;
+            height: 32px;
+            width: parent.width - 40px;
+            text: root.search-text == "" ? "Рабочие пространства" : "Найденные разговоры";
+            font-size: 12px;
+            color: DarkPalette.secondary;
+        }
+        DarkIconButton {
+            x: parent.width - 52px;
+            y: 112px;
+            width: 32px;
+            height: 32px;
+            icon: "plus";
+            label: "Открыть или создать проект";
+            available: root.projects-enabled;
+            activated => { root.projects-requested(); }
+        }
+
+        list := ListView {
+            x: 12px;
+            y: 156px;
+            width: parent.width - 24px;
+            height: max(0px, parent.height - 312px);
+            horizontal-scrollbar-policy: always-off;
+            for entry in root.entries: RailEntryRow {
+                entry: entry;
+                picked(kind, id) => { root.entry-picked(kind, id); }
+                toggled(id) => { root.entry-toggled(id); }
+            }
+        }
+        if root.entries.length == 0: DarkCaption {
+            x: 20px;
+            y: 164px;
+            width: parent.width - 40px;
+            height: 40px;
+            text: root.empty-note;
+            wrap: word-wrap;
+            overflow: clip;
+        }
+
+        DarkNavButton {
+            x: 12px;
+            y: parent.height - 156px;
+            width: parent.width - 24px;
+            icon: "history";
+            label: "Чтение истории";
+            available: root.history-enabled;
+            activated => { root.history-requested(); }
+        }
+        DarkNavButton {
+            x: 12px;
+            y: parent.height - 108px;
+            width: parent.width - 24px;
+            icon: "help";
+            label: "Справка";
+            activated => { root.help-requested(); }
+        }
+        DarkNavButton {
+            x: 12px;
+            y: parent.height - 60px;
+            width: parent.width - 24px;
+            icon: "settings";
+            label: "Настройки вида";
+            activated => { root.settings-requested(); }
+        }
+    }
+
+    compact-layer := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        visible: root.compact;
+        DarkIconButton {
+            x: 8px;
+            y: 8px;
+            icon: "chevrons-right";
+            label: "Развернуть навигацию";
+            activated => { root.mode-requested(DarkRailMode.expanded); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: 56px;
+            icon: "plus";
+            label: "Новая сессия";
+            available: root.can-create;
+            activated => { root.new-session(); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: 104px;
+            icon: "search";
+            label: "Поиск разговоров";
+            available: root.search-enabled;
+            activated => { root.mode-requested(DarkRailMode.expanded); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: 152px;
+            icon: "folder";
+            label: "Проекты";
+            available: root.projects-enabled;
+            activated => { root.projects-requested(); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: 200px;
+            icon: "history";
+            label: "Чтение истории";
+            available: root.history-enabled;
+            activated => { root.history-requested(); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: parent.height - 96px;
+            icon: "help";
+            label: "Справка";
+            activated => { root.help-requested(); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: parent.height - 48px;
+            icon: "settings";
+            label: "Настройки вида";
+            activated => { root.settings-requested(); }
+        }
+        DarkIconButton {
+            x: 8px;
+            y: parent.height - 144px;
+            icon: "close";
+            label: "Скрыть навигацию";
+            activated => { root.mode-requested(DarkRailMode.hidden); }
+        }
+    }
+}
+
+// Right observation rail. Its state is a separate property/instance from the
+// left rail; activity is real host data, not a synthetic assistant.
+export component DarkRightRail inherits Rectangle {
+    in property <DarkRailMode> mode: DarkRailMode.expanded;
+    in property <string> title: "Наблюдение";
+    in property <[DarkActivityEntry]> activity;
+    in property <string> empty-note: "Фоновая работа пока не наблюдается";
+    in property <string> activity-label: "Наблюдение фоновой работы";
+    callback mode-requested(DarkRailMode);
+    callback activity-requested();
+    callback activity-picked(string);
+    out property <bool> expanded: root.mode == DarkRailMode.expanded;
+    out property <bool> compact: root.mode == DarkRailMode.compact;
+    out property <bool> shown: root.mode != DarkRailMode.hidden;
+    width: root.expanded ? 320px : root.compact ? 44px : 0px;
+    visible: root.shown;
+    clip: true;
+    background: transparent;
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        height: parent.height;
+        background: DarkPalette.line;
+    }
+
+    expanded-layer := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        visible: root.expanded;
+        DarkText {
+            x: 20px;
+            y: 12px;
+            width: parent.width - 80px;
+            height: 32px;
+            text: root.title;
+            font-weight: 530;
+            font-size: 14px;
+        }
+        DarkIconButton {
+            x: parent.width - 56px;
+            y: 8px;
+            width: 24px;
+            height: 24px;
+            icon: "chevrons-right";
+            label: "Свернуть правую рейку";
+            activated => { root.mode-requested(DarkRailMode.compact); }
+        }
+        DarkIconButton {
+            x: parent.width - 30px;
+            y: 8px;
+            width: 24px;
+            height: 24px;
+            icon: "close";
+            label: "Скрыть правую рейку";
+            activated => { root.mode-requested(DarkRailMode.hidden); }
+        }
+        list := ListView {
+            x: 12px;
+            y: 56px;
+            width: parent.width - 24px;
+            height: max(0px, parent.height - 128px);
+            horizontal-scrollbar-policy: always-off;
+            for entry in root.activity: ActivityRow {
+                entry: entry;
+                picked(id) => { root.activity-picked(id); }
+            }
+        }
+        if root.activity.length == 0: DarkCaption {
+            x: 20px;
+            y: 64px;
+            width: parent.width - 40px;
+            height: 48px;
+            text: root.empty-note;
+            wrap: word-wrap;
+        }
+        DarkTextButton {
+            x: 16px;
+            y: parent.height - 48px;
+            width: 80px;
+            label: "Свернуть";
+            activated => { root.mode-requested(DarkRailMode.compact); }
+        }
+        DarkTextButton {
+            x: parent.width - 96px;
+            y: parent.height - 48px;
+            width: 80px;
+            label: "Скрыть";
+            activated => { root.mode-requested(DarkRailMode.hidden); }
+        }
+    }
+
+    compact-layer := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        visible: root.compact;
+        DarkIconButton {
+            x: 2px;
+            y: 8px;
+            icon: "activity";
+            label: root.activity-label;
+            selected: true;
+            activated => { root.activity-requested(); }
+        }
+        DarkIconButton {
+            x: 2px;
+            y: parent.height - 96px;
+            icon: "chevrons-left";
+            label: "Развернуть правую рейку";
+            activated => { root.mode-requested(DarkRailMode.expanded); }
+        }
+        DarkIconButton {
+            x: 2px;
+            y: parent.height - 48px;
+            icon: "close";
+            label: "Скрыть правую рейку";
+            activated => { root.mode-requested(DarkRailMode.hidden); }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Handle-checked local files. Directory handles prevent ancestor replacement
+﻿//! Handle-checked local files. Directory handles prevent ancestor replacement
 //! during each operation. This is a cooperating same-user boundary.
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -199,6 +199,15 @@ mod tests {
         let alias=root.path().join("two"); fs::hard_link(&file,&alias).unwrap();
         assert!(read(&alias,6).is_err()); assert!(delete(&alias,&file).is_err());
         assert_eq!(fs::read(&file).unwrap(),b"abcdef");
+    }
+    #[test]
+    fn owned_snapshot_read_is_bounded_and_refuses_a_hardlink_alias() {
+        let root=tempfile::tempdir().unwrap(); let file=root.path().join("state.json");
+        fs::write(&file,b"v1").unwrap();
+        assert_eq!(read_snapshot(&file,2).unwrap(),b"v1");
+        assert!(read_snapshot(&file,1).is_err());
+        let alias=root.path().join("state-alias"); fs::hard_link(&file,&alias).unwrap();
+        assert!(read_snapshot(&alias,2).is_err());
     }
     #[test]
     fn stage_create_never_truncates_an_existing_file() {

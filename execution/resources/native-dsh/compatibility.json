@@ -1,0 +1,111 @@
+{
+  "schema": "fractal.d3.native_dsh.compatibility.v1",
+  "adapter": "dsh-native",
+  "native_cli": "dsh",
+  "native_version": "0.2.2-rc.1",
+  "profiles": [
+    {
+      "name": "headless",
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-headless"
+      ],
+      "surface": "headless_json",
+      "persistent": "session-id"
+    }
+  ],
+  "surfaces": [
+    {
+      "name": "headless_json",
+      "support": "supported",
+      "reason": "shipped dsh-headless profile; newline-delimited run events on stdout"
+    },
+    {
+      "name": "headless_text",
+      "support": "supported",
+      "reason": "shipped dsh-headless profile; final answer on stdout"
+    },
+    {
+      "name": "interactive_tui",
+      "support": "unavailable",
+      "reason": "no shipped tui profile in 0.2.2-rc.1; a custom profile is not the ordinary native surface"
+    },
+    {
+      "name": "sdk",
+      "support": "not_selected",
+      "reason": "separate base+sdk-app composition and store; no per-prompt cancel; not the ordinary CLI"
+    }
+  ],
+  "permission_presets": [
+    {
+      "preset": "read-only",
+      "sandbox": "read-only",
+      "default_approval": "ask"
+    },
+    {
+      "preset": "workspace-write",
+      "sandbox": "workspace-write",
+      "default_approval": "ask"
+    },
+    {
+      "preset": "danger-full-access",
+      "sandbox": "danger-full-access",
+      "default_approval": "never"
+    }
+  ],
+  "approval_policies": [
+    "ask",
+    "never"
+  ],
+  "live_event_types": [
+    "session",
+    "status",
+    "text",
+    "thinking",
+    "tool_call",
+    "tool_result",
+    "final"
+  ],
+  "session_event_types": [
+    "session",
+    "permission/preset",
+    "sandbox/mode",
+    "approval/policy",
+    "turn/start",
+    "turn/end",
+    "step/start",
+    "step/end",
+    "agent/inbox/spliced",
+    "system/message",
+    "user/message",
+    "assistant/attempt",
+    "assistant/message",
+    "tool/call",
+    "tool/result",
+    "job/registered",
+    "job/settled",
+    "request/header",
+    "request/context",
+    "session/title",
+    "session-log-deepseek/delivery-accepted"
+  ],
+  "projection_version": 7,
+  "session_log": {
+    "filename": "session.v4.jsonl.zstd",
+    "plain_filename": "session.v4.jsonl",
+    "format_version": 4,
+    "codec": "zstd-frames"
+  },
+  "limits": {
+    "max_event_line_bytes": 16777216,
+    "max_final_bytes": 4194304,
+    "max_text_event_bytes": 262144,
+    "max_tool_result_bytes": 65536,
+    "max_tool_input_bytes": 65536,
+    "max_task_bytes": 4194304,
+    "max_patches": 8,
+    "max_additional_dirs": 16,
+    "max_sessions_listed": 4096,
+    "max_transcript_items": 10000
+  }
+}

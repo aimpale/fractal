@@ -209,6 +209,9 @@ pub struct SessionRow {
     pub provider: String,
     pub recovery_state: String,
     pub message_count: Option<u64>,
+    pub terminal_id: String,
+    pub terminal_alive: bool,
+    pub terminal_background: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -744,6 +747,9 @@ impl Desk {
                 provider: item.get("provider").and_then(Value::as_str).unwrap_or("").to_string(),
                 recovery_state: item.get("recovery_state").and_then(Value::as_str).unwrap_or("").to_string(),
                 message_count: item.get("message_count").and_then(Value::as_u64),
+                terminal_id: item.get("terminal_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                terminal_alive: item.get("terminal_alive").and_then(Value::as_bool).unwrap_or(false),
+                terminal_background: item.get("terminal_background").and_then(Value::as_bool).unwrap_or(false),
             });
         }
         if append {
@@ -765,6 +771,16 @@ impl Desk {
             result.get("next").and_then(Value::as_str).filter(|cursor| !cursor.is_empty()).map(str::to_string)
         };
         Ok(())
+    }
+
+    /// Current host summary truth for the journal. A durable catalogue row is
+    /// not by itself evidence that a PTY is still alive.
+    pub fn set_terminal_state(&mut self, session: &str, terminal_id: &str, alive: bool, background: bool) {
+        if let Some(row) = self.sessions.iter_mut().find(|row| row.id == session) {
+            row.terminal_id = terminal_id.to_string();
+            row.terminal_alive = alive;
+            row.terminal_background = background;
+        }
     }
 
     pub fn fail_session_page(&mut self, code: &str, message: &str) {

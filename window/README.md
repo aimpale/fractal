@@ -1,15 +1,13 @@
 # Fractal — окно общего исполнения
 
 Окно Slint — клиент [общего execution host](../execution/README.md), того же,
-которым пользуется fractal.exe. Native Codex/Grok/официальный dsh сохраняют свои
-циклы, инструменты, модели и авторизацию. Окно показывает факты и отправляет
+которым пользуется fractal.exe. В этом срезе обычный живой чат — Codex.
+dsh и grok как live-chat отказывают до процесса
+(`execution/src/backend.rs`, `native_route_unavailable`). Их собственные CLI,
+инструменты и авторизация этим не отменяются. Окно показывает факты и отправляет
 адресованные команды; state/control/native stdin принадлежат host.
 
-Новый состав проходит финальную приёмку по [NEXT](../NEXT.md). Старая поставка
-Desktop **Fractal** → dev/window-prototype/Fractal-diagnostics-20261112/Fractal.exe
-и её Fractal-data сохраняются. Новый writer запускается отдельно, с fresh home;
-старые данные не мигрируются. Точные новый ярлык/exe/home/source/SHA появятся
-в текущем указателе и dev/sol/ACCEPTANCE-common-cli-ui-20261113.md после проверки.
+Статус окна и приёмку main2 читатель найдёт через [вход в бумагу](../../../main2/repo/paper/ENTRY.md). Результаты по ярлыкам и EXE прежних поставок относятся к версиям dev.
 
 ## Запуск и работа
 
@@ -30,9 +28,7 @@ Codex child; содержимое private profile/auth окно не читае�
   Запрошенное, подтверждённое и неизвестное различаются; подмены нет.
 - Enter отправляет, Shift+Enter добавляет строку; следующий черновик сохраняется.
   Переключение представления не отправляет его и не переадресует начатое.
-- /work TEXT при selected ordinary Codex создаёт новую ограниченную сессию
-  Codex read-only → official dsh workspace-write, exact whole task.
-  Обычный чат не меняет native policy. /revoke WORK_ID отзывает новые эффекты.
+- Команда `/work TEXT` передаёт цель host с идентификатором выбранной сессии Codex. После допуска результат адресуется этой сессии. `/revoke WORK_ID` отзывает право на новые эффекты.
 - Stop адресует текущую попытку; это отдельное действие от whole-work revoke.
   Pending native permission отвечает exact request/connection, с реальными choices.
 - /help — справка. Ctrl+L — композер, Ctrl+I — тема, Ctrl+M — движение.
@@ -45,7 +41,7 @@ work-mode, I/O и совместимости — в execution договоре. 
 
 ## Данные и проекция
 
-Version2 state, command journal, control и memory принадлежат своим владельцам
+Версию состояния задаёт `execution/src/model.rs` (`STATE_VERSION`). Состояние, журнал команд, control и memory принадлежат своим владельцам
 в выбранном home. GUI не сохраняет state.json напрямую. Будущий/чужой/повреждённый
 authority и потерянный обязательный journal отказывают до writer/native.
 Старый writer исключается window.instance.lock хоста. После owner crash
@@ -109,17 +105,14 @@ permanent allow не подменяет once, неизвестный вариа�
 
 ## Проверки и сборка
 
-UI правит Grok по принятому reference; Root проверяет состав, Windows build,
-actual light/dark/compact кадры и реальные producer states. Prototype ZIP — не
-patch. Конечные command/manifest/native/GUI proofs — в текущей Root приёмке;
-старые результаты не принимают новый host автоматически.
+Исторические комплекты дизайна и прогоны относятся к проверенным тогда версиям. Редакция UI и результаты проверки окна main2 указаны в [бумаге проекта](../../../main2/repo/paper/ENTRY.md).
 
 Сборки всех Rust modules используют один назначенный target и явную lease,
 см. [execution](../execution/README.md#разработка-и-свидетельства). Не создавать
 новый полный target для каждого worktree. После последнего release/proof cache
 убирается; executable/source/SHA и достаточное свидетельство сохраняются отдельно.
 
-Будущий общий target и его жизненный цикл — [tools](../tools/README.md#общая-rust-сборка-и-окончание-хранения).
+Будущий общий target и его жизненный цикл — [tools](../../../main2/repo/tools/README.md#общая-rust-сборка-и-окончание-хранения).
 
 ## Workbench design candidate (14 November 2026)
 

@@ -24,6 +24,8 @@ struct Pending {
     user_text: String,
     assistant_text: String,
     tools: Vec<ToolObservation>,
+    project: ProjectRef,
+    cwd: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,6 +125,8 @@ impl HostSession {
             user_text: prompt.to_string(),
             assistant_text: String::new(),
             tools: Vec::new(),
+            project: self.project.clone(),
+            cwd: None,
         });
         Ok(text)
     }
@@ -133,7 +137,7 @@ impl HostSession {
         self.controls.take()
     }
 
-    /// Call after the native turn is confirmed started (TurnStarted/ACP result),
+    /// Call after the native turn is confirmed started (TurnStarted),
     /// not merely after writing to a child stdin.
     pub fn started(&mut self) -> Result<()> {
         let Some(p) = self.pending.as_mut() else {
@@ -153,6 +157,19 @@ impl HostSession {
             if p.assistant_text.chars().count() > 32_000 {
                 p.assistant_text = p.assistant_text.chars().take(32_000).collect();
             }
+        }
+    }
+
+    /// Checkout the following tool events belong to. Empty input is ignored.
+    /// The memory DTO has no cwd field; this is the caller-supplied cwd for the
+    /// turn, recorded beside the existing tool source event.
+    pub fn set_episode_cwd(&mut self, cwd: &str) {
+        let cwd = cwd.trim();
+        if cwd.is_empty() {
+            return;
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.cwd = Some(cwd.to_string());
         }
     }
 
@@ -193,6 +210,9 @@ impl HostSession {
         let Some(p) = self.pending.take() else {
             return Ok(None);
         };
+        let episode_cwd = p.cwd.clone();
+        let episode_project = p.project.clone();
+        let episode_tools = p.tools.clone();
         // complete_turn combines the stored turn authority with this request.
         // Using AND prevents the legacy `finish` default from upgrading a turn
         // that was prepared as non-user, while direct turns still remain true.
@@ -220,6 +240,13 @@ impl HostSession {
             tool_results: p.tools,
             outcome_evidence: evidence.to_string(),
         })?;
+        if result.state == "completed" && !result.replayed {
+            if let Some(cwd) = episode_cwd {
+                // The turn is already committed. A missing hint must not turn
+                // that completion into a failure.
+                let _ = self.mem.record_hot_failures(&episode_project, &episode_tools, &cwd);
+            }
+        }
         Ok(Some(result))
     }
 

@@ -77,14 +77,16 @@ impl Owner {
             + recovery.unknown_notifications
             + recovery.unknown_assignments
             + recovery.stale_connections
+            + recovery.unknown_deliveries
             > 0
         {
             owner.revoke_reports.push(format!(
-                "previous-owner recovery: {} unknown attempts, {} unknown notifications, {} unknown assignments, {} stale connections",
+                "previous-owner recovery: {} unknown attempts, {} unknown notifications, {} unknown assignments, {} stale connections, {} unknown addressed deliveries",
                 recovery.unknown_attempts,
                 recovery.unknown_notifications,
                 recovery.unknown_assignments,
-                recovery.stale_connections
+                recovery.stale_connections,
+                recovery.unknown_deliveries
             ));
         }
         let applied = owner.apply_revoke_markers()?;

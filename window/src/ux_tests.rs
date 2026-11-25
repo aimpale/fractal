@@ -1,8 +1,475 @@
 //! Renderer/projection regressions that do not start native processes.
+//!
+//! Pre-r4 screenshot geometry is preserved byte-for-byte at
+//! C:/Users/admin/Desktop/не удалять/Fractal-история/ui-tests-r4-20261118/
+//! ux_tests.ce514a9.original.rs (SHA256 in ARCHIVE-MAP.json). The delivered
+//! r4 AppWindow uses Shell/ChatState instead of the old workbench geometry API.
 
 use super::*;
+
+#[test]
+fn optional_memory_error_keeps_completed_status_but_explicit_read_reports_error() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    fixture.ui.status = "Готово".into();
+    fixture.ui.last_rule.insert(session.clone(), fractal_execution::handoff::E1Revision {
+        source_id: "source".into(), memory_id: "rule".into(), revision: 1,
+    });
+
+    fn reject_memory(fixture: &mut ViewerFixture) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "memory request did not reach actual fixture peer");
+            let Ok(event) = fixture.server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue; };
+            let memory = command.op == OP_MEMORY_STATE;
+            let receipt = if memory {
+                fractal_execution::CommandReceipt::rejected(&command.request_id, &command.op, 2,
+                    "memory_unavailable", "memory store is not ready")
+            } else {
+                fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, 2, "fixture read")
+            };
+            let snapshot = (command.op == "snapshot").then(|| fixture.ui.snapshot.clone());
+            reply.send(fractal_execution::protocol::WireReply {
+                protocol: PROTOCOL, kind: "reply".into(), receipt, snapshot_seq: 2, snapshot,
+            }).unwrap();
+            if memory { return command.request_id; }
+        }
+    }
+
+    fixture.ui.refresh_optional_memory_state(&session);
+    let optional = reject_memory(&mut fixture);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.ui.optional_memory_requests.contains(&optional) {
+        fixture.ui.poll_host();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fixture.ui.status, "Готово", "auxiliary failure cannot claim the sent task was withheld");
+    assert!(!fixture.ui.last_rule.contains_key(&session), "an unavailable refresh must invalidate a stale correction address");
+
+    fixture.ui.memory_view();
+    let explicit = reject_memory(&mut fixture);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.ui.pending.contains_key(&explicit) {
+        fixture.ui.poll_host();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fixture.ui.status.contains("memory_unavailable"), "explicit user read keeps its real error");
+    assert!(!fixture.ui.status.contains("ввод сохранён"));
+}
 use std::cell::RefCell;
 use std::rc::Rc;
+
+#[test]
+fn fresh_home_requests_one_clean_no_project_conversation() {
+    let fresh = AppState::fresh();
+    let payload = clean_tab_payload(&fresh).expect("fresh home opens one tab");
+    assert_eq!(payload["provider"], "codex");
+    assert!(payload["project_id"].is_null(), "launch tab has no project");
+
+    let mut project = AppState::fresh();
+    project.ensure_project(std::path::Path::new("C:\\synthetic-project"));
+    assert!(clean_tab_payload(&project).is_none(), "explicit project launch keeps its existing flow");
+
+    let mut existing = AppState::fresh();
+    existing.new_unbound_session("codex");
+    assert!(clean_tab_payload(&existing).is_none(), "existing history keeps its own selection");
+}
+
+#[test]
+fn model_activation_filters_the_public_catalog_without_losing_its_rows() {
+    let models = vec![
+        ModelChoice { id:"public-a".into(), label:"A".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },
+        ModelChoice { id:"public-b".into(), label:"B".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },
+    ];
+    assert_eq!(enabled_models(&models, None).len(), 2, "initial activation covers available public models");
+    let disabled = HashSet::from(["public-b".to_string()]);
+    let active = enabled_models(&models, Some(&disabled));
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, "public-a");
+    let settings = model_setting_rows(&models, Some(&disabled));
+    assert_eq!(settings.len(), 2, "the settings catalogue retains the disabled public row");
+    assert!(settings.iter().any(|row| row.id == "public-b" && row.title.contains("выключена")));
+    assert!(settings.iter().any(|row| row.id == "public-a" && row.title.contains("включена")));
+}
+
+#[test]
+fn multiple_memory_rules_never_silently_use_the_first_revision() {
+    let rule = |id: &str, revision: i64| fractal_execution::handoff::E1Revision {
+        source_id:"source".into(), memory_id:id.into(), revision,
+    };
+    assert!(single_rule_revision(&[]).is_none());
+    let one = [rule("one", 1)];
+    assert_eq!(single_rule_revision(&one).unwrap().memory_id, "one");
+    let several = [rule("one", 1), rule("two", 1)];
+    assert!(single_rule_revision(&several).is_none(), "a correction target is never guessed from revisions[0]");
+}
+
+#[test]
+fn gui_return_identity_rejects_wrong_session_terminal_or_epoch() {
+    let pending = TerminalReturn {
+        session_id: "A".into(), step: TerminalStep::Confirm, request_id: "confirm".into(),
+        host_epoch: 1, terminal_id: "T-A".into(),
+        binding: TerminalBinding { endpoint: "endpoint-B".into(), thread_id: "thread-B".into() },
+        contract: TerminalContract::default(), open_failure: None,
+    };
+    let mut view = inspect_value("A", None);
+    view["terminal"] = serde_json::json!({
+        "cwd":"C:\\synthetic","available":true,"history":true,"reason":"",
+        "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui"
+    });
+    let session_view = serde_json::from_value::<fractal_execution::presentation::SessionView>(view).unwrap();
+    let hosted = HostedView::from_value(&serde_json::json!({
+        "terminal":{"managed_terminal_id":"T-A","hosted_alive":false}
+    }));
+    assert!(gui_return_identity_matches("A", &pending, &session_view, &hosted, 1));
+    assert!(!gui_return_identity_matches("B", &pending, &session_view, &hosted, 1));
+    assert!(!gui_return_identity_matches("A", &pending, &session_view, &hosted, 2));
+    let mut wrong_terminal = hosted.clone(); wrong_terminal.terminal_id = "T-B".into();
+    assert!(!gui_return_identity_matches("A", &pending, &session_view, &wrong_terminal, 1));
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic return sequence"]
+fn rejected_handback_stops_auto_retry_and_explicit_return_reconciles_once() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let binding_a = TerminalBinding { endpoint: "endpoint-A".into(), thread_id: "thread-A".into() };
+    let binding_b = TerminalBinding { endpoint: "endpoint-B".into(), thread_id: "thread-B".into() };
+    fixture.ui.state.active_session = Some("A".into());
+    let live_tui_contract = TerminalContract {
+        input_generation: Some(1), peer_generation: Some(2), connection_seq: Some(1),
+        lease_token: Some("term-token".into()), peer_connected: Some(true), detached: false,
+    };
+    fixture.ui.set_terminal_for_test(RemoteTerminal {
+        session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
+        binding: binding_a.clone(), host_epoch: 1, contract: live_tui_contract.clone(),
+        snapshot: terminal::RemoteSnapshot {
+            terminal_id: "T-A".into(), text: String::new(), cursor_visible: false,
+            finished: true, pid: None, revision: 1, ..Default::default()
+        },
+        background: false,
+    });
+    fixture.ui.terminal_open = true;
+    fixture.ui.terminal_session = "A".into();
+    fixture.ui.terminal_endpoint = binding_a.endpoint.clone();
+    fixture.ui.terminal_thread = binding_a.thread_id.clone();
+    fixture.ui.terminal_host_epoch = 1;
+    fixture.ui.pending_terminal_return = Some(TerminalReturn {
+        session_id: "A".into(), step: TerminalStep::Close, request_id: "close-1".into(),
+        host_epoch: 1, terminal_id: "T-A".into(), binding: binding_a,
+        contract: live_tui_contract, open_failure: None,
+    });
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+    let base = commands.lock().unwrap().len();
+    let close_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: "close-1".into(),
+        op: OP_TERMINAL_CLOSE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let close_reply = desk::HostReply {
+        request_id: "close-1".into(), op: OP_TERMINAL_CLOSE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B","input_generation":3}),
+    };
+    fixture.ui.on_terminal_close_reply(&close_cmd, &close_reply);
+    wait_for_command_count(&commands, base + 1);
+    assert_eq!(fixture.ui.terminal().unwrap().binding, binding_b, "canonical close thread/endpoint must replace local A");
+    let lease_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
+    let lease_reject = desk::HostReply {
+        request_id: lease_req.clone(), op: OP_TERMINAL_LEASE.into(), outcome: "rejected".into(),
+        code: "stale_revision".into(), message: "endpoint changed".into(), result: serde_json::json!({}),
+    };
+    let lease_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: lease_req,
+        op: OP_TERMINAL_LEASE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    fixture.ui.on_terminal_lease(&lease_cmd, &lease_reject);
+    let failure = fixture.ui.terminal_return_failure.as_ref().expect("failed lease latches exact B");
+    assert_eq!(failure.binding, binding_b);
+    assert!(fixture.ui.terminal_open);
+    let after_reject = base + 1;
+    wait_for_command_count(&commands, after_reject);
+
+    for revision in 2..102u64 {
+        let request_id = format!("finished-{revision}");
+        fixture.ui.terminal_snapshot_request = Some(request_id.clone());
+        let command = CommandEnvelope {
+            protocol: PROTOCOL, kind: "command".into(), request_id: request_id.clone(),
+            op: OP_TERMINAL_SNAPSHOT.into(), target: serde_json::json!({"session_id":"A"}),
+            payload: serde_json::json!({"terminal_id":"T-A"}), expected_seq: None, expected_epoch: Some(1),
+        };
+        let reply = desk::HostReply {
+            request_id, op: OP_TERMINAL_SNAPSHOT.into(), outcome: "accepted".into(),
+            code: "ok".into(), message: String::new(),
+            result: serde_json::json!({
+                "terminal_id":"T-A","text":"","cursor_visible":false,"finished":true,
+                "pid":null,"revision":revision
+            }),
+        };
+        fixture.ui.on_terminal_snapshot_reply(&command, &reply);
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(commands.lock().unwrap().len(), after_reject, "finished snapshots must not send close/lease");
+    assert!(fixture.ui.terminal_open, "composer remains blocked after rejected handback");
+    assert!(fixture.ui.terminal().is_some());
+
+    fixture.ui.terminal_close();
+    assert!(fixture.ui.pending_terminal_retry.is_some(), "explicit Return starts one read-only reconcile");
+    wait_for_command_count(&commands, after_reject + 1);
+    let retry_req = fixture.ui.pending_terminal_retry.as_ref().unwrap().request_id.clone();
+    fixture.ui.terminal_close();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 1, "second click during reconcile adds no request");
+
+    let mut retry_view = inspect_value("A", None);
+    retry_view["terminal"] = serde_json::json!({
+        "cwd":"C:\\synthetic","available":true,"history":true,"reason":"",
+        "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui",
+        "input_generation":3,"lease_token":"token3","peer_connected":false,
+        "peer_generation":0,"connection_seq":0
+    });
+    let retry_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: retry_req.clone(),
+        op: OP_SESSION_INSPECT.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let retry_reply = desk::HostReply {
+        request_id: retry_req, op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(), result: retry_view,
+    };
+    fixture.ui.on_terminal_return_retry(&retry_cmd, &retry_reply);
+    assert_eq!(fixture.ui.pending_terminal_return.as_ref().unwrap().step, TerminalStep::Close);
+    wait_for_command_count(&commands, after_reject + 2);
+    let close2 = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
+    let close2_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: close2,
+        op: OP_TERMINAL_CLOSE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let close2_reply = desk::HostReply {
+        request_id: "close-2".into(), op: OP_TERMINAL_CLOSE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"terminal_id":"T-A","thread_id":"thread-B","endpoint":"endpoint-B","input_generation":3}),
+    };
+    // Use the actual request id emitted by the explicit close.
+    let close2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..close2_cmd };
+    fixture.ui.on_terminal_close_reply(&close2_cmd, &close2_reply);
+    wait_for_command_count(&commands, after_reject + 3);
+    let lease2_req = fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone();
+    let lease2_cmd = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: lease2_req,
+        op: OP_TERMINAL_LEASE.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let lease2_reply = desk::HostReply {
+        request_id: "lease-2".into(), op: OP_TERMINAL_LEASE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"owner":"gui","endpoint":"endpoint-B","thread_id":"thread-B",
+            "input_generation":3,"lease_token":"token3","peer_connected":false,
+            "peer_generation":0,"connection_seq":0}),
+    };
+    let lease2_cmd = CommandEnvelope { request_id: fixture.ui.pending_terminal_return.as_ref().unwrap().request_id.clone(), ..lease2_cmd };
+    fixture.ui.on_terminal_lease(&lease2_cmd, &lease2_reply);
+    wait_for_command_count(&commands, after_reject + 4);
+    assert!(fixture.ui.terminal().is_some(), "accepted close/lease without matching SessionView must not unlock");
+    assert!(fixture.ui.terminal_open);
+    let mut confirm_view = inspect_value("A", None);
+    confirm_view["terminal"] = serde_json::json!({
+        "cwd":"C:\\synthetic","available":true,"history":true,"reason":"",
+        "managed_terminal_id":"T-A","hosted_alive":false,"renderer_available":false,
+        "background":false,"endpoint":"endpoint-B","thread_id":"thread-B","lease":"gui",
+        "input_generation":3,"lease_token":"token3","peer_connected":false,
+        "peer_generation":0,"connection_seq":0
+    });
+    let confirm_reply = desk::HostReply {
+        request_id: "confirm".into(), op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(), result: confirm_view.clone(),
+    };
+    let confirm_view = serde_json::from_value::<fractal_execution::presentation::SessionView>(confirm_view).unwrap();
+    fixture.ui.handle_return_confirm("A", &confirm_reply, Some(confirm_view));
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 4, "matching confirm sends no extra command");
+    assert!(fixture.ui.terminal().is_none(), "matching canonical view completes handback");
+    assert!(!fixture.ui.terminal_open);
+    assert!(fixture.ui.terminal_return_failure.is_none());
+
+    // A delayed older receipt must fail before overwriting the newer B binding.
+    fixture.ui.set_terminal_for_test(RemoteTerminal {
+        session_id: "A".into(), terminal_id: "T-A".into(), renderer_token: "token-A".into(),
+        binding: binding_b.clone(), host_epoch: 1,
+        contract: TerminalContract { input_generation: Some(5), ..TerminalContract::default() },
+        snapshot: terminal::RemoteSnapshot::default(), background: false,
+    });
+    fixture.ui.terminal_open = true;
+    fixture.ui.terminal_endpoint = binding_b.endpoint.clone();
+    fixture.ui.terminal_thread = binding_b.thread_id.clone();
+    fixture.ui.pending_terminal_return = Some(TerminalReturn {
+        session_id: "A".into(), step: TerminalStep::Close, request_id: "stale-close".into(),
+        host_epoch: 1, terminal_id: "T-A".into(), binding: binding_b.clone(),
+        contract: TerminalContract { input_generation: Some(5), ..TerminalContract::default() },
+        open_failure: None,
+    });
+    let mut stale_command = close_cmd;
+    stale_command.request_id = "stale-close".into();
+    let mut stale_reply = close_reply;
+    stale_reply.request_id = "stale-close".into();
+    stale_reply.result = serde_json::json!({
+        "terminal_id":"T-A", "endpoint":"endpoint-A", "thread_id":"thread-A", "input_generation":4
+    });
+    fixture.ui.on_terminal_close_reply(&stale_command, &stale_reply);
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(commands.lock().unwrap().len(), after_reject + 4, "stale receipt sends no command");
+    assert_eq!(fixture.ui.terminal().unwrap().binding, binding_b);
+    assert_eq!(fixture.ui.terminal_endpoint, "endpoint-B");
+    assert_eq!(fixture.ui.terminal_thread, "thread-B");
+    assert!(fixture.ui.terminal_open);
+    assert!(fixture.ui.pending_terminal_return.is_none());
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic lifecycle sequence"]
+fn late_a_verify_and_accepted_only_terminate_do_not_mutate_b() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let binding_a = TerminalBinding { endpoint: "endpoint-a".into(), thread_id: "thread-a".into() };
+    let binding_b = TerminalBinding { endpoint: "endpoint-b".into(), thread_id: "thread-b".into() };
+    let terminal = |session: &str, id: &str, binding: &TerminalBinding| RemoteTerminal {
+        session_id: session.into(), terminal_id: id.into(), renderer_token: format!("token-{id}"),
+        binding: binding.clone(), host_epoch: 1, contract: TerminalContract::default(),
+        snapshot: terminal::RemoteSnapshot::default(), background: false,
+    };
+    fixture.ui.set_terminal_for_test(terminal("B", "T-B", &binding_b));
+    fixture.ui.terminal_session = "B".into();
+    fixture.ui.terminal_endpoint = binding_b.endpoint.clone();
+    fixture.ui.terminal_thread = binding_b.thread_id.clone();
+    fixture.ui.terminal_host_epoch = 1;
+    fixture.ui.pending_terminal_verify = Some(PendingTerminalVerify {
+        session_id: "A".into(), request_id: "verify-a".into(), host_epoch: 1,
+        kind: TerminalMutationKind::Background, terminal_id: "T-A".into(),
+        binding: binding_a.clone(), contract: TerminalContract::default(),
+    });
+    let verify = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: "verify-a".into(),
+        op: OP_SESSION_INSPECT.into(), target: serde_json::json!({"session_id":"A"}),
+        payload: serde_json::json!({}), expected_seq: None, expected_epoch: Some(1),
+    };
+    let verify_reply = desk::HostReply {
+        request_id: "verify-a".into(), op: OP_SESSION_INSPECT.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"summary":{"id":"A"},"terminal":{"managed_terminal_id":"T-A","hosted_alive":false,"background":true}}),
+    };
+    fixture.ui.on_terminal_verify_reply(&verify, &verify_reply);
+    assert_eq!(fixture.ui.terminal().unwrap().terminal_id, "T-B", "late A verification must not mutate B");
+    assert_eq!(fixture.ui.terminal_session, "B");
+
+    fixture.ui.pending_terminal_mutation = Some(TerminalMutation {
+        session_id: "B".into(), terminal_id: "T-B".into(), request_id: "terminate-b".into(),
+        host_epoch: 1, kind: TerminalMutationKind::Terminate,
+        binding: binding_b.clone(), contract: TerminalContract::default(),
+    });
+    let terminate = CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: "terminate-b".into(),
+        op: OP_TERMINAL_TERMINATE.into(), target: serde_json::json!({"session_id":"B"}),
+        payload: terminal_lifecycle_payload("T-B", "token-T-B"), expected_seq: None, expected_epoch: Some(1),
+    };
+    let terminate_reply = desk::HostReply {
+        request_id: "terminate-b".into(), op: OP_TERMINAL_TERMINATE.into(), outcome: "accepted".into(),
+        code: "ok".into(), message: String::new(),
+        result: serde_json::json!({"terminal_id":"T-B","closed":true}),
+    };
+    fixture.ui.on_terminal_mutation_reply(&terminate, &terminate_reply);
+    assert_eq!(fixture.ui.terminal().unwrap().terminal_id, "T-B", "accepted-only receipt must not unlock or hide B");
+    assert!(fixture.ui.pending_terminal_return.is_none());
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic composer test"]
+fn whole_fractal_withdraw_selects_unique_content_target_via_composer() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let ui = AppWindow::new().unwrap();
+    let commands = fixture.commands.clone();
+    let snapshot = fixture.ui.snapshot.clone();
+    let worker = fixture.respond_sequence(
+        vec![OP_MEMORY_STATE, OP_MEMORY_RULE, OP_MEMORY_STATE],
+        snapshot,
+    );
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui, state.clone());
+    state.borrow_mut().sync(&ui);
+    ui.invoke_submit("/fractal withdraw Format B".into());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        state.borrow_mut().poll_host();
+        let seen = commands.lock().unwrap();
+        let states = seen.iter().filter(|command| command.op == OP_MEMORY_STATE).count();
+        let rules = seen.iter().filter(|command| command.op == OP_MEMORY_RULE).count();
+        if states >= 2 && rules >= 1 { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    let seen = commands.lock().unwrap();
+    let withdraw = seen.iter().find(|command| command.op == OP_MEMORY_RULE).expect("withdraw command");
+    assert_eq!(withdraw.payload["change"]["target"]["memory_id"], "b");
+    assert_eq!(withdraw.payload["change"]["target"]["revision"], 4);
+    assert_eq!(withdraw.payload["user_text"], "/fractal withdraw Format B");
+    assert!(!withdraw.payload["user_text"].as_str().unwrap().contains("source/"));
+}
+
+#[test]
+fn correction_mode_is_bound_to_the_exact_session() {
+    let target = fractal_execution::handoff::E1Revision {
+        source_id:"source".into(), memory_id:"rule".into(), revision:1,
+    };
+    let mode = ("session-a".to_string(), target);
+    assert!(correction_mode_matches(Some(&mode), Some("session-a")));
+    assert!(!correction_mode_matches(Some(&mode), Some("session-b")));
+    assert!(!correction_mode_matches(Some(&mode), None));
+    assert!(!correction_mode_matches(None, Some("session-a")));
+}
+
+#[test]
+fn effort_choices_are_local_to_the_selected_model_and_never_a_provider_aggregate() {
+    let models = vec![
+        ModelChoice { id:"empty-effort".into(), label:"No effort".into(), detail:String::new(), efforts:vec![], default_effort:String::new() },
+        ModelChoice { id:"with-effort".into(), label:"With effort".into(), detail:String::new(),
+            efforts:vec![fractal_execution::model::Choice{id:"high".into(),label:"high".into(),detail:String::new()}],
+            default_effort:"high".into() },
+    ];
+    assert!(efforts_for_model(&models, "empty-effort").is_empty(), "an empty model list is not replaced by another model's options");
+    assert_eq!(efforts_for_model(&models, "with-effort").len(), 1);
+    assert!(efforts_for_model(&models, "missing").is_empty());
+}
+
+#[test]
+fn sent_summary_separates_written_accepted_and_not_sent_stages() {
+    let mut sent = SentTurn {
+        attempt_id:"attempt".into(),stage:"queued".into(),model:"model-a".into(),effort:"high".into(),
+        cwd:"C:\\synthetic".into(),connection_id:"session/3".into(),native_thread_id:"thread-a".into(),
+        native_turn_id:String::new(),observed_at:1,
+    };
+    let queued = sent_summary(Some(&sent));
+    assert!(queued.contains("ожидает записи") && queued.contains("подготовлено"), "{queued}");
+    assert!(!queued.contains("передано"), "queued must not claim the wire already carried parameters: {queued}");
+    sent.stage="written".into();
+    assert!(sent_summary(Some(&sent)).contains("ещё не подтверждён"));
+    sent.stage="accepted".into(); sent.native_turn_id="turn-a".into();
+    let accepted = sent_summary(Some(&sent));
+    assert!(accepted.contains("принято native") && accepted.contains("turn-a"), "{accepted}");
+    assert!(accepted.contains("model-a") && accepted.contains("high") && accepted.contains("C:\\synthetic"));
+    sent.stage="not-sent".into();
+    assert!(sent_summary(Some(&sent)).contains("не состоялась"));
+    assert!(sent_summary(None).contains("ещё не наблюдалась"));
+}
 
 #[test]
 fn compact_configuration_keeps_requested_unknown_and_observed_distinct() {
@@ -66,7 +533,126 @@ fn history_page_answer_replaces_the_empty_conversation_surface() {
     assert!(ui.get_live_page1().iter().any(|row| row.body.as_str() == "Answer"));
 }
 
+#[test]
+fn journal_merges_current_headers_with_the_loaded_paged_catalogue() {
+    let mut f = ViewerFixture::new();
+    f.ui.state = AppState::fresh();
+    let first = f.ui.state.new_unbound_session("codex");
+    f.ui.desk.accept_session_page(&serde_json::json!({
+        "items":[{"id":first,"project_id":null,"title":"Stale title","provider":"stale-provider"}],
+        "complete":false,"revision":1,"next":"older-page"
+    }), false).unwrap();
+    assert!(f.ui.desk.session_catalogue_loaded());
+    f.ui.desk.accept_session_page(&serde_json::json!({
+        "items":[{"id":"catalogue-only","project_id":null,"title":"Older history","provider":"codex"}],
+        "complete":true,"revision":1,"next":null
+    }), true).unwrap();
+
+    // A later authoritative snapshot moves/renames the first session and adds
+    // a second one without reloading the catalogue or older transcripts.
+    let mut snapshot = f.ui.snapshot.clone();
+    snapshot.seq += 1;
+    snapshot.state = f.ui.state.clone();
+    let mut updated = snapshot.state.unbound_sessions.remove(0);
+    updated.title = "Current title".into();
+    updated.provider = "grok".into();
+    snapshot.state.ensure_project(std::path::Path::new("C:\\journal-project"));
+    snapshot.state.projects[0].sessions.push(updated);
+    let second = snapshot.state.new_unbound_session("codex");
+    snapshot.state.session_mut(&second).unwrap().title = "New conversation".into();
+    assert!(f.ui.apply_snapshot(snapshot));
+
+    let rows = f.ui.navigation_rows("");
+    let conversations: Vec<_> = rows.iter().filter(|row| row.kind == "session").collect();
+    assert_eq!(conversations.len(), 3, "new and catalogue-only sessions survive without duplicate IDs");
+    let first_index = rows.iter().position(|row| row.id == first).unwrap();
+    assert_eq!(rows[first_index].title, "Current title");
+    assert_eq!(rows[first_index].detail, "grok");
+    let group = rows[..first_index].iter().rev().find(|row| row.kind == "project").unwrap();
+    assert_eq!(group.id, "C:\\journal-project", "current project ownership wins over the cached header");
+    assert!(conversations.iter().any(|row| row.id == second && row.title == "New conversation"));
+    assert!(conversations.iter().any(|row| row.id == "catalogue-only" && row.title == "Older history"));
+    let matches = f.ui.navigation_rows("current title grok");
+    assert_eq!(matches.iter().filter(|row| row.kind == "session").count(), 1);
+    assert!(matches.iter().any(|row| row.id == first));
+    assert!(!f.ui.navigation_rows("stale title").iter().any(|row| row.kind == "session"));
+}
+
+#[test]
+fn r4_bare_slash_edit_keeps_the_composer_until_an_explicit_tui_pick() {
+    Headless::install();
+    let mut f = ViewerFixture::new();
+    let session_id = f.ui.active_id().unwrap();
+    f.ui.desk.set_commands(&session_id, "available", vec![desk::NativeCommandRow {
+        id: "compact".into(), name: "compact".into(), description: "Native compact".into(),
+        supported: true, reason: String::new(),
+    }]);
+    let ui = AppWindow::new().unwrap();
+    let state = Rc::new(RefCell::new(f.ui));
+    bind_callbacks(&ui, state.clone());
+    r4::bind(&ui);
+    state.borrow_mut().sync(&ui);
+    let cs = ui.global::<ChatState>();
+    cs.invoke_draft_edited("/".into());
+    assert_eq!(ui.get_draft(), "/");
+    assert_eq!(state.borrow().desk.composer(&session_id), Some("/"));
+    assert!(cs.get_slash_open());
+    assert_eq!(cs.get_slash_items().row_count(), 2);
+    assert!(state.borrow().pending_terminal_open.is_none());
+    assert!(!ui.get_terminal_open());
+    assert!(state.borrow().terminal().is_none());
+    cs.invoke_draft_edited("/".into());
+    assert!(state.borrow().pending_terminal_open.is_none(), "repeated edits cannot open the terminal");
+
+    cs.invoke_draft_edited("/co".into());
+    assert_eq!(ui.get_draft(), "/co");
+    assert!(cs.get_slash_open());
+    assert_eq!(cs.get_slash_items().row_count(), 1);
+    assert_eq!(cs.get_slash_items().row_data(0).unwrap().id, "compact");
+    cs.invoke_slash_pick("compact".into());
+    assert_eq!(ui.get_draft(), "/compact ", "a native choice only fills the composer");
+    assert!(!cs.get_slash_open());
+    assert!(state.borrow().pending_terminal_open.is_none());
+
+    cs.invoke_draft_edited("/fractal help".into());
+    assert_eq!(ui.get_draft(), "/fractal help", "a whole adapter command is preserved");
+    assert!(!cs.get_slash_open());
+    assert!(state.borrow().pending_terminal_open.is_none());
+
+    // Explicitly choosing the terminal still uses its admitted submit path.
+    cs.invoke_draft_edited("/".into());
+    cs.invoke_slash_pick("fractal:tui".into());
+    let st = state.borrow();
+    let picked = st.pending_terminal_open.as_ref().unwrap();
+    assert_eq!(picked.initial_input.as_deref(), Some("/"));
+    assert_eq!(picked.draft_before, "");
+    assert!(ui.get_draft().is_empty());
+}
+
 struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
+struct CommandRecorder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for CommandRecorder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+    }
+}
+fn wait_for_command_count(
+    commands: &std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>,
+    expected: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = commands.lock().unwrap().len();
+        assert!(count <= expected, "unexpected extra command: got {count}, expected {expected}");
+        if count == expected { return; }
+        assert!(Instant::now() < deadline, "timed out waiting for {expected} fixture commands; got {count}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 struct FixtureHome(PathBuf);
 struct FixtureServer(Option<fractal_execution::ipc::ServerHandle>);
 impl FixtureServer {
@@ -107,6 +693,33 @@ impl ViewerFixture {
         ui.apply_snapshot(snapshot);
         Self { ui, server:FixtureServer(Some(server)), home:home.clone(), commands:Default::default(), _cleanup:FixtureHome(home) }
     }
+    fn record_commands(&mut self) -> CommandRecorder {
+        let server = self.server.take().unwrap();
+        let commands = self.commands.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let server = FixtureServer(Some(server));
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match server.incoming.recv_timeout(Duration::from_millis(20)) {
+                    Ok(fractal_execution::ipc::ServerIncoming::Command { command, reply, .. }) => {
+                        let receipt = fractal_execution::CommandReceipt::accepted(
+                            &command.request_id, &command.op, 1, "recorded test dispatch",
+                        );
+                        let _ = reply.send(fractal_execution::protocol::WireReply {
+                            protocol: PROTOCOL, kind: "reply".into(), receipt,
+                            snapshot_seq: 1, snapshot: None,
+                        });
+                        commands.lock().unwrap().push(command);
+                    }
+                    _ => {}
+                }
+            }
+            server.stop();
+        });
+        CommandRecorder { stop, handle: Some(handle) }
+    }
+
     fn respond(&mut self, op: &'static str, mut snapshot: Snapshot) -> std::thread::JoinHandle<()> {
         self.respond_sequence(vec![op],snapshot)
     }
@@ -119,7 +732,7 @@ impl ViewerFixture {
             let mut observed = 0;
             while Instant::now() < deadline {
                 let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(30)) else { continue; };
-                let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue; };
+                let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue; };
                 commands.lock().unwrap().push(command.clone());
                 let id = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
                 snapshot.seq += 1;
@@ -146,6 +759,43 @@ impl ViewerFixture {
                                 cleared,
                             },
                         }).unwrap()
+                    }
+                    OP_MEMORY_STATE => {
+                        let rule = |memory_id: &str, revision: i64| serde_json::json!({
+                            "revision": {"source_id":"source","memory_id":memory_id,"revision":revision},
+                            "instruction": format!("Format {memory_id}"),
+                            "condition": format!("cond {memory_id}"),
+                            "exceptions": []
+                        });
+                        let content = command.payload.get("content").and_then(Value::as_str).unwrap_or("");
+                        let (matched, target) = if content.is_empty() {
+                            ("none", Value::Null)
+                        } else if content == "Format B" {
+                            ("unique", serde_json::json!({"source_id":"source","memory_id":"b","revision":4}))
+                        } else if content == "Format" {
+                            ("ambiguous", Value::Null)
+                        } else {
+                            ("none", Value::Null)
+                        };
+                        serde_json::json!({
+                            "kind":"rule", "candidates_complete":true,
+                            "candidates":[rule("a", 3), rule("b", 4)],
+                            "revisions":[
+                                {"source_id":"source","memory_id":"a","revision":3},
+                                {"source_id":"source","memory_id":"b","revision":4}
+                            ],
+                            "withdraw_match":matched, "withdraw_target":target
+                        })
+                    }
+                    OP_MEMORY_RULE => {
+                        let change = &command.payload["change"];
+                        assert_eq!(change["kind"], "withdraw", "test exercises explicit withdrawal");
+                        serde_json::json!({
+                            "event_id":"owned-withdraw",
+                            "revision":change["target"].clone(),
+                            "status":"withdrawn",
+                            "previous":null
+                        })
                     }
                     OP_SESSION_SELECT => {
                         assert!(snapshot.state.select_session(id));
@@ -265,7 +915,7 @@ fn appwindow_scope_held_preserves_send_and_addresses_stop_before_switching_tabs(
         let mut saw_stop=false; let mut saw_select=false;
         while !(saw_stop && saw_select) && Instant::now()<deadline {
             let Ok(event)=server.incoming.recv_timeout(Duration::from_millis(20)) else {continue;};
-            let fractal_execution::ipc::ServerIncoming::Command{command,reply}=event else {continue;};
+            let fractal_execution::ipc::ServerIncoming::Command{command,reply,..}=event else {continue;};
             assert_ne!(command.op,OP_CHAT_SEND,"Stop and a tab switch must not send a prompt");
             if command.op==OP_CHAT_STOP {
                 saw_stop=true; stop_seen.send(command.clone()).unwrap();
@@ -505,7 +1155,7 @@ fn actual_mode_picker_uses_offered_id_and_waits_for_native_effective_fact() {
         let server=FixtureServer(Some(server));
         let deadline=Instant::now()+Duration::from_secs(3);
         while Instant::now()<deadline {
-            let Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply})=server.incoming.recv_timeout(Duration::from_millis(20))else{continue;};
+            let Ok(fractal_execution::ipc::ServerIncoming::Command{command,reply,..})=server.incoming.recv_timeout(Duration::from_millis(20))else{continue;};
             let wanted=command.op==OP_CHAT_CONFIG;
             let mut receipt=fractal_execution::CommandReceipt::accepted(&command.request_id,&command.op,2,"owned mode peer");
             if wanted {
@@ -674,13 +1324,16 @@ fn long_strings_are_unicode_safe() {
 
 #[test]
 fn slint_reading_stays_available_while_a_session_is_busy() {
-    let src = include_str!("../ui/app.slint");
-    assert!(src.contains("enabled: root.navigation-open"));
-    assert!(src.contains("root.session-busy"));
-    assert!(src.contains("menu == \"attach\"") || src.contains("menu = root.menu == \"attach\""));
-    assert!(!src.contains("enabled: !root.busy"));
-    let feed = include_str!("../ui/event-feed.slint");
-    assert!(feed.contains("following"));
+    Headless::install();
+    let ui = AppWindow::new().unwrap();
+    ui.set_has_session(true);
+    ui.set_session_busy(true);
+    ui.set_live_page1(ModelRc::new(VecModel::from(vec![card("text", "QA", "Already received answer", "")])));
+    r4::project(&ui);
+    assert_eq!(ui.global::<ChatState>().get_mode().as_str(), "running");
+    assert!(ui.global::<ChatState>().get_feed().iter().any(|row| row.body == "Already received answer"));
+    assert!(!ui.global::<ChatState>().get_provider_reason().is_empty());
+    assert!(ui.get_navigation_open(), "a busy conversation leaves history navigation available");
 }
 
 #[test]
@@ -729,7 +1382,7 @@ fn appwindow_callbacks_keep_the_other_session_and_the_stop_target() {
         let mut config_revision=0u64;
         while !stopped_worker.load(Ordering::SeqCst) {
             let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
-            let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue };
             captured_worker.lock().unwrap().push(command.clone());
             seq += 1;
             let id = command.target.get("session_id").and_then(Value::as_str).unwrap_or("");
@@ -931,7 +1584,7 @@ fn real_window_reader_reaches_a_large_middle_tool_through_history_wire() {
         let worker_deadline=Instant::now()+Duration::from_secs(45);
         while !stopped_worker.load(Ordering::SeqCst) && Instant::now()<worker_deadline {
             let Ok(event) = server.incoming.recv_timeout(Duration::from_millis(20)) else { continue; };
-            let fractal_execution::ipc::ServerIncoming::Command { command, reply } = event else { continue };
+            let fractal_execution::ipc::ServerIncoming::Command { command, reply, .. } = event else { continue };
             seq += 1;
             let receipt = if command.op == fractal_execution::protocol::OP_HISTORY {
                 history_calls_worker.fetch_add(1,Ordering::SeqCst);
@@ -1103,15 +1756,9 @@ fn real_product_host_history_reader_whole_case() {
             assert!(Instant::now()<deadline,"finite wholecase deadline {phase}: {}",ui.get_status());
             std::thread::sleep(Duration::from_millis(2));}
     };
-    let geometry=|| {
-        let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];ui.window().request_redraw();
-        adapter.draw_if_needed(|renderer|{renderer.render(&mut pixels,900);});
-        qa_picker_bounds(&ui,900,1000)
-    };
     settle("first actual index page",&||state.borrow().desk.session_catalogue_loaded());
     assert_eq!(state.borrow().desk.sessions.len(),128);
     assert!(!ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
-    let geometry_before=geometry();
     ui.invoke_catalogue_more();
     settle("public journal continuation discovers omitted target",&||ui.get_navigation_entries().iter().any(|row|row.id.as_str()==target));
     assert_eq!(state.borrow().desk.sessions.len(),count);
@@ -1180,7 +1827,6 @@ fn real_product_host_history_reader_whole_case() {
     ui.invoke_reader_open_message("1".into());settle("other session actual body",&||!state.borrow().body_reader.inflight());
     assert_eq!(ui.get_reader_body().as_str(),"ANCHOR-ONLY-BODY");ui.invoke_reader_close();
     ui.invoke_session_picked(target.clone().into());settle("new target draft survives history and selection",&||ui.get_selected_session().as_str()==target && ui.get_draft().as_str()==target_draft);
-    let geometry_after=geometry();
     let snapshot=client.snapshot().unwrap().snapshot.unwrap();assert_eq!(snapshot.host_epoch,epoch);
     assert!(snapshot.runtime.values().all(|runtime|!runtime.busy && runtime.attempt_id.is_none()));
     let final_inspect=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("history-final-inspect"),op:desk::OP_SESSION_INSPECT.into(),target:serde_json::json!({"session_id":target}),payload:Value::Null,expected_seq:None,expected_epoch:Some(epoch)},Duration::from_secs(5)).unwrap();
@@ -1194,10 +1840,10 @@ fn real_product_host_history_reader_whole_case() {
     std::fs::write(root.join("proof.json"),serde_json::to_vec_pretty(&serde_json::json!({"scope":"real product host IPC/history + actual AppWindow public callbacks; synthetic offline history, no model/tool/memory claim",
         "initial_exit":initial_exit,"final_exit":final_exit,"host_epoch":epoch,"anchor":anchor,"target":target,"session_count":count,"outside_initial_snapshot":true,"journal_pages":2,
         "reader_request_ids":reader_requests,"display_ranges":display_ranges,"actual_host_history_receipts":receipts,"final_inspect":final_inspect.receipt,
-        "geometry_before":geometry_before,"geometry_after":geometry_after,"body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
+        "body_bytes":body.len(),"exact_appwindow_and_wire_utf8_reconstruction":true,"drafts_preserved":true,"no_model_attempts":true})).unwrap()).unwrap();
 }
 
-struct Headless {
+pub(crate) struct Headless {
     window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
     start: std::time::Instant,
 }
@@ -1207,7 +1853,7 @@ thread_local! {
 }
 
 impl Headless {
-    fn install() {
+    pub(crate) fn install() {
         thread_local! { static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
         INSTALLED.with(|installed| {
             if installed.get() { return; }
@@ -1238,207 +1884,106 @@ fn qa_picker_catalogue(ui:&AppWindow) {
     ui.set_model_choice_reason("".into());ui.set_effort_choice_reason("".into());
 }
 
-fn qa_picker_bounds(ui: &AppWindow, width: u32, height: u32) -> Value {
-    assert_eq!(ui.get_viewport_width(), width as f32, "logical width matches the rendered buffer");
-    assert_eq!(ui.get_viewport_height(), height as f32, "logical height matches the rendered buffer");
-    let y = ui.get_picker_y();
-    assert_eq!(y, height as f32 - 81.0, "accepted baseline is 98px below composer top, centered in 32px");
-    let controls = [
-        ("provider", ui.get_provider_picker_x(), ui.get_provider_picker_width()),
-        ("model", ui.get_model_picker_x(), ui.get_model_picker_width()),
-        ("effort", ui.get_effort_picker_x(), ui.get_effort_picker_width()),
-    ];
-    for (name, x, control_width) in controls {
-        assert!(control_width > 32.0 && x - control_width / 2.0 >= 0.0 && x + control_width / 2.0 <= width as f32,
-            "{name} bounds must lie inside the actual frame: x={x}, width={control_width}, viewport={width}");
-        assert!(y - 16.0 >= 0.0 && y + 16.0 <= height as f32, "{name} vertical bounds must lie inside the actual frame");
-    }
-    serde_json::json!({"physical_size":[width,height],"logical_size":[ui.get_viewport_width(),ui.get_viewport_height()],
-        "picker_y":y,"controls":controls.map(|(name,x,w)|serde_json::json!({"name":name,"x":x-w/2.0,"y":y-16.0,"width":w,"height":32})),
-        "model_enabled":ui.get_model_picker_enabled(),"effort_enabled":ui.get_effort_picker_enabled()})
+#[test]
+fn r4_projection_and_callbacks_keep_offered_ids_and_navigation() {
+    Headless::install();
+    let ui = AppWindow::new().unwrap();
+    ui.set_has_session(true);
+    ui.set_selected_session("owned-session".into());
+    qa_picker_catalogue(&ui);
+    ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
+        NavigationEntry { id:"".into(), title:"Без проекта".into(), detail:"".into(), kind:"project".into(), depth:0, expanded:true, busy:false, terminal_alive:false, terminal_background:false },
+        NavigationEntry { id:"owned-session".into(), title:"Owned".into(), detail:"codex".into(), kind:"session".into(), depth:1, expanded:false, busy:false, terminal_alive:false, terminal_background:false },
+    ])));
+    r4::bind(&ui);
+    r4::project(&ui);
+    let cs = ui.global::<ChatState>();
+    let shell = ui.global::<Shell>();
+    assert_eq!(cs.get_model_id().as_str(), "qa-balanced");
+    assert_eq!(cs.get_model_label().as_str(), "QA balanced");
+    assert_eq!(cs.get_models().row_count(), 2);
+    assert_eq!(cs.get_efforts().row_count(), 2);
+    assert!(cs.get_models().iter().all(|row| row.enabled));
+    assert!(shell.get_nav().iter().any(|row| row.id == "owned-session" && row.active));
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = events.clone();
+    ui.on_provider_picked(move |id| captured.borrow_mut().push(("provider", id.to_string())));
+    let captured = events.clone();
+    ui.on_model_picked(move |id| captured.borrow_mut().push(("model", id.to_string())));
+    let captured = events.clone();
+    ui.on_effort_picked(move |id| captured.borrow_mut().push(("effort", id.to_string())));
+    let captured = events.clone();
+    ui.on_navigation_picked(move |kind, id| { assert_eq!(kind.as_str(), "session"); captured.borrow_mut().push(("navigation", id.to_string())); });
+    cs.invoke_provider_picked("deepseek".into());
+    cs.invoke_model_picked(cs.get_models().row_data(1).unwrap().id);
+    cs.invoke_effort_picked(cs.get_efforts().row_data(1).unwrap().id);
+    shell.invoke_nav_open("owned-session".into());
+    assert_eq!(*events.borrow(), vec![("provider", "dsh".into()), ("model", "qa-detailed".into()), ("effort", "high".into()), ("navigation", "owned-session".into())]);
+
+    shell.set_overlay("journal".into());
+    shell.invoke_journal_action("owned-session".into(), "open".into());
+    assert_eq!(shell.get_overlay().as_str(), "");
+    assert_eq!(events.borrow().last().unwrap(), &("navigation", "owned-session".into()));
 }
 
 #[test]
-#[ignore = "finite design evidence, explicit output directory"]
-fn design_frames() {
-    use slint::Rgb8Pixel;
-    use std::io::Write;
+fn independent_r4_rails_hide_and_restore_with_public_keyboard_input() {
+    use slint::platform::{Key, WindowEvent};
     Headless::install();
-    let out = std::env::var_os("FRACTAL_DESIGN_FRAMES").expect("owned evidence directory");
-    std::fs::create_dir_all(&out).unwrap();
-    let ui = AppWindow::new().unwrap();
-    ui.set_live(true); ui.set_motion(false); ui.set_has_session(true);
-    ui.set_event_demo(false); ui.set_conversation_empty(false);
-    ui.set_session_title("QA · Схема памяти и перенос данных".into());
-    ui.set_selected_session("qa-conversation".into());
-    ui.set_project_name("Fractal".into()); ui.set_project_path("QA/Fractal".into());
-    ui.set_provider("codex".into());qa_picker_catalogue(&ui);
-    ui.set_config_summary("QA: синтетический исполнитель для композиции".into());
-    ui.set_process_label("Codex".into()); ui.set_process_text("Ответ получен".into());
-    ui.set_status("Синтетические QA-данные. Не рабочая сессия пользователя.".into());
-    ui.set_activity_note("Синтетические QA-данные".into());
-    let nav = vec![
-        NavigationEntry{id:"".into(),title:"Без проекта".into(),detail:"".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
-        NavigationEntry{id:"qa-note".into(),title:"Заметки на неделю".into(),detail:"Grok".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"QA/Fractal".into(),title:"Fractal".into(),detail:"QA/Fractal".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
-        NavigationEntry{id:"qa-conversation".into(),title:"Схема памяти и перенос данных".into(),detail:"Codex".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"qa-cache".into(),title:"Проверка кэша проекта".into(),detail:"Grok".into(),kind:"session".into(),depth:1,expanded:false,busy:true},
-        NavigationEntry{id:"qa-window".into(),title:"Рабочее окно".into(),detail:"dsh".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"QA/Notes".into(),title:"Личные заметки".into(),detail:"QA/Notes".into(),kind:"project".into(),depth:0,expanded:false,busy:false},
-    ];
-    ui.set_navigation_entries(ModelRc::new(VecModel::from(nav)));
-    ui.set_open_sessions(ModelRc::new(VecModel::from(vec![
-        ChoiceEntry{id:"qa-conversation".into(),title:"Схема памяти".into(),detail:"codex".into()},
-        ChoiceEntry{id:"qa-cache".into(),title:"Проверка кэша".into(),detail:"grok".into()},
-    ])));
-    ui.set_live_page1(ModelRc::new(VecModel::from(vec![
-        card("user", "вы", "Переведи схему памяти на новую версию. Проверку переноса на копии отдай dsh, а я пока посмотрю другой разговор.", ""),
-        card("text", "Codex", "Готовлю перенос. Проверку на копии поручил dsh — результат вернётся в этот разговор.", ""),
-        card("text", "Codex", "Проверка завершена. Индекс по времени добавлен, исходные записи сохранены.\n\nТеперь можно открыть прежний разговор из списка слева и продолжить с того же места. Черновик хранится отдельно в каждом разговоре.", ""),
-        card("user", "вы", "Покажи, как изменился поиск по времени.", ""),
-        card("text", "Codex", "Поиск принимает начало и конец периода. Если дата не задана, используются все доступные записи.\n\nДля примера выберите неделю — результаты сохранят свой порядок и ссылки на источник.", ""),
-    ])));
     let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(900, 1000));
+    let ui = AppWindow::new().unwrap();
+    r4::bind(&ui);
     ui.show().unwrap();
-    for (name,width,height,dark,panel,drawer) in [
-        ("wide-light",1600,1000,false,"",false), ("wide-dark",1600,1000,true,"",false),
-        ("narrow-light",900,1000,false,"",false), ("narrow-dark",900,1000,true,"",false),
-        ("wide-observation",1600,1000,false,"observation",false),
-        ("narrow-navigation",900,1000,false,"",true),
-        ("narrow-conversation",900,1000,true,"conversation",false),
-        ("narrow-loading",900,1000,false,"loading",false),
-        ("narrow-unavailable",900,1000,false,"unavailable",false),
-        ("minimum-ready",900,740,false,"",false),
-        ("minimum-loading",900,740,false,"loading",false),
-        ("minimum-unavailable",900,740,true,"unavailable",false),
-    ] {
-        ui.set_dark(dark); ui.global::<Palette>().set_phase(if dark {1.0} else {0.0});
-        ui.set_menu("".into());qa_picker_catalogue(&ui);
-        ui.set_right_panel(if panel=="observation" {"observation"}else{""}.into()); ui.set_sidebar_expanded(drawer);
-        adapter.set_size(slint::PhysicalSize::new(width,height));
-        if panel=="loading" || panel=="unavailable" {
-            ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-            ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-            ui.set_selected_model("".into());ui.set_selected_effort("".into());
-            ui.set_model_choice_state(panel.into());ui.set_effort_choice_state(panel.into());
-            ui.set_model_choice_reason(if panel=="loading"{"Каталог моделей ещё не получен от CLI"}else{"CLI не предложил варианты выбора модели"}.into());
-            ui.set_effort_choice_reason(if panel=="loading"{"Каталог усилий ещё не получен от CLI"}else{"CLI не предложил выбор усилия"}.into());
-        }
-        if panel=="conversation" {ui.set_menu("conversation".into());}
-        slint::platform::update_timers_and_animations();
-        if panel!="conversation" {ui.invoke_focus_composer();}
-        ui.window().request_redraw();
-        let mut pixels=vec![Rgb8Pixel::default();width as usize*height as usize];
-        adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,width as usize); });
-        let bounds=qa_picker_bounds(&ui,width,height);
-        std::fs::write(std::path::Path::new(&out).join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
-        let file=std::path::Path::new(&out).join(format!("{name}.ppm"));
-        let mut file=std::fs::File::create(file).unwrap();
-        writeln!(file,"P6\n{width} {height}\n255").unwrap();
-        let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
-        file.write_all(&bytes).unwrap();
-    }
+    let shell = ui.global::<Shell>();
+    let key = |key: slint::SharedString, pressed| {
+        ui.window().dispatch_event(if pressed { WindowEvent::KeyPressed { text:key } } else { WindowEvent::KeyReleased { text:key } });
+    };
+    let toggle = |right| {
+        key(Key::Control.into(), true);
+        if right { key(Key::Shift.into(), true); }
+        key("b".into(), true); key("b".into(), false);
+        if right { key(Key::Shift.into(), false); }
+        key(Key::Control.into(), false);
+    };
+    shell.set_left_mode("compact".into());
+    shell.set_right_mode("expanded".into());
+    toggle(false);
+    assert_eq!(shell.get_left_mode().as_str(), "hidden");
+    assert_eq!(shell.get_right_mode().as_str(), "expanded");
+    toggle(false);
+    assert_eq!(shell.get_left_mode().as_str(), "expanded");
+    toggle(true);
+    assert_eq!(shell.get_right_mode().as_str(), "hidden");
+    assert_eq!(shell.get_left_mode().as_str(), "expanded");
+    toggle(true);
+    assert_eq!(shell.get_right_mode().as_str(), "expanded");
+    adapter.set_size(slint::PhysicalSize::new(1440, 900));
+    assert_eq!(shell.get_left_mode().as_str(), "expanded");
+    assert_eq!(shell.get_right_mode().as_str(), "expanded");
     ui.hide().unwrap();
 }
 
 #[test]
-fn workbench_public_input_uses_rails_search_and_native_popup_keyboard() {
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
+fn dark_composer_enter_submits_the_real_draft() {
+    use slint::platform::{Key, WindowEvent};
     Headless::install();
     let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
-    adapter.set_size(slint::PhysicalSize::new(900,1000));
-    let ui=AppWindow::new().unwrap();
-    ui.set_motion(false); ui.set_has_session(true); ui.set_provider("codex".into());
-    qa_picker_catalogue(&ui);
-    ui.set_live(true); ui.set_event_demo(false); ui.show().unwrap();
-    let click=|x:f32,y:f32| {
-        let position=slint::LogicalPosition::new(x,y);
-        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
-        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
-    };
-    click(878.0,76.0);
-    assert_eq!(ui.get_right_panel().as_str(),"observation","right rail opens the implemented observation home");
-    click(878.0,76.0);
-    assert_eq!(ui.get_right_panel().as_str(),"");
-    click(ui.get_conversation_context_x(),76.0);
-    assert_eq!(ui.get_menu().as_str(),"conversation","current CLI inspector has its own conversation-header home");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
-    click(28.0,76.0);
-    assert!(ui.get_sidebar_expanded());
-    click(110.0,126.0);
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:"memory".into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:"memory".into()});
-    assert_eq!(ui.get_search_query().as_str(),"memory");
-    adapter.set_size(slint::PhysicalSize::new(1600,1000));
-    adapter.set_size(slint::PhysicalSize::new(900,1000));
-    assert_eq!(ui.get_search_query().as_str(),"memory","responsive transitions preserve search state");
-    click(420.0,320.0);
-    assert!(!ui.get_sidebar_expanded());
-    let picked=Rc::new(RefCell::new(String::new()));
-    let captured=picked.clone(); ui.on_provider_picked(move|id|*captured.borrow_mut()=id.to_string());
-    click(ui.get_provider_picker_x(),ui.get_picker_y());
-    assert_eq!(ui.get_menu().as_str(),"providers","accepted CLI picker has its native popup");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
-    assert_eq!(picked.borrow().as_str(),"grok","arrow/return chooses exact offered native id");
-    assert_eq!(ui.get_menu().as_str(),"");
-    let model=Rc::new(RefCell::new(String::new()));let captured=model.clone();
-    ui.on_model_picked(move|id|*captured.borrow_mut()=id.to_string());
-    let effort=Rc::new(RefCell::new(String::new()));let captured=effort.clone();
-    ui.on_effort_picked(move|id|*captured.borrow_mut()=id.to_string());
-    assert!(ui.get_model_picker_enabled() && ui.get_effort_picker_enabled());
-    for (x,menu) in [(ui.get_model_picker_x(),"models"),(ui.get_effort_picker_x(),"efforts")] {
-        click(x,ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),menu,"each accepted native picker opens through public input");
-        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
-        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
-        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
-        assert_eq!(ui.get_menu().as_str(),"");
-    }
-    assert_eq!(model.borrow().as_str(),"qa-detailed");assert_eq!(effort.borrow().as_str(),"high");
-    click(88.0,860.0);
-    assert_eq!(ui.get_menu().as_str(),"attach","composer + remains attachment-specific");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
-    assert_eq!(ui.get_menu().as_str(),"","Escape closes native popup");
-    click(ui.get_provider_picker_x(),ui.get_picker_y()); assert_eq!(ui.get_menu().as_str(),"providers");
-    click(420.0,500.0); assert_eq!(ui.get_menu().as_str(),"","native outside click closes popup");
-    let navigation=Rc::new(RefCell::new(String::new()));
-    let captured=navigation.clone();ui.on_navigation_picked(move|_,id|*captured.borrow_mut()=id.to_string());
-    let toggles=Rc::new(std::cell::Cell::new(0));
-    let captured=toggles.clone();ui.on_navigation_toggled(move |_|captured.set(captured.get()+1));
-    ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
-        NavigationEntry{id:"group".into(),title:"Group".into(),detail:"".into(),kind:"project".into(),depth:0,expanded:true,busy:false},
-        NavigationEntry{id:"first".into(),title:"First".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-        NavigationEntry{id:"last".into(),title:"Last".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-    ])));
-    click(28.0,76.0); click(100.0,222.0);
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::RightArrow.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::RightArrow.into()});
-    assert_eq!(toggles.get(),0,"Right on an expanded group leaves it expanded");
-    for _ in 0..2 {
-        ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::DownArrow.into()});
-        ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::DownArrow.into()});
-    }
-    ui.set_navigation_entries(ModelRc::new(VecModel::from(vec![
-        NavigationEntry{id:"filtered".into(),title:"Filtered".into(),detail:"".into(),kind:"session".into(),depth:1,expanded:false,busy:false},
-    ])));
-    slint::platform::update_timers_and_animations();
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
-    assert_eq!(navigation.borrow().as_str(),"filtered","filtered list clamps its old cursor before activation");
-    ui.set_available_models(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-    ui.set_available_efforts(ModelRc::new(VecModel::from(Vec::<ChoiceEntry>::new())));
-    ui.set_model_choice_state("unavailable".into());ui.set_effort_choice_state("unavailable".into());
-    ui.set_model_choice_reason("CLI не предложил выбор модели".into());
-    ui.set_effort_choice_reason("CLI не предложил выбор усилия".into());
-    assert!(ui.get_model_picker_x()>ui.get_provider_picker_x() && ui.get_effort_picker_x()>ui.get_model_picker_x(),"all three controls remain laid out when catalogues are unavailable");
-    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
-    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
-    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"");
+    adapter.set_size(slint::PhysicalSize::new(900, 1000));
+    let ui = AppWindow::new().unwrap();
+    ui.set_has_session(true);
+    ui.set_draft("normal synthetic task".into());
+    r4::bind(&ui);
+    r4::project(&ui);
+    ui.show().unwrap();
+    let sent = Rc::new(RefCell::new(String::new()));
+    let captured = sent.clone();
+    ui.on_submit(move |text| *captured.borrow_mut() = text.to_string());
+    ui.invoke_focus_composer();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+    assert_eq!(sent.borrow().as_str(), "normal synthetic task");
     ui.hide().unwrap();
 }
 
@@ -1451,7 +1996,8 @@ fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_i
     assert_eq!(ui.get_model_choice_state().as_str(),"loading");
     assert_eq!(ui.get_effort_choice_state().as_str(),"loading");
     assert!(!ui.get_model_choice_reason().is_empty() && !ui.get_effort_choice_reason().is_empty());
-    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    assert_eq!(ui.global::<ChatState>().get_models().row_count(), 0);
+    assert_eq!(ui.global::<ChatState>().get_efforts().row_count(), 0);
     let mut unsupported=inspect_value(&session,None)["runtime"].clone();
     unsupported["cause"]=serde_json::json!({"code":"unsupported","message":"CLI reports that model selection is unsupported","next_action":null});
     fixture.ui.desk.observe_runtime(&session,serde_json::from_value(unsupported).unwrap());fixture.ui.sync(&ui);
@@ -1463,7 +2009,8 @@ fn picker_projection_keeps_unknown_and_known_empty_catalogues_explicit_without_i
     assert_eq!(ui.get_effort_choice_state().as_str(),"unavailable");
     assert!(ui.get_model_choice_reason().contains("не предложил") && ui.get_effort_choice_reason().contains("не предложил"));
     assert_eq!(ui.get_available_models().row_count(),0);assert_eq!(ui.get_available_efforts().row_count(),0);
-    assert!(!ui.get_model_picker_enabled() && !ui.get_effort_picker_enabled());
+    assert_eq!(ui.global::<ChatState>().get_models().row_count(), 0);
+    assert_eq!(ui.global::<ChatState>().get_efforts().row_count(), 0);
 }
 
 #[test]
@@ -1496,7 +2043,7 @@ fn terminal_runtime_rejects_late_inspect_before_the_session_header_consumer() {
 #[test]
 #[ignore = "requires owned QA home and explicit host/peer executable paths"]
 fn design_connected_host_path() {
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    use slint::platform::{Key, WindowEvent};
     let home=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_HOME").expect("owned QA home"));
     let qa_root=PathBuf::from(std::env::var_os("FRACTAL_DESIGN_QA_ROOT").expect("explicit owned QA root"));
     assert_eq!(home.parent().and_then(|path|path.canonicalize().ok()),qa_root.canonicalize().ok());
@@ -1541,7 +2088,7 @@ fn design_connected_host_path() {
     let mut bridge=Ui::attach(home.clone(),None,None).expect("owned production host attaches");
     bridge.read_history=true; // Same production switch as main(), not the thin fixture default.
     let state=Rc::new(RefCell::new(bridge));
-    bind_callbacks(&ui,state.clone()); state.borrow_mut().sync(&ui); ui.show().unwrap();
+    bind_callbacks(&ui,state.clone()); r4::bind(&ui); state.borrow_mut().sync(&ui); ui.show().unwrap();
     let settle=|phase:&str,predicate:&dyn Fn()->bool| {
         eprintln!("QA phase: {phase}");
         let deadline=Instant::now()+Duration::from_secs(15);
@@ -1553,18 +2100,11 @@ fn design_connected_host_path() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let click=|x:f32,y:f32| {
-        let position=slint::LogicalPosition::new(x,y);
-        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
-        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
-    };
     let save=|name:&str| {
         use std::io::Write;
         ui.window().request_redraw();
         let mut pixels=vec![slint::Rgb8Pixel::default();900*1000];
         adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels,900); });
-        let bounds=qa_picker_bounds(&ui,900,1000);
-        std::fs::write(home.join(format!("{name}.geometry.json")),serde_json::to_vec_pretty(&bounds).unwrap()).unwrap();
         let mut file=std::fs::File::create(home.join(format!("{name}.ppm"))).unwrap();
         writeln!(file,"P6\n900 1000\n255").unwrap();
         let bytes:Vec<u8>=pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect();
@@ -1579,7 +2119,7 @@ fn design_connected_host_path() {
         ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
         ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
     };
-    click(28.0,124.0); // Real narrow New session rail trigger.
+    ui.global::<Shell>().invoke_new_tab("chat".into());
     settle("new no-project conversation",&||ui.get_has_session() && ui.get_available_models().row_count()>0);
     let unbound=ui.get_selected_session().to_string();
     assert!(ui.get_project_path().is_empty());
@@ -1591,21 +2131,13 @@ fn design_connected_host_path() {
     ui.invoke_new_session();
     settle("new project conversation",&||ui.get_selected_session().as_str()!=unbound && ui.get_available_models().row_count()>0);
     let origin=ui.get_selected_session().to_string();
-    click(ui.get_provider_picker_x(),ui.get_picker_y());
-    assert_eq!(ui.get_menu().as_str(),"providers");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     let model=ui.get_available_models().row_data(0).unwrap().id;
-    click(ui.get_model_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"models");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    ui.global::<ChatState>().invoke_model_picked(model.clone());
     settle("public model selection acknowledged",&||ui.get_selected_model()==model
         && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight && face.revision.is_some()));
-    settle("offered efforts available",&||ui.get_effort_picker_enabled());
+    settle("offered efforts available",&||ui.get_available_efforts().row_count()>0);
     let effort=ui.get_available_efforts().row_data(0).unwrap().id;
-    click(ui.get_effort_picker_x(),ui.get_picker_y());assert_eq!(ui.get_menu().as_str(),"efforts");
-    ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Return.into()});
-    ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Return.into()});
+    ui.global::<ChatState>().invoke_effort_picked(effort.clone());
     settle("public effort selection acknowledged",&||ui.get_selected_effort()==effort
         && state.borrow().desk.config.get(&origin).is_some_and(|face|!face.request_inflight));
     let attachment=project.join("qa-note.txt");std::fs::write(&attachment,"Owned QA attachment, no adjacent directory access.").unwrap();
@@ -1633,7 +2165,6 @@ fn design_connected_host_path() {
             && matches!(outcome.state.as_str(),"cancelled"|"interrupted")));
     send("QA_PERMISSION");settle("observed native permission",&||ui.get_permission_pending());
     assert!(!ui.get_permission_title().is_empty() && !ui.get_permission_body().is_empty(),"decision pane contains the actual native request before its choices");
-    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
     save("connected-permission");
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
@@ -1645,13 +2176,12 @@ fn design_connected_host_path() {
     assert!(!ui.get_status().contains("Ожидаю подтверждение host"),"terminal outcome cannot retain an obsolete local waiting notice");
     assert!(ui.get_recovery_note().contains("ошибкой") && !ui.get_recovery_note().contains("жив"),"native failure must defeat the earlier running inspection immediately");
     assert!(!ui.get_recovery_can_continue(),"terminal error alone does not invent a continuation");
-    click(ui.get_conversation_context_x(),76.0);assert_eq!(ui.get_menu().as_str(),"conversation");
     save("connected-error");
     ui.window().dispatch_event(WindowEvent::KeyPressed{text:Key::Escape.into()});
     ui.window().dispatch_event(WindowEvent::KeyReleased{text:Key::Escape.into()});
     ui.invoke_session_picked(unbound.clone().into());settle("independent draft restored",&||ui.get_selected_session().as_str()==unbound);
     assert_eq!(ui.get_draft().as_str(),"independent draft");
-    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"provider_model_effort_public_input":true,"current_cli_settings_home":"conversation-header-popup","native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"stopped_native_attempt":held_attempt,"stop_basis":"same-attempt native_terminal cancelled/interrupted after actual native TurnStarted","native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
+    let proof=serde_json::json!({"protocol":PROTOCOL,"host_epoch":state.borrow().snapshot.host_epoch,"own_home":home,"unbound_session":unbound,"project_session":origin,"new_no_project":true,"nongit_project":true,"attachment_observed":true,"public_input_send_and_rendered_answer_same_window":true,"model_effort_r4_callbacks":true,"native_terminal_defeats_stale_recovery":true,"busy_switch_return_stop":true,"stopped_native_attempt":held_attempt,"stop_basis":"same-attempt native_terminal cancelled/interrupted after actual native TurnStarted","native_permission_exact_offered_choice":true,"native_401_remains_visible":true,"independent_draft_preserved":true,"external_provider":"owned synthetic Codex peer; no auth/profile/model"});
     std::fs::write(home.join("connected-proof.json"),serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
     ui.hide().unwrap();
 }
@@ -1669,4 +2199,457 @@ fn provider_mapping_is_opaque_and_stable() {
     assert_eq!(provider_index("grok"), 1);
     assert_eq!(provider_index("dsh"), 2);
     assert_eq!(provider_index("unknown"), 0);
+}
+
+fn tui_inspect_view(
+    id: &str,
+    thread: &str,
+    endpoint: &str,
+    available: bool,
+    lease: &str,
+    lease_token: &str,
+    generation: u64,
+    history: bool,
+) -> Value {
+    let mut view = inspect_value(id, None);
+    view["summary"]["message_count"] = serde_json::json!(if history { 2 } else { 0 });
+    view["terminal"] = serde_json::json!({
+        "endpoint": endpoint,
+        "thread_id": thread,
+        "cwd": "C:\\synthetic",
+        "available": available,
+        "lease": lease,
+        "input_generation": generation,
+        "peer_generation": if generation > 0 { 1 } else { 0 },
+        "connection_seq": if generation > 0 { 1 } else { 0 },
+        "lease_token": lease_token,
+        "peer_connected": generation > 0,
+        "managed_terminal_id": "",
+        "hosted_alive": false,
+        "renderer_available": false,
+        "background": false,
+        "history": history,
+        "reason": if available { "" } else { "host actor is not connected" },
+    });
+    view
+}
+
+fn tui_host_reply(request_id: &str, op: &str, outcome: &str, result: Value) -> desk::HostReply {
+    desk::HostReply {
+        request_id: request_id.into(), op: op.into(), outcome: outcome.into(),
+        code: if outcome == "accepted" { "ok".into() } else { "native_unavailable".into() },
+        message: if outcome == "accepted" { String::new() } else { "prepare could not resume this exact thread".into() },
+        result,
+    }
+}
+
+fn tui_command(request_id: &str, op: &str, session: &str) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol: PROTOCOL, kind: "command".into(), request_id: request_id.into(), op: op.into(),
+        target: serde_json::json!({"session_id": session}), payload: serde_json::json!({}),
+        expected_seq: None, expected_epoch: Some(1),
+    }
+}
+
+fn tui_view_draft(view: &mut Value, draft: &str) {
+    view["draft"] = serde_json::json!(draft);
+    view["draft_revision"] = serde_json::json!(1);
+}
+
+/// Route a synthetic host reply through the real `route_contract` dispatch.
+/// This exercises the same op/request/step routing as `poll_host` without a
+/// live IPC host, including the WaitReady inspect arm that the old code missed.
+fn tui_route(
+    fixture: &mut ViewerFixture,
+    request_id: &str,
+    op: &str,
+    session: &str,
+    outcome: &str,
+    result: Value,
+) {
+    let command = tui_command(request_id, op, session);
+    let mut receipt = if outcome == "accepted" {
+        fractal_execution::CommandReceipt::accepted(request_id, op, 2, "owned fixture")
+    } else {
+        fractal_execution::CommandReceipt::rejected(
+            request_id, op, 2, "native_unavailable",
+            "prepare could not resume this exact thread",
+        )
+    };
+    receipt.result = result;
+    let reply = fractal_execution::protocol::WireReply {
+        protocol: PROTOCOL, kind: "reply".into(), receipt, snapshot_seq: 2, snapshot: None,
+    };
+    fixture.ui.route_contract(&command, &reply);
+}
+
+/// Regression for the actual product failure: a deliberate TUI open on a
+/// detached saved logical session used to stop at `Native TUI недоступен`
+/// because the ordinary inspect is read-only and the idle actor was released.
+/// The corrected path uses the existing `session.prepare`/ensure_backend and
+/// waits for a fresh inspect, then leases exactly the old native thread.
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_open_prepares_detached_saved_thread_and_opens_exact_binding() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    {
+        let row = fixture.ui.state.session_mut(&session).unwrap();
+        row.native_session_id = Some("thread-saved".into());
+        row.native_binding_provisional = false;
+    }
+    fixture.ui.draft_changed("draft before open".into());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().expect("explicit open").request_id.clone();
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().initial_input.as_deref(), Some("/"));
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(commands.lock().unwrap().len(), 1, "a duplicate open gesture sends no second inspect");
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().request_id, inspect);
+
+    let mut detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_view_draft(&mut detached, "draft before open");
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().expected_thread, "thread-saved");
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    assert_eq!(commands.lock().unwrap()[1].op, desk::OP_SESSION_PREPARE);
+
+    // A reply for a superseded prepare request must be ignored.
+    tui_route(&mut fixture, "stale-prepare", desk::OP_SESSION_PREPARE, &session, "rejected", serde_json::json!({}));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().request_id, prepare);
+
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"prepared":[session]}));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::WaitReady);
+
+    fixture.ui.pump_terminal_open();
+    wait_for_command_count(&commands, 3);
+    let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    assert_eq!(commands.lock().unwrap()[2].op, OP_SESSION_INSPECT);
+    let mut ready = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "gui", "token-0", 1, true);
+    tui_view_draft(&mut ready, "draft before open");
+    tui_route(&mut fixture, &fresh, OP_SESSION_INSPECT, &session, "accepted", ready);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Lease);
+    wait_for_command_count(&commands, 4);
+    let lease = commands.lock().unwrap()[3].clone();
+    assert_eq!(lease.op, OP_TERMINAL_LEASE);
+    assert_eq!(lease.payload["owner"], "terminal");
+    assert_eq!(lease.payload["thread_id"], "thread-saved");
+    let lease_id = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+
+    let lease_token = format!("{session}:1:2");
+    tui_route(&mut fixture, &lease_id, OP_TERMINAL_LEASE, &session, "accepted", serde_json::json!({
+        "owner":"terminal","endpoint":"endpoint-saved","thread_id":"thread-saved",
+        "input_generation":2,"peer_generation":1,"connection_seq":1,
+        "lease_token":lease_token,
+    }));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Confirm);
+    wait_for_command_count(&commands, 5);
+    let confirm = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let mut confirmed = tui_inspect_view(&session, "thread-saved", "endpoint-saved", true, "terminal", &lease_token, 2, true);
+    tui_view_draft(&mut confirmed, "draft before open");
+    tui_route(&mut fixture, &confirm, OP_SESSION_INSPECT, &session, "accepted", confirmed);
+    wait_for_command_count(&commands, 6);
+    let open = commands.lock().unwrap()[5].clone();
+    assert_eq!(open.op, OP_TERMINAL_OPEN);
+    assert_eq!(open.payload["initial_input"], "/", "the initial slash is delivered once by terminal.open");
+    let open_id = fixture.ui.pending_terminal_remote.as_ref().expect("terminal.open pending").request_id.clone();
+    assert_eq!(fixture.ui.pending_terminal_remote.as_ref().unwrap().kind, RemoteKind::Open);
+
+    tui_route(&mut fixture, &open_id, OP_TERMINAL_OPEN, &session, "accepted", serde_json::json!({
+        "terminal_id":"T-saved","renderer_token":"renderer-saved","hosted_alive":true,
+        "snapshot":{"terminal_id":"T-saved","text":"native tui",
+            "cursor_visible":true,"finished":false,"revision":1}
+    }));
+    let terminal = fixture.ui.terminal().expect("exact hosted terminal");
+    assert_eq!(terminal.session_id, session);
+    assert_eq!(terminal.binding.endpoint, "endpoint-saved");
+    assert_eq!(terminal.binding.thread_id, "thread-saved", "the saved native thread is preserved");
+    assert_eq!(terminal.terminal_id, "T-saved");
+    assert_eq!(fixture.ui.desk.composer(&session), Some("draft before open"));
+    assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "draft before open");
+    let ops: Vec<_> = commands.lock().unwrap().iter().map(|command| command.op.clone()).collect();
+    assert_eq!(ops, vec![
+        OP_SESSION_INSPECT.to_string(), desk::OP_SESSION_PREPARE.to_string(),
+        OP_SESSION_INSPECT.to_string(), OP_TERMINAL_LEASE.to_string(),
+        OP_SESSION_INSPECT.to_string(), OP_TERMINAL_OPEN.to_string(),
+    ], "exactly inspect -> prepare -> fresh inspect -> lease -> confirm -> open; no Send/generation");
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_prepare_rejection_keeps_draft_and_creates_no_replacement_pty() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    fixture.ui.draft_changed("unsent draft".into());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let mut detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_view_draft(&mut detached, "unsent draft");
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "rejected", serde_json::json!({}));
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(!fixture.ui.terminal_open);
+    assert!(fixture.ui.terminal().is_none(), "a failed resume never creates a local replacement PTY");
+    assert_eq!(fixture.ui.desk.composer(&session), Some("unsent draft"));
+    assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "unsent draft");
+    assert!(fixture.ui.status.contains("session.prepare отклонён"));
+    assert!(fixture.ui.status.contains("prepare could not resume this exact thread"));
+    assert_eq!(commands.lock().unwrap().len(), 2, "rejection sends no lease/open and performs no retry");
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_prepare_wait_is_bounded_and_keeps_the_original_history() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    fixture.ui.draft_changed("bounded draft".into());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let mut detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_view_draft(&mut detached, "bounded draft");
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"prepared":[session]}));
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::WaitReady);
+    if let Some(pending) = fixture.ui.pending_terminal_open.as_mut() {
+        pending.ready_deadline = Instant::now().checked_sub(Duration::from_secs(1));
+        pending.ready_inspect_inflight = true;
+    }
+    fixture.ui.pump_terminal_open();
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(!fixture.ui.terminal_open);
+    assert!(fixture.ui.status.contains("не стал доступен за 30"));
+    assert_eq!(fixture.ui.desk.composer(&session), Some("bounded draft"));
+    assert_eq!(fixture.ui.state.session(&session).unwrap().draft, "bounded draft");
+    assert_eq!(commands.lock().unwrap().len(), 2, "timeout sends no lease/open and does not retry prepare");
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_open_switching_tab_cancels_prepare_without_writing_to_another_session() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    let other = fixture.ui.state.new_session("grok").unwrap();
+    fixture.ui.state.active_session = Some(session.clone());
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    let before_switch = commands.lock().unwrap().len();
+    fixture.ui.select_session(&other);
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(!fixture.ui.terminal_open);
+    let later: Vec<_> = commands.lock().unwrap().iter().skip(before_switch).cloned().collect();
+    assert!(later.iter().all(|command|
+        command.target.get("session_id").and_then(Value::as_str) != Some(session.as_str())),
+        "the abandoned open must not write to the old session after a tab switch");
+    assert!(!later.iter().any(|command| command.op == OP_TERMINAL_LEASE || command.op == OP_TERMINAL_OPEN));
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_open_attaches_an_existing_hosted_pty_without_prepare() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(Some("/".into()));
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let mut hosted = tui_inspect_view(&session, "thread-hosted", "endpoint-hosted", true, "terminal", "token-hosted", 3, true);
+    hosted["terminal"]["managed_terminal_id"] = serde_json::json!("T-hosted");
+    hosted["terminal"]["hosted_alive"] = serde_json::json!(true);
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", hosted);
+    wait_for_command_count(&commands, 2);
+    let seen = commands.lock().unwrap();
+    assert_eq!(seen[1].op, OP_TERMINAL_ATTACH, "an already-hosted exact PTY is attached, not replaced");
+    assert!(!seen.iter().any(|command| command.op == desk::OP_SESSION_PREPARE));
+    assert_eq!(fixture.ui.pending_terminal_remote.as_ref().unwrap().kind, RemoteKind::Attach);
+    drop(seen);
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener is denied under worker sandbox; Root normal build runs this synthetic TUI-open sequence"]
+fn explicit_tui_prepare_allows_a_new_thread_only_without_a_saved_thread() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    {
+        let row = fixture.ui.state.session_mut(&session).unwrap();
+        row.native_session_id = Some("thread-provisional".into());
+        row.native_binding_provisional = true;
+    }
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let detached = tui_inspect_view(&session, "thread-provisional", "", false, "", "", 0, true);
+    tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"prepared":[session]}));
+    fixture.ui.pump_terminal_open();
+    wait_for_command_count(&commands, 3);
+    let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let ready = tui_inspect_view(&session, "thread-new", "endpoint-new", true, "gui", "token-new", 1, false);
+    tui_route(&mut fixture, &fresh, OP_SESSION_INSPECT, &session, "accepted", ready);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Lease);
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().launch.as_ref().unwrap().thread_id, "thread-new");
+    wait_for_command_count(&commands, 4);
+    assert_eq!(commands.lock().unwrap()[3].payload["thread_id"], "thread-new");
+    drop(recorder);
+}
+
+#[test]
+fn tui_open_readiness_prepares_only_the_explicit_detached_case() {
+    let detached = tui_inspect_view("A", "thread-saved", "", false, "", "", 0, true);
+    let detached: fractal_execution::presentation::SessionView = serde_json::from_value(detached).unwrap();
+    let no_host = HostedView::default();
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::Inspect, &detached, &no_host, false, false),
+        TerminalOpenReadiness::Prepare,
+        "only a deliberate detached open may start the existing prepare path",
+    );
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::WaitReady, &detached, &no_host, false, false),
+        TerminalOpenReadiness::Waiting,
+        "after prepare ACK the same unready view is a bounded wait, not a second prepare",
+    );
+    assert!(matches!(
+        terminal_open_readiness(TerminalStep::Inspect, &detached, &no_host, false, true),
+        TerminalOpenReadiness::Fail(reason) if reason.contains("ждёт завершения"),
+    ), "a busy turn is not resumed behind its back");
+    assert!(matches!(
+        terminal_open_readiness(TerminalStep::Inspect, &detached, &no_host, true, false),
+        TerminalOpenReadiness::Fail(reason) if reason.contains("из журнала"),
+    ), "journal return never creates a fresh PTY");
+
+    let ready = tui_inspect_view("A", "thread-saved", "endpoint-saved", true, "gui", "token-0", 1, true);
+    let ready: fractal_execution::presentation::SessionView = serde_json::from_value(ready).unwrap();
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::Inspect, &ready, &no_host, false, false),
+        TerminalOpenReadiness::Ready,
+    );
+
+    let empty_endpoint = tui_inspect_view("A", "thread-saved", "", true, "gui", "", 0, true);
+    let empty_endpoint: fractal_execution::presentation::SessionView = serde_json::from_value(empty_endpoint).unwrap();
+    assert!(matches!(
+        terminal_open_readiness(TerminalStep::Inspect, &empty_endpoint, &no_host, false, false),
+        TerminalOpenReadiness::Fail(reason) if reason.contains("пустой endpoint"),
+    ), "a live actor without an endpoint is reported, not repeatedly prepared");
+
+    let mut hosted = tui_inspect_view("A", "thread-saved", "endpoint-saved", true, "terminal", "token-0", 1, true);
+    hosted["terminal"]["managed_terminal_id"] = serde_json::json!("T-hosted");
+    hosted["terminal"]["hosted_alive"] = serde_json::json!(true);
+    let hosted_view = HostedView::from_value(&hosted);
+    let hosted: fractal_execution::presentation::SessionView = serde_json::from_value(hosted).unwrap();
+    assert_eq!(
+        terminal_open_readiness(TerminalStep::Inspect, &hosted, &hosted_view, false, true),
+        TerminalOpenReadiness::Attach,
+        "the already-hosted exact PTY is attached even if an old busy flag is visible",
+    );
+}
+
+#[test]
+fn tui_saved_thread_fence_preserves_materialized_thread_but_allows_new_session() {
+    assert_eq!(terminal_saved_thread(Some("thread-saved"), false), "thread-saved");
+    assert!(terminal_thread_fence_allows("thread-saved", "thread-saved"));
+    assert!(!terminal_thread_fence_allows("thread-saved", "thread-replacement"),
+        "a materialized saved thread cannot be replaced by a newly generated one");
+
+    assert_eq!(terminal_saved_thread(Some("thread-provisional"), true), "", "the owner marks this thread provisional");
+    assert_eq!(terminal_saved_thread(None, false), "");
+    assert_eq!(terminal_saved_thread(Some(""), false), "");
+    assert!(terminal_thread_fence_allows("", "thread-new"));
+}
+
+#[test]
+fn tui_prepare_reply_accepts_only_the_actor_of_this_logical_session() {
+    let accepted = tui_host_reply("prepare", desk::OP_SESSION_PREPARE, "accepted",
+        serde_json::json!({"prepared":["A"]}));
+    assert!(terminal_prepare_result("A", &accepted).is_ok());
+
+    let coordinated = tui_host_reply("prepare", desk::OP_SESSION_PREPARE, "accepted",
+        serde_json::json!({"prepared":["provider:codex"]}));
+    let error = terminal_prepare_result("A", &coordinated).unwrap_err();
+    assert!(error.contains("не запустил actor"), "{error}");
+
+    let rejected = desk::HostReply {
+        request_id: "prepare".into(), op: desk::OP_SESSION_PREPARE.into(), outcome: "rejected".into(),
+        code: "native_unavailable".into(), message: "resume failed".into(), result: serde_json::json!({}),
+    };
+    let error = terminal_prepare_result("A", &rejected).unwrap_err();
+    assert!(error.contains("session.prepare отклонён") && error.contains("resume failed"), "{error}");
+}
+
+#[test]
+#[ignore = "finite owned IPC fixture; technical lead runs outside worker sandbox"]
+fn explicit_tui_empty_history_still_fences_nonprovisional_saved_thread() {
+    let mut fixture = ViewerFixture::new();
+    let session = fixture.ui.active_id().unwrap();
+    {
+        let row = fixture.ui.state.session_mut(&session).unwrap();
+        row.native_session_id = Some("thread-saved".into());
+        row.native_binding_provisional = false;
+        row.messages.clear();
+    }
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+    fixture.ui.open_terminal_with_input(None);
+    wait_for_command_count(&commands, 1);
+    let inspect = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().expected_thread, "thread-saved");
+    let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, false);
+    fixture.ui.on_terminal_inspect(&session, &inspect,
+        &tui_host_reply(&inspect, OP_SESSION_INSPECT, "accepted", detached));
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    fixture.ui.on_terminal_prepare(&tui_command(&prepare, desk::OP_SESSION_PREPARE, &session),
+        &tui_host_reply(&prepare, desk::OP_SESSION_PREPARE, "accepted", serde_json::json!({"prepared":[session]})));
+    fixture.ui.pump_terminal_open();
+    wait_for_command_count(&commands, 3);
+    let fresh = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    let replacement = tui_inspect_view(&session, "thread-replacement", "endpoint-new", true, "gui", "token", 1, false);
+    fixture.ui.on_terminal_inspect(&session, &fresh,
+        &tui_host_reply(&fresh, OP_SESSION_INSPECT, "accepted", replacement));
+    assert!(fixture.ui.pending_terminal_open.is_none());
+    assert!(fixture.ui.terminal().is_none());
+    assert!(fixture.ui.status.contains("другой native thread"), "{}", fixture.ui.status);
+    assert_eq!(fixture.ui.state.session(&session).unwrap().native_session_id.as_deref(), Some("thread-saved"));
+    assert_eq!(commands.lock().unwrap().len(), 3, "replacement gets no lease or PTY");
+    drop(recorder);
 }

@@ -1,4 +1,5 @@
 pub mod error;
+pub mod experience;
 pub mod host;
 pub mod legacy;
 pub mod lifecycle;
@@ -9,22 +10,52 @@ pub mod schema;
 pub mod search;
 mod source_copy;
 pub mod snapshot;
+pub(crate) mod e1;
 
 pub use error::{MemError, Result};
+pub use experience::{HotHint, NextAction, HOT_SCHEMA};
 pub use host::HostSession;
 pub use legacy::inspect_legacy;
 pub use model::*;
 pub use procedure::{observed_terminal, ObservedTerminal};
-pub use snapshot::SnapshotInfo;
+pub use snapshot::{AuthoritySnapshot, SnapshotInfo};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 static PROCESS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn process_write_lock() -> &'static Mutex<()> {
     PROCESS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// URI that opens an existing file and does not create it when the path is missing.
+///
+/// Native separators stay `%5C`. Replacing `\` with `/` and trimming a leading
+/// slash turns a Windows `\\?\` or UNC name into `file:///%3F/...`, which
+/// SQLite refuses to open.
+fn sqlite_existing_uri(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let text = absolute.to_string_lossy();
+    let mut encoded = String::from("file:");
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded.push_str("?mode=rw");
+    encoded
 }
 
 const EVENT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -265,6 +296,97 @@ impl Memory {
             .unwrap_or_else(|| MemError::Busy("write retry budget exhausted".into())))
     }
 
+    /// Open a store that explicit commit has already prepared. No migration,
+    /// housekeeping or multi-second busy wait. A missing or unfinished file is
+    /// not ready.
+    pub fn open_ready(path: impl AsRef<Path>) -> Result<Self> {
+        let db_path = path.as_ref().to_path_buf();
+        if !db_path.is_file() {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        let guard_path = db_path.with_file_name("guard.db");
+        if !guard_path.is_file() {
+            return Err(MemError::Invalid("memory guard is not ready".into()));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(sqlite_existing_uri(&db_path), flags).map_err(|_| {
+            MemError::Invalid("memory store is not ready".into())
+        })?;
+        conn.busy_timeout(Duration::from_millis(50))?;
+        conn.execute_batch(
+            "PRAGMA synchronous=FULL;\
+             PRAGMA foreign_keys=ON;\
+             PRAGMA secure_delete=1;",
+        )?;
+        let version = schema::schema_version(&conn)?;
+        if version != SCHEMA_VERSION {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        let ledger: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='e1_authority'",
+            [],
+            |row| row.get(0),
+        )?;
+        if ledger != 1 {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        if !guard_path.is_file() {
+            return Err(MemError::Invalid("memory guard is not ready".into()));
+        }
+        conn.execute("ATTACH DATABASE ?1 AS guard", [sqlite_existing_uri(&guard_path)])
+            .map_err(|_| MemError::Invalid("memory guard is not ready".into()))?;
+        if !db_path.is_file() || !guard_path.is_file() {
+            return Err(MemError::Invalid("memory store is not ready".into()));
+        }
+        schema::check_engine(&conn)?;
+        Ok(Self {
+            conn,
+            db_path,
+            guard_path,
+            failpoint: None,
+            maintenance_notices: Vec::new(),
+        })
+    }
+
+    /// One immediate write on this store. SQLite's writer lock is the busy
+    /// boundary, so another database in this process is not blocked. Explicit
+    /// commit keeps its own retrying transaction.
+    pub(crate) fn write_tx_bounded<T, F>(&mut self, mut f: F) -> Result<T>
+    where
+        F: FnMut(&Transaction<'_>) -> Result<T>,
+    {
+        if self.failpoint.as_deref() == Some("e1_bounded_busy") {
+            return Err(MemError::Busy("authoritative store is busy".into()));
+        }
+        self.conn.busy_timeout(Duration::from_millis(50))?;
+        let tx = match self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        {
+            Ok(tx) => tx,
+            Err(error) => {
+                let err = MemError::from(error);
+                return Err(if error::is_busy(&err) {
+                    MemError::Busy(format!("bounded admit: {err}"))
+                } else {
+                    err
+                });
+            }
+        };
+        let value = f(&tx)?;
+        match tx.commit() {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                let err = MemError::from(error);
+                Err(if error::is_busy(&err) {
+                    MemError::Busy(format!("bounded admit: {err}"))
+                } else {
+                    err
+                })
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // Project identity
     // ------------------------------------------------------------------
@@ -316,6 +438,83 @@ impl Memory {
         )?;
         let block = render_block(&items, max_chars);
         Ok(block.unwrap_or_default())
+    }
+
+    /// Read the conditional hint for one next command. Absence is not an error
+    /// and does not change ordinary recall. The event id is the tool event
+    /// already written for that failure.
+    pub fn hot_hint_before_action(
+        &self,
+        project: &ProjectRef,
+        action: &NextAction,
+    ) -> Result<Option<HotHint>> {
+        let Some(project) = get_project_by_key(&self.conn, &project.key)? else {
+            return Ok(None);
+        };
+        for row in load_hot_rows(&self.conn, &project.id)? {
+            let Some(facts) = experience::parse_hot(&row.conditions) else {
+                continue;
+            };
+            if let Some(hint) = experience::select(&facts, &row.event_id, row.revision, action) {
+                return Ok(Some(hint));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Same selection when the next text already contains the exact command line
+    /// and the exact cause line. Any other text selects nothing.
+    pub fn hot_hint_in_text(
+        &self,
+        project: &ProjectRef,
+        cwd: &str,
+        text: &str,
+    ) -> Result<Option<HotHint>> {
+        let lines = experience::exact_lines(text);
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let Some(project) = get_project_by_key(&self.conn, &project.key)? else {
+            return Ok(None);
+        };
+        for row in load_hot_rows(&self.conn, &project.id)? {
+            let Some(facts) = experience::parse_hot(&row.conditions) else {
+                continue;
+            };
+            if !lines.iter().any(|line| line == &facts.command)
+                || !lines.iter().any(|line| line == &facts.cause)
+            {
+                continue;
+            }
+            let action = NextAction {
+                command: facts.command.clone(),
+                cwd: cwd.to_string(),
+                cause: facts.cause.clone(),
+            };
+            if let Some(hint) = experience::select(&facts, &row.event_id, row.revision, &action) {
+                return Ok(Some(hint));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Record registered failures from a completed turn. A same-command success
+    /// retires the active hint for that command and cwd. A write problem here
+    /// is the caller's to ignore: the turn result is already committed.
+    pub fn record_hot_failures(
+        &mut self,
+        project: &ProjectRef,
+        tools: &[ToolObservation],
+        cwd: &str,
+    ) -> Result<Vec<String>> {
+        let cwd = cwd.trim().to_string();
+        if experience::normalize_cwd(&cwd).is_empty() {
+            return Ok(Vec::new());
+        }
+        let project = self.resolve_project(project)?;
+        let tools = tools.to_vec();
+        let now = now_ms();
+        self.write_tx(move |tx| record_hot_tx(tx, &project.id, &tools, &cwd, now))
     }
 
     pub fn begin_turn(&mut self, req: &BeginTurn) -> Result<PreparedTurn> {
@@ -1774,7 +1973,9 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
     } else {
         clean_text(&title_raw, MAX_TITLE_CHARS)
     };
-    if m.conditions.starts_with("proc:v1|")
+    let procedure = m.conditions.starts_with("proc:v1|");
+    let hot = m.conditions.starts_with("hot:v1|");
+    if procedure
         && (m.evidence != Evidence::VerifiedTool
             || m.source_kind != "tool_result"
             || m.scope != Scope::Project
@@ -1788,7 +1989,20 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
             ..Default::default()
         });
     }
-    let conditions = if m.conditions.starts_with("proc:v1|") {
+    if hot
+        && (m.evidence != Evidence::VerifiedTool
+            || m.source_kind != "tool_result"
+            || m.scope != Scope::Project
+            || m.conditions.chars().count() > 600
+            || safe_text(&m.conditions, 600) != m.conditions
+            || experience::parse_hot(&m.conditions).is_none())
+    {
+        return Ok(InsertOutcome {
+            skipped: Some("hot conditions are incomplete".into()),
+            ..Default::default()
+        });
+    }
+    let conditions = if procedure || hot {
         m.conditions.clone()
     } else {
         safe_text(&m.conditions, 600)
@@ -1797,11 +2011,17 @@ fn insert_memory_tx(tx: &Transaction<'_>, m: &NewMemory, now: i64) -> Result<Ins
     // The retained ID has no input from the remembered text. Matching text is
     // an erasable payload projection, not an identity or a permanent blacklist.
     // A procedure dedups on its conditions so a later path example is not a new law.
-    let dedup_text = if conditions.starts_with("proc:v1|") {
+    // A hot hint dedups on command, cwd and cause so a replay keeps the first event.
+    let dedup_text = if procedure {
         let Some(identity) = procedure::identity(&conditions) else {
             return Ok(InsertOutcome {skipped:Some("procedure identity is incomplete".into()),..Default::default()});
         };
         identity
+    } else if hot {
+        let Some(facts) = experience::parse_hot(&conditions) else {
+            return Ok(InsertOutcome {skipped:Some("hot identity is incomplete".into()),..Default::default()});
+        };
+        experience::dedup_key(&facts)
     } else {
         search::normalize_text(&body)
     };
@@ -2029,6 +2249,143 @@ fn correct_tx(
     Ok(new_id)
 }
 
+struct HotRow {
+    revision: i64,
+    conditions: String,
+    event_id: String,
+}
+
+fn load_hot_rows(conn: &Connection, project_id: &str) -> Result<Vec<HotRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.revision, m.conditions, m.source_event_id \
+         FROM memories m \
+         WHERE m.project_id=?1 AND m.status='active' AND m.kind='lesson' \
+           AND m.scope='project' AND m.evidence='verified_tool' AND m.source_kind='tool_result' \
+           AND m.conditions LIKE 'hot:v1|%' \
+           AND m.source_event_id!='' \
+           AND (m.valid_until IS NULL OR m.valid_until>?2) \
+           AND {} \
+           AND EXISTS(SELECT 1 FROM events e WHERE e.uid=m.source_event_uid AND e.status='active') \
+         ORDER BY m.updated_at DESC, m.id ASC LIMIT 64",
+        provenance::valid_memory("m")
+    ))?;
+    let rows = stmt.query_map(params![project_id, now_ms()], |row| {
+        Ok(HotRow {
+            revision: row.get(0)?,
+            conditions: row.get(1)?,
+            event_id: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn record_hot_tx(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    tools: &[ToolObservation],
+    cwd: &str,
+    now: i64,
+) -> Result<Vec<String>> {
+    let plan = experience::plan(tools);
+    let mut ids = Vec::new();
+    for draft in plan.drafts {
+        let Some(conditions) = experience::encode(&draft.command, cwd, &draft.cause, draft.remedy.as_deref()) else {
+            continue;
+        };
+        let event_id = clean_text(&draft.source_event_id, 300);
+        if event_id.is_empty() {
+            continue;
+        }
+        let Some(uid) = tx
+            .query_row(
+                "SELECT uid FROM events WHERE project_id=?1 AND id=?2 AND status='active'",
+                params![project_id, event_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        if event_cancelled(tx, &uid)? {
+            continue;
+        }
+        let Some(facts) = experience::parse_hot(&conditions) else {
+            continue;
+        };
+        let Some(hint) = experience::select(
+            &facts,
+            &event_id,
+            1,
+            &NextAction {
+                command: facts.command.clone(),
+                cwd: cwd.to_string(),
+                cause: facts.cause.clone(),
+            },
+        ) else {
+            continue;
+        };
+        let title = format!("Hot: {}", facts.cause);
+        let stored = insert_memory_tx(
+            tx,
+            &NewMemory {
+                project_id: Some(project_id.to_string()),
+                scope: Scope::Project,
+                kind: Kind::Lesson,
+                title,
+                body: hint.text,
+                conditions,
+                tags: "tool,hot,failure".into(),
+                source_kind: "tool_result".into(),
+                source_event_id: event_id,
+                source_event_uid: uid.clone(),
+                evidence: Evidence::VerifiedTool,
+                bases: Some(vec![provenance::Basis::event(&uid)]),
+                ..Default::default()
+            },
+            now,
+        )?;
+        if let Some(id) = stored.id {
+            ids.push(id);
+        }
+    }
+    for command in plan.retire {
+        retire_hot_command(tx, project_id, &command, cwd, now)?;
+    }
+    Ok(ids)
+}
+
+fn retire_hot_command(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    command: &str,
+    cwd: &str,
+    now: i64,
+) -> Result<()> {
+    let cwd_key = experience::normalize_cwd(cwd);
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, conditions FROM memories \
+             WHERE project_id=?1 AND status='active' AND kind='lesson' AND conditions LIKE 'hot:v1|%'",
+        )?;
+        let mapped = stmt.query_map(params![project_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, conditions) in rows {
+        let Some(facts) = experience::parse_hot(&conditions) else {
+            continue;
+        };
+        if facts.command != command || experience::normalize_cwd(&facts.cwd) != cwd_key {
+            continue;
+        }
+        tx.execute(
+            "UPDATE memories SET status='stale', revision=revision+1, updated_at=?1, dedup_text=?2 \
+             WHERE id=?3 AND status='active'",
+            params![now, format!("hot-retired:{id}"), id],
+        )?;
+    }
+    Ok(())
+}
+
 fn recall_items(
     conn: &Connection,
     project_id: &str,
@@ -2047,6 +2404,7 @@ fn recall_items(
          FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid \
          WHERE memory_fts MATCH ?1 \
            AND m.status='active' \
+           AND m.conditions NOT LIKE 'hot:v1|%' \
            AND (m.valid_until IS NULL OR m.valid_until > ?2) \
            AND ((m.scope='global' AND ?3=1) OR (m.scope='project' AND m.project_id=?4)) \
            AND {} \
@@ -2115,7 +2473,7 @@ fn recall_items(
         if tomb.is_some() {
             continue;
         }
-        if !procedure::deliver_item(&item, query) {
+        if item.conditions.starts_with("hot:v1|") || !procedure::deliver_item(&item, query) {
             continue;
         }
         out.push(item);
@@ -2134,6 +2492,9 @@ fn render_block(items: &[MemoryItem], max_chars: usize) -> Option<RecallBlock> {
     );
     let mut used = Vec::new();
     for item in items {
+        if item.conditions.starts_with("hot:v1|") {
+            continue;
+        }
         let procedure = item.conditions.starts_with("proc:v1|");
         let mut entry = if procedure {
             match procedure::render_procedure(item) {
@@ -2205,5 +2566,37 @@ mod tests {
         let d = parse_directives("Запомни: проект использует SQLite\nпросто текст");
         assert_eq!(d.len(), 1);
         assert!(matches!(d[0], Directive::Remember { .. }));
+    }
+
+    fn decode_uri_path(uri: &str) -> String {
+        let rest = uri.strip_prefix("file:").expect("file scheme");
+        let path = rest.split('?').next().unwrap_or("");
+        let bytes = path.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(out).expect("decoded path")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_uri_keeps_extended_and_unc_names() {
+        let extended = Path::new(r"\\?\C:\mem\store.db");
+        let extended_uri = sqlite_existing_uri(extended);
+        assert!(extended_uri.starts_with("file:"));
+        assert!(!extended_uri.contains("file:///"));
+        assert_eq!(decode_uri_path(&extended_uri), r"\\?\C:\mem\store.db");
+        assert!(extended_uri.contains("%5C%5C%3F%5C"));
+        let unc = Path::new(r"\\server\share\store.db");
+        assert_eq!(decode_uri_path(&sqlite_existing_uri(unc)), r"\\server\share\store.db");
     }
 }

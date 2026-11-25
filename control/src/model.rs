@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +79,27 @@ pub mod result_state {
     pub const FAILED: &str = "failed";
     pub const STALE_REVOKED: &str = "stale_revoked";
     pub const STALE_REVISION: &str = "stale_revision";
+}
+
+/// Per-recipient delivery state for one immutable result.  It is intentionally
+/// separate from `notification_state`: only a recipient with its own current
+/// continuation right may move to `sending`, while visibility/read/received
+/// evidence is recorded without creating a model turn.
+pub mod delivery_state {
+    pub const PENDING: &str = "pending";
+    pub const SENDING: &str = "sending";
+    pub const ACCEPTED: &str = "accepted";
+    pub const OBSERVED: &str = "observed";
+    pub const UNKNOWN: &str = "unknown";
+    pub const BLOCKED: &str = "blocked";
+    pub const SUPERSEDED: &str = "superseded";
+}
+
+pub mod delivery_visibility {
+    /// The bounded result text may be read by this exact recipient.
+    pub const RESULT: &str = "result";
+    /// Only the immutable reference/hash is visible; the body is withheld.
+    pub const METADATA: &str = "metadata";
 }
 
 pub mod epistemic {
@@ -204,6 +225,98 @@ pub struct ResultArtifact {
     pub sha256: String,
     pub reason: String,
     pub produced_at_ms: i64,
+}
+
+/// Immutable source reference for one stored result.  Recipients receive this
+/// reference (plus only the fragment their visibility allows), never a copy of
+/// the source event or a second result row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultRef {
+    pub id: String,
+    pub work_id: String,
+    pub revision: u64,
+    pub assignment_id: String,
+    pub attempt_id: Option<String>,
+    pub status: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub produced_at_ms: i64,
+}
+
+impl ResultArtifact {
+    pub fn result_ref(&self, attempt_id: Option<String>) -> ResultRef {
+        ResultRef {
+            id: self.id.clone(),
+            work_id: self.work_id.clone(),
+            revision: self.revision,
+            assignment_id: self.assignment_id.clone(),
+            attempt_id,
+            status: self.status.clone(),
+            bytes: self.bytes,
+            sha256: self.sha256.clone(),
+            produced_at_ms: self.produced_at_ms,
+        }
+    }
+}
+
+/// Explicit recipient frozen before any delivery effect.  The identity is a
+/// registered recipient, never a directory, tab title, active viewport or
+/// parent-work coincidence.  `recipient_work_id`/`recipient_revision` name the
+/// recipient's own authority; the source work/revision are fixed by the result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressedRecipient {
+    pub recipient_id: String,
+    pub logical_session_id: String,
+    pub target_connection: String,
+    pub target_thread: String,
+    pub recipient_work_id: String,
+    pub recipient_revision: u64,
+    /// Empty means read-only inbox visibility; a model effect requires a
+    /// current grant on the recipient work/revision with continuation.
+    #[serde(default)]
+    pub grant_id: String,
+    #[serde(default)]
+    pub continuation: bool,
+    pub visibility: String,
+}
+
+/// One durable row per (result, recipient).  The source result stays single;
+/// each recipient has its own state and its own read/received evidence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddressedDelivery {
+    pub id: String,
+    pub result_id: String,
+    pub work_id: String,
+    pub revision: u64,
+    pub assignment_id: String,
+    pub attempt_id: Option<String>,
+    pub recipient_id: String,
+    pub logical_session_id: String,
+    pub target_connection: String,
+    pub target_thread: String,
+    pub recipient_work_id: String,
+    pub recipient_revision: u64,
+    pub grant_id: String,
+    pub continuation: bool,
+    pub visibility: String,
+    pub state: String,
+    pub created_at_ms: i64,
+    pub sending_at_ms: Option<i64>,
+    pub accepted_at_ms: Option<i64>,
+    pub observed_at_ms: Option<i64>,
+    pub read_at_ms: Option<i64>,
+    pub received_at_ms: Option<i64>,
+    pub receipt_id: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// The exact fragment one recipient may read.  `text` is absent for a
+/// metadata-only visibility even though the immutable reference is returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddressedRead {
+    pub delivery: AddressedDelivery,
+    pub result: ResultRef,
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

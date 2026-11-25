@@ -21,23 +21,20 @@ private-copy цены. Индекс — производная SQLite-проек
 
 ```powershell
 cargo build --release --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
+  --target-dir target
 ```
 
-Готовый исполняемый файл:
-`C:\Users\admin\fractal\dev\graph-runtime\bin\fgraph.exe`.
-Пересоздаваемый build-cache не является местом поставки; готовый executable
-копируется из `build-cache/release` в `bin` с фиксацией source/SHA при приёмке.
+Для локальной проверки из корня repo используйте собранный CLI и отдельный временный каталог индекса. Статус поставки main2 указан в [бумаге проекта](../../../main2/repo/paper/ENTRY.md).
 
 ```powershell
-$fgraph = 'C:\Users\admin\fractal\dev\graph-runtime\bin\fgraph.exe'
-$root   = 'C:\Users\admin\fractal\repo'
-$data   = 'C:\Users\admin\fractal\dev\graph-runtime\current'
+$root   = (Get-Location).Path
+$fgraph = Join-Path $root 'target/release/fgraph.exe'
+$data   = Join-Path (Split-Path $root) 'runtime/build/graph-check'
 
 & $fgraph index  --root $root --data $data --json
 & $fgraph status --root $root --data $data --json
 & $fgraph impact --root $root --data $data `
-    --target execution/src/model.rs --depth 2 --limit 200 --json
+    --target window/src/model.rs --depth 2 --limit 200 --json
 ```
 
 `--root` и `--data` обязательны. `--data` обязан быть вне выбранного корня.
@@ -72,8 +69,8 @@ reparse/hardlink и пути вне разрешённого root. На врем
 | `status` | Показать принятый снимок, `FRESH/STALE`, изменённые пути, покрытие. |
 | `impact` | Потребители/договоры/проверки/unknown/транзитивные связи для `--target`. |
 
-`--target` — путь от корня (`execution/src/model.rs`), квалифицированный символ
-(`fractal_execution::model::AppState`), публичный re-export
+`--target` — путь от корня (`window/src/model.rs`), квалифицированный символ
+(`fractal_window_prototype::model::AppState`), публичный re-export
 (`fractal_mem::HostSession` → определение `fractal_mem::host::HostSession`),
 `путь::Символ` или имя пакета. Неоднозначное имя возвращает `AMBIGUOUS_TARGET`
 со списком кандидатов, а не угадывается.
@@ -296,9 +293,9 @@ MIT/Apache-2.0. Context7: `/websites/rs_tree-sitter` (unversioned index,
 
 ```powershell
 cargo test --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
+  --target-dir target
 cargo build --release --locked --manifest-path graph/Cargo.toml `
-  --target-dir C:\Users\admin\fractal\dev\build-cache\rust
+  --target-dir target
 ```
 
 Unit-тесты покрывают extractors, policy/glob/deny, scan/gitignore, store
@@ -347,7 +344,8 @@ Consumer/check: запрос `impact mem/src/host.rs` дал checks из `mem/RE
 
 ## Принятие и зависимости
 
-Актуальный разбор графа и его потребителей —
-[фактическая карта, BE-C04](../../dev/sol/system-fact-map-20261116/bus-execution/FACTS.md).
-Отдельная CLI-поставка не означает
+Прежняя редакция `190c8b5:DEPENDENCIES.md` содержала заголовки D01–D34. Типизированные контракты извлекаются из строк таблицы; в том файле таких строк нет. Примеры поддержанного формата находятся в тестах `src/extract/markdown.rs`. Действующие условия включения графа определяет [архитектурный план](../../../main2/repo/paper/02-development/ARCH-PLAN.md). Приёмка, точные
+проверки, источники и поставленный executable —
+`dev/sol/ACCEPTANCE-graph-20261112.md` и GRAPH-build-20261112.json.
+Они относятся к своему проверенному составу; отдельная CLI-поставка не означает
 встроенный граф в окне или полную смысловую зависимость каждого языка.

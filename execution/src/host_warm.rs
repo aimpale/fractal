@@ -3,6 +3,9 @@ use super::*;
 
 impl Host {
     pub(super) fn prepare_provider(&mut self,provider:&str,cwd:&str)->Result<(),String> {
+        // A route that is not connected is reported through `omitted` without
+        // creating a native actor or starting a process.
+        if let Some(reason)=crate::backend::native_route_unavailable(provider){return Err(reason);}
         self.expire_idle_actors(Instant::now());
         let (executable,profile)=crate::backend::provider_identity(provider);
         if !Path::new(&executable).is_file(){return Err("executable_missing; auth unknown".into());}

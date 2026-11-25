@@ -1,0 +1,16 @@
+{
+  "name": "fractal.codebox",
+  "implementation_id": "fractal.codebox/1",
+  "entry": "fractal_codebox::Codebox::submit",
+  "crate": "fractal-codebox",
+  "caller_bound_by": "profile",
+  "model_arguments": ["intent", "zone", "program"],
+  "model_cannot_set": ["word", "capabilities", "session_id", "profile_id"],
+  "model_result_max_bytes": 4096,
+  "inline_result_max_bytes": 512,
+  "intermediate": "cell-local; omitted from the profile-facing result",
+  "daemon": false,
+  "endpoint": null,
+  "operations": ["call", "describe", "store", "load", "reduce"],
+  "engines_not_used": ["fc-exec QuickJS", "dsh-tool-executor-ptc"]
+}

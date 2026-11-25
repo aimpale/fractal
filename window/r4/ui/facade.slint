@@ -1,0 +1,13 @@
+export struct Message { author: string, body: string }
+export struct ChoiceEntry { id: string, title: string, detail: string }
+export struct NavigationEntry {
+    id: string, title: string, detail: string, kind: string,
+    depth: int, expanded: bool, busy: bool,
+    terminal-alive: bool, terminal-background: bool
+}
+export struct DiffLine { text: string, added: bool }
+export struct PlanItem { text: string, state: string }
+export struct ToolExample { call-id: string, name: string, path: string, state: string, state-label: string, args: string, result: string, changes: [DiffLine] }
+export struct WorkFact { label: string, value: string, status: string, source: string, event-ref: string, epistemic: string }
+export struct WorkExample { key: string, executor: string, subject: string, stage: string, stage-label: string, needs-human: bool, facts: [WorkFact], quote-title: string, quote: string, note: string, tech: string, can-inspect: bool, can-revoke: bool, can-stop: bool }
+export struct EventExample { kind: string, title: string, body: string, detail: string, path: string, expanded: bool, tools: [ToolExample], items: [PlanItem], changes: [DiffLine], work: WorkExample }

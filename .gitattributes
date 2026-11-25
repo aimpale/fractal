@@ -1,14 +1,18 @@
-# Diff-артефакты должны публиковаться байт-в-байт: в них встречаются CRLF-контексты
-# исходных файлов Windows. Обычная текстуализация Git их нормализует и ломает
-# применимость. Остальные файлы репозитория остаются обычным текстом.
+# Byte contracts for the code checkout and its Windows source fixtures.
 *.diff -text
-
-# This embedded resource has an intentional byte-level SHA256 contract.
 execution/resources/GLOBAL-INSTRUCTIONS-v1.md text eol=lf
-
-# Preserve LF bytes for the current development entry files.
 /.gitattributes text eol=lf
 /AGENTS.md text eol=lf
-/NEXT.md text eol=lf
 /README.md text eol=lf
-/tools/README.md text eol=lf
+/fractal.md text eol=lf
+/control/src/route.rs text eol=crlf
+/execution/resources/native-dsh/compatibility.json text eol=crlf
+/execution/src/backend.rs text eol=crlf
+/execution/src/dsh_native/config.rs text eol=crlf
+/execution/src/host.rs text eol=crlf
+/execution/src/instructions.rs text eol=crlf
+/execution/src/work.rs text eol=crlf
+/window/r4/ui/app.slint text eol=crlf
+/window/r4/ui/state.slint text eol=crlf
+/window/src/main.rs text eol=crlf
+/window/ui/session-tabs.rs text eol=crlf

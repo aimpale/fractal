@@ -1,0 +1,358 @@
+import { DarkPalette, DarkText } from "tokens.slint";
+
+// Lucide 0.468.0, ISC. The source SVGs and licence are in assets/lucide and
+// assets/dark_design. New rail chevrons live in the assigned resource folder.
+export component DarkGlyph inherits Image {
+    in property <string> name;
+    in property <color> tint: DarkPalette.secondary;
+    width: 18px;
+    height: 18px;
+    image-fit: contain;
+    colorize: root.tint;
+    source: root.name == "plus" ? @image-url("../../assets/lucide/plus.svg")
+        : root.name == "search" ? @image-url("../../assets/lucide/search.svg")
+        : root.name == "folder" ? @image-url("../../assets/lucide/folder.svg")
+        : root.name == "panel-left" ? @image-url("../../assets/lucide/panel-left.svg")
+        : root.name == "panel-right" ? @image-url("../../assets/dark_design/panel-right.svg")
+        : root.name == "chevrons-left" ? @image-url("../../assets/dark_design/chevrons-left.svg")
+        : root.name == "chevrons-right" ? @image-url("../../assets/dark_design/chevrons-right.svg")
+        : root.name == "activity" ? @image-url("../../assets/lucide/activity.svg")
+        : root.name == "settings" ? @image-url("../../assets/lucide/settings-2.svg")
+        : root.name == "help" ? @image-url("../../assets/lucide/circle-help.svg")
+        : root.name == "close" ? @image-url("../../assets/lucide/x.svg")
+        : root.name == "history" ? @image-url("../../assets/lucide/history.svg")
+        : root.name == "paperclip" ? @image-url("../../assets/lucide/paperclip.svg")
+        : root.name == "arrow-up" ? @image-url("../../assets/lucide/arrow-up.svg")
+        : root.name == "sliders" ? @image-url("../../assets/lucide/sliders-horizontal.svg")
+        : root.name == "stop" ? @image-url("../../assets/lucide/square.svg")
+        : root.name == "down" ? @image-url("../../assets/lucide/chevron-down.svg")
+        : root.name == "right" ? @image-url("../../assets/lucide/chevron-right.svg")
+        : @image-url("../../assets/lucide/message-square.svg");
+}
+
+export component DarkIconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    callback activated();
+    width: 40px;
+    height: 40px;
+    border-radius: 7px;
+    accessible-role: button;
+    accessible-label: root.label;
+    background: !root.available ? transparent
+        : touch.pressed ? DarkPalette.pressed
+        : touch.has-hover ? DarkPalette.hover
+        : root.selected ? DarkPalette.hover
+        : transparent;
+    opacity: root.available ? 1 : 0.45;
+    animate background { duration: DarkPalette.hover-time; }
+    if root.label != "": Tooltip { text: @markdown("\{root.label}"); }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.available;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    DarkGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        tint: root.selected ? DarkPalette.fg : DarkPalette.secondary;
+    }
+    if keyboard.has-focus: Rectangle {
+        x: -1px;
+        y: -1px;
+        width: parent.width + 2px;
+        height: parent.height + 2px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: DarkPalette.focus-ring;
+        background: transparent;
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { keyboard.focus(); root.activated(); }
+    }
+}
+
+export component DarkNavButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> detail: "";
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    callback activated();
+    height: 36px;
+    border-radius: 7px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.detail;
+    background: !root.available ? transparent
+        : touch.pressed ? DarkPalette.pressed
+        : touch.has-hover ? DarkPalette.hover
+        : root.selected ? DarkPalette.hover
+        : transparent;
+    border-width: root.selected ? 1px : 0px;
+    border-color: DarkPalette.glow;
+    opacity: root.available ? 1 : 0.45;
+    animate background { duration: DarkPalette.hover-time; }
+    if root.detail != "": Tooltip { text: @markdown("\{root.detail}"); }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.available;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    DarkGlyph {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        tint: root.selected ? DarkPalette.fg : DarkPalette.secondary;
+    }
+    DarkText {
+        x: 38px;
+        width: max(0px, parent.width - 48px);
+        height: parent.height;
+        text: root.label;
+        font-weight: root.selected ? 530 : 450;
+    }
+    if keyboard.has-focus: Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: DarkPalette.focus-ring;
+        background: transparent;
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { keyboard.focus(); root.activated(); }
+    }
+}
+
+export component DarkTextButton inherits Rectangle {
+    in property <string> label;
+    in property <string> accessible-name: "";
+    in property <length> font-size: 13px;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    callback activated();
+    height: 32px;
+    min-width: 32px;
+    max-width: 180px;
+    preferred-width: min(180px, measure.preferred-width + 28px);
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    accessible-role: button;
+    accessible-label: root.accessible-name == "" ? root.label : root.accessible-name;
+    background: !root.available ? transparent
+        : touch.pressed ? DarkPalette.pressed
+        : touch.has-hover ? DarkPalette.hover
+        : root.selected ? DarkPalette.hover
+        : transparent;
+    opacity: root.available ? 1 : 0.45;
+    animate background { duration: DarkPalette.hover-time; }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.available;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    measure := DarkText {
+        x: 8px;
+        y: 0px;
+        width: max(0px, parent.width - 16px);
+        height: parent.height;
+        text: root.label;
+        font-size: root.font-size;
+        color: root.selected ? DarkPalette.fg : DarkPalette.secondary;
+        horizontal-alignment: center;
+    }
+    if keyboard.has-focus: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: DarkPalette.focus-ring;
+        background: transparent;
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { keyboard.focus(); root.activated(); }
+    }
+}
+
+// A composer selector keeps the real label and an explicit disabled reason.
+export component DarkPicker inherits Rectangle {
+    in property <string> label;
+    in property <string> hint: "";
+    in property <bool> available: true;
+    in property <bool> open: false;
+    in property <bool> emphasis: false;
+    callback activated();
+    height: 32px;
+    preferred-width: row.preferred-width;
+    min-width: 40px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-description: root.hint;
+    background: root.open ? DarkPalette.hover
+        : root.available && touch.has-hover ? DarkPalette.hover
+        : transparent;
+    opacity: root.available ? 1 : 0.45;
+    animate background { duration: DarkPalette.hover-time; }
+    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.available;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return || e.text == Key.DownArrow {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    row := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 4px;
+        DarkText {
+            text: root.label;
+            font-size: 12.5px;
+            color: root.available ? (root.emphasis || root.open ? DarkPalette.fg : DarkPalette.secondary) : DarkPalette.tertiary;
+            min-width: 20px;
+        }
+        DarkGlyph {
+            width: 12px;
+            height: 12px;
+            name: "down";
+            tint: root.available ? DarkPalette.secondary : DarkPalette.tertiary.transparentize(0.4);
+        }
+    }
+    if keyboard.has-focus: Rectangle {
+        x: -1px;
+        y: -1px;
+        width: parent.width + 2px;
+        height: parent.height + 2px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: DarkPalette.focus-ring;
+        background: transparent;
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : not-allowed;
+        clicked => { keyboard.focus(); root.activated(); }
+    }
+}
+
+component WindowButton inherits Rectangle {
+    in property <int> kind; // 0 minimize, 1 maximize, 2 restore, 3 close
+    in property <string> label;
+    callback activated();
+    width: 46px;
+    height: 40px;
+    accessible-role: button;
+    accessible-label: root.label;
+    background: touch.pressed
+        ? (root.kind == 3 ? DarkPalette.close-hover.transparentize(0.2) : DarkPalette.pressed)
+        : touch.has-hover
+        ? (root.kind == 3 ? DarkPalette.close-hover : DarkPalette.hover)
+        : transparent;
+    property <color> ink: root.kind == 3 && touch.has-hover ? #FFFFFF : DarkPalette.fg;
+    if root.label != "": Tooltip { text: @markdown("\{root.label}"); }
+    if root.kind == 0: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: parent.height / 2;
+        width: 10px;
+        height: 1px;
+        background: root.ink;
+    }
+    if root.kind == 1: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+        border-width: 1px;
+        border-color: root.ink;
+        border-radius: 1px;
+    }
+    if root.kind == 2: Rectangle {
+        x: (parent.width - 10px) / 2 + 2px;
+        y: (parent.height - 10px) / 2 - 2px;
+        width: 8px;
+        height: 8px;
+        border-width: 1px;
+        border-color: root.ink;
+        border-radius: 1px;
+    }
+    if root.kind == 2: Rectangle {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 10px) / 2;
+        width: 8px;
+        height: 8px;
+        border-width: 1px;
+        border-color: root.ink;
+        border-radius: 1px;
+        background: root.background.alpha > 0 ? root.background : DarkPalette.chrome;
+    }
+    if root.kind == 3: Path {
+        x: (parent.width - 10px) / 2;
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        fill: transparent;
+        stroke: root.ink;
+        stroke-width: 1px;
+        commands: "M 0 0 L 10 10 M 10 0 L 0 10";
+    }
+    touch := TouchArea {
+        mouse-cursor: default;
+        clicked => { root.activated(); }
+    }
+}
+
+export component DarkWindowControls inherits Rectangle {
+    in property <bool> maximized: false;
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    width: 138px;
+    height: 40px;
+    WindowButton {
+        x: 0px;
+        kind: 0;
+        label: "Свернуть";
+        activated => { root.minimize-requested(); }
+    }
+    WindowButton {
+        x: 46px;
+        kind: root.maximized ? 2 : 1;
+        label: root.maximized ? "Восстановить" : "Развернуть";
+        activated => { root.maximize-requested(); }
+    }
+    WindowButton {
+        x: 92px;
+        kind: 3;
+        label: "Закрыть Fractal";
+        activated => { root.close-requested(); }
+    }
+}

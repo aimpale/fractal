@@ -1,0 +1,779 @@
+import "../assets/Inter.ttf";
+import "../assets/JetBrainsMono.ttf";
+import { Palette, Motion, Ambient, Grain, Filaments, Opal, Copy, Caption, Mono, Glyph, Label, Icon, Hair } from "theme.slint";
+import { Btn, IconBtn, Picker, Menu, WinBtn, Choice, Switch } from "widgets.slint";
+import { Feed, FeedItem, DiffRow } from "feed.slint";
+import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, DecisionItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan } from "state.slint";
+import { LeftRail, RightRail, SidePanel } from "rails.slint";
+import { JournalPage, SettingsPage, DiffPage, WebPage } from "pages.slint";
+import { MascotFrames } from "mascot-frames.slint";
+import { Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample } from "facade.slint";
+
+export { Palette, Motion, Ambient, ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, DecisionItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan, Choice, FeedItem, DiffRow, MascotFrames, Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample }
+
+// Browser-form tab: no icons, "provider: subject", active tab merges with the page grain.
+component Tab inherits Rectangle {
+    in property <TabInfo> info;
+    in property <bool> active;
+    in property <bool> next-active;
+    in property <bool> last;
+    callback select(); callback close();
+    min-width: 96px; preferred-width: 228px; max-width: 248px; horizontal-stretch: 1;
+    accessible-role: tab; accessible-label: info.provider + ": " + info.title;
+    if root.active: Rectangle {
+        y: 6px; height: parent.height - 6px;
+        background: Palette.phase > 0.5 ? transparent : Palette.bg; border-top-left-radius: 9px; border-top-right-radius: 9px; clip: true;
+        Grain { width: parent.width; height: parent.height; }
+        // Dark (teal): thin glowing edge on top and sides; the bottom edge is clipped so the tab merges with the page.
+        Rectangle { y: 0; height: parent.height + 12px; border-top-left-radius: 9px; border-top-right-radius: 9px; border-width: 1px; border-color: Palette.glow; }
+    }
+    // r4: hover fill fades in/out (120ms) instead of popping.
+    if !root.active: Rectangle { y: 8px; height: parent.height - 14px; x: 4px; width: parent.width - 8px; border-radius: 8px; background: Palette.hover;
+        opacity: t.has-hover ? 1 : 0; animate opacity { duration: Motion.fast; easing: ease-out; } }
+    if !root.active && !root.next-active && !root.last: Rectangle { x: parent.width - 1px; y: 16px; width: 1px; height: parent.height - 28px; background: Palette.line; }
+    t := TouchArea { mouse-cursor: default; clicked => { root.select(); }
+        pointer-event(e) => { if e.button == PointerEventButton.middle && e.kind == PointerEventKind.up { root.close(); } } }
+    HorizontalLayout { padding-left: 14px; padding-right: 6px; padding-top: 6px; spacing: 4px;
+        HorizontalLayout { spacing: 0px; alignment: start;
+            Copy { text: info.provider + ": "; font-size: 12.5px; color: root.active ? Palette.secondary : Palette.tertiary; horizontal-stretch: 0; overflow: clip; }
+            Copy { text: info.title + info.note; font-size: 12.5px; color: root.active ? Palette.fg : Palette.secondary; font-weight: root.active ? 540 : 460; horizontal-stretch: 1; horizontal-alignment: left; }
+        }
+        VerticalLayout { alignment: center;
+            IconBtn { size: 22px; glyph: 11px; icon: @image-url("../assets/lucide/x.svg"); hint: info.kind == "chat" ? "Закрыть вкладку (CLI вкладки завершится, история — в журнале) · Ctrl+W" : "Закрыть веб-вкладку · Ctrl+W"; activated => { root.close(); } }
+        }
+    }
+}
+
+component StatusLine inherits HorizontalLayout {
+    spacing: 8px; height: 26px;
+    property <bool> busy: ChatState.mode == "running" || ChatState.mode == "stopping";
+    Rectangle { width: 7px; horizontal-stretch: 0;
+        dot := Rectangle { y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 3.5px;
+            background: ChatState.mode == "terminal" ? Palette.warn : root.busy ? Palette.accent : Palette.ok.transparentize(0.3);
+            opacity: root.busy ? (Math.mod(animation-tick() / 1ms, 1400) < 700 ? 1 : 0.35) : 1;
+        }
+    }
+    sl := Copy { text: ChatState.status-label; font-size: 12px; font-weight: 600; color: ChatState.mode == "terminal" ? Palette.warn : Palette.fg; horizontal-stretch: 0; min-width: self.preferred-width; overflow: clip; }
+    Caption { text: ChatState.status-live; font-size: 12px; color: root.busy ? Palette.secondary : Palette.tertiary; horizontal-stretch: 1; min-width: 40px; horizontal-alignment: left; }
+    if ChatState.mode == "terminal": HorizontalLayout { alignment: center; horizontal-stretch: 0; spacing: 6px;
+        Btn { label: "Вернуть управление"; height: 24px; min-width: self.preferred-width; kind: "soft"; hint: ChatState.term-inline ? "Закрыть родной TUI во вкладке и вернуть ввод композеру" : "Аварийный CLI не закрывается принудительно: выйдите из него в его окне (/exit или Ctrl+C), ввод вернётся сам"; activated => { ChatState.session-action("reclaim"); } }
+        if ChatState.term-inline: Btn { label: "Оставить в фоне"; height: 24px; min-width: self.preferred-width; kind: "soft"; hint: "Сохранить этот терминал в фоне; журнал вернёт в тот же PTY или завершит его"; activated => { ChatState.terminal-background(); } }
+    }
+}
+
+component Composer inherits Rectangle {
+    in property <bool> narrow: false;
+    property <bool> locked: ChatState.mode == "terminal";
+    property <bool> busy: ChatState.mode == "running" || ChatState.mode == "stopping";
+    public function focus-editor() { editor.focus(); }
+    public function set-text(t: string) { editor.text = t; }
+    height: colv.preferred-height;
+    // No shelter/scrim: the composer sits directly on the page surface (Юрий 16.11 10:44).
+    colv := VerticalLayout { spacing: 0px;
+        if ChatState.attachments.length > 0: HorizontalLayout { spacing: 6px; padding-bottom: 6px; padding-left: 40px; alignment: start;
+            for a in ChatState.attachments: Rectangle { height: 26px; border-radius: 7px; background: Palette.quiet; width: ah.preferred-width;
+                ah := HorizontalLayout { padding-left: 10px; padding-right: 2px; spacing: 4px;
+                    Icon { size: 12px; source: @image-url("../assets/lucide/paperclip.svg"); }
+                    Caption { text: a.title; font-size: 11.5px; color: Palette.fg; max-width: 220px; }
+                    IconBtn { size: 22px; glyph: 10px; icon: @image-url("../assets/lucide/x.svg"); hint: "Убрать вложение из черновика"; activated => { ChatState.attach-remove(a.id); } }
+                }
+            }
+        }
+        HorizontalLayout { spacing: 8px;
+            VerticalLayout { alignment: start; padding-top: 4px; horizontal-stretch: 0;
+                IconBtn { icon: @image-url("../assets/lucide/paperclip.svg"); hint: root.locked ? "Ввод этой вкладки передан в терминал" : "Вложение: файл или сохранённый материал"; enabled: !root.locked; activated => { ChatState.attach(); } }
+            }
+            Rectangle { horizontal-stretch: 1;
+                height: min(5 * 26px + 12px, max(40px, editor.preferred-height + 12px));
+                if editor.text == "": Copy { x: 2px; y: 0; height: 40px; width: parent.width - 4px; font-size: root.narrow ? 17px : 19px; color: root.locked ? Palette.tertiary : Palette.secondary;
+                    text: root.locked ? "Ввод передан в терминал — выберите другого исполнителя, чтобы продолжить здесь" : "Напишите задачу"; }
+                ef := Flickable { width: parent.width; height: parent.height; content-height: max(self.height, editor.preferred-height + 12px);
+                    editor := TextInput {
+                        x: 2px; y: 7px; width: ef.width - 4px; height: max(self.preferred-height, 26px);
+                        font-family: "Inter"; font-size: root.narrow ? 17px : 19px; color: Palette.fg;
+                        single-line: false; wrap: word-wrap; enabled: !root.locked;
+                        selection-background-color: Palette.fg; selection-foreground-color: Palette.bg;
+                        accessible-role: text-input; accessible-label: "Сообщение для " + ChatState.provider-label;
+                        edited => { ChatState.draft-edited(self.text); }
+                        key-pressed(e) => {
+                            if ChatState.slash-open {
+                                if e.text == Key.DownArrow { ChatState.slash-cursor = Math.min(ChatState.slash-items.length - 1, ChatState.slash-cursor + 1); return accept; }
+                                if e.text == Key.UpArrow { ChatState.slash-cursor = Math.max(0, ChatState.slash-cursor - 1); return accept; }
+                                if (e.text == Key.Tab || e.text == Key.Return) && ChatState.slash-items.length > 0 { ChatState.slash-pick(ChatState.slash-items[ChatState.slash-cursor].id); return accept; }
+                                if e.text == Key.Escape { ChatState.slash-open = false; return accept; }
+                            }
+                            if e.text == Key.Return && !e.modifiers.shift {
+                                if !root.busy && !root.locked { ChatState.submit(self.text); }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+            }
+            VerticalLayout { alignment: start; padding-top: 4px; horizontal-stretch: 0;
+                HorizontalLayout { spacing: 4px; alignment: end;
+                    if root.busy: Btn { min-width: self.preferred-width; max-width: self.preferred-width; label: ChatState.mode == "stopping" ? "Останавливается…" : "Стоп"; has-icon: true; icon: @image-url("../assets/glyphs/stop.svg"); kind: "soft"; enabled: ChatState.mode == "running";
+                        hint: "Остановить текущий ход исполнителя. Не очищает контекст и не удаляет сессию."; activated => { ChatState.stop(); } }
+                    IconBtn { icon: @image-url("../assets/lucide/arrow-up.svg"); active: editor.text != "" && !root.busy && !root.locked; enabled: !root.busy && !root.locked;
+                        hint: root.locked ? "Ввод этой вкладки передан в терминал" : root.busy ? "Дождитесь конца хода или остановите его" : "Отправить · Enter (Shift+Enter — новая строка)";
+                        activated => { ChatState.submit(editor.text); editor.focus(); } }
+                }
+            }
+        }
+        // Fading hairline instead of a box border.
+        HorizontalLayout { padding-left: 40px; padding-right: 40px; height: 9px;
+            Rectangle { Rectangle { y: 4px; height: 1px; width: parent.width; background: @linear-gradient(90deg, Palette.fg.transparentize(editor.has-focus ? 0.45 : 0.75) 0%, Palette.line 60%, transparent 100%); } }
+        }
+        // Conversation controls live right under the input.
+        HorizontalLayout { padding-left: 32px; padding-right: 32px; spacing: 0px; height: 32px;
+            pw := Rectangle { width: pp.preferred-width; horizontal-stretch: 0;
+                pp := Picker { width: parent.width; caption: "Исполнитель"; label: ChatState.provider-label; emphasis: true; open: provider-popup.is-open;
+                    enabled: ChatState.provider-reason == ""; hint: ChatState.provider-reason != "" ? ChatState.provider-reason : "Исполнитель (CLI) этой вкладки. История вкладки сохранится.";
+                    activated => { provider-popup.show(); } }
+                provider-popup := PopupWindow { x: 0; y: -self.height - 6px; width: 320px; height: pm.height;
+                    pm := Menu { width: 320px; heading: "ИСПОЛНИТЕЛЬ"; entries: ChatState.providers; selected: ChatState.provider-id; picked(id) => { provider-popup.close(); ChatState.provider-picked(id); } }
+                }
+            }
+            Caption { text: "/"; horizontal-stretch: 0; width: 12px; horizontal-alignment: center; color: Palette.tertiary; }
+            mw := Rectangle { width: min(mp.preferred-width, root.narrow ? 150px : 260px); horizontal-stretch: 0;
+                // GUI labels are the next GUI-turn choice, not observed native settings.
+                mp := Picker { width: parent.width; caption: "Модель"; label: root.locked ? "Выбор в родном CLI" : ChatState.model-label; enabled: !root.locked && !root.busy;
+                    hint: root.locked ? "Модель текущего TUI выбирается в родном CLI: /model. После возврата здесь снова показан выбор следующего GUI-хода." : root.busy ? "Дождитесь конца хода" : "Модель из активного набора этого источника";
+                    activated => { model-popup.show(); } open: model-popup.is-open; }
+                model-popup := PopupWindow { x: 0; y: -self.height - 6px; width: 300px; height: mm.height;
+                    mm := Menu { heading: "МОДЕЛЬ · АКТИВНЫЙ НАБОР"; entries: ChatState.models; selected: ChatState.model-id; footer: "Настроить список в настройках…";
+                        picked(id) => { model-popup.close(); ChatState.model-picked(id); } footer-activated => { model-popup.close(); ChatState.configure-models(); } }
+                }
+            }
+            Caption { text: "/"; horizontal-stretch: 0; width: 12px; horizontal-alignment: center; color: Palette.tertiary; }
+            Rectangle { width: ep.preferred-width; horizontal-stretch: 0;
+                ep := Picker { width: parent.width; caption: "Усилие"; label: root.locked ? "Выбор в родном CLI" : ChatState.effort-label; enabled: !root.locked && !root.busy && ChatState.efforts.length > 0;
+                    hint: root.locked ? "Усилие текущего TUI выбирается в родном CLI: /model. После возврата здесь снова показан выбор следующего GUI-хода." : ChatState.efforts.length == 0 ? "Этот источник не принимает выбор усилия" : "Усилие рассуждения, которое поддерживает модель"; activated => { effort-popup.show(); } open: effort-popup.is-open; }
+                effort-popup := PopupWindow { x: 0; y: -self.height - 6px; width: 260px; height: fm.height;
+                    fm := Menu { width: 260px; heading: "УСИЛИЕ"; entries: ChatState.efforts; selected: ChatState.effort-id; picked(id) => { effort-popup.close(); ChatState.effort-picked(id); } }
+                }
+            }
+            if ChatState.payer != "" && !root.narrow: VerticalLayout { alignment: center; padding-left: 10px;
+                Rectangle { height: 22px; border-radius: 6px; background: Palette.quiet; width: pl.preferred-width + 16px;
+                    pl := Caption { x: 8px; text: ChatState.payer; font-size: 11px; }
+                    Tooltip { text: @markdown("Агрегатор: оплата идёт через его ключ и тариф"); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle { width: cx.preferred-width; horizontal-stretch: 0;
+                cx := Rectangle { width: cxl.preferred-width; height: 28px; y: 2px; border-radius: 7px; background: ct.has-hover || ctx-popup.is-open ? Palette.hover : transparent;
+                    accessible-role: button;
+                    // Unknown is not 0 %. A known zero is shown as a real 0 %.
+                    accessible-label: ChatState.context-known ? "Контекст " + round(ChatState.context) + " процентов" : "Заполнение контекста неизвестно";
+                    cxl := HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 8px;
+                        if !root.narrow: Caption { text: "контекст"; font-size: 11px; color: Palette.tertiary; }
+                        Rectangle { width: 46px; Rectangle { y: (parent.height - 4px) / 2; height: 4px; width: parent.width; border-radius: 2px; background: Palette.recess;
+                            if ChatState.context-known: Rectangle { x: 0; height: 4px; width: parent.width * ChatState.context / 100; border-radius: 2px; background: Palette.meter;
+                                drop-shadow-blur: 8px * Palette.phase; drop-shadow-color: Palette.glow; } } }
+                        Mono { text: ChatState.context-known ? round(ChatState.context) + " %" : "—"; font-size: 11px; horizontal-stretch: 0; color: ChatState.context-known ? Palette.secondary : Palette.tertiary; }
+                    }
+                    ct := TouchArea { mouse-cursor: pointer; clicked => { ctx-popup.show(); } }
+                    Tooltip { text: ChatState.context-known ? @markdown("Заполнение контекста. Нажмите для сжатия или очистки") : @markdown("Размер контекста host не сообщил. Неизвестное не показывается как 0 %."); }
+                }
+                ctx-popup := PopupWindow { x: parent.width - 330px; y: -self.height - 6px; width: 330px; height: cm.height;
+                    cm := Menu { width: 330px; heading: "КОНТЕКСТ · " + (ChatState.context-known ? round(ChatState.context) + " %" : "неизвестно"); selected: "";
+                        entries: ChatState.context-items;
+                        picked(id) => { ctx-popup.close(); ChatState.context-action(id); } }
+                }
+            }
+        }
+    }
+}
+
+// grokbot (Sol 18.11, dev/CURRENT.md "Штатный терминальный вид"): the standard E1 terminal is the
+// existing ConPTY with the real Codex TUI inside the tab. Drawn as the r4 term surface (diff-card tokens).
+component TermView inherits Rectangle {
+    background: Palette.term-bg; border-radius: 8px; border-width: 1px; border-color: Palette.term-line; clip: true;
+    accessible-role: groupbox; accessible-label: "Родной терминал " + (ChatState.terminal-provider == "" ? ChatState.provider-label : ChatState.terminal-provider);
+    // Monospace metrics are measured once from the real bundled font. The grid
+    // and the resize proposal use the same advance, so the owned PTY geometry
+    // matches what is actually painted.
+    metrics := Text { x: -10000px; y: 0; text: "MMMMMMMMMM"; font-family: "JetBrains Mono"; font-size: ChatState.term-font-size; opacity: 0; }
+    property <length> cell-w: Math.max(1px, metrics.preferred-width / 10);
+    property <length> cell-h: Math.max(1px, metrics.preferred-height);
+    property <length> grid-w: Math.max(1px, self.width - 28px);
+    property <length> grid-h: Math.max(1px, self.height - 50px);
+    // Start at column zero even while the host still has its wider old size.
+    // Share the actual viewport offset with pointer-to-cell conversion.
+    property <length> grid-scroll-x: 0px;
+    property <int> want-cols: Math.max(1, Math.floor(grid-w / cell-w));
+    property <int> want-rows: Math.max(1, Math.floor(grid-h / cell-h));
+    changed want-cols => { if ChatState.term-geometry-cols != self.want-cols { ChatState.term-geometry-cols = self.want-cols; } }
+    changed want-rows => { if ChatState.term-geometry-rows != self.want-rows { ChatState.term-geometry-rows = self.want-rows; } }
+    Rectangle { x: 0; y: 0; width: parent.width; height: 32px; background: Palette.term-head;
+        HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 10px;
+            Mono { text: (ChatState.terminal-provider == "" ? ChatState.provider-id : ChatState.terminal-provider) + " · родной TUI"; font-size: 11.5px; color: Palette.fg; horizontal-stretch: 0; vertical-alignment: center; }
+            Mono { text: ChatState.term-status; font-size: 11px; color: Palette.tertiary; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+        }
+    }
+    Rectangle { x: 0; y: 32px; width: parent.width; height: 1px; background: Palette.term-line.transparentize(0.5); }
+    if ChatState.term-grid: Flickable { x: 8px; y: 38px; width: parent.width - 16px; height: parent.height - 46px;
+        content-width: Math.max(self.width, ChatState.term-cols * cell-w + 8px);
+        content-height: Math.max(self.height, ChatState.term-rows * cell-h + 8px);
+        content-x <=> root.grid-scroll-x;
+        content-y: min(0px, self.height - self.content-height);
+        Rectangle {
+            width: Math.max(parent.width, ChatState.term-cols * cell-w + 8px);
+            height: Math.max(parent.height, ChatState.term-rows * cell-h + 8px);
+            background: Palette.term-bg;
+            // One Rectangle+Text per style run, not per cell. A whole ordinary
+            // row is a single run; dense/selected runs stay exact.
+            for span in ChatState.term-spans: Rectangle {
+                x: span.column * cell-w; y: span.row * cell-h;
+                width: Math.max(1px, span.cell-count * cell-w); height: cell-h;
+                property <color> normal-fg: span.fg-default ? Palette.term-fg : span.fg;
+                property <color> normal-bg: span.bg-default ? transparent : span.bg;
+                // Reverse video is applied after default theme colours are
+                // resolved, so an inverted default native menu item is a real
+                // highlight rather than two "default" no-ops.
+                property <color> run-fg: span.inverse
+                    ? (span.bg-default ? Palette.term-bg : span.bg)
+                    : self.normal-fg;
+                property <color> run-bg: span.inverse
+                    ? (span.fg-default ? Palette.term-fg : span.fg)
+                    : self.normal-bg;
+                property <color> run-line: span.underline-color-default ? self.run-fg : span.underline-color;
+                background: span.selected
+                    ? ((span.inverse ? span.fg-default : span.bg-default)
+                        ? Palette.term-sel
+                        : self.run-bg.mix(Palette.term-sel, 0.65))
+                    : self.run-bg;
+                Text {
+                    x: 0; y: 0; width: parent.width; height: parent.height;
+                    text: span.text; color: span.hidden ? transparent : parent.run-fg;
+                    font-family: "JetBrains Mono"; font-size: ChatState.term-font-size;
+                    font-weight: span.bold ? 700 : 400; font-italic: span.italic;
+                    opacity: span.dim ? 0.55 : 1;
+                    wrap: no-wrap; overflow: clip; vertical-alignment: top;
+                }
+                if span.underline: Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+                if span.double-underline: Rectangle { x: 0; y: parent.height - 3px; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+                if span.double-underline: Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+                if span.strikeout: Rectangle { x: 0; y: parent.height / 2; width: parent.width; height: 1px; background: parent.run-line; opacity: span.dim ? 0.55 : 1; }
+            }
+            // Cursor is taken verbatim from the snapshot; no synthetic cell.
+            if ChatState.term-cursor-visible: Rectangle {
+                x: ChatState.term-cursor-column * cell-w;
+                y: ChatState.term-cursor-line * cell-h + (ChatState.term-cursor-shape == "underline" ? cell-h - 2px : 0px);
+                width: ChatState.term-cursor-shape == "beam" ? 2px : cell-w;
+                height: ChatState.term-cursor-shape == "underline" ? 2px : cell-h;
+                background: ChatState.term-cursor-shape == "hollowblock" ? transparent : Palette.term-cursor.transparentize(0.6);
+                border-width: ChatState.term-cursor-shape == "hollowblock" ? 1px : 0px;
+                border-color: Palette.term-cursor;
+            }
+        }
+    }
+    // Legacy host without negotiated cells: show its real text, never an empty
+    // synthetic grid.
+    if !ChatState.term-grid: Flickable { x: 12px; y: 40px; width: parent.width - 24px; height: parent.height - 48px;
+        content-width: Math.max(self.width, tt.preferred-width); content-height: Math.max(self.height, tt.preferred-height);
+        content-y: min(0px, self.height - Math.max(self.height, tt.preferred-height));
+        tt := Text { x: 0; y: 0; text: ChatState.term-text; font-family: "JetBrains Mono"; font-size: ChatState.term-font-size; color: Palette.term-fg; wrap: no-wrap; vertical-alignment: top; }
+    }
+    fs := FocusScope { x: 0; y: 0; width: parent.width; height: parent.height;
+        key-pressed(e) => {
+            if e.text == Key.Return {
+                if e.modifiers.control || e.modifiers.alt || e.modifiers.meta || e.modifiers.shift {
+                    ChatState.terminal-key-name("enter", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                } else { ChatState.term-enter(); }
+                return accept;
+            }
+            if e.text == Key.UpArrow { ChatState.terminal-key-name("up", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.DownArrow { ChatState.terminal-key-name("down", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.RightArrow { ChatState.terminal-key-name("right", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.LeftArrow { ChatState.terminal-key-name("left", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Backspace { ChatState.terminal-key-name("backspace", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Delete { ChatState.terminal-key-name("delete", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Insert { ChatState.terminal-key-name("insert", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Home { ChatState.terminal-key-name("home", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.End { ChatState.terminal-key-name("end", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.PageUp { ChatState.terminal-key-name("pageup", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.PageDown { ChatState.terminal-key-name("pagedown", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Escape { ChatState.terminal-key-name("escape", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            if e.text == Key.Tab { ChatState.terminal-key-name("tab", e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta); return accept; }
+            ChatState.terminal-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+            return accept;
+        }
+        TouchArea {
+            mouse-cursor: ChatState.term-grid ? text : default;
+            // Match the real grid's measured advance and Flickable offsets.
+            // Pointer coordinates stay cell-addressed; no native mouse bytes.
+            property <length> content-x: root.grid-scroll-x;
+            property <length> content-y: Math.min(0px, (parent.height - 46px) - Math.max(parent.height - 46px, ChatState.term-rows * cell-h + 8px));
+            property <int> grid-column-index: Math.floor((self.mouse-x - 8px - self.content-x) / cell-w);
+            property <int> grid-row-index: Math.floor((self.mouse-y - 38px - self.content-y) / cell-h);
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left {
+                    if e.kind == PointerEventKind.down {
+                        fs.focus();
+                        if ChatState.term-grid && self.mouse-x >= 8px && self.mouse-y >= 38px && self.mouse-x < self.width - 8px && self.mouse-y < self.height - 8px {
+                            ChatState.terminal-pointer(0, self.grid-row-index, self.grid-column-index);
+                        } else { ChatState.terminal-pointer(3, 0, 0); }
+                    }
+                    if e.kind == PointerEventKind.up { ChatState.terminal-pointer(2, self.grid-row-index, self.grid-column-index); }
+                }
+            }
+            moved => { if self.pressed && ChatState.term-grid { ChatState.terminal-pointer(1, self.grid-row-index, self.grid-column-index); } }
+        }
+    }
+    if ChatState.term-returning: Rectangle { background: Palette.term-bg.transparentize(0.2);
+        Caption { text: "возвращаю управление…"; font-size: 12.5px; color: Palette.secondary; }
+    }
+    init => { fs.focus(); ChatState.term-geometry-cols = self.want-cols; ChatState.term-geometry-rows = self.want-rows; }
+}
+
+component ChatPane inherits Rectangle {
+    public function focus-editor() { comp.focus-editor(); }
+    public function set-draft(t: string) { comp.set-text(t); }
+    public function to-bottom() { feed.to-bottom(); }
+    public function at-bottom() -> bool { return feed.at-bottom(); }
+    property <length> colw: min(root.width - 40px, 860px);
+    VerticalLayout {
+        HorizontalLayout { padding-left: (root.width - root.colw) / 2 + 8px; padding-right: (root.width - root.colw) / 2; padding-top: 12px; height: 62px; spacing: 10px;
+            VerticalLayout { alignment: center; spacing: 3px;
+                Copy { text: ChatState.title; font-size: 16px; font-weight: 600; }
+                Caption { text: ChatState.subtitle; font-size: 11.5px; color: Palette.tertiary; }
+            }
+            VerticalLayout { alignment: center;
+                Rectangle { width: 32px; height: 32px;
+                    IconBtn { icon: @image-url("../assets/lucide/ellipsis.svg"); hint: "Действия с сессией"; activated => { sess.show(); } }
+                    sess := PopupWindow { x: 32px - 300px; y: 36px; width: 300px; height: sm.height;
+                        sm := Menu { width: 300px; heading: "СЕССИЯ"; selected: "";
+                            entries: [
+                                { id: "tui", title: "Родной терминал во вкладке", detail: "Настоящий TUI исполнителя внутри этой вкладки: его команды, клавиши, аргументы и диалоги. Ввод перейдёт терминалу до «Вернуть управление».", enabled: ChatState.mode == "idle" },
+                                { id: "terminal", title: "Открыть в терминале (аварийно)", detail: "Та же родная сессия продолжится в терминале без обработки Fractal. Ввод этой вкладки заблокируется.", enabled: ChatState.mode != "terminal" },
+                                { id: "reclaim", title: "Вернуть управление", detail: ChatState.term-inline ? "Закрыть родной TUI во вкладке, ввод вернётся композеру." : "Аварийный CLI не закрывается принудительно: выйдите из него в его окне, ввод вернётся сам.", enabled: ChatState.mode == "terminal" },
+                                { id: "journal", title: "Показать в журнале", detail: "", enabled: true },
+                                { id: "close", title: "Закрыть вкладку", detail: "CLI вкладки завершится, история останется в журнале.", enabled: true }
+                            ];
+                            picked(id) => { sess.close(); ChatState.session-action(id); } }
+                    }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; clip: true;
+        feed := Feed { visible: !ChatState.term-inline; x: 0; y: 0; width: parent.width; height: parent.height; items: ChatState.feed; column: root.colw - 16px;
+            empty-hint: ChatState.empty; empty-mark: @image-url("../assets/brand/fractal-mark-ds.svg"); live: ChatState.mode == "running"; empty-title: "Новая беседа"; empty-body: "Проект не обязателен. Выберите исполнителя и модель под строкой ввода — или просто напишите.";
+            toggle(i) => { ChatState.feed-toggle(i); } act(a, r) => { ChatState.feed-act(a, r); } }
+            if ChatState.term-inline: TermView { x: (parent.width - root.colw) / 2 + 8px; y: 6px; width: root.colw - 16px; height: parent.height - 12px; }
+        }
+        HorizontalLayout { padding-left: (root.width - root.colw) / 2 + 8px; padding-right: (root.width - root.colw) / 2; StatusLine { } }
+        HorizontalLayout { padding-left: (root.width - root.colw) / 2 - 24px; padding-right: (root.width - root.colw) / 2 - 24px; padding-top: 4px; padding-bottom: 22px;
+            comp := Composer { narrow: root.width < 700px; }
+        }
+    }
+    // "/" suggestions from the selected CLI, above the input; focus stays in the editor.
+    if ChatState.slash-open && ChatState.slash-items.length > 0: Rectangle {
+        x: (root.width - root.colw) / 2 + 16px; width: min(root.colw - 32px, 520px);
+        y: comp.absolute-position.y - root.absolute-position.y - self.height - 6px;
+        height: min(320px, sl.preferred-height);
+        background: Palette.chrome; border-radius: 10px; border-width: 1px; border-color: Palette.line; clip: true;
+        drop-shadow-blur: 18px; drop-shadow-color: #10182833;
+        sl := VerticalLayout { padding: 8px; spacing: 1px;
+            HorizontalLayout { padding-left: 10px; height: 24px; Label { text: "КОМАНДЫ " + ChatState.slash-source; } }
+            for s[i] in ChatState.slash-items: Rectangle { height: 32px; border-radius: 7px; background: i == ChatState.slash-cursor || st.has-hover ? Palette.hover : transparent;
+                HorizontalLayout { padding-left: 10px; padding-right: 10px; spacing: 12px;
+                    Mono { text: s.title; font-size: 12px; width: 120px; horizontal-stretch: 0; color: Palette.fg; }
+                    Caption { text: s.detail; font-size: 11.5px; }
+                }
+                st := TouchArea { mouse-cursor: pointer; clicked => { ChatState.slash-pick(s.id); } }
+            }
+            HorizontalLayout { padding-left: 10px; height: 22px; Caption { text: "↑↓ выбрать · Tab/Enter вставить · Esc закрыть"; font-size: 10.5px; color: Palette.tertiary; } }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Fractal";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1440px; preferred-height: 900px;
+    min-width: 760px; min-height: 560px;
+    no-frame: true;
+    background: Palette.bg;
+    default-font-family: "Inter";
+    default-font-size: 13px;
+    in-out property <int> mascot-frame: 0;
+    in-out property <float> drift: 0;
+    in-out property <float> sea-level: 38;
+    in property <image> grain-tile0: @image-url("../assets/grain0.png");
+    in property <image> grain-tile1: @image-url("../assets/grain1.png");
+    in property <image> grain-tile2: @image-url("../assets/grain2.png");
+    in property <image> grain-tile3: @image-url("../assets/grain3.png");
+    public function focus-composer() { if Shell.active-kind == "chat" || WebState.split { chat.focus-editor(); } }
+    public function set-draft(t: string) { chat.set-draft(t); }
+    public function feed-bottom() { chat.to-bottom(); }
+
+    // ---- Adapter facade (grokbot r4 binding) --------------------------------
+    // The existing Rust bridge (src/main.rs) reads and writes these exact names.
+    // src/r4.rs projects them into the r4 globals; nothing here is drawn directly.
+    in-out property <bool> event-demo: true;
+    in-out property <bool> conversation-empty: false;
+    in-out property <string> config-summary: "";
+    in-out property <string> model-choice-state: "loading";
+    in-out property <string> model-choice-reason: "Каталог моделей ещё не получен";
+    in-out property <string> effort-choice-state: "loading";
+    in-out property <string> effort-choice-reason: "Каталог усилий ещё не получен";
+    in-out property <[NavigationEntry]> navigation-entries;
+    in-out property <string> search-query: "";
+    in-out property <int> event-page: 1;
+    in-out property <bool> dark: true;
+    in-out property <bool> motion: true;
+    in-out property <float> context: 0;
+    in-out property <bool> context-known: false;
+    // Identity of the CLI actually attached to the inline terminal. Empty when
+    // no terminal is attached; the composer's provider is not a substitute.
+    in-out property <string> terminal-provider: "";
+    in-out property <[DecisionItem]> waiting-decisions;
+    in-out property <string> permission-id: "";
+    in-out property <[image]> mascot-light-frames: MascotFrames.dark;
+    in-out property <int> active-tab: 0;
+    in-out property <string> draft;
+    in-out property <string> note: "";
+    in-out property <bool> help-open: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> navigation-open: true;
+    in-out property <bool> session-busy: false;
+    in-out property <bool> connected: false;
+    in-out property <bool> stopping: false;
+    in-out property <bool> pinned-stop-available: false;
+    in-out property <bool> live: true;
+    in-out property <string> provider: "codex";
+    in-out property <string> selected-model: "";
+    in-out property <string> selected-effort: "";
+    in-out property <string> project-name: "";
+    in-out property <string> project-path: "";
+    in-out property <string> session-title: "";
+    in-out property <string> session-title-short: "";
+    in-out property <string> project-name-short: "";
+    in-out property <string> status-short: "";
+    in-out property <string> native-note: "";
+    in-out property <string> status: "";
+    in-out property <string> models-text: "";
+    in-out property <string> efforts-text: "";
+    in-out property <string> process-label: "";
+    in-out property <string> process-text: "";
+    in-out property <bool> can-allow-once: false;
+    in-out property <bool> can-deny: false;
+    in-out property <bool> permission-pending: false;
+    in-out property <string> permission-title: "";
+    in-out property <string> permission-body: "";
+    in-out property <string> permission-detail: "";
+    in-out property <[ChoiceEntry]> available-models;
+    in-out property <[ChoiceEntry]> available-efforts;
+    in-out property <[ChoiceEntry]> model-settings;
+    in-out property <[ChoiceEntry]> available-projects;
+    in-out property <[ChoiceEntry]> available-sessions;
+    in-out property <[ChoiceEntry]> open-sessions;
+    in-out property <[ChoiceEntry]> closed-tabs;
+    in-out property <string> selected-session;
+    in-out property <[EventExample]> live-page1;
+    in-out property <[EventExample]> live-page2;
+    in-out property <[EventExample]> live-page3;
+    in-out property <string> catalogue-note: "";
+    in-out property <string> recovery-note: "";
+    in-out property <bool> recovery-can-continue: false;
+    in-out property <bool> correction-available: false;
+    in-out property <bool> correction-mode: false;
+    in-out property <string> effective-line: "";
+    in-out property <string> sent-line: "";
+    in-out property <string> commands-note: "";
+    in-out property <string> bootstrap-note: "";
+    in-out property <string> activity-note: "";
+    in-out property <string> side-title: "";
+    in-out property <string> side-body: "";
+    in-out property <string> modes-line: "";
+    in-out property <string> capability-line: "";
+    in-out property <string> runtime-line: "";
+    in-out property <string> instruction-line: "";
+    in-out property <string> history-note: "";
+    in-out property <string> reading-body: "";
+    in-out property <bool> history-can-earlier: false;
+    in-out property <bool> history-can-later: false;
+    in-out property <bool> catalogue-can-more: false;
+    in-out property <bool> reader-open: false;
+    in-out property <bool> has-session: false;
+    in-out property <string> reader-title: "";
+    in-out property <string> reader-note: "";
+    in-out property <string> reader-body: "";
+    in-out property <bool> reader-can-previous: false;
+    in-out property <bool> reader-can-next: false;
+    in-out property <bool> reader-can-previous-message: false;
+    in-out property <bool> reader-can-next-message: false;
+    in-out property <string> recovery-action: "Продолжить";
+    in-out property <[ChoiceEntry]> available-modes;
+    in-out property <string> selected-mode: "";
+    in-out property <bool> config-request-pending: false;
+    in-out property <[ChoiceEntry]> native-commands;
+    in-out property <[ChoiceEntry]> attachments;
+    in-out property <[ChoiceEntry]> permission-options;
+    in-out property <[ChoiceEntry]> activity;
+    in-out property <bool> terminal-open: false;
+    in-out property <string> terminal-text: "";
+    in-out property <string> terminal-status: "";
+    callback navigation-picked(string, string);
+    callback navigation-toggled(string);
+    callback search-changed(string);
+    callback demo-action(string);
+    callback submit(string);
+    callback stop();
+    callback draft-changed(string);
+    callback work-disclosure-changed(key: string, expanded: bool);
+    callback provider-picked(string);
+    callback new-session();
+    callback session-close(string);
+    callback model-cycle();
+    callback effort-cycle();
+    callback model-picked(string);
+    callback effort-picked(string);
+    callback model-setting-toggled(string);
+    callback correct-rule();
+    callback cancel-correction();
+    callback project-open(string);
+    callback pick-project();
+    callback pick-attachment();
+    callback session-picked(string);
+    callback attach-submit(string);
+    callback attach-remove(string);
+    callback project-create(string, string);
+    callback no-project();
+    callback native-insert(string);
+    callback continue-session();
+    callback activity-picked(string);
+    callback permission-option(string);
+    callback refresh-catalogue();
+    callback catalogue-more();
+    callback history-earlier();
+    callback history-later();
+    callback open-existing(string);
+    callback reader-open-message(string);
+    callback reader-step(int);
+    callback reader-close();
+    callback mode-picked(string);
+    callback compact();
+    callback clear-chat();
+    callback window-action(int);
+    callback terminal-send(string);
+    callback terminal-raw(string);
+    callback terminal-key(string, bool, bool, bool, bool);
+    callback terminal-key-name(string, bool, bool, bool, bool);
+    callback terminal-enter();
+    callback terminal-close();
+    callback terminal-background();
+    callback journal-terminal(string, string);
+    callback journal-refresh();
+    callback decision-action(string, string, string); // session, request, kind:operation | open
+    callback terminal-open-native(); // standard E1: ConPTY + Codex TUI inside the tab (Sol 18.11)
+    callback terminal-emergency();   // r4 session menu "Открыть в терминале (аварийно)"
+    callback terminal-reclaim();     // r4 "Вернуть управление"
+    public function scroll-bottom() { chat.to-bottom(); }
+    public function tail-following() -> bool { return chat.at-bottom(); }
+
+    property <length> top: 40px;
+    property <bool> tight: root.width < 1060px;
+    // Rails keep their own state; on a tight window an expanded rail is drawn compact (state unchanged).
+    property <length> left-w: Shell.left-mode == "hidden" ? 0px : (Shell.left-mode == "compact" || root.tight) ? 52px : 236px;
+    property <length> right-w: Shell.right-mode == "hidden" ? 0px : (Shell.right-mode == "compact" || root.tight) ? 52px : 268px;
+    forward-focus: keys;
+    // r4: motion tokens follow the existing "Движение" switch (Ctrl+M / --still).
+    property <bool> motion-mirror: Shell.motion;
+    changed motion-mirror => { Motion.on = self.motion-mirror; }
+    init => { Motion.on = Shell.motion; }
+
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            // A native terminal receives its shortcuts before window accelerators.
+            if ChatState.term-inline && Shell.active-kind == "chat" && Shell.overlay == "" && Shell.confirm-kind == "" { return reject; }
+            // grokbot: Ctrl+I theme toggle removed with the light theme.
+            if e.modifiers.control && (e.text == "m" || e.text == "M" || e.text == "ь" || e.text == "Ь") { Shell.motion = !Shell.motion; Shell.persist(); return accept; }
+            if e.modifiers.control && (e.text == "l" || e.text == "L" || e.text == "д" || e.text == "Д") { root.focus-composer(); return accept; }
+            if e.modifiers.control && (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") { Shell.new-tab("chat"); return accept; }
+            if e.modifiers.control && (e.text == "w" || e.text == "W" || e.text == "ц" || e.text == "Ц") { Shell.tab-close(Shell.active); return accept; }
+            if e.modifiers.control && e.text == Key.Tab { Shell.tab-select(Math.mod(Shell.active + (e.modifiers.shift ? Shell.tabs.length - 1 : 1), Shell.tabs.length)); return accept; }
+            if e.modifiers.control && (e.text == "b" || e.text == "B" || e.text == "и" || e.text == "И") {
+                if e.modifiers.shift { Shell.right-mode = Shell.right-mode == "hidden" ? "expanded" : "hidden"; } else { Shell.left-mode = Shell.left-mode == "hidden" ? "expanded" : "hidden"; }
+                Shell.persist(); return accept; }
+            if e.text == Key.Escape {
+                if Shell.confirm-kind != "" { Shell.confirm-result(false); return accept; }
+                if ChatState.slash-open { ChatState.slash-open = false; return accept; }
+                if WebState.selection != "" && Shell.active-kind == "web" { WebState.sel-action("clear"); return accept; }
+                if SideState.open { SideState.close(); return accept; }
+                if Shell.overlay != "" { Shell.overlay = ""; return accept; }
+            }
+            return reject;
+        }
+
+        // PROBE G: one shared opalescent field behind chrome and body (dark only).
+        Opal { x: 0; y: 0; width: parent.width; height: parent.height; }
+
+        // Sea: bottom 19% at most, level follows context. Drawn only under the rails:
+        // the centre column (feed + composer) stays on the clean page surface, no darkening layer (Юрий 16.11 10:44).
+        for band in 2: Rectangle {
+            property <length> bx: band == 0 ? 0px : parent.width - root.right-w;
+            property <length> bw: band == 0 ? root.left-w : root.right-w;
+            x: self.bx; y: parent.height - self.height; width: self.bw;
+            height: self.bw > 0 ? root.height * 0.19 * root.sea-level / 100 : 0px;
+            clip: true;
+            for layer in 3: Image {
+                x: -parent.bx + (layer == 2 ? -2048px + Math.mod(root.drift * 0.33, 2048) * 1px : -Math.mod(root.drift * (layer == 0 ? 1 : 0.57), 2048) * 1px);
+                y: -32px + layer * 11px;
+                width: root.width + 2048px; height: 240px;
+                source: layer == 0 ? @image-url("../assets/wave0.png") : layer == 1 ? @image-url("../assets/wave1.png") : @image-url("../assets/wave2.png");
+                horizontal-tiling: repeat; image-rendering: pixelated;
+                // r3: no sea in the dark (teal) theme; light theme unchanged.
+                opacity: (0.55 + 0.25 * (1 - Palette.phase)) * (1 - Palette.phase);
+                visible: Palette.phase < 0.999;
+            }
+        }
+        // Page grain below the chrome strip only; chrome, inactive tabs and popups stay clean.
+        Filaments { x: 0; y: root.top; width: parent.width; height: parent.height - root.top; }
+        Grain { x: 0; y: root.top; width: parent.width; height: parent.height - root.top; }
+
+        // ---- Chrome strip ----------------------------------------------------
+        Rectangle { x: 0; y: 0; width: parent.width; height: root.top; background: Palette.phase > 0.5 ? transparent : Palette.chrome;
+            HorizontalLayout { padding-left: 8px; spacing: 0px;
+                VerticalLayout { alignment: center; padding-right: 2px;
+                    Rectangle { width: 30px; height: 30px; accessible-role: image; accessible-label: "Fractal";
+                        // r4: approved logo composition in the DS treatment (vector, accent + monotone dark planet)
+                        Image { x: 4px; y: 4px; width: 22px; height: 22px; source: @image-url("../assets/brand/fractal-mark-ds.svg"); image-fit: contain; } }
+                }
+                VerticalLayout { alignment: center; padding-right: 6px;
+                    IconBtn { icon: @image-url("../assets/lucide/panel-left.svg"); active: Shell.left-mode != "hidden"; hint: Shell.left-mode == "hidden" ? "Показать левую панель · Ctrl+B" : "Скрыть левую панель · Ctrl+B";
+                        activated => { Shell.left-mode = Shell.left-mode == "hidden" ? "expanded" : "hidden"; Shell.persist(); } }
+                }
+                tabs := HorizontalLayout { spacing: 0px; horizontal-stretch: 0; alignment: start;
+                    for t[i] in Shell.tabs: Tab { info: t; active: i == Shell.active; next-active: i + 1 == Shell.active; last: i == Shell.tabs.length - 1;
+                        select => { Shell.tab-select(i); } close => { Shell.tab-close(i); } }
+                    VerticalLayout { alignment: center; padding-left: 4px;
+                        Rectangle { width: 32px; height: 32px;
+                            IconBtn { icon: @image-url("../assets/lucide/folder.svg"); hint: "Открыть рабочий каталог разработки"; activated => { root.pick-project(); } }
+                        }
+                    }
+                    VerticalLayout { alignment: center; padding-left: 4px;
+                        Rectangle { width: 32px; height: 32px;
+                            IconBtn { icon: @image-url("../assets/lucide/plus.svg"); hint: "Новая вкладка: чат или интернет · Ctrl+T — чат"; activated => { newtab.show(); } }
+                            newtab := PopupWindow { x: 0; y: 36px; width: 280px; height: nm.height;
+                                nm := Menu { width: 280px; heading: "НОВАЯ ВКЛАДКА"; selected: "";
+                                    entries: [ { id: "chat", title: "Чат", detail: "Беседа без проекта; исполнитель выбирается под строкой ввода", enabled: true },
+                                               { id: "web", title: "Интернет", detail: "Страница; может работать сама или рядом с беседой", enabled: true } ];
+                                    picked(id) => { newtab.close(); Shell.new-tab(id); } }
+                            }
+                        }
+                    }
+                }
+                // Empty strip = window drag area (double click toggles maximise).
+                drag := TouchArea { min-width: 48px; horizontal-stretch: 1;
+                    pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { Shell.drag(); } }
+                    double-clicked => { Shell.window-action("max"); }
+                }
+                if MediaState.has-now: VerticalLayout { alignment: center; padding-right: 6px;
+                    Rectangle { height: 30px; border-radius: 8px; background: Palette.quiet; width: mh.preferred-width;
+                        mh := HorizontalLayout { padding-left: 4px; padding-right: 10px; spacing: 4px;
+                            IconBtn { size: 26px; glyph: 12px; icon: MediaState.playing ? @image-url("../assets/glyphs/pause.svg") : @image-url("../assets/glyphs/play.svg"); hint: MediaState.playing ? "Пауза" : "Продолжить"; activated => { MediaState.toggle(); } }
+                            Caption { text: MediaState.now-title; font-size: 11.5px; color: Palette.fg; max-width: root.tight ? 90px : 180px; }
+                            Rectangle { width: 4px; }
+                            Rectangle { width: 26px;
+                                TouchArea { mouse-cursor: pointer; clicked => { Shell.right-panel = "media"; if Shell.right-mode == "hidden" { Shell.right-mode = "expanded"; } } }
+                                Icon { x: 5px; source: @image-url("../assets/glyphs/music.svg"); size: 14px; }
+                                Tooltip { text: @markdown("Очередь и коллекция"); }
+                            }
+                        }
+                    }
+                }
+                VerticalLayout { alignment: center; padding-right: 2px;
+                    IconBtn { icon: @image-url("../assets/glyphs/panel-right.svg"); active: Shell.right-mode != "hidden"; hint: Shell.right-mode == "hidden" ? "Показать правую панель · Ctrl+Shift+B" : "Скрыть правую панель · Ctrl+Shift+B";
+                        activated => { Shell.right-mode = Shell.right-mode == "hidden" ? "expanded" : "hidden"; Shell.persist(); } }
+                }
+                // grokbot: light-theme switch removed (PROMPT r1: светлый переключатель снят).
+                // Clear separation between app controls and window controls.
+                Rectangle { width: 17px; Rectangle { x: 8px; y: 12px; width: 1px; height: parent.height - 24px; background: Palette.strong-line; } }
+                WinBtn { kind: 0; height: root.top; hint: "Свернуть"; activated => { Shell.window-action("min"); } }
+                WinBtn { kind: Shell.maximized ? 2 : 1; height: root.top; hint: Shell.maximized ? "Восстановить" : "Развернуть"; activated => { Shell.window-action("max"); } }
+                WinBtn { kind: 3; height: root.top; hint: "Закрыть Fractal"; activated => { Shell.window-action("close"); } }
+            }
+        }
+
+        // ---- Body -------------------------------------------------------------
+        body := Rectangle { x: 0; y: root.top; width: parent.width; height: parent.height - root.top;
+            if Shell.left-mode != "hidden": LeftRail { x: 0; y: 0; width: root.left-w; height: parent.height; compact: root.left-w < 100px; }
+            if Shell.right-mode != "hidden": RightRail { x: parent.width - root.right-w; y: 0; width: root.right-w; height: parent.height; compact: root.right-w < 100px; mascot-frame: root.mascot-frame; mascot-size: root.height < 760px ? 120px : 168px; }
+
+            // PROBE G: no coloured seams; zones are separated only by the 35% hairline.
+            if Shell.left-mode != "hidden": Rectangle { x: root.left-w; y: 24px; width: 1px; height: parent.height - 48px; background: @linear-gradient(180deg, transparent, Palette.line 10%, Palette.line 85%, transparent); }
+            if Shell.right-mode != "hidden": Rectangle { x: parent.width - root.right-w - 1px; y: 24px; width: 1px; height: parent.height - 48px; background: @linear-gradient(180deg, transparent, Palette.line 10%, Palette.line 85%, transparent); }
+
+            mid := Rectangle { x: root.left-w + 1px; y: 0; width: parent.width - root.left-w - root.right-w - 2px; height: parent.height;
+                property <bool> show-chat: Shell.overlay == "" && (Shell.active-kind == "chat" || WebState.split);
+                // Page share is one value per window; each zone keeps a minimum width.
+                property <length> min-web: 340px;
+                property <length> min-chat: 360px;
+                property <length> web-w: Shell.active-kind == "web" ? (WebState.split ? max(self.min-web, min(self.width - self.min-chat, self.width * WebState.ratio)) : self.width) : 0px;
+                if Shell.overlay == "" && Shell.active-kind == "web": WebPage { x: 0; y: 0; width: mid.web-w; height: parent.height; }
+                if Shell.overlay == "" && Shell.active-kind == "web" && WebState.split: Rectangle { x: mid.web-w; y: 16px; width: 1px; height: parent.height - 32px; background: Palette.line; }
+                chat := ChatPane { x: mid.web-w; y: 0; width: mid.show-chat ? parent.width - mid.web-w : 0px; height: parent.height; visible: mid.show-chat; }
+                // The divider looks the same as before; it is now draggable (wider invisible grip, on top of both zones).
+                if Shell.overlay == "" && Shell.active-kind == "web" && WebState.split: TouchArea { x: mid.web-w - 5px; y: 0; width: 11px; height: parent.height;
+                    mouse-cursor: col-resize;
+                    moved => { if self.pressed {
+                        WebState.ratio = max(mid.min-web / mid.width, min((mid.width - mid.min-chat) / mid.width, (self.x + self.mouse-x) / mid.width)); } }
+                    pointer-event(e) => { if e.kind == PointerEventKind.up { WebState.ratio-done(WebState.ratio); } }
+                }
+                if Shell.overlay == "journal": JournalPage { width: parent.width; height: parent.height; }
+                if Shell.overlay == "settings": SettingsPage { width: parent.width; height: parent.height; }
+                if Shell.overlay == "diff": DiffPage { width: parent.width; height: parent.height; }
+            }
+
+            // Sub-agent session slides out of the right rail.
+            side := SidePanel { y: 0; height: parent.height; width: min(440px, parent.width - root.left-w - 120px);
+                x: SideState.open ? parent.width - root.right-w - self.width : parent.width + 30px;
+                animate x { duration: 220ms; easing: ease-out; }
+                visible: self.x < parent.width; }
+
+            if Shell.toast != "": Rectangle {
+                x: (parent.width - self.width) / 2; y: parent.height - 230px; width: min(parent.width - 40px, tl.preferred-width); height: tl.preferred-height;
+                background: Palette.fg; border-radius: 10px; drop-shadow-blur: 16px; drop-shadow-color: #10182840;
+                // r4: toast enters with a fade (160ms).
+                opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
+                tl := HorizontalLayout { padding-left: 16px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
+                    Copy { text: Shell.toast; color: Palette.bg; font-size: 12.5px; vertical-alignment: center; }
+                    if Shell.toast-action != "": Rectangle { width: ta.preferred-width + 20px; height: 28px; border-radius: 7px; background: tat.has-hover ? Palette.bg.transparentize(0.8) : transparent;
+                        ta := Copy { x: 10px; text: Shell.toast-action; color: Palette.bg; font-weight: 600; font-size: 12.5px; }
+                        tat := TouchArea { mouse-cursor: pointer; clicked => { Shell.toast-act(); } } }
+                }
+            }
+        }
+
+        // Confirmation for consequential actions (clear context, delete session).
+        if Shell.confirm-kind != "": Rectangle { x: 0; y: 0; width: parent.width; height: parent.height; background: #0A0F1855;
+            TouchArea { }
+            Rectangle { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2.4; width: min(460px, parent.width - 48px); height: cl.preferred-height;
+                background: Palette.surface; border-radius: 14px; drop-shadow-blur: 30px; drop-shadow-color: #0A0F1855;
+                cl := VerticalLayout { padding: 22px; spacing: 10px;
+                    Copy { text: Shell.confirm-title; font-size: 15px; font-weight: 600; wrap: word-wrap; overflow: clip; }
+                    Text { text: Shell.confirm-body; wrap: word-wrap; font-size: 13px; color: Palette.secondary; }
+                    Rectangle { height: 6px; }
+                    HorizontalLayout { alignment: end; spacing: 6px;
+                        Btn { label: "Отмена"; kind: "soft"; hint: "Esc"; activated => { Shell.confirm-result(false); } }
+                        Btn { label: Shell.confirm-ok; kind: "strong"; activated => { Shell.confirm-result(true); } }
+                    }
+                }
+            }
+        }
+
+        // Resize borders for the frameless window (real OS resize via winit).
+        if !Shell.maximized: TouchArea { x: 6px; y: 0; width: parent.width - 12px; height: 4px; mouse-cursor: ns-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("n"); } } }
+        if !Shell.maximized: TouchArea { x: 6px; y: parent.height - 5px; width: parent.width - 12px; height: 5px; mouse-cursor: ns-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("s"); } } }
+        if !Shell.maximized: TouchArea { x: 0; y: 6px; width: 5px; height: parent.height - 12px; mouse-cursor: ew-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("w"); } } }
+        if !Shell.maximized: TouchArea { x: parent.width - 5px; y: 6px; width: 5px; height: parent.height - 12px; mouse-cursor: ew-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("e"); } } }
+        if !Shell.maximized: TouchArea { x: 0; y: 0; width: 8px; height: 8px; mouse-cursor: nwse-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("nw"); } } }
+        if !Shell.maximized: TouchArea { x: parent.width - 8px; y: 0; width: 8px; height: 8px; mouse-cursor: nesw-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("ne"); } } }
+        if !Shell.maximized: TouchArea { x: 0; y: parent.height - 8px; width: 8px; height: 8px; mouse-cursor: nesw-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("sw"); } } }
+        if !Shell.maximized: TouchArea { x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px; mouse-cursor: nwse-resize; pointer-event(e) => { if e.kind == PointerEventKind.down { Shell.resize("se"); } } }
+        if !Shell.maximized: Rectangle { x: 0; y: 0; width: parent.width; height: parent.height; border-width: 1px; border-color: Palette.strong-line; background: transparent; }
+    }
+}

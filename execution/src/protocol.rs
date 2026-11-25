@@ -32,6 +32,24 @@ pub const OP_ACTIVITY_PAGE: &str = "activity.page";
 pub const OP_DRAFT_SET: &str = "draft.set";
 pub const OP_CHAT_SEND: &str = "chat.send";
 pub const OP_CHAT_NATIVE: &str = "chat.native_command";
+/// Explicit, typed E1 rule operation (confirm/correct/withdraw). Ordinary text
+/// never reaches this path: the payload carries a canonical `E1RuleChange`.
+pub const OP_MEMORY_RULE: &str = "memory.rule";
+/// Read-only current-rule address for a tab that received the rule from
+/// another logical history. Never commits or withdraws.
+pub const OP_MEMORY_STATE: &str = "memory.state";
+/// Explicit input-lease transfer between the ordinary GUI and the native TUI.
+pub const OP_TERMINAL_LEASE: &str = "terminal.lease";
+pub const OP_TERMINAL_OPEN: &str = "terminal.open";
+pub const OP_TERMINAL_ATTACH: &str = "terminal.attach";
+pub const OP_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
+pub const OP_TERMINAL_WRITE: &str = "terminal.write";
+/// Resize the same managed PTY/VT using the current renderer capability.
+pub const OP_TERMINAL_RESIZE: &str = "terminal.resize";
+pub const OP_TERMINAL_CLOSE: &str = "terminal.close";
+pub const OP_TERMINAL_BACKGROUND: &str = "terminal.background";
+pub const OP_TERMINAL_TERMINATE: &str = "terminal.terminate";
+pub const OP_WINDOW_CLOSE: &str = "window.close";
 pub const OP_ATTACHMENT_PREPARE: &str = "attachment.prepare";
 pub const OP_ATTACHMENT_REMOVE: &str = "attachment.remove";
 pub const OP_CHAT_STOP: &str = "chat.stop";
@@ -40,9 +58,32 @@ pub const OP_CHAT_CONFIG: &str = "chat.config";
 pub const OP_WORK_START: &str = "work.start";
 pub const OP_WORK_STATUS: &str = "work.status";
 pub const OP_WORK_INSPECT: &str = "work.inspect";
+pub const OP_WORK_READ: &str = "work.read";
 pub const OP_WORK_REVOKE: &str = "work.revoke";
 pub const OP_WORK_STOP: &str = "work.stop";
+pub const OP_PROVIDER_STATUS: &str = "provider.status";
 pub const OP_SHUTDOWN: &str = "host.shutdown";
+
+/// Read-only provider availability/auth projection. `auth` is only
+/// `ok|login_required|unknown`; capabilities and model catalogues stay in their
+/// existing separate snapshot fields. The executable/profile are observation
+/// context, never credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub label: String,
+    pub installed: Option<bool>,
+    pub auth: String,
+    pub reason: Option<String>,
+    pub source: String,
+    pub observed_at: Option<u64>,
+    /// True only when the auth observation belongs to the current live native
+    /// connection. A cached auth fact is still distinguishable when false.
+    pub live: bool,
+    pub executable: Option<String>,
+    pub profile: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -51,6 +92,10 @@ pub struct ClientHello {
     pub home: String,
     pub role: String,
     pub client_id: String,
+    /// Host-issued opaque capability for a linked control lane. Empty on the
+    /// ordinary owner handshake and never trusted as an identity by itself.
+    #[serde(default)]
+    pub owner_capability: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +104,14 @@ pub struct ServerHello {
     pub kind: String,
     pub home: String,
     pub host_epoch: u64,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub owner_capability: String,
+    /// Host-issued generation of this confirmed IPC client connection. It is
+    /// separate from the native connection epoch.
+    #[serde(default)]
+    pub client_generation: u64,
     pub seq: u64,
     pub ok: bool,
     pub error: String,
@@ -234,6 +287,8 @@ pub fn bounded_snapshot_state(state: &AppState) -> (AppState, bool) {
                             while !message.body.is_char_boundary(end) { end -= 1; }
                             let excerpt = ChatMessage { id: message.id.clone(), role: message.role.clone(),
                                 author: message.author.clone(), status: message.status.clone(), updated_at: message.updated_at,
+                                display_mode: message.display_mode.clone(), display_raw: message.display_raw.clone(),
+                                origin_id: message.origin_id.clone(),
                                 meta: format!("{} · projection_fragment", message.meta),
                                 body: format!("{}\n\n[Показан фрагмент длинного сообщения.]", &message.body[..end]) };
                             let Ok(size) = encoded_len(&excerpt, message_limit) else { truncated = true; break; };

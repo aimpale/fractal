@@ -1,0 +1,3 @@
+SYNTHETIC-REPORT-B
+status=ok
+link=reports/b

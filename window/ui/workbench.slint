@@ -81,12 +81,13 @@ export component NavigationButton inherits Rectangle {
 export component WorkbenchSideBar inherits Rectangle {
     in property <length> reference-width;
     in property <length> break-point: 1200px;
+    in property <bool> suppressed: false;
     in-out property <bool> expanded: false;
     out property <bool> collapsed: reference-width < break-point;
     out property <bool> showing: !collapsed || expanded;
     width: 280px;
-    visible: showing;
-    background: Palette.bg.mix(Palette.surface, 0.25);
+    visible: showing && !root.suppressed;
+    background: transparent;
     Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: Palette.line; }
     @children
 }
@@ -119,8 +120,10 @@ export component NavigationList inherits Rectangle {
             horizontal-scrollbar-policy: always-off;
             for row[index] in root.entries: Rectangle {
                 height: 36px;
-                background: (row.kind == "session" && row.id == root.selected) || (row.kind == "project" && row.id == root.selected-project && root.selected == "") ? Palette.recess.transparentize(0.25) : hit.has-hover ? Palette.hover : transparent;
+                background: (row.kind == "session" && row.id == root.selected) || (row.kind == "project" && row.id == root.selected-project && root.selected == "") ? Palette.hover : hit.has-hover ? Palette.quiet : transparent;
                 border-radius: 7px;
+                border-width: (row.kind == "session" && row.id == root.selected) || (row.kind == "project" && row.id == root.selected-project && root.selected == "") ? 1px : 0px;
+                border-color: Palette.glow;
                 if keyboard.has-focus && root.cursor == index: Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; background: transparent; border-radius: 7px; border-width: 1px; border-color: Palette.focus-ring; }
                 Glyph { x: row.depth == 0 ? 8px : 30px; y: 10px; width: 16px; height: 16px;
                     name: row.kind == "project" ? (row.expanded ? "down" : "right") : "message";
@@ -128,7 +131,7 @@ export component NavigationList inherits Rectangle {
                 Copy { x: row.depth == 0 ? 34px : 54px; width: parent.width - self.x - 38px; height: parent.height;
                     text: row.title; font-weight: row.kind == "project" || row.id == root.selected ? 530 : 450;
                 }
-                if row.busy: Caption { x: parent.width - 24px; width: 16px; height: parent.height; text: "◌"; }
+                if row.busy: Caption { x: parent.width - 24px; width: 16px; height: parent.height; text: "●"; color: Palette.fg; }
                 accessible-role: button; accessible-label: row.title + " " + row.detail;
                 hit := TouchArea { mouse-cursor: pointer;
                     clicked => { keyboard.focus(); root.cursor = index; root.picked(row.kind, row.id); }

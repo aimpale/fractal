@@ -1,0 +1,10 @@
+{
+  "profile": "grok",
+  "tool": "fractal.codebox",
+  "implementation_id": "fractal.codebox/1",
+  "entry": "fractal_codebox::Codebox::submit",
+  "binding": "one-shared-codebox-seam",
+  "transport": "execution/src/codebox_bridge.rs",
+  "daemon": false,
+  "endpoint": null
+}
