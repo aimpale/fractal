@@ -16,11 +16,10 @@ dsh, and later sends one turn on that same thread. Grok and dsh are not
 return primaries. A missing or different thread is refused or blocked before
 a fresh thread is created.
 
-The original accepted native proof used Codex0.167.1; the new binding reports
-0.167.2. Critical public-source bodies were compared in
-dev/sol/execution-architecture-20261113/engineers/sol/VERSION-DELTA-0.167.2.md.
-Local binary-to-upstream build provenance and exact Context7 version coverage
-remain unknown; source comparison is not a new atomic turn/start guarantee.
+The earlier native proof used Codex 0.167.1 and the subsequent protocol comparison used 0.167.2.
+The [version register](../../../main2/repo/paper/03-canons/VERSIONS.md) identifies the current
+app-server target. The [interface contract](../../../main2/repo/paper/03-canons/INTERFACES.md)
+defines the evidence required at the actual client.
 
 Worker: official dsh 0.2.2-rc.1 headless, **explicit workspace-write grant**,
 `approval-policy never`. The installed profile lacks read-only: that request is
@@ -122,9 +121,9 @@ delegated_result origin and causal IDs. Automatic returns must not enter a
 direct-user memory-command preparation path. Window projects state and sends
 trusted commands; one authority owns execution independently of viewers.
 
-Exact candidate/proof/review/checks/retention are indexed by
-`dev/sol/control-backend-20261112/RESULT-Sol.md` outside this worktree. Root accepted
-d7b1d1b and merged it into dev as13f761e2; executable is outside the build cache.
+The [recorded native outcome](../../sol/control-backend-20261112/final-native-outcome-d7.json)
+belongs to the earlier d7b1d1b trial. The [delegation contract](../../../main2/repo/paper/03-canons/DELEGATION.md)
+gives the current rules for addressed results and acceptance.
 The current launcher still contains the invoice proof scenario and its expected
 output contract. Its reusable owner/outbox is a foundation for a general runner,
 not evidence that arbitrary work or window integration already works. Main is unchanged.

@@ -278,9 +278,8 @@ MIT/Apache-2.0. Context7: `/websites/rs_tree-sitter` (unversioned index,
 
 ## Происхождение и notices
 
-- Research: `dev/sol/fractal-recon-20261112/graph/REPORT-graph-MVP-20261112.md`
-  и `evidence/` (fixture/tsidx), решения
-  `dev/sol/DECISIONS-recon-20261112.md`.
+- Результат раннего испытания описан в [отчёте по графу](../../dsh/RESULT-graph-impact-20261112.md).
+  Исходные примеры для повторения находятся в `graph/tests/fixtures`.
 - Old fc-graph:
   `dev/dsh08/archive/corpus/CURRENT/fractal-recovery/src/fractalcode/crates/fc-graph`
   — переиспользованы идеи/небольшие приёмы scan/use-tree/resolve/store
@@ -344,8 +343,6 @@ Consumer/check: запрос `impact mem/src/host.rs` дал checks из `mem/RE
 
 ## Принятие и зависимости
 
-Прежняя редакция `190c8b5:DEPENDENCIES.md` содержала заголовки D01–D34. Типизированные контракты извлекаются из строк таблицы; в том файле таких строк нет. Примеры поддержанного формата находятся в тестах `src/extract/markdown.rs`. Действующие условия включения графа определяет [архитектурный план](../../../main2/repo/paper/02-development/ARCH-PLAN.md). Приёмка, точные
-проверки, источники и поставленный executable —
-`dev/sol/ACCEPTANCE-graph-20261112.md` и GRAPH-build-20261112.json.
+Прежняя редакция `190c8b5:DEPENDENCIES.md` содержала заголовки D01–D34. Типизированные контракты извлекаются из строк таблицы; в том файле таких строк нет. Примеры поддержанного формата находятся в тестах `src/extract/markdown.rs`. Действующие условия включения графа определяет [архитектурный план](../../../main2/repo/paper/02-development/ARCH-PLAN.md). Границы прежней сборки и её проверки приведены в [приёмке графа](../../sol/system-audit-20261113/ACCEPTANCE-graph.md).
 Они относятся к своему проверенному составу; отдельная CLI-поставка не означает
 встроенный граф в окне или полную смысловую зависимость каждого языка.
