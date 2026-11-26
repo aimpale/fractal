@@ -639,8 +639,8 @@ export component AppWindow inherits Window {
             HorizontalLayout { padding-left: 8px; spacing: 0px;
                 VerticalLayout { alignment: center; padding-right: 2px;
                     Rectangle { width: 30px; height: 30px; accessible-role: image; accessible-label: "Fractal";
-                        // r4: approved logo composition in the DS treatment (vector, accent + monotone dark planet)
-                        Image { x: 4px; y: 4px; width: 22px; height: 22px; source: @image-url("../assets/brand/fractal-mark-ds.svg"); image-fit: contain; } }
+                        // The small export keeps the orbital trace visible in the title bar.
+                        Image { x: 4px; y: 4px; width: 22px; height: 22px; source: @image-url("../assets/brand/png/fractal-48.png"); image-fit: contain; } }
                 }
                 VerticalLayout { alignment: center; padding-right: 6px;
                     IconBtn { icon: @image-url("../assets/lucide/panel-left.svg"); active: Shell.left-mode != "hidden"; hint: Shell.left-mode == "hidden" ? "Показать левую панель · Ctrl+B" : "Скрыть левую панель · Ctrl+B";

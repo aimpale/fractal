@@ -13,6 +13,7 @@ execution/resources/GLOBAL-INSTRUCTIONS-v1.md text eol=lf
 /execution/src/instructions.rs text eol=crlf
 /execution/src/work.rs text eol=crlf
 /window/r4/ui/app.slint text eol=crlf
+/window/r4/assets/brand/fractal-mark-ds.svg text eol=lf
 /window/r4/ui/state.slint text eol=crlf
 /window/src/main.rs text eol=crlf
 /window/ui/session-tabs.rs text eol=crlf
