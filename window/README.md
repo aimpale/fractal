@@ -7,7 +7,23 @@ dsh и grok как live-chat отказывают до процесса
 инструменты и авторизация этим не отменяются. Окно показывает факты и отправляет
 адресованные команды; state/control/native stdin принадлежат host.
 
-Статус окна и приёмку main2 читатель найдёт через [вход в бумагу](../../../main2/repo/paper/ENTRY.md). Результаты по ярлыкам и EXE прежних поставок относятся к версиям dev.
+Линию исходника и условия приёмки определяет [вход в разработку](../../../main2/repo/paper/ENTRY.md). Какую сборку открывает `Fractal.lnk`, указывает [эксплуатационное руководство](../../../main2/repo/paper/06-operational/README.md).
+
+## Предпросмотр текущего дизайна
+
+Рабочее окно и `fractal-window-preview` компилируют один [AppWindow](r4/ui/app.slint) на Slint 1.19.0 с общими [компонентами](r4/ui) и [ресурсами](r4/assets). Меняйте форму, расположение, цвет или изображение в этих исходниках. В предпросмотре вид, вкладки, композер и панели получают данные от [локального стенда](r4/static-src). Его сценарии и файл состояния принадлежат предпросмотру. Граф зависимостей preview состоит из Slint и его библиотек.
+
+Команды PowerShell запускаются из корня `dev/code`.
+
+```powershell
+$fractalPreviewRoot = Join-Path ([IO.Path]::GetTempPath()) 'fractal-window-preview'
+$fractalPreviewTarget = Join-Path $fractalPreviewRoot 'target'
+$fractalPreviewHome = Join-Path $fractalPreviewRoot 'demo-home'
+cargo run --offline --locked --manifest-path window/preview/Cargo.toml `
+  --target-dir $fractalPreviewTarget -- "--home=$fractalPreviewHome"
+```
+
+После правки закройте предпросмотр и повторите `cargo run`. Cargo пересобирает предпросмотр по тем же файлам Slint и повторно использует зависимости из выбранного target. Для отдельного случая добавьте `--scene=empty`, `--scene=journal` или `--scene=settings`, а для проверки размеров — `--size=1100x760`. Корень предпросмотра находится во временной папке, а `--home` направляет сохранение демонстрационного состояния в его `demo-home`. Прогон для проверки старта завершается сам с `--exit-after=1500`.
 
 ## Запуск и работа
 
@@ -83,61 +99,27 @@ stderr lifecycle различаются. Безопасный recent snapshot з
 bounded worker; отказ записи виден и не скрывает первичную CLI причину.
 Диагностика не входит в prompt, conversation memory или выдачу новых прав.
 
-## Договор для следующей редакции дизайна
+## Стык дизайна и host
 
-AppWindow получает available-models/efforts/projects/sessions как
-ChoiceEntry { id, title, detail }. Модель/effort IDs непрозрачны, project choice
-использует путь, session choice — logical ID. Callback model-picked,
-effort-picked, project-open, session-picked передаёт точный выбор controller;
-native actor/право не выводятся из подписи. Композер, окружение, вкладки, themes,
-pickers и mascot сохраняются при переносе принятого reference.
+Слой Slint содержит разметку, видимые состояния и колбэки. [Адаптер `r4`](src/r4.rs) проецирует свойства `AppWindow` в `ChatState` и `Shell` и связывает колбэки Slint с [контроллером окна](src/main.rs). `ChoiceEntry.id` несёт точный ID модели, усилия или сессии. Путь проекта передаётся как путь. Подпись предназначена для показа.
 
-open-sessions/closed-tabs — представление реальных session ID. Закрытие вкладки
-не удаляет данные. Process/status/context показывают известные факты;
-context-known разрешает процент лишь при известном знаменателе.
-permission-pending/can-allow-once/can-deny следуют protocol choices:
-permanent allow не подменяет once, неизвестный вариант не угадывается.
+Обычная отправка идёт от `ChatState.submit` через `r4::bind` и `Ui::submit` к `OP_CHAT_SEND`. [Протокол](../execution/src/protocol.rs) задаёт тип операции, адрес и квитанцию. В [host](../execution/src/host.rs) `command_chat_send` допускает попытку к нативному подключению. Host принимает события исполнителя, а окно получает квитанцию и обновления по IPC. `Ui::apply_snapshot`, `Ui::route_contract` и `r4::project` показывают исход в той же логической сессии. Для Stop и решений о правах используются адрес попытки и точные данные запроса.
 
-Цветной diff рисуется только из реального structured payload; настоящий
-неструктурированный detail остаётся текстом. Примеры preview не выдаются за live.
-Ручное сжатие, attachments, музыка и новые product layers не объявляются
-работающими без подключения. Native autocompaction остаётся функцией CLI.
+- Цвет, отступы, компоновка и представление уже доступных данных — изменения окна. Проверьте их в предпросмотре на подходящих состояниях и размерах.
+- Новый пользовательский эффект или новое состояние, которое сообщает host, — согласованное изменение. Зафиксируйте действие, владельца состояния, идентификаторы, право, ожидаемую квитанцию, событие и видимый отказ. Затем обновите соответствующие части контракта, host, проекцию окна и данные предпросмотра.
+- На проверке стыка отправьте действие в A при доступной B. Проверьте точный адрес квитанции и события, сохранность черновика B, видимый отказ при старой попытке или чужом запросе и отсутствие повторного эффекта. Допустимые варианты разрешения приходят из запроса host. Состояние загрузки и неизвестный исход должны оставаться различимыми.
+
+Распределение ответственности между компонентами зафиксировано в [архитектуре](../../../main2/repo/paper/03-canons/ARCHITECTURE.md) и [контрактах](../../../main2/repo/paper/03-canons/INTERFACES.md).
 
 ## Проверки и сборка
 
-Исторические комплекты дизайна и прогоны относятся к проверенным тогда версиям. Редакция UI и результаты проверки окна main2 указаны в [бумаге проекта](../../../main2/repo/paper/ENTRY.md).
+Следующие команды из корня `dev/code` проверяют точные ID и колбэки окна, адрес Stop и отказ устаревшему запросу права на стороне host. Они используют внешний target.
 
-Сборки всех Rust modules используют один назначенный target и явную lease,
-см. [execution](../execution/README.md#разработка-и-свидетельства). Не создавать
-новый полный target для каждого worktree. После последнего release/proof cache
-убирается; executable/source/SHA и достаточное свидетельство сохраняются отдельно.
+```powershell
+$fractalTarget = Join-Path ([IO.Path]::GetTempPath()) 'fractal-source-target'
+cargo test --offline --locked --manifest-path window/Cargo.toml --target-dir $fractalTarget r4_projection_and_callbacks_keep_offered_ids_and_navigation
+cargo test --offline --locked --manifest-path window/Cargo.toml --target-dir $fractalTarget appwindow_callbacks_keep_the_other_session_and_the_stop_target
+cargo test --offline --locked --manifest-path execution/Cargo.toml --target-dir $fractalTarget permission_from_old_connection_does_not_consume_current_request
+```
 
-Будущий общий target и его жизненный цикл — [tools](../../../main2/repo/tools/README.md#общая-rust-сборка-и-окончание-хранения).
-
-## Workbench design candidate (14 November 2026)
-
-Navigation now has a dedicated left home: new session, search of the loaded
-catalogue, project groups with nested conversations, and history reading.
-The right rail opens background observation. The conversation header opens
-the current CLI/permission inspector as “Параметры разговора”. Future
-media or modules are not presented as active controls. The accepted composer
-keeps attachment, input/send and CLI/model/effort selection only.
-All three native selectors stay visible; unavailable catalogues produce
-disabled labelled controls and reasons, without fabricated offered IDs.
-
-The responsive sidebar adapts the official Slint 1.18.1 SideBar recipe. Standard
-ListView and ScrollView own list/scroll behaviour; native PopupWindow owns
-outside-close and focus restoration. Lucide 0.468.0 source SVGs and license are
-included. See DESIGN.md for decisions, source references and function homes.
-
-New UI state remains local to the viewer. Search filters only loaded catalogue
-rows; “Показать ещё” loads real additional pages. Closing or narrowing a sidebar
-does not recreate its content. Expanding project groups is separate from opening
-a project. Project/session callbacks retain exact existing host identities.
-
-`ux_tests::design_frames` renders the generated production AppWindow to owned
-software buffers (explicitly synthetic QA content), without a desktop window.
-`workbench_public_input_uses_rails_search_and_native_popup_keyboard` dispatches
-public Slint events to that software window. Existing wire tests continue to
-exercise the real window controller, including late replies, independent drafts,
-project/no-project selection, requested configuration and exact permissions.
+Первые два теста используют синтетические данные. Проверка с собранным host и инертным CLI-партнёром описана в [`design_connected_host_path`](src/ux_tests.rs). Она требует отдельных тестовых каталогов и путей к исполняемым файлам. Для полной сборки `./build.ps1 -TargetDir $fractalTarget` выполняет десять манифестов и держит временные файлы в подкаталоге `tmp`. На одном target сборки запускают последовательно. Приёмка точной пары окна и host ведётся по [техническому плану](../../../main2/repo/paper/02-development/TECH-PLAN.md).

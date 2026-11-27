@@ -121,9 +121,8 @@ delegated_result origin and causal IDs. Automatic returns must not enter a
 direct-user memory-command preparation path. Window projects state and sends
 trusted commands; one authority owns execution independently of viewers.
 
-The [recorded native outcome](../../sol/control-backend-20261112/final-native-outcome-d7.json)
-belongs to the earlier d7b1d1b trial. The [delegation contract](../../../main2/repo/paper/03-canons/DELEGATION.md)
-gives the current rules for addressed results and acceptance.
-The current launcher still contains the invoice proof scenario and its expected
-output contract. Its reusable owner/outbox is a foundation for a general runner,
-not evidence that arbitrary work or window integration already works. Main is unchanged.
+The [delegation contract](../../../main2/repo/paper/03-canons/DELEGATION.md)
+gives the current rules for addressed results and acceptance. The launcher also
+contains the invoice proof scenario and its expected output contract. Its scope
+is that scenario. The [window and host interface](../window/README.md#стык-дизайна-и-host)
+describes the application path.

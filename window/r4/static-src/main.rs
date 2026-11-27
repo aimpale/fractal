@@ -1,8 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-//! Fractal · Moon Silver — Windows GUI static (candidate for user trial).
-//! Real: window (min/max/restore/close/drag/resize), layout, tabs, drafts,
-//! rails, popups, theme, persistence of collection/queue/materials/settings.
-//! Demo (simulated): CLI turns, sub-agents, memory, media playback, web page.
+//! Interactive preview of the Slint source shared with Fractal Workbench.
+//! The widget state and the example data are local to the preview.
 mod data;
 mod mascot;
 mod state;
@@ -51,7 +49,7 @@ struct App {
 }
 
 fn item(kind: &str, title: &str, body: &str) -> FeedItem {
-    FeedItem { kind: ss(kind), title: ss(title), body: ss(body), meta: ss(""), open: false, lines: model(vec![]), action: ss(""), link: ss(""), adds: 0, dels: 0 }
+    FeedItem { kind: ss(kind), title: ss(title), body: ss(body), ..FeedItem::default() }
 }
 fn with_meta(mut f: FeedItem, meta: &str) -> FeedItem { f.meta = ss(meta); f }
 // r4: unified-diff rows with old/new line numbers and +/- counters on the item.
@@ -461,7 +459,7 @@ fn main() -> Result<(), slint::PlatformError> {
         assistant_msgs: vec![SideMsg { author: ss("АССИСТЕНТ"), body: ss("Я рядом. Могу обсудить выделенное на странице или ответ в беседе. Основного исполнителя не нагружаю."), mine: false }],
         memory_on: true, memory_source: false, memory_shown: false,
         selection: String::new(), sel_target: 1, web_note: String::new(), web_default: None, web_ratio: 0.56, aggs: vec![], agg_filter: String::new(), toast_gen: 0, confirm: None,
-        store: store::Store { path: home.join("fractal-moonsilver-demo.txt") }, seq: 0,
+        store: store::Store { path: home.join("preview-state.txt") }, seq: 0,
     };
     app.tabs[1].context = 22.0;
     load(&ui, &mut app);

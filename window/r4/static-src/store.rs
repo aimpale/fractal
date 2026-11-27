@@ -33,7 +33,7 @@ impl Store {
     }
     pub fn save(&self, s: &Saved) -> std::io::Result<()> {
         if let Some(dir) = self.path.parent() { fs::create_dir_all(dir)?; }
-        let mut out = String::from("# Fractal Moon Silver static — demo home. Safe to delete.\n");
+        let mut out = String::from("# Fractal window preview state.\n");
         for (k, v) in &s.kv { out.push_str(&format!("{}={}\n", k, esc(v))); }
         for (name, rows) in &s.lists { for r in rows {
             out.push_str("L "); out.push_str(&esc(name));
