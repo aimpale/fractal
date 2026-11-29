@@ -11,7 +11,7 @@ dsh и grok как live-chat отказывают до процесса
 
 ## Предпросмотр текущего дизайна
 
-Рабочее окно и `fractal-window-preview` компилируют один [AppWindow](r4/ui/app.slint) на Slint 1.19.0 с общими [компонентами](r4/ui) и [ресурсами](r4/assets). Меняйте форму, расположение, цвет или изображение в этих исходниках. В предпросмотре вид, вкладки, композер и панели получают данные от [локального стенда](r4/static-src). Его сценарии и файл состояния принадлежат предпросмотру. Граф зависимостей preview состоит из Slint и его библиотек.
+Рабочее окно и предпросмотр собирают один [AppWindow](r4/ui/app.slint) с общими [компонентами](r4/ui) и [ресурсами](r4/assets). Эталон дизайна — вид за Fractal.lnk. Команда ниже задаёт палитру этого вида при каждом запуске. Вкладки и сообщения в [стенде](r4/static-src) демонстрационные. Полную продуктовую сборку для правки формы или изображения запускать не требуется.
 
 Команды PowerShell запускаются из корня `dev/code`.
 
@@ -20,10 +20,10 @@ $fractalPreviewRoot = Join-Path ([IO.Path]::GetTempPath()) 'fractal-window-previ
 $fractalPreviewTarget = Join-Path $fractalPreviewRoot 'target'
 $fractalPreviewHome = Join-Path $fractalPreviewRoot 'demo-home'
 cargo run --offline --locked --manifest-path window/preview/Cargo.toml `
-  --target-dir $fractalPreviewTarget -- "--home=$fractalPreviewHome"
+  --target-dir $fractalPreviewTarget -- "--home=$fractalPreviewHome" --dark
 ```
 
-После правки закройте предпросмотр и повторите `cargo run`. Cargo пересобирает предпросмотр по тем же файлам Slint и повторно использует зависимости из выбранного target. Для отдельного случая добавьте `--scene=empty`, `--scene=journal` или `--scene=settings`, а для проверки размеров — `--size=1100x760`. Корень предпросмотра находится во временной папке, а `--home` направляет сохранение демонстрационного состояния в его `demo-home`. Прогон для проверки старта завершается сам с `--exit-after=1500`.
+После правки повторите эту команду. Cargo пересобирает изменённый вид и повторно использует зависимости в выбранном target. Демонстрационное состояние хранится в выделенном demo-home. Готовность настоящего действия проверяют на стыке с host, когда изменяются данные или команда.
 
 ## Запуск и работа
 
