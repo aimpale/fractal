@@ -27,33 +27,9 @@ cargo run --offline --locked --manifest-path window/preview/Cargo.toml `
 
 ## Запуск и работа
 
-Новые fractal-window.exe и fractal.exe находятся рядом вне build cache:
+Окно за ярлыком, состав установки и границы пользовательской приёмки указаны в [руководстве версии](../../../main2/repo/paper/06-operational/README.md). Договор фонового поручения и фактические пути в исходнике описаны в [делегировании](../../../main2/repo/paper/03-canons/DELEGATION.md#что-подтверждено).
 
-```powershell
-fractal-window.exe --home AUTHORITY --cwd PROJECT
-```
-
-Нужные native executable/profile paths задаются доверенным окружением запуска,
-а не model/tool payload. FRACTAL_CODEX_HOME передаётся как CODEX_HOME только
-Codex child; содержимое private profile/auth окно не читает и не копирует.
-Путь Fractal home отделён от native profile. Grok/dsh сохраняют свои настройки.
-
-- /provider codex|grok|dsh, /project PATH, /new, /sessions и /session ID выбирают
-  логическую работу. Крестик скрывает представление, сохраняя историю.
-- /model ID и /effort ID выбирают реально предложенные native значения.
-  Запрошенное, подтверждённое и неизвестное различаются; подмены нет.
-- Enter отправляет, Shift+Enter добавляет строку; следующий черновик сохраняется.
-  Переключение представления не отправляет его и не переадресует начатое.
-- Команда `/work TEXT` передаёт цель host с идентификатором выбранной сессии Codex. После допуска результат адресуется этой сессии. `/revoke WORK_ID` отзывает право на новые эффекты.
-- Stop адресует текущую попытку; это отдельное действие от whole-work revoke.
-  Pending native permission отвечает exact request/connection, с реальными choices.
-- /help — справка. Ctrl+L — композер, Ctrl+I — тема, Ctrl+M — движение.
-
-Разрешённый фон исполняется host после закрытия viewer. Reattach к тому же
-host не равно восстановлению native binding после crash. Конкурентная отправка
-в неподдержанной ситуации получает Busy до native effect. Пределы resident actors,
-work-mode, I/O и совместимости — в execution договоре. Все CLI одновременно
-прогретыми этот MVP не объявляется; startup/handshake остаются наблюдаемыми этапами.
+Для отдельного запуска окно принимает `--home` и `--cwd`. Home Fractal и профиль нативного клиента имеют разных владельцев. Доверенное окружение задаёт пути к исполняемому файлу и профилю. Окно отправляет хосту идентификатор сессии и попытки. Stop, отзыв поручения и ответ на запрос прав имеют отдельные адреса. [Сессии и ввод](../../../main2/repo/paper/03-canons/INTERFACES.md#сессии) · [Контроллер](src/main.rs)
 
 ## Данные и проекция
 
