@@ -2139,18 +2139,6 @@ impl Host {
         receipt
     }
 
-    /// Explicit named seam for the delegated-return path: the recipient a
-    /// pending result may rebind to after a verified same-session switch. It
-    /// answers `Some("dsh")` only once the new route has confirmed its own
-    /// native id, so such a result lands at most once and never into a thread
-    /// that does not exist yet. `None` means the origin recipient stands.
-    pub fn confirmed_switch_recipient(&self, session_id: &str) -> Option<&'static str> {
-        let session = self.state.session(session_id)?;
-        if session.provider != "dsh" || session.native_session_id.is_none() { return None; }
-        let origin = session.switch_origin.as_ref()?;
-        if origin.provider != "codex" { return None; }
-        Some("dsh")
-    }
 
     /// Bounded history of this logical session handed to the new adapter with
     /// the first explicit ordinary input after a switch. It carries
@@ -2180,6 +2168,14 @@ impl Host {
         let mut context = String::from("[Контекст продолжения этой логической сессии после проверенного переключения адаптера. Ниже — только её собственная история; нативная нить Codex не переносится и её адрес не передаётся. Продолжи незавершённую работу, не переспрашивая уже решённое.]\n");
         for line in lines { context.push_str(&line); context.push('\n'); }
         context
+    }
+
+    fn first_dsh_context(session: Option<&crate::model::Session>) -> &str {
+        session
+            .filter(|session| session.provider == "dsh" && session.native_session_id.is_none())
+            .and_then(|session| session.switch_origin.as_ref())
+            .map(|origin| origin.continuation.as_str())
+            .unwrap_or("")
     }
 
     fn command_switch_provider(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -2939,11 +2935,6 @@ impl Host {
         });
         if (inflight.is_some() && !own_inflight) || live_blocked {
             return Err("the selected primary already has one turn in flight; this turn was not started".into());
-        }
-        if self.work_stop.is_some() && self.state.live_work().is_some_and(|work| {
-            work.session_id == session_id && work.mode == MODE_ADDRESSED_RETURN_V1
-        }) {
-            return Err("the selected primary has an owned dsh attempt; this turn was not started".into());
         }
         let candidate = admission::Claim {
             scope: self.scope_of(session_id)?,
@@ -4997,7 +4988,7 @@ impl Host {
                 }
             }
             let continuation = if !queued.native_command && queued.ctx.provider == "dsh" && queued.ctx.native_session_id.is_none() {
-                self.state.session(session_id).and_then(|session| session.switch_origin.as_ref()).map(|origin| origin.continuation.clone()).unwrap_or_default()
+                Self::first_dsh_context(self.state.session(session_id)).to_owned()
             } else {
                 String::new()
             };
@@ -7824,6 +7815,7 @@ impl Host {
                         live.turn.confirmed = true;
                     }
                 }
+                self.attach_return_session(session_id, &native_id);
                 self.dirty = true;
                 true
             }
@@ -8203,7 +8195,16 @@ impl Host {
                 }
                 let mut rolled_back = false;
                 let mut rollback_attach_error: Option<String> = None;
-                if status == "failed" {
+                let return_written = attempt_id.starts_with("return-") && self.state.works.iter().any(|work| {
+                    work.return_attempt == attempt_id && matches!(work.delivery_state.as_str(), "sending" | "unknown")
+                });
+                let ordinary_written = self.state.session(session_id).and_then(|session| session.last_sent.as_ref())
+                    .is_some_and(|sent| sent.attempt_id == attempt_id && prompt_stage_rank(&sent.stage) >= prompt_stage_rank("written"));
+                let can_restore = status == "failed" && !return_written && !ordinary_written;
+                // Record the failed dsh attempt against its own actor and epoch.
+                // Restoring the Codex actor first would lose those facts.
+                let done = self.finish_direct_turn(session_id, status, detail);
+                if can_restore {
                     match self.rollback_prepared_switch(session_id) {
                         Ok(true) => rolled_back = true,
                         Ok(false) => {}
@@ -8213,11 +8214,10 @@ impl Host {
                         }
                     }
                 }
-                let done = self.finish_direct_turn(session_id, status, detail);
                 if rolled_back {
                     if let Some(live) = self.live.get_mut(session_id) {
                         live.status = match &rollback_attach_error {
-                            Some(error) => format!("dsh не запустился: привязка Codex сохранена в состоянии, но повторное подключение не удалось: {error}; ввод остался в композере"),
+                            Some(error) => format!("dsh не запустился. Восстановление исходной привязки Codex: {error}"),
                             None => "dsh не запустился: исходная привязка Codex восстановлена; ввод остался в композере".into(),
                         };
                     }
@@ -8232,7 +8232,7 @@ impl Host {
                         session.updated_at = now_ms();
                     }
                     let notice = match &rollback_attach_error {
-                        Some(error) => format!("Привязка Codex сохранена в состоянии, но повторное подключение не удалось: {error}; автоматической повторной отправки нет."),
+                        Some(error) => format!("Восстановление исходной привязки Codex: {error}."),
                         None => "Привязка Codex восстановлена; автоматической повторной отправки нет.".to_string(),
                     };
                     self.push_system(session_id, "notice", &notice);
@@ -8380,8 +8380,15 @@ impl Host {
         target.switch_origin = None;
         target.config_revision = target.config_revision.saturating_add(1);
         target.updated_at = now_ms();
-        if let Err(error) = self.save_state() {
-            self.log_error("switch rollback save", &error);
+        let saved = self.save_state().map_err(|why| format!("не удалось сохранить исходную привязку: {why}"));
+        if let Err(why) = &saved { self.log_error("switch rollback save", why); }
+        // dsh was never spawned: the live Codex actor is still this session's
+        // binding. Restore the session fields and leave that actor in place.
+        let still_origin = self.live.get(session_id).is_some_and(|live| {
+            live.binding_provider == "codex" && live.backend.is_some()
+        }) && !self.retained.contains_key(session_id);
+        if still_origin {
+            return saved.map(|()| true);
         }
         // The retained owner is the exact old binding (its Receiver, roots and
         // owned scope are untouched): put it back instead of starting a lane.
@@ -8389,7 +8396,7 @@ impl Host {
             if let Some(dsh) = self.live.insert(session_id.to_string(), old) {
                 if let Some(backend) = dsh.backend { let _ = backend.shutdown(); }
             }
-            return Ok(true);
+            return saved.map(|()| true);
         }
         // Re-attach the same native thread: a Codex lane resumed by the origin
         // id, never a new conversation and never a dsh address.
@@ -8398,7 +8405,7 @@ impl Host {
             self.log_error("switch rollback attach", &error);
             return Err(error);
         }
-        Ok(true)
+        saved.map(|()| true)
     }
 
     fn finish_direct_turn(&mut self,session_id:&str,status:String,detail:String)->bool {
@@ -8999,6 +9006,201 @@ impl Host {
         rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "control return note timed out".to_string())?
     }
 
+    fn attach_return_session(&mut self, session_id: &str, native_id: &str) {
+        if native_id.is_empty() { return; }
+        let Some(session) = self.state.session(session_id) else { return; };
+        if session.provider != "dsh" { return; }
+        let origin = session.switch_origin.as_ref().and_then(|origin| origin.native_session_id.clone()).unwrap_or_default();
+        if native_id == origin.as_str() { return; }
+        let epoch = self.live.get(session_id).map(|live| live.connection_epoch).unwrap_or(0);
+        if epoch == 0 { return; }
+        let Some(work) = self.state.works.iter().rev().find(|work| {
+            work.session_id == session_id
+                && work.delivery_state == "sending"
+                && work.return_connection_epoch == epoch
+                && work.return_attempt.starts_with("return-")
+        }).cloned() else { return; };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.bridge.tx.send(BridgeCommand::AttachReturnRecipient {
+            notification_id: work.return_attempt.trim_start_matches("return-").to_string(),
+            thread_id: native_id.to_string(),
+            provider: "dsh".into(),
+            attempt_id: work.return_attempt,
+            connection_epoch: epoch,
+            reply: tx,
+        }).is_err() { return; }
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    fn prepared_first_return(&self, work: &WorkRecord, session: &crate::model::Session) -> bool {
+        session.provider == "dsh"
+            && session.native_session_id.as_deref().unwrap_or("").is_empty()
+            && !work.replacement_confirmed
+            && !work.native_thread_id.is_empty()
+            && session.switch_origin.as_ref().is_some_and(|origin| {
+                origin.provider == "codex" && origin.native_session_id.as_deref() == Some(work.native_thread_id.as_str())
+            })
+    }
+
+    fn refuse_first_return(&mut self, work_id: &str, session_id: &str, cause: &str) -> bool {
+        let detail = match self.rollback_prepared_switch(session_id) {
+            Ok(true) => format!("{cause}. Исходная привязка Codex восстановлена."),
+            Ok(false) => cause.to_string(),
+            Err(why) => format!("{cause}. Восстановление исходной привязки: {why}"),
+        };
+        if let Some(record) = self.state.work_mut(work_id) { record.last_error = short_chars(&detail, 600); }
+        self.dirty = true;
+        if let Err(why) = self.save_state() { self.log_error("first return refusal", &why); }
+        true
+    }
+
+    /// The child result is the first dsh input. The native id does not exist
+    /// yet, so the effect is bound to the logical work, the current grant and
+    /// revision, the selected provider, and this backend generation. A refusal
+    /// before the process is spawned restores the Codex binding. A write that
+    /// might have happened is not sent again.
+    fn drive_prepared_return(&mut self, session_id: &str, work_id: &str) -> bool {
+        let Some(work) = self.state.work(work_id).cloned() else { return false; };
+        let Some(session) = self.state.session(session_id).cloned() else { return false; };
+        let idle = session.in_flight.is_none() && !self.live.get(session_id).is_some_and(|live| live.busy());
+        if !idle || work.grant_id.is_empty() { return false; }
+        let (executable, _) = crate::backend::provider_identity("dsh");
+        if executable.is_empty() || !std::path::Path::new(&executable).is_file() {
+            return self.refuse_first_return(work_id, session_id, "Исполняемый файл dsh недоступен");
+        }
+        let needs_backend = self.live.get(session_id).is_none_or(|live| live.backend.is_none() || live.binding_provider != "dsh");
+        if needs_backend {
+            if let Err(error) = self.ensure_backend(session_id) {
+                return self.refuse_first_return(work_id, session_id, &error);
+            }
+        }
+        let ready = self.live.get(session_id).is_some_and(|live| {
+            live.binding_provider == "dsh"
+                && live.backend.is_some()
+                && live.connected
+                && live.binding_native.is_empty()
+                && live.connection_epoch != 0
+        });
+        if !ready { return false; }
+        let Some(work) = self.state.work(work_id).cloned() else { return false; };
+        let Some(session) = self.state.session(session_id).cloned() else { return false; };
+        if !self.prepared_first_return(&work, &session) || work.grant_id.is_empty() { return false; }
+        let epoch = self.live.get(session_id).map(|live| live.connection_epoch).unwrap_or(0);
+        if epoch == 0 || self.live.get(session_id).is_some_and(|live| !live.permissions.is_empty()) { return false; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.bridge.tx.send(BridgeCommand::CommitReturn {
+            work_id: work.work_id.clone(),
+            logical_session_id: session_id.to_string(),
+            native_thread_id: work.native_thread_id.clone(),
+            primary_idle: true,
+            pending_permission: false,
+            binding_attached: true,
+            criteria: work.criteria.clone(),
+            replacement_thread: String::new(),
+            prepared_first_input: true,
+            connection_epoch: epoch,
+            reply: tx,
+        }).is_err() { return false; }
+        let Ok(permit) = rx.recv_timeout(Duration::from_secs(5)) else { return false; };
+        let (notification_id, payload) = match permit {
+            ReturnPermit::Deliver { notification_id, payload, thread_id } if thread_id.is_empty() => (notification_id, payload),
+            ReturnPermit::Deliver { notification_id, thread_id, .. } => {
+                let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "first dsh input was given a thread before stdout; no retry", "dsh", &format!("return-{notification_id}"), epoch);
+                self.mark_return_unknown(work_id, &format!("return-{notification_id}"));
+                return true;
+            }
+            ReturnPermit::NoRetry(message) | ReturnPermit::Block(message) => {
+                if let Some(record) = self.state.work_mut(work_id) {
+                    record.stage = "return_deferred".into();
+                    record.stage_label = stage_label("return_deferred").into();
+                    record.terminal_at_ms = Some(now_ms());
+                    record.terminal_status = "return_blocked".into();
+                    record.last_error = short_chars(&message, 300);
+                    record.needs_human = true;
+                    record.can_stop = false;
+                }
+                self.work_session = None;
+                self.dirty = true;
+                let _ = self.save_state();
+                return true;
+            }
+            ReturnPermit::Defer(message) => {
+                if let Some(record) = self.state.work_mut(work_id) {
+                    record.last_error = short_chars(&message, 300);
+                }
+                return false;
+            }
+        };
+        let attempt = format!("return-{notification_id}");
+        if let Some(record) = self.state.work_mut(work_id) {
+            record.return_attempt = attempt.clone();
+            record.return_connection_epoch = epoch;
+            record.replacement_provider = "dsh".into();
+            record.delivery_state = "sending".into();
+            record.stage = "return_sending".into();
+            record.stage_label = stage_label("return_sending").into();
+            record.notification_id = notification_id.clone();
+            record.updated_at_ms = now_ms();
+        }
+        let still = self.live.get(session_id).is_some_and(|live| live.connection_epoch == epoch && live.binding_provider == "dsh" && live.binding_native.is_empty())
+            && self.state.session(session_id).is_some_and(|current| current.provider == "dsh" && current.native_session_id.as_deref().unwrap_or("").is_empty());
+        if !still {
+            let _ = self.note_return(&notification_id, "unknown", "", "", "binding changed before the first dsh input; no retry", "dsh", &attempt, epoch);
+            self.mark_return_unknown(work_id, &attempt);
+            return true;
+        }
+        // A child result may open the new native session before the first
+        // human input. Its authorized delivery and the tab's own handoff
+        // remain distinct. The composer draft is never part of either.
+        let context = Self::first_dsh_context(self.state.session(session_id));
+        let text = if context.is_empty() { payload.clone() } else { format!("{context}\n\n{payload}") };
+        let sent = self.live.get(session_id).and_then(|live| live.backend.as_ref()).is_some_and(|backend| backend.send(NativeCommand::Prompt {
+            attempt_id: attempt.clone(),
+            text,
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }));
+        if !sent {
+            let _ = self.note_return(&notification_id, "unknown", "", "", "return prompt was not queued; no retry", "dsh", &attempt, epoch);
+            self.mark_return_unknown(work_id, &attempt);
+            return true;
+        }
+        if let Some(live) = self.live.get_mut(session_id) {
+            live.diagnostic = None;
+            live.turn.attempt_id = Some(attempt.clone());
+            live.turn.pending_attempt = Some(attempt.clone());
+            live.turn.native_command = true;
+            live.turn.confirmed = false;
+            live.turn.started_at = Some(Instant::now());
+        }
+        if let Some(target) = self.state.session_mut(session_id) {
+            target.in_flight = Some(attempt.clone());
+            let mut message = ChatMessage::new("notice", "ВОЗВРАТ", &short_chars(&payload, 4000));
+            message.meta = "delegated_result".into();
+            message.id = format!("user-{attempt}");
+            target.messages.push(message);
+        }
+        self.dirty = true;
+        let _ = self.save_state();
+        true
+    }
+
+    fn mark_return_unknown(&mut self, work_id: &str, attempt: &str) {
+        if let Some(record) = self.state.work_mut(work_id) {
+            record.return_attempt = attempt.to_string();
+            record.delivery_state = "unknown".into();
+            record.stage = "unknown".into();
+            record.stage_label = stage_label("unknown").into();
+            record.terminal_at_ms = Some(now_ms());
+            record.terminal_status = "return_not_retried".into();
+            record.can_stop = false;
+        }
+        self.work_session = None;
+        self.dirty = true;
+        let _ = self.save_state();
+    }
+
     fn drive_addressed_return(&mut self) -> bool {
         if self.work_stop.is_some() { return false; }
         let Some(work) = self.state.live_work().cloned() else { return false; };
@@ -9007,6 +9209,9 @@ impl Host {
         if work.stage == "stop-requested" || work.revoke_requested_at_ms.is_some() { return false; }
         let session_id = work.session_id.clone();
         let Some(session) = self.state.session(&session_id).cloned() else { return false; };
+        if self.prepared_first_return(&work, &session) {
+            return self.drive_prepared_return(&session_id, &work.work_id);
+        }
         let switched = session.provider == "dsh"
             && session.switch_origin.as_ref().is_some_and(|origin| {
                 origin.provider == "codex" && origin.native_session_id.as_deref() == Some(work.native_thread_id.as_str())
@@ -9077,6 +9282,7 @@ impl Host {
             host_authority: true,
             authorized_replacement_thread: replacement.clone(),
             live_provider: session.provider.clone(),
+            prepared_first_input: false,
         });
         if action == fractal_control::route::ReturnAction::Block {
             if let Some(record) = self.state.work_mut(&work.work_id) {
@@ -9112,6 +9318,8 @@ impl Host {
             binding_attached: true,
             criteria: work.criteria.clone(),
             replacement_thread: replacement.clone(),
+            prepared_first_input: false,
+            connection_epoch: self.live.get(&session_id).map(|live| live.connection_epoch).unwrap_or(0),
             reply: tx,
         }).is_err() { return false; }
         let Ok(permit) = rx.recv_timeout(Duration::from_secs(5)) else { return false; };

@@ -1,12 +1,10 @@
 # D3 native dsh adapter
 
-Isolated, session-keyed adapter for the ordinary shipped `headless` dsh
-profile. It is the source-side seam for the second main surface; the host,
-`backend.rs` registration and rendering remain with the wave integrator.
+The ordinary Codex → dsh route runs the shipped `headless` profile. The host uses `FRACTAL_DSH_CMD` when supplied, then looks for `dsh.cmd` or `dsh.exe` on PATH. On Windows the npm `dsh.cmd` launcher starts Node through the system `cmd.exe`. `FRACTAL_DSH_HOME` selects the native profile home. A successful turn requires a final event and a successful process exit. [Host adapter](../../src/backend.rs)
 
 ## Observed native contract
 
-Verified against the installed **dsh 0.2.2-rc.1** on this Windows host:
+The compatibility fixture was measured with **dsh 0.2.2-rc.1** on Windows.
 
 - launcher: `resources/runtime/cli/bin/dsh.cmd`
 - profile: `$DSH_HOME/profiles/headless`
@@ -43,22 +41,20 @@ model and permissions but not effort; effort requires the durable log decoder.
 - reports real capabilities and limits, including unavailable TUI/pending common
   tools. It never sets model/effort and never invents a tool or endpoint.
 
-## Integration seam
+## Standalone adapter API
 
-1. Register the module (`pub mod dsh_native;` in `execution/src/lib.rs`) and
-   wire the host/backend; that glue is coordinator-owned.
-2. Construct `DshNativeConfig` with the owner's isolated `DSH_HOME`, absolute
+1. Construct `DshNativeConfig` with the owner's isolated `DSH_HOME`, absolute
    cwd, `headless` profile, grant, patch roots and terminal token.
-3. `DshNativeAdapter::plan(&LaunchRequest)` returns `LaunchPlan`; the host owns
+2. `DshNativeAdapter::plan(&LaunchRequest)` returns `LaunchPlan`; the host owns
    process creation, `.cmd` quoting, stdin, timeout and teardown.
-4. Feed each stdout line to `NativeMain::observe_line`; call
+3. Feed each stdout line to `NativeMain::observe_line`; call
    `authorize_input()` immediately before admitting native input; call
    `finish(ExitObservation)` when the process exits.
-5. `capabilities()` is presentation/limits data, not a grant. The host still
+4. `capabilities()` is presentation/limits data, not a grant. The host still
    checks its actual right and attempt.
-6. For history content, run `NativeHomeReader::node_zstd_command` through the
+5. For history content, run `NativeHomeReader::node_zstd_command` through the
    host's bounded process layer, then `parse_jsonl` the decoded output.
-7. g4 supplies one common-tool patch via `LaunchRequest.patches`; the adapter
+6. g4 supplies one common-tool patch via `LaunchRequest.patches`; the adapter
    hashes and passes it with `--patch`. Memory delivery needs a supported native
    plugin (or the SDK/Web prompt surface); prepending memory to the user task is
    not a supported delivery.

@@ -1,11 +1,6 @@
 # Fractal — окно общего исполнения
 
-Окно Slint — клиент [общего execution host](../execution/README.md), того же,
-которым пользуется fractal.exe. В этом срезе обычный живой чат — Codex.
-dsh и grok как live-chat отказывают до процесса
-(`execution/src/backend.rs`, `native_route_unavailable`). Их собственные CLI,
-инструменты и авторизация этим не отменяются. Окно показывает факты и отправляет
-адресованные команды; state/control/native stdin принадлежат host.
+Окно Slint и `fractal.exe` работают через [общий execution host](../execution/README.md). Выбор «DeepSeek (dsh)» в свободной вкладке Codex отправляет `session.switch_provider` с адресом этой вкладки. Host ведёт состояние и нативный ввод. Окно показывает его ответ у исходной вкладки.
 
 Линию исходника и условия приёмки определяет [вход в разработку](../../../main2/repo/paper/ENTRY.md). Какую сборку открывает `Fractal.lnk`, указывает [эксплуатационное руководство](../../../main2/repo/paper/06-operational/README.md).
 

@@ -4380,7 +4380,6 @@ fn switch_provider_codex_to_dsh_prepares_without_native_id_and_keeps_old_binding
     assert_eq!(switched.config_revision, before.config_revision + 1);
     assert!(f.host.live.get(&session).unwrap().backend.is_some(), "the exact old Codex binding stays usable until dsh confirms");
     assert!(f.spawned.lock().unwrap().is_empty(), "preparation spawns nothing");
-    assert!(f.host.confirmed_switch_recipient(&session).is_none(), "no recipient until dsh confirms its own id");
 
     let mut event_sender = None;
     // The finished Codex turn keeps real ownership (baseline 7, active 8).
@@ -4456,7 +4455,6 @@ fn switch_provider_codex_to_dsh_prepares_without_native_id_and_keeps_old_binding
     assert_eq!(confirmed.native_session_id.as_deref(), Some("dsh-thread-1"));
     assert!(!confirmed.native_binding_provisional);
     assert_eq!(confirmed.switch_origin.as_ref().unwrap().continuation, "", "the one continuation handoff is spent");
-    assert_eq!(f.host.confirmed_switch_recipient(&session), Some("dsh"));
     set_dsh_cmd(previous_dsh_cmd.as_deref().map(std::path::Path::new));
 }
 
@@ -4553,6 +4551,10 @@ fn switch_definite_dsh_failure_restores_the_same_codex_thread_without_replay() {
         detail: "dsh process did not start".into(),
     }));
     let restored = f.host.state.session(&session).unwrap();
+    let failure = restored.last_outcome.as_ref().expect("the refused dsh attempt has an outcome");
+    assert_eq!(failure.attempt_id, attempt);
+    assert_eq!(failure.state, "failed");
+    assert!(failure.native_session_id.is_none(), "the old Codex thread did not execute the failed dsh input");
     assert_eq!(restored.provider, "codex");
     assert_eq!(restored.native_session_id.as_deref(), Some("thread-a"), "the same Codex thread");
     assert_eq!(restored.model, "fixture-model");
@@ -5045,14 +5047,39 @@ fn trust_change_while_control_issue_is_pending_revokes_the_unused_grant_without_
 #[test]
 fn addressed_child_retains_a_distinct_write_claim_when_its_primary_is_read_only() {
     let mut f = Fixture::new();
-    let (id, _) = f.pending_addressed_return();
+    let (id, work_id) = f.pending_addressed_return();
     f.host.work_stop = Some(Arc::new(AtomicBool::new(false)));
     let root = PathBuf::from(&f.host.state.project_of_session(&id).unwrap().path);
-    let writers = f.host.active_writers(&id).unwrap();
-    assert!(writers.iter().any(|writer| writer.session_id.starts_with("child:")));
-    let other = admission::scope_limited("other-session", vec![root]);
-    assert!(admission::conflicts(&other, &writers).unwrap().is_some());
-    assert!(f.host.admit_ordinary(&id).is_err());
+    // A read-only primary writes nothing, so its own live child does not close
+    // its ordinary input; the child stays a distinct claim while it works.
+    f.host.admit_ordinary(&id).expect("a read-only primary stays free while its own child runs");
+    let claims = f.host.active_claims(&id).unwrap();
+    let child = claims.iter()
+        .find(|claim| claim.owner == admission::ClaimOwner::child(&id, &work_id))
+        .expect("the addressed child must keep its own claim");
+    assert!(matches!(&child.scope.kind, ScopeKind::Limited { roots } if roots == &vec![root.clone()]));
+
+    // An unknown or overlapping writer is refused by that real claim.
+    let other = f.host.state.new_session("codex").unwrap();
+    let refused = f.host.admit_ordinary(&other).unwrap_err();
+    assert!(refused.contains(&format!("child:{id}:{work_id}")), "{refused}");
+
+    // The same logical session is not a privilege either: if this primary's
+    // confirmed scope were the child's root, the same conflict refuses it.
+    f.host.live.get_mut(&id).unwrap().scope_kind = ScopeKind::Limited { roots: vec![root.clone()] };
+    let refused = f.host.admit_ordinary(&id).unwrap_err();
+    assert!(refused.contains(&format!("child:{id}:{work_id}")), "{refused}");
+    assert!(refused.contains("overlaps"), "{refused}");
+
+    // Admission refusal never revokes the child: its claim is still held.
+    let claims = f.host.active_claims(&id).unwrap();
+    assert!(claims.iter().any(|claim| claim.owner == admission::ClaimOwner::child(&id, &work_id)));
+
+    // A genuinely running own turn still closes ordinary input.
+    f.host.live.get_mut(&id).unwrap().scope_kind = ScopeKind::ReadOnly { root };
+    f.host.state.session_mut(&id).unwrap().in_flight = Some("own-attempt".into());
+    let busy = f.command("busy-send", OP_CHAT_SEND, serde_json::json!({"session_id": id}), send_payload("say hi"));
+    assert_eq!(f.host.handle_command(busy).receipt.code, "busy");
     f.no_effect();
 }
 
@@ -5762,7 +5789,7 @@ fn confirmation_while_the_child_runs_delivers_once_when_the_result_parks() {
     f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).unwrap();
     ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
     assert!(!f.host.drive_addressed_return());
-    assert!(f.host.admit_ordinary(&id).is_err());
+    f.host.admit_ordinary(&id).expect("the read-only receiver is free while the child runs");
     go.send("quiet").unwrap();
     ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
     assert!(matches!(f.native.try_recv(), Err(TryRecvError::Empty)));
@@ -6028,7 +6055,6 @@ fn confirmed_switch_event_delivers_the_pending_child_without_a_model() {
     f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "dsh-thread-1".into() });
     f.host.poll_retained();
     assert!(!f.host.retained.contains_key(&id), "an idle origin can be released after native confirmation");
-    assert_eq!(f.host.confirmed_switch_recipient(&id), Some("dsh"));
     assert!(f.host.state.session(&id).unwrap().model.is_empty());
     let mut adapter = f.spawned.lock().unwrap().pop().expect("dsh lane");
     match adapter.try_recv().unwrap() {
@@ -6189,10 +6215,190 @@ fn independent_parent_is_admitted_while_the_child_runs_and_while_return_is_pendi
     assert!(f.host.admit_ordinary(&other).is_ok(), "a parent on another root is not blocked by the running child");
     f.host.live.get_mut(&other).unwrap().scope_kind = super::ScopeKind::Limited { roots: vec![root_a.clone()] };
     assert!(f.host.admit_ordinary(&other).is_err(), "the child's write on this root stays exclusive");
-    assert!(f.host.admit_ordinary(&id).unwrap_err().contains("owned dsh attempt"));
+    let refusal = f.host.admit_ordinary(&id).unwrap_err();
+    assert!(refusal.contains("overlaps") && refusal.contains("child"), "{refusal}");
     f.host.work_stop = None;
     assert!(f.host.admit_ordinary(&other).is_ok(), "a pending return is not a writer");
     assert!(f.host.admit_ordinary(&id).is_ok(), "the free parent can take its own turn once the child has parked");
+}
+
+#[test]
+fn child_result_is_the_first_dsh_input_without_user_enter() {
+    check_first_child_input(true);
+}
+
+#[test]
+fn first_child_input_without_native_terminal_is_not_replayed() {
+    check_first_child_input(false);
+}
+
+fn check_first_child_input(report_native_terminal: bool) {
+    let _guard = DSH_CMD_LOCK.lock().unwrap();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("dsh.cmd");
+    std::fs::write(&marker, b"@echo off\r\n").unwrap();
+    struct Restore(Option<String>);
+    impl Drop for Restore { fn drop(&mut self) { unsafe { match &self.0 { Some(value) => std::env::set_var("FRACTAL_DSH_CMD", value), None => std::env::remove_var("FRACTAL_DSH_CMD") } } } }
+    let restore = Restore(std::env::var("FRACTAL_DSH_CMD").ok());
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", &marker); }
+    let mut f = Fixture::new();
+    let (session_id, work_id) = f.pending_addressed_return();
+    {
+        let session = f.host.state.session_mut(&session_id).unwrap();
+        session.messages.push(ChatMessage::new("you", "you", "закрой задачу"));
+        session.messages.push(ChatMessage::new("codex", "codex", "готово"));
+        session.in_flight = None;
+        session.draft = "keep-draft".into();
+    }
+    {
+        let work = f.host.state.work_mut(&work_id).unwrap();
+        work.delivery_state = "running".into();
+        work.notification_id.clear();
+    }
+    f.host.work_stop = Some(Arc::new(AtomicBool::new(false)));
+    let switch = f.command("switch-first", OP_SESSION_SWITCH_PROVIDER, serde_json::json!({"session_id": &session_id}), serde_json::json!({"provider":"dsh"}));
+    let switched = f.host.handle_command(switch).receipt;
+    assert_eq!(switched.outcome, "accepted", "{switched:?}");
+    let session = f.host.state.session(&session_id).unwrap();
+    assert_eq!(session.provider, "dsh");
+    assert!(session.native_session_id.is_none());
+    let handoff = session.switch_origin.as_ref().unwrap().continuation.clone();
+    assert!(handoff.contains("закрой задачу"));
+    assert!(!handoff.contains("keep-draft"));
+    assert_eq!(session.draft, "keep-draft");
+    assert!(f.spawned.lock().unwrap().is_empty());
+    let service = |f: &mut Fixture| f.host.poll_native() | f.host.poll_bridge() | f.host.drive_addressed_return();
+    assert!(!service(&mut f));
+    assert!(f.spawned.lock().unwrap().is_empty());
+    assert!(f.native.try_recv().is_err());
+    let child_text = format!("delegated-value:{:x}{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), std::process::id());
+    f.host.state.work_mut(&work_id).unwrap().grant_id.clear();
+    f._bridge_events.send(BridgeEvent::Finished { work_id: work_id.clone(), outcome: fractal_control::model::RunOutcome {
+        direct_outcome: false, work_id: work_id.clone(), binding_id: None, thread_id: Some("thread-a".into()),
+        assignment_id: None, attempt_id: Some("child-attempt".into()), result_id: Some("res-1".into()),
+        notification_id: Some("ntf-1".into()), continuation_id: None, assignment_ack_ms: None, worker_started: true,
+        worker_exit_code: Some(0), result_status: Some("useful".into()), notification_state: Some("pending".into()),
+        continuation_state: None, primary_final_text: Some(child_text.clone()), checks: Vec::new(), diagnostics: Vec::new(),
+        proof_path: None, elapsed_ms: 1,
+    }}).unwrap();
+    let _ = service(&mut f);
+    assert!(f.spawned.lock().unwrap().is_empty(), "an empty grant starts no dsh");
+    assert!(f.bridge_commands.try_recv().is_err(), "an empty grant commits nothing");
+    assert!(f.native.try_recv().is_err());
+    f.host.state.work_mut(&work_id).unwrap().grant_id = "grant-1".into();
+    let _ = service(&mut f);
+    let mut adapter = f.spawned.lock().unwrap().pop().expect("dsh starts from the child result");
+    assert!(f.spawned.lock().unwrap().is_empty());
+    match adapter.try_recv().expect("the fresh backend receives Connect") {
+        NativeCommand::Connect { provider, .. } => assert_eq!(provider, "dsh"),
+        other => panic!("first command is Connect, got {other:?}"),
+    }
+    assert!(adapter.try_recv().is_err(), "Connect is not the child prompt");
+    assert!(f.host.state.session(&session_id).unwrap().native_session_id.is_none());
+    assert!(f.host.retained.contains_key(&session_id));
+    f.host.apply_native(&session_id, NativeEvent::Binding { executable: marker.display().to_string(), profile: "headless".into() });
+    let other = f.host.state.new_session("codex").expect("other tab");
+    f.host.state.active_session = Some(other.clone());
+    let expected = child_text.clone();
+    let (go, ack, worker) = bridge_script(&mut f, move |step, commands| match (step, commands.recv().map_err(|error| error.to_string())?) {
+        ("commit", BridgeCommand::CommitReturn { native_thread_id, replacement_thread, prepared_first_input, connection_epoch, reply, .. }) => {
+            if native_thread_id != "thread-a" || !replacement_thread.is_empty() || !prepared_first_input || connection_epoch == 0 {
+                return Err(format!("commit was not the unbound first input: {native_thread_id} {replacement_thread} {prepared_first_input} {connection_epoch}"));
+            }
+            reply.send(ReturnPermit::Deliver { notification_id: "ntf-1".into(), payload: expected.clone(), thread_id: String::new() }).map_err(|error| error.to_string())
+        }
+        ("attach", BridgeCommand::AttachReturnRecipient { thread_id, provider, attempt_id, connection_epoch, reply, .. }) => {
+            if provider != "dsh" || attempt_id != "return-ntf-1" || connection_epoch == 0 || thread_id.is_empty() || thread_id == "thread-a" {
+                return Err(format!("stdout session was not bound: {provider} {thread_id} {attempt_id} {connection_epoch}"));
+            }
+            reply.send(Ok(())).map_err(|error| error.to_string())
+        }
+        ("finish", BridgeCommand::NoteReturn { phase, turn_id, provider, attempt_id, reply, .. }) => {
+            let expected_phase = if report_native_terminal { "completed" } else { "unknown" };
+            if phase != expected_phase || !turn_id.is_empty() || provider != "dsh" || attempt_id != "return-ntf-1" {
+                return Err(format!("unexpected first-input receipt: {phase} {turn_id} {provider} {attempt_id}"));
+            }
+            reply.send(Ok(if report_native_terminal { "cont-first".into() } else { String::new() })).map_err(|error| error.to_string())
+        }
+        (step, other) => Err(format!("{step} received {other:?}")),
+    });
+    go.send("commit").unwrap();
+    assert!(service(&mut f));
+    ack.recv_timeout(Duration::from_secs(5)).expect("commit") .expect("commit accepted");
+    let prompt = adapter.recv_timeout(Duration::from_secs(5)).expect("the peer receives the first prompt");
+    let NativeCommand::Prompt { attempt_id, text, model, effort, expected_mode } = prompt else { panic!("the child result is an ordinary prompt") };
+    assert_eq!(attempt_id, "return-ntf-1");
+    assert_eq!(text, format!("{handoff}\n\n{child_text}"));
+    assert!(model.is_empty() && effort.is_empty() && expected_mode.is_empty());
+    assert!(f.host.state.session(&session_id).unwrap().native_session_id.is_none(), "stdout has not reported a session");
+    assert_eq!(f.host.state.session(&session_id).unwrap().draft, "keep-draft");
+    let work = f.host.state.work(&work_id).unwrap();
+    assert_eq!(work.delivery_state, "sending");
+    assert_eq!(work.return_attempt, "return-ntf-1");
+    assert_ne!(work.return_connection_epoch, 0);
+    assert_eq!(work.return_connection_epoch, f.host.live[&session_id].connection_epoch);
+    assert_eq!(work.grant_id, "grant-1");
+    assert_eq!(work.native_thread_id, "thread-a");
+    let value = text.split_once("delegated-value:").map(|(_, value)| value.to_string()).expect("the peer reads the prompt");
+    let action = format!("next-action:{value}");
+    f.host.apply_native(&session_id, NativeEvent::AssistantDelta { id: "peer-1".into(), delta: action.clone() });
+    assert!(f.host.state.session(&session_id).unwrap().messages.iter().any(|message| message.body == action));
+    assert!(f.host.state.session(&other).unwrap().messages.iter().all(|message| !message.body.contains(&value)));
+    assert!(f.host.state.session(&session_id).unwrap().native_session_id.is_none());
+    let reported = format!("stdout-{}", &value[..12]);
+    go.send("attach").unwrap();
+    f.host.apply_native(&session_id, NativeEvent::SessionReady { native_id: reported.clone() });
+    ack.recv_timeout(Duration::from_secs(5)).expect("attach").expect("stdout session attached");
+    assert_eq!(f.host.state.session(&session_id).unwrap().native_session_id.as_deref(), Some(reported.as_str()));
+    go.send("finish").unwrap();
+    let terminal = if report_native_terminal {
+        f.host.apply_native(&session_id, NativeEvent::AssistantDone { id: "peer-1".into(), text: action.clone() });
+        NativeEvent::NativeTerminal { attempt_id: attempt_id.clone(), status: "completed".into(), native_turn_id: None }
+    } else {
+        NativeEvent::TurnDone { attempt_id: attempt_id.clone(), status: "completed".into(), detail: "no native terminal".into() }
+    };
+    f.host.apply_native(&session_id, terminal);
+    ack.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let expected_state = if report_native_terminal { "continued" } else { "unknown" };
+    let work = f.host.state.work(&work_id).unwrap();
+    assert_eq!(work.delivery_state, expected_state);
+    assert_eq!(work.terminal_status == "return_completed", report_native_terminal);
+    if report_native_terminal {
+        assert_eq!(work.continuation_id, "cont-first");
+        let target = f.host.state.session(&session_id).unwrap();
+        assert_eq!(target.draft, "keep-draft");
+        assert!(target.messages.iter().any(|message| message.status == "done" && message.body == action));
+    }
+    assert_eq!(f.host.state.session(&session_id).unwrap().provider, "dsh");
+    assert_eq!(f.host.state.session(&session_id).unwrap().native_session_id.as_deref(), Some(reported.as_str()));
+    let leftover = adapter.try_recv();
+    assert!(!matches!(leftover, Ok(NativeCommand::Prompt { .. }) | Ok(NativeCommand::PromptInput { .. })), "{leftover:?}");
+    assert!(!service(&mut f));
+    let restarted = adapter.try_recv();
+    assert!(!matches!(restarted, Ok(NativeCommand::Prompt { .. }) | Ok(NativeCommand::PromptInput { .. })), "{restarted:?}");
+    assert_eq!(f.host.state.work(&work_id).unwrap().delivery_state, expected_state);
+    for command in f.native.try_iter() {
+        assert!(matches!(command, NativeCommand::Disconnect), "unexpected input to the original Codex: {command:?}");
+    }
+    go.send("stop").unwrap();
+    worker.join().unwrap();
+    let mut refused = Fixture::new();
+    let (refused_id, refused_work) = refused.pending_addressed_return();
+    refused.host.state.session_mut(&refused_id).unwrap().draft = "keep-draft".into();
+    let switch = refused.command("switch-refused", OP_SESSION_SWITCH_PROVIDER, serde_json::json!({"session_id": &refused_id}), serde_json::json!({"provider":"dsh"}));
+    let accepted = refused.host.handle_command(switch).receipt;
+    assert_eq!(accepted.outcome, "accepted", "{accepted:?}");
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", refused.host.home.join("missing-dsh.cmd")); }
+    assert!(service(&mut refused));
+    let restored = refused.host.state.session(&refused_id).unwrap();
+    assert_eq!(restored.provider, "codex");
+    assert_eq!(restored.native_session_id.as_deref(), Some("thread-a"));
+    assert_eq!(restored.draft, "keep-draft");
+    assert!(refused.spawned.lock().unwrap().is_empty());
+    assert!(refused.native.try_recv().is_err());
+    assert_eq!(refused.host.state.work(&refused_work).unwrap().delivery_state, "pending");
+    drop(restore);
+
 }
 
 #[test]

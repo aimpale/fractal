@@ -5,7 +5,7 @@
 `fractal.exe` — общий CLI и demand-started host; `fractal-window.exe` — клиент
 этого же host. Один владелец logical state/journal/native input на явный home,
 один control OwnerLease; [mem](../mem/README.md) не выдаёт control полномочия.
-В обычном чате этого среза host соединяется с Codex по app-server. Для dsh и grok он возвращает `native_route_unavailable` до запуска процесса.
+Обычный чат Codex использует app-server. В свободной вкладке Codex выбор dsh сохраняет логическую сессию и черновик. Для первого хода dsh host передаёт разрешённый контекст беседы в штатный `headless` через stdin. Собственный ID сессии сообщает dsh. У Grok обычный ход возвращает `native_unavailable` до запуска процесса. [Выбор CLI и профиль dsh](resources/native-dsh/README.md)
 
 ## Пользование
 
@@ -36,7 +36,8 @@ fractal-window.exe --home AUTHORITY --cwd PROJECT
 `work start` без selected session остаётся legacy `codex-dsh-private-v1`:
 fresh private read-only Codex и official scoped workspace-write dsh, exact
 whole goal, max 1 assignment, возврат `fractal_result` в тот private thread.
-`from_session` задаёт родительскую logical session и уже присоединённый native thread. По коду доступна пара Codex → dsh. Фейковый стык довёл результат до одного Prompt. Живой возврат при фокусе на другой вкладке остаётся открытой проверкой. Для других пар этот результат не установлен.
+`from_session` указывает логическую сессию и её присоединённую нативную нить при выдаче. Условия адресного возврата и перепривязки получателя описаны в [Control](../control/README.md#supported-scope).
+
 Session trust разрешает делегацию в потолке сессии; без trust нужен
 `--authorize`. Новая session trust не наследует. Обычный чат планом не
 становится. Shared/resumed coordinated origins и reconnect/replay

@@ -335,6 +335,7 @@ fn frozen_return_ignores_the_focused_viewer() {
         host_authority: true,
         authorized_replacement_thread: String::new(),
         live_provider: "codex".into(),
+        prepared_first_input: false,
     };
     assert_eq!(admit_return(&ready).0, ReturnAction::Deliver);
     let mut focused = ready.clone();

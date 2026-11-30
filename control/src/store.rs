@@ -1981,7 +1981,7 @@ impl Store {
         notification_id: &str,
         payload_text: &str,
     ) -> Result<Notification> {
-        self.mark_notification_sending_to(notification_id, payload_text, "", "")
+        self.mark_notification_sending_to(notification_id, payload_text, "", "", "", 0)
     }
 
     /// Commit the possibly-sent marker for one actual recipient. The
@@ -1993,6 +1993,8 @@ impl Store {
         payload_text: &str,
         recipient_provider: &str,
         recipient_thread: &str,
+        attempt_id: &str,
+        connection_epoch: u64,
     ) -> Result<Notification> {
         self.require_writer()?;
         let tx = self
@@ -2072,7 +2074,12 @@ impl Store {
                 "no current continuation right".into(),
             ));
         }
-        let frozen_thread = if recipient_thread.is_empty() {
+        // A selected dsh with no reported id is unbound until its own stdout
+        // session event. The Codex origin string is not filled in for it.
+        let recipient_pending = recipient_provider == "dsh" && recipient_thread.is_empty();
+        let frozen_thread = if recipient_pending {
+            String::new()
+        } else if recipient_thread.is_empty() {
             current.target_thread.clone()
         } else {
             recipient_thread.to_string()
@@ -2105,6 +2112,9 @@ impl Store {
                     "origin_thread": current.target_thread,
                     "recipient_thread": frozen_thread,
                     "recipient_provider": recipient_provider,
+                    "recipient_pending": recipient_pending,
+                    "attempt_id": attempt_id,
+                    "connection_epoch": connection_epoch,
                 }),
                 json!({
                     "possibly_sent": true,
@@ -2113,6 +2123,9 @@ impl Store {
                     "automatic_retry": false,
                     "recipient_thread": frozen_thread,
                     "recipient_provider": recipient_provider,
+                    "recipient_pending": recipient_pending,
+                    "attempt_id": attempt_id,
+                    "connection_epoch": connection_epoch,
                 }),
             )
             .into_event(),
@@ -3100,10 +3113,55 @@ impl Store {
             && confirmed.origin_thread_id == notification.target_thread
             && notification.target_connection == format!("logical:{}", confirmed.logical_session_id))
     }
+}
 
-    pub fn frozen_send_recipient(&self, work_id: &str, notification_id: &str) -> Result<Option<(String, String)>> {
+/// Recipient frozen at send. `Unbound` is a dsh first input whose native id
+/// has not been reported yet. It is not the Codex origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipientFreeze {
+    Unbound,
+    Bound { thread: String, provider: String },
+}
+
+impl Store {
+    pub fn frozen_send_recipient(&self, work_id: &str, notification_id: &str) -> Result<Option<RecipientFreeze>> {
+        let Some((refs, payload)) = self.latest_send_event(work_id, notification_id)? else {
+            return Ok(None);
+        };
+        let thread = payload.get("recipient_thread").and_then(|item| item.as_str())
+            .or_else(|| refs.get("recipient_thread").and_then(|item| item.as_str()))
+            .unwrap_or("");
+        let provider = payload.get("recipient_provider").and_then(|item| item.as_str())
+            .or_else(|| refs.get("recipient_provider").and_then(|item| item.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let pending = payload.get("recipient_pending").and_then(|item| item.as_bool()).unwrap_or(false)
+            || refs.get("recipient_pending").and_then(|item| item.as_bool()).unwrap_or(false);
+        if thread.is_empty() {
+            return Ok(pending.then_some(RecipientFreeze::Unbound));
+        }
+        Ok(Some(RecipientFreeze::Bound { thread: thread.to_string(), provider }))
+    }
+
+    fn frozen_send_stamp(&self, work_id: &str, notification_id: &str) -> Result<Option<(String, u64)>> {
+        let Some((refs, payload)) = self.latest_send_event(work_id, notification_id)? else {
+            return Ok(None);
+        };
+        let attempt = payload.get("attempt_id").and_then(|item| item.as_str())
+            .or_else(|| refs.get("attempt_id").and_then(|item| item.as_str()))
+            .unwrap_or("");
+        let epoch = payload.get("connection_epoch").and_then(|item| item.as_u64())
+            .or_else(|| refs.get("connection_epoch").and_then(|item| item.as_u64()))
+            .unwrap_or(0);
+        if attempt.is_empty() && epoch == 0 {
+            return Ok(None);
+        }
+        Ok(Some((attempt.to_string(), epoch)))
+    }
+
+    fn latest_send_event(&self, work_id: &str, notification_id: &str) -> Result<Option<(serde_json::Value, serde_json::Value)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT refs_json, payload_json FROM event WHERE work_id=?1 AND kind='notification.sending' ORDER BY rowid DESC",
+            "SELECT refs_json, payload_json FROM event WHERE work_id=?1 AND kind IN ('notification.sending','notification.recipient') ORDER BY rowid DESC",
         )?;
         let rows = stmt.query_map(params![work_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
         for row in rows {
@@ -3113,19 +3171,75 @@ impl Store {
                 continue;
             }
             let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap_or(serde_json::Value::Null);
-            let thread = payload.get("recipient_thread").and_then(|item| item.as_str())
-                .or_else(|| refs.get("recipient_thread").and_then(|item| item.as_str()))
-                .unwrap_or("");
-            if thread.is_empty() {
-                return Ok(None);
-            }
-            let provider = payload.get("recipient_provider").and_then(|item| item.as_str())
-                .or_else(|| refs.get("recipient_provider").and_then(|item| item.as_str()))
-                .unwrap_or("")
-                .to_string();
-            return Ok(Some((thread.to_string(), provider)));
+            return Ok(Some((refs, payload)));
         }
         Ok(None)
+    }
+
+    /// The stdout session id of a dsh whose first input was already committed.
+    /// The id must be the one the process reported. The Codex origin string
+    /// and any other generation or attempt are refused.
+    pub fn attach_pending_recipient(
+        &mut self,
+        notification_id: &str,
+        thread_id: &str,
+        provider: &str,
+        attempt_id: &str,
+        connection_epoch: u64,
+    ) -> Result<()> {
+        self.require_writer()?;
+        if thread_id.is_empty() || provider != "dsh" || attempt_id.is_empty() || connection_epoch == 0 {
+            return Err(ControlError::Authority("dsh session attach needs the reported id, provider, attempt and generation".into()));
+        }
+        let notification = self.load_notification(notification_id)?
+            .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
+        if notification.state != notification_state::SENDING {
+            return Err(ControlError::Conflict("only a sending return can attach its dsh session".into()));
+        }
+        if thread_id == notification.target_thread {
+            return Err(ControlError::Authority("a dsh id that repeats the Codex origin is not this session".into()));
+        }
+        let Some((refs, payload)) = self.latest_send_event(&notification.work_id, notification_id)? else {
+            return Err(ControlError::Conflict("sending return has no recipient record".into()));
+        };
+        let pending = payload.get("recipient_pending").and_then(|item| item.as_bool()).unwrap_or(false);
+        if !pending {
+            return Err(ControlError::Conflict("dsh session is already attached".into()));
+        }
+        let frozen_attempt = payload.get("attempt_id").and_then(|item| item.as_str()).unwrap_or("");
+        let frozen_epoch = payload.get("connection_epoch").and_then(|item| item.as_u64()).unwrap_or(0);
+        if frozen_attempt != attempt_id || frozen_epoch != connection_epoch {
+            return Err(ControlError::Authority("dsh session event does not match the committed attempt and generation".into()));
+        }
+        let _ = refs;
+        insert_event(
+            &self.conn,
+            &EventDraft::host(
+                &notification.work_id,
+                "notification.recipient",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                json!({
+                    "notification_id": notification.id,
+                    "origin_thread": notification.target_thread,
+                    "recipient_thread": thread_id,
+                    "recipient_provider": provider,
+                    "recipient_pending": false,
+                    "attempt_id": attempt_id,
+                    "connection_epoch": connection_epoch,
+                }),
+                json!({
+                    "recipient_thread": thread_id,
+                    "recipient_provider": provider,
+                    "recipient_pending": false,
+                    "attempt_id": attempt_id,
+                    "connection_epoch": connection_epoch,
+                    "source": "stdout_session",
+                }),
+            )
+            .into_event(),
+        )?;
+        Ok(())
     }
 
     fn continuation_recipient_ok(
@@ -3136,24 +3250,35 @@ impl Store {
         provider: &str,
         attempt_id: &str,
     ) -> Result<()> {
-        if let Some((frozen_thread, frozen_provider)) = self.frozen_send_recipient(&notification.work_id, &notification.id)? {
-            if thread_id != frozen_thread {
-                return Err(ControlError::Authority("original thread cannot acknowledge a replacement send".into()));
+        match self.frozen_send_recipient(&notification.work_id, &notification.id)? {
+            Some(RecipientFreeze::Unbound) => {
+                return Err(ControlError::Authority("dsh session is not attached; the origin cannot acknowledge this send".into()));
             }
-            let coincident = frozen_thread == notification.target_thread && frozen_provider == "dsh";
-            if coincident && provider != "dsh" {
-                return Err(ControlError::Authority("a different provider with the same native id is not the dsh recipient".into()));
-            }
-            if !frozen_provider.is_empty() && !provider.is_empty() && provider != frozen_provider {
-                return Err(ControlError::Authority("return receipt provider does not match the frozen recipient".into()));
-            }
-            if turn_id.is_empty() {
-                if frozen_provider == "dsh" && provider == "dsh" && !attempt_id.is_empty() {
-                    return Ok(());
+            Some(RecipientFreeze::Bound { thread: frozen_thread, provider: frozen_provider }) => {
+                if thread_id != frozen_thread {
+                    return Err(ControlError::Authority("original thread cannot acknowledge a replacement send".into()));
                 }
-                return Err(ControlError::Authority("native continuation requires a real turn id".into()));
+                let coincident = frozen_thread == notification.target_thread && frozen_provider == "dsh";
+                if coincident && provider != "dsh" {
+                    return Err(ControlError::Authority("a different provider with the same native id is not the dsh recipient".into()));
+                }
+                if !frozen_provider.is_empty() && !provider.is_empty() && provider != frozen_provider {
+                    return Err(ControlError::Authority("return receipt provider does not match the frozen recipient".into()));
+                }
+                if let Some((frozen_attempt, _)) = self.frozen_send_stamp(&notification.work_id, &notification.id)? {
+                    if !attempt_id.is_empty() && frozen_attempt != attempt_id {
+                        return Err(ControlError::Authority("return receipt is for another addressed attempt".into()));
+                    }
+                }
+                if turn_id.is_empty() {
+                    if frozen_provider == "dsh" && provider == "dsh" && !attempt_id.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(ControlError::Authority("native continuation requires a real turn id".into()));
+                }
+                return Ok(());
             }
-            return Ok(());
+            None => {}
         }
         if turn_id.is_empty() {
             return Err(ControlError::Authority("native continuation requires a real turn id".into()));
@@ -3192,6 +3317,11 @@ impl Store {
         let notification = self.load_notification(notification_id)?
             .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
         self.continuation_recipient_ok(&notification, thread_id, turn_id, provider, attempt_id)?;
+        if let Some((_, frozen_epoch)) = self.frozen_send_stamp(&notification.work_id, &notification.id)? {
+            if frozen_epoch != 0 && connection_epoch != frozen_epoch {
+                return Err(ControlError::Authority("return receipt is for another backend generation".into()));
+            }
+        }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: Notification = tx.query_row(
             "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\

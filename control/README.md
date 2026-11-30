@@ -1,6 +1,6 @@
 # fractal-control
 
-Control records assignments and addressed results for the [execution host](../execution/README.md). The selected-session route binds the return to the original native thread. A test with an inert worker exercised the real RunOutcome through one Prompt. A live return with another tab in focus is still unverified. Current decisions and acceptance evidence are available through the [main2 entry](../../../main2/repo/paper/ENTRY.md).
+Control records assignments, grants, results and delivery receipts for the [execution host](../execution/README.md). Current product decisions and acceptance evidence are available through the [development entry](../../../main2/repo/paper/ENTRY.md).
 
 ## Supported scope
 
@@ -10,11 +10,7 @@ supplies `fractal_delegate`; the host-owned connection and native
 thread/turn/call envelope identify the caller. Arguments cannot issue
 permission.
 
-Addressed return does not open that private thread. The host records the
-selected ordinary Codex thread as the immutable return target, runs official
-dsh, and later sends one turn on that same thread. Grok and dsh are not
-return primaries. A missing or different thread is refused or blocked before
-a fresh thread is created.
+For an addressed assignment, Control records the logical work, original Codex thread, grant and revision. A confirmed Codex → dsh switch in that same work can authorize the dsh receiver for its pending result. If the child finishes before the first user input to dsh, its result can start that receiver. Control records the attempt and connection epoch before delivery, then binds the native ID reported by dsh. Reading an earlier stored result after a change of binding requires its own grant.
 
 The earlier native proof used Codex 0.167.1 and the subsequent protocol comparison used 0.167.2.
 The [version register](../../../main2/repo/paper/03-canons/VERSIONS.md) identifies the current
@@ -65,8 +61,7 @@ Changing source during preflight is an inspection limit, not proof of schema
 corruption; observer failure does not authorize a new effect or replay.
 
 The grant freezes project root, worker filesystem right, task, destination,
-assignment limit and return right. Immutable assignment fixes the native
-target. Same ID/different payload conflicts; same intent/new ID reuses without
+assignment limit and return right. The assignment preserves the original native recipient. Same ID/different payload conflicts; same intent/new ID reuses without
 dispatch. Primary/worker presend and return possibly-sent records precede
 effects. Crash/ack loss stays Unknown. Existing primary intent cannot replay.
 Result and pending notification commit atomically. Stale/late contributions

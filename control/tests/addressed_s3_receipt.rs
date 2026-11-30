@@ -133,6 +133,7 @@ fn ready(notification_state: &str) -> ReturnQuery {
         host_authority: true,
         authorized_replacement_thread: String::new(),
         live_provider: "codex".into(),
+        prepared_first_input: false,
     }
 }
 

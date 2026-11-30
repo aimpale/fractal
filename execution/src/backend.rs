@@ -2094,7 +2094,9 @@ fn spawn_command(
     // `\\?\C:\…` working directory and starts in C:\Windows instead. The launch
     // therefore gets a verified plain drive spelling, and a share the shell
     // cannot hold is refused rather than run in the wrong folder.
-    if provider == "dsh" {
+    let batch_launcher = program.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if provider == "dsh" && batch_launcher {
         cwd_path = shell_launch_cwd(&cwd_path)?;
     }
     let mut spec = NativeProcessSpec::new(program, cwd_path);

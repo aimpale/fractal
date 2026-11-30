@@ -26,7 +26,7 @@ pub static PROVIDER_ROUTES: &[ProviderRoute] = &[
         worker: "dsh",
         status: "supported",
         native_return: "existing_thread_turn_start",
-        detail: "selected ordinary Codex with the thread already attached; official dsh worker; one later turn/start on that same thread",
+        detail: "selected Codex thread issues the assignment to dsh. The result returns once to the authorized receiver of that logical session",
     },
     ProviderRoute {
         primary: "grok",
@@ -40,7 +40,7 @@ pub static PROVIDER_ROUTES: &[ProviderRoute] = &[
         worker: "dsh",
         status: "unsupported",
         native_return: "none",
-        detail: "dsh is the worker of the first gate, not a return primary; refused before a grant or a process",
+        detail: "a new addressed assignment requires a selected Codex issuer. A switched dsh may receive an existing result",
     },
     ProviderRoute {
         primary: "codex",
@@ -134,7 +134,7 @@ pub fn assess(q: &RouteQuery) -> RouteKind {
         "dsh" => {
             return refused(
                 "dsh_primary_return_unsupported",
-                "dsh cannot be the return primary of this gate; it is only the official worker; no grant and no process",
+                "a new addressed assignment requires a selected Codex issuer. No grant was issued or process started",
             );
         }
         "codex" => {}
@@ -220,6 +220,10 @@ pub struct ReturnQuery {
     /// Provider of the live binding. `dsh` is never the frozen Codex origin,
     /// even when the native id string is the same.
     pub live_provider: String,
+    /// The selected dsh has no native id yet. The pending result is its first
+    /// input, bound to the logical work rather than to a thread that does not
+    /// exist. A non-empty live thread never uses this admission.
+    pub prepared_first_input: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,7 +265,14 @@ pub fn admit_return(q: &ReturnQuery) -> (ReturnAction, String) {
         && replacement != q.target_thread
         && q.live_thread == replacement
         && (live_provider.is_empty() || live_provider == "dsh");
-    if !same_origin && !confirmed_replacement {
+    // First input of a selected dsh whose own id has not been reported.
+    // An empty thread is not permission to open some other thread.
+    let prepared_first = q.prepared_first_input
+        && live_provider == "dsh"
+        && q.live_thread.is_empty()
+        && replacement.is_empty()
+        && !q.target_thread.is_empty();
+    if !same_origin && !confirmed_replacement && !prepared_first {
         return (
             ReturnAction::Block,
             "native thread does not match the frozen primary; a fresh thread is not started".into(),
@@ -334,6 +345,7 @@ mod tests {
             host_authority: true,
             authorized_replacement_thread: String::new(),
             live_provider: "codex".into(),
+            prepared_first_input: false,
         }
     }
 
@@ -492,5 +504,15 @@ mod tests {
         let mut forged = eligible();
         forged.host_authority = false;
         assert_eq!(admit_return(&forged).0, ReturnAction::Block);
+        let mut first = eligible();
+        first.live_thread.clear();
+        first.live_provider = "dsh".into();
+        first.prepared_first_input = true;
+        assert_eq!(admit_return(&first).0, ReturnAction::Deliver);
+        first.live_thread = "thread-a".into();
+        assert_eq!(admit_return(&first).0, ReturnAction::Block);
+        first.live_thread.clear();
+        first.live_provider = "codex".into();
+        assert_eq!(admit_return(&first).0, ReturnAction::Block);
     }
 }

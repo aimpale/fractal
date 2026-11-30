@@ -77,7 +77,21 @@ pub enum BridgeCommand {
         /// already confirmed replacement dsh thread and is never written over
         /// the origin.
         replacement_thread: String,
+        /// Selected dsh has no native id yet; the result is its first input.
+        prepared_first_input: bool,
+        /// Host-owned backend generation the first input is bound to.
+        connection_epoch: u64,
         reply: Sender<ReturnPermit>,
+    },
+    /// The dsh process reported its own session id for a first input that was
+    /// already committed. Does not invent an id and does not send again.
+    AttachReturnRecipient {
+        notification_id: String,
+        thread_id: String,
+        provider: String,
+        attempt_id: String,
+        connection_epoch: u64,
+        reply: Sender<Result<(), String>>,
     },
     /// Record one confirmed Codex→dsh binding. Does not send the result.
     ConfirmAddressedReplacement {
@@ -407,9 +421,15 @@ fn bridge_loop(home: PathBuf, rx: Receiver<BridgeCommand>, tx: Sender<BridgeEven
                     }
                 }
             }
-            BridgeCommand::CommitReturn { work_id, logical_session_id, native_thread_id, primary_idle, pending_permission, binding_attached, criteria, replacement_thread, reply } => {
-                let permit = commit_return(&mut owner, &work_id, &logical_session_id, &native_thread_id, primary_idle, pending_permission, binding_attached, &criteria, &replacement_thread);
+            BridgeCommand::CommitReturn { work_id, logical_session_id, native_thread_id, primary_idle, pending_permission, binding_attached, criteria, replacement_thread, prepared_first_input, connection_epoch, reply } => {
+                let permit = commit_return(&mut owner, &work_id, &logical_session_id, &native_thread_id, primary_idle, pending_permission, binding_attached, &criteria, &replacement_thread, prepared_first_input, connection_epoch);
                 let _ = reply.send(permit);
+            }
+            BridgeCommand::AttachReturnRecipient { notification_id, thread_id, provider, attempt_id, connection_epoch, reply } => {
+                let result = owner.store_mut()
+                    .attach_pending_recipient(&notification_id, &thread_id, &provider, &attempt_id, connection_epoch)
+                    .map_err(control_detail);
+                let _ = reply.send(result);
             }
             BridgeCommand::ConfirmAddressedReplacement { confirmation, reply } => {
                 let result = owner.store_mut().confirm_addressed_replacement(&confirmation).map_err(control_detail);
@@ -510,6 +530,8 @@ fn commit_return(
     attached: bool,
     criteria: &str,
     replacement: &str,
+    prepared_first: bool,
+    connection_epoch: u64,
 ) -> ReturnPermit {
     use fractal_control::model::revision_state;
     use fractal_control::route::{admit_return, ReturnAction, ReturnQuery};
@@ -549,7 +571,14 @@ fn commit_return(
             return ReturnPermit::Block("replacement is not the confirmed binding for this grant and origin; no send".into());
         }
     }
-    let live_thread = if replacement.is_empty() { thread.to_string() } else { replacement.to_string() };
+    let prepared_first = prepared_first && replacement.is_empty();
+    let live_thread = if prepared_first {
+        String::new()
+    } else if replacement.is_empty() {
+        thread.to_string()
+    } else {
+        replacement.to_string()
+    };
     let query = ReturnQuery {
         notification_state: note.state.clone(),
         target_session: session.to_string(),
@@ -567,7 +596,8 @@ fn commit_return(
         continuation_right: grant.as_ref().map(|g| g.continuation && g.revoked_at_ms.is_none()).unwrap_or(false),
         host_authority: true,
         authorized_replacement_thread: if replacement.is_empty() { String::new() } else { replacement.to_string() },
-        live_provider: if replacement.is_empty() { "codex".into() } else { "dsh".into() },
+        live_provider: if prepared_first || !replacement.is_empty() { "dsh".into() } else { "codex".into() },
+        prepared_first_input: prepared_first,
     };
     let note_id = note.id.clone();
     let reference = serde_json::json!({
@@ -583,13 +613,21 @@ fn commit_return(
         (ReturnAction::Deliver, _) => match owner.store_mut().mark_notification_sending_to(
             &note_id,
             &payload,
-            if replacement.is_empty() { "codex" } else { "dsh" },
-            if replacement.is_empty() { thread } else { replacement },
+            if prepared_first || !replacement.is_empty() { "dsh" } else { "codex" },
+            if prepared_first { "" } else if replacement.is_empty() { thread } else { replacement },
+            &format!("return-{note_id}"),
+            connection_epoch,
         ) {
             Ok(updated) => ReturnPermit::Deliver {
                 notification_id: updated.id,
                 payload: updated.payload_text,
-                thread_id: if replacement.is_empty() { updated.target_thread } else { live_thread },
+                thread_id: if prepared_first {
+                    String::new()
+                } else if replacement.is_empty() {
+                    updated.target_thread
+                } else {
+                    live_thread
+                },
             },
             Err(error) => ReturnPermit::NoRetry(error.to_string()),
         },
@@ -615,7 +653,12 @@ fn note_return_with(
     connection_epoch: u64,
 ) -> Result<String, String> {
     let notification = owner.store().load_notification(id).map_err(|error| error.to_string())?.ok_or("notification not found")?;
-    if !receipt_thread_allowed(owner, &notification, thread, provider)? {
+    let unbound = matches!(
+        owner.store().frozen_send_recipient(&notification.work_id, id).map_err(|error| error.to_string())?,
+        Some(fractal_control::store::RecipientFreeze::Unbound)
+    );
+    let unknown_before_attach = phase == "unknown" && unbound && thread.is_empty();
+    if !unknown_before_attach && !receipt_thread_allowed(owner, &notification, thread, provider)? {
         return Err("return receipt names a different native thread".into());
     }
     match phase {
@@ -646,17 +689,21 @@ fn note_return_with(
 }
 
 fn receipt_thread_allowed(owner: &Owner, notification: &fractal_control::model::Notification, thread: &str, provider: &str) -> Result<bool, String> {
-    if let Some((frozen_thread, frozen_provider)) = owner.store().frozen_send_recipient(&notification.work_id, &notification.id).map_err(|error| error.to_string())? {
-        if thread != frozen_thread {
-            return Ok(false);
+    match owner.store().frozen_send_recipient(&notification.work_id, &notification.id).map_err(|error| error.to_string())? {
+        Some(fractal_control::store::RecipientFreeze::Unbound) => return Ok(false),
+        Some(fractal_control::store::RecipientFreeze::Bound { thread: frozen_thread, provider: frozen_provider }) => {
+            if thread != frozen_thread {
+                return Ok(false);
+            }
+            if frozen_provider == "dsh" && frozen_thread == notification.target_thread && provider != "dsh" {
+                return Ok(false);
+            }
+            if !frozen_provider.is_empty() && !provider.is_empty() && provider != frozen_provider {
+                return Ok(false);
+            }
+            return Ok(true);
         }
-        if frozen_provider == "dsh" && frozen_thread == notification.target_thread && provider != "dsh" {
-            return Ok(false);
-        }
-        if !frozen_provider.is_empty() && !provider.is_empty() && provider != frozen_provider {
-            return Ok(false);
-        }
-        return Ok(true);
+        None => {}
     }
     if notification.target_thread == thread && provider != "dsh" {
         return Ok(true);
@@ -779,7 +826,7 @@ mod addressed_authority_tests {
     }
 
     fn permit(owner: &mut Owner, work_id: &str) -> ReturnPermit {
-        commit_return(owner, work_id, "session-a", "thread-a", true, false, true, "original success conditions", "")
+        commit_return(owner, work_id, "session-a", "thread-a", true, false, true, "original success conditions", "", false, 0)
     }
 
     #[test]
@@ -875,7 +922,7 @@ mod addressed_authority_tests {
         owner.store_mut().confirm_addressed_replacement(&confirmation(&work_id, &grant_id, "thread-dsh")).unwrap();
         assert_eq!(replacement_events(&owner, &work_id), 1);
         let ReturnPermit::Deliver { thread_id, payload, .. } = commit_return(
-            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh",
+            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0,
         ) else { panic!("replacement was not delivered") };
         assert_eq!(thread_id, "thread-dsh");
         assert!(payload.contains("bounded worker contribution"));
@@ -890,7 +937,7 @@ mod addressed_authority_tests {
         assert_eq!(grant.revision, before.revision);
         assert!(grant.revoked_at_ms.is_none());
         assert!(matches!(
-            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh"),
+            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0),
             ReturnPermit::NoRetry(_)
         ));
         assert_eq!(replacement_events(&owner, &work_id), 1);
@@ -907,7 +954,7 @@ mod addressed_authority_tests {
         let (_temp, mut owner, work_id, note) = ready();
         let grant_id = owner.inspect(&work_id).unwrap().grants[0].id.clone();
         let blocked = commit_return(
-            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh",
+            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0,
         );
         assert!(matches!(blocked, ReturnPermit::Block(_)));
         assert!(owner.store().load_notification(&note).unwrap().unwrap().sending_at_ms.is_none());
@@ -927,7 +974,7 @@ mod addressed_authority_tests {
         assert_eq!(replacement_events(&owner, &work_id), 1);
         Owner::write_revoke_marker(owner.home(), &work_id, "revoke after confirm", "trusted-test").unwrap();
         let after_revoke = commit_return(
-            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh",
+            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0,
         );
         assert!(matches!(after_revoke, ReturnPermit::Block(_)));
         let row = owner.store().load_notification(&note).unwrap().unwrap();
@@ -942,19 +989,19 @@ mod addressed_authority_tests {
         assert!(owner.store().notifications_for_work(&work_id).unwrap().is_empty());
         let note = park(&mut owner, &work_id);
         let ReturnPermit::Deliver { thread_id, .. } = commit_return(
-            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh",
+            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0,
         ) else { panic!("later result was not delivered to the confirmed replacement") };
         assert_eq!(thread_id, "thread-dsh");
         assert_eq!(owner.store().load_notification(&note).unwrap().unwrap().target_thread, "thread-a");
         assert!(matches!(
-            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh"),
+            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0),
             ReturnPermit::NoRetry(_)
         ));
         assert_eq!(replacement_events(&owner, &work_id), 1);
         note_return(&mut owner, &note, "unknown", "thread-dsh", "", "send outcome unknown").unwrap();
         assert_eq!(owner.store().load_notification(&note).unwrap().unwrap().state, "unknown");
         assert!(matches!(
-            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh"),
+            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0),
             ReturnPermit::NoRetry(_)
         ));
     }
@@ -965,7 +1012,7 @@ mod addressed_authority_tests {
         let grant_id = owner.inspect(&work_id).unwrap().grants[0].id.clone();
         owner.store_mut().confirm_addressed_replacement(&confirmation(&work_id, &grant_id, "thread-dsh")).unwrap();
         let ReturnPermit::Deliver { thread_id, .. } = commit_return(
-            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh",
+            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0,
         ) else { panic!("dsh delivery was not committed") };
         assert_eq!(thread_id, "thread-dsh");
         let sending = owner.store().events_for_work(&work_id, 40).unwrap().into_iter().rev()
@@ -975,7 +1022,7 @@ mod addressed_authority_tests {
         assert!(note_return(&mut owner, &note, "completed", "thread-a", "", "").is_err());
         assert_eq!(owner.store().load_notification(&note).unwrap().unwrap().state, "sending");
         assert!(owner.store().continuation_for_notification(&note).unwrap().is_none());
-        let continuation = note_return_with(&mut owner, &note, "completed", "thread-dsh", "", "", "dsh", "return-note", 4).unwrap();
+        let continuation = note_return_with(&mut owner, &note, "completed", "thread-dsh", "", "", "dsh", &format!("return-{note}"), 4).unwrap();
         assert!(!continuation.is_empty());
         let stored = owner.store().load_notification(&note).unwrap().unwrap();
         assert_eq!(stored.state, "continued");
@@ -985,7 +1032,40 @@ mod addressed_authority_tests {
         assert_eq!(row.native_thread, "thread-dsh");
         assert_eq!(row.state, "completed");
         assert!(matches!(
-            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh"),
+            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "thread-dsh", false, 0),
+            ReturnPermit::NoRetry(_)
+        ));
+    }
+
+    #[test]
+    fn prepared_first_input_stays_unbound_until_the_reported_dsh_session() {
+        let (_temp, mut owner, work_id, note) = ready();
+        let ReturnPermit::Deliver { thread_id, payload, .. } = commit_return(
+            &mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "", true, 7,
+        ) else { panic!("the first dsh input was not committed") };
+        assert!(thread_id.is_empty(), "no native id is invented before stdout");
+        assert!(payload.contains("bounded worker contribution"));
+        let sending = owner.store().events_for_work(&work_id, 40).unwrap().into_iter().rev()
+            .find(|event| event.kind == "notification.sending").unwrap();
+        assert!(sending.payload_json.contains("\"recipient_pending\":true"), "{}", sending.payload_json);
+        assert!(sending.payload_json.contains("\"recipient_provider\":\"dsh\""), "{}", sending.payload_json);
+        assert!(sending.payload_json.contains("\"connection_epoch\":7"), "{}", sending.payload_json);
+        assert!(sending.payload_json.contains(&format!("\"attempt_id\":\"return-{note}\"")), "{}", sending.payload_json);
+        assert_eq!(owner.store().load_notification(&note).unwrap().unwrap().target_thread, "thread-a");
+        assert!(note_return(&mut owner, &note, "completed", "thread-a", "turn", "").is_err());
+        assert!(note_return_with(&mut owner, &note, "completed", "dsh-from-stdout", "", "", "dsh", &format!("return-{note}"), 7).is_err());
+        assert!(owner.store_mut().attach_pending_recipient(&note, "thread-a", "dsh", &format!("return-{note}"), 7).is_err());
+        assert!(owner.store_mut().attach_pending_recipient(&note, "dsh-from-stdout", "dsh", "other-attempt", 7).is_err());
+        assert!(owner.store_mut().attach_pending_recipient(&note, "dsh-from-stdout", "dsh", &format!("return-{note}"), 3).is_err());
+        owner.store_mut().attach_pending_recipient(&note, "dsh-from-stdout", "dsh", &format!("return-{note}"), 7).unwrap();
+        assert!(note_return_with(&mut owner, &note, "completed", "thread-a", "", "", "dsh", &format!("return-{note}"), 7).is_err());
+        let continuation = note_return_with(&mut owner, &note, "completed", "dsh-from-stdout", "", "", "dsh", &format!("return-{note}"), 7).unwrap();
+        assert!(!continuation.is_empty());
+        let row = owner.store().continuation_for_notification(&note).unwrap().unwrap();
+        assert!(row.turn_id.is_empty());
+        assert_eq!(row.native_thread, "dsh-from-stdout");
+        assert!(matches!(
+            commit_return(&mut owner, &work_id, "session-a", "thread-a", true, false, true, "original success conditions", "", true, 7),
             ReturnPermit::NoRetry(_)
         ));
     }
