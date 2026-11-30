@@ -333,6 +333,8 @@ fn frozen_return_ignores_the_focused_viewer() {
         current_revision: 1,
         continuation_right: true,
         host_authority: true,
+        authorized_replacement_thread: String::new(),
+        live_provider: "codex".into(),
     };
     assert_eq!(admit_return(&ready).0, ReturnAction::Deliver);
     let mut focused = ready.clone();

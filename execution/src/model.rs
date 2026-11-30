@@ -11,6 +11,8 @@ pub const MODE_CODEX_DSH_PRIVATE_V1: &str = "codex-dsh-private-v1";
 /// Must stay equal to `fractal_control::route::MODE_ADDRESSED`.
 pub const MODE_ADDRESSED_RETURN_V1: &str = "addressed-return-v1";
 
+pub use fractal_control::model::{ConfirmedAddressedReplacement, ResultRef};
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -134,6 +136,27 @@ pub struct Project {
     pub active_session: Option<String>,
 }
 
+/// Facts a verified ordinary provider switch replaced. The old provider and
+/// native thread stay restorable until the new route confirms its own id; the
+/// continuation is bounded session history handed to the new adapter with the
+/// next explicit ordinary input. It never carries a native thread address.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SwitchOrigin {
+    pub provider: String,
+    pub native_session_id: Option<String>,
+    /// Requested native mode of the replaced binding. It is not a verified
+    /// dsh effect, so the active session clears it and only a rollback or a
+    /// switch back restores it.
+    pub requested_mode: String,
+    /// Provider-specific model and effort selection of the replaced binding.
+    /// They are not dsh settings, so the active session clears them until dsh
+    /// reports its own; a rollback or a switch back restores them.
+    pub model: String,
+    pub effort: String,
+    pub continuation: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Session {
@@ -149,6 +172,10 @@ pub struct Session {
     /// written ordinary input yet. Such a binding is never resumed blindly.
     #[serde(default)]
     pub native_binding_provisional: bool,
+    /// Set by a verified ordinary provider switch; `None` means this logical
+    /// session still owns its original binding.
+    #[serde(default)]
+    pub switch_origin: Option<SwitchOrigin>,
     /// Durable current hosted-terminal metadata. Raw VT/token is never stored.
     #[serde(default)]
     pub terminal_id: String,
@@ -172,6 +199,11 @@ pub struct Session {
     pub last_sent: Option<SentTurn>,
     /// A native session-wide approval may outlive this process binding.
     pub permission_scope_expanded: bool,
+    /// The one dsh preset a verified switch derived from the confirmed Codex
+    /// scope. Empty means no switch decided one; dsh is never launched with a
+    /// preset that was not mapped from a confirmed origin scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_permission: Option<String>,
     pub config_revision: u64,
     pub requested_mode: String,
     pub attachments: Vec<StoredAttachment>,
@@ -456,6 +488,7 @@ impl Session {
             native_session_id: None,
             native_thread_history: Vec::new(),
             native_binding_provisional: false,
+            switch_origin: None,
             terminal_id: String::new(),
             terminal_alive: false,
             terminal_background: false,
@@ -470,6 +503,7 @@ impl Session {
             last_outcome: None,
             last_sent: None,
             permission_scope_expanded: false,
+            dsh_permission: None,
             config_revision: 0,
             requested_mode: String::new(),
             attachments: Vec::new(),
@@ -629,6 +663,26 @@ pub struct WorkRecord {
     pub return_kind: String,
     /// Host attempt id of a return turn already handed to the adapter.
     pub return_attempt: String,
+    /// Grant captured at issue. Empty on rows written before this field existed.
+    pub grant_id: String,
+    /// Confirmed replacement dsh thread. Empty until the switch hook records it.
+    pub replacement_thread_id: String,
+    pub replacement_grant_id: String,
+    pub replacement_revision: u64,
+    pub replacement_confirmed: bool,
+    /// Provider frozen with the confirmed replacement. Empty until then.
+    pub replacement_provider: String,
+    /// Connection epoch of the binding that was handed the return prompt.
+    pub return_connection_epoch: u64,
+    /// Frozen native thread of a stored result observed by work.read.
+    pub stored_result_thread: String,
+    /// Provider of the binding that first read the stored result.
+    pub stored_result_provider: String,
+    /// Separate explicit read right for a previously stored result on a new binding.
+    pub prior_result_read_thread: String,
+    pub prior_result_read_provider: String,
+    pub prior_result_read_grant: String,
+    pub prior_result_read_revision: u64,
 }
 
 impl WorkRecord {

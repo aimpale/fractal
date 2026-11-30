@@ -23,6 +23,9 @@ pub const OP_SESSION_SELECT: &str = "session.select";
 pub const OP_SESSION_CLOSE: &str = "session.close";
 pub const OP_SESSION_PREPARE: &str = "session.prepare";
 pub const OP_SESSION_CONTINUE: &str = "session.continue";
+/// Verified ordinary switch of one logical session's live adapter. The session
+/// ID, messages, permissions and draft stay; the native binding is replaced.
+pub const OP_SESSION_SWITCH_PROVIDER: &str = "session.switch_provider";
 pub const OP_VIEWER_SAVE: &str = "viewer.save";
 pub const OP_PROJECT_LIST: &str = "project.list";
 pub const OP_PROJECT_CREATE: &str = "project.create";

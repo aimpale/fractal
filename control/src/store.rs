@@ -1981,6 +1981,19 @@ impl Store {
         notification_id: &str,
         payload_text: &str,
     ) -> Result<Notification> {
+        self.mark_notification_sending_to(notification_id, payload_text, "", "")
+    }
+
+    /// Commit the possibly-sent marker for one actual recipient. The
+    /// notification's frozen origin thread is not rewritten. `recipient_thread`
+    /// and `recipient_provider` are the binding the prompt is handed to.
+    pub fn mark_notification_sending_to(
+        &mut self,
+        notification_id: &str,
+        payload_text: &str,
+        recipient_provider: &str,
+        recipient_thread: &str,
+    ) -> Result<Notification> {
         self.require_writer()?;
         let tx = self
             .conn
@@ -2059,6 +2072,11 @@ impl Store {
                 "no current continuation right".into(),
             ));
         }
+        let frozen_thread = if recipient_thread.is_empty() {
+            current.target_thread.clone()
+        } else {
+            recipient_thread.to_string()
+        };
         let sending_at = now_ms();
         tx.execute(
             "UPDATE notification SET state=?1,sending_at_ms=?2,payload_text=?3,last_error=NULL \
@@ -2083,13 +2101,18 @@ impl Store {
                     "assignment_id": current.assignment_id,
                     "result_id": current.result_id,
                     "notification_id": current.id,
-                    "native_thread": current.target_thread,
+                    "native_thread": frozen_thread,
+                    "origin_thread": current.target_thread,
+                    "recipient_thread": frozen_thread,
+                    "recipient_provider": recipient_provider,
                 }),
                 json!({
                     "possibly_sent": true,
                     "delivery_id": current.delivery_id,
                     "payload_sha256": sha256_hex(payload_text.as_bytes()),
-                    "automatic_retry": false
+                    "automatic_retry": false,
+                    "recipient_thread": frozen_thread,
+                    "recipient_provider": recipient_provider,
                 }),
             )
             .into_event(),
@@ -2103,6 +2126,309 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Record that one free replacement dsh may receive the pending child
+    /// result of this logical parent. The assignment origin, notification
+    /// target, grant and revision are not rewritten. A second identical
+    /// confirmation is a no-op; a different thread is refused.
+    pub fn confirm_addressed_replacement(
+        &mut self,
+        confirmation: &ConfirmedAddressedReplacement,
+    ) -> Result<()> {
+        self.require_writer()?;
+        self.validate_replacement_confirmation(confirmation)?;
+        if let Some(existing) = self.latest_replacement(&confirmation.work_id)? {
+            if &existing == confirmation {
+                return Ok(());
+            }
+            return Err(ControlError::Conflict(
+                "a different replacement is already confirmed; arbitrary retarget was refused".into(),
+            ));
+        }
+        let inflight: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM notification WHERE work_id=?1 AND state IN \
+             ('sending','unknown','accepted','observed','continued')",
+            params![confirmation.work_id],
+            |row| row.get(0),
+        )?;
+        if inflight != 0 {
+            return Err(ControlError::Conflict(
+                "return already left pending; confirmation cannot retarget it".into(),
+            ));
+        }
+        self.insert_event(EventDraft::host(
+            &confirmation.work_id,
+            KIND_REPLACEMENT_CONFIRMED,
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            json!({
+                "work_id": confirmation.work_id,
+                "grant_id": confirmation.grant_id,
+                "revision": confirmation.revision,
+                "origin_thread": confirmation.origin_thread_id,
+                "logical_session_id": confirmation.logical_session_id,
+            }),
+            serde_json::to_value(confirmation).map_err(|error| ControlError::Protocol(error.to_string()))?,
+        ))?;
+        Ok(())
+    }
+
+    /// The latest confirmation, or `None` when it is absent or no longer
+    /// matches the current grant, revision and frozen origin.
+    pub fn confirmed_replacement(
+        &self,
+        work_id: &str,
+    ) -> Result<Option<ConfirmedAddressedReplacement>> {
+        let Some(confirmation) = self.latest_replacement(work_id)? else {
+            return Ok(None);
+        };
+        match self.validate_replacement_confirmation(&confirmation) {
+            Ok(()) => Ok(Some(confirmation)),
+            Err(ControlError::Authority(_)) | Err(ControlError::Conflict(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Explicit right to read one previously stored result on a new native
+    /// binding. The frozen delivery target is unchanged, and this call does
+    /// not copy the result body into a second row.
+    pub fn authorize_prior_result_read(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        live_thread: &str,
+    ) -> Result<ResultRef> {
+        self.authorize_prior_result_read_for(delivery_id, recipient_id, live_thread, "")
+    }
+
+    /// Same as [`Self::authorize_prior_result_read`], and the grant names the
+    /// live provider. A later read on another provider, including one whose
+    /// native id string matches, is a different request.
+    pub fn authorize_prior_result_read_for(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        live_thread: &str,
+        live_provider: &str,
+    ) -> Result<ResultRef> {
+        self.require_writer()?;
+        let current = self
+            .load_addressed_delivery(delivery_id)?
+            .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
+        if current.recipient_id != recipient_id {
+            return Err(ControlError::Authority("not_recipient".into()));
+        }
+        if live_thread.trim().is_empty() || live_thread.len() > 500 {
+            return Err(ControlError::Authority("prior_result_unauthorized".into()));
+        }
+        let result = self.load_result_row(&current.result_id)?;
+        let reference = result.result_ref(current.attempt_id.clone());
+        if live_thread == current.target_thread && (live_provider.is_empty() || live_provider == "codex") {
+            return Ok(reference);
+        }
+        self.revalidate_prior_grant(&current)?;
+        if self.prior_result_read_authorized_for(delivery_id, live_thread, live_provider)? {
+            return Ok(reference);
+        }
+        self.insert_event(EventDraft::host(
+            &current.work_id,
+            KIND_PRIOR_RESULT_READ,
+            "control/owner",
+            env!("CARGO_PKG_VERSION"),
+            json!({
+                "work_id": current.work_id,
+                "delivery_id": current.id,
+                "result_id": current.result_id,
+                "grant_id": current.grant_id,
+                "recipient_revision": current.recipient_revision,
+            }),
+            json!({
+                "delivery_id": current.id,
+                "recipient_id": current.recipient_id,
+                "target_connection": current.target_connection,
+                "thread": live_thread,
+                "provider": live_provider,
+                "grant_id": current.grant_id,
+                "revision": current.recipient_revision,
+                "result_id": current.result_id,
+            }),
+        ))?;
+        Ok(reference)
+    }
+
+    /// Whether `live_thread` is the latest explicit read grant for this
+    /// delivery and that grant is still current. The frozen target does not
+    /// need this grant.
+    pub fn prior_result_read_authorized(&self, delivery_id: &str, live_thread: &str) -> Result<bool> {
+        self.prior_result_read_authorized_for(delivery_id, live_thread, "")
+    }
+
+    pub fn prior_result_read_authorized_for(
+        &self,
+        delivery_id: &str,
+        live_thread: &str,
+        live_provider: &str,
+    ) -> Result<bool> {
+        let Some(delivery) = self.load_addressed_delivery(delivery_id)? else {
+            return Ok(false);
+        };
+        let Some((thread, provider)) = self.latest_prior_read(&delivery.work_id, delivery_id)? else {
+            return Ok(false);
+        };
+        if thread != live_thread {
+            return Ok(false);
+        }
+        if live_provider != provider {
+            return Ok(false);
+        }
+        match self.revalidate_prior_grant(&delivery) {
+            Ok(()) => Ok(true),
+            Err(ControlError::Authority(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn validate_replacement_confirmation(&self, confirmation: &ConfirmedAddressedReplacement) -> Result<()> {
+        let origin = confirmation.origin_thread_id.trim();
+        let replacement = confirmation.replacement_thread_id.trim();
+        let session = confirmation.logical_session_id.trim();
+        if confirmation.work_id.trim().is_empty()
+            || session.is_empty()
+            || session.len() > 200
+            || origin.is_empty()
+            || origin.len() > 500
+            || replacement.is_empty()
+            || replacement.len() > 500
+            || replacement == origin
+            || confirmation.replacement_provider != "dsh"
+            || confirmation.grant_id.trim().is_empty()
+        {
+            return Err(ControlError::Authority(
+                "replacement confirmation is incomplete or names the frozen origin".into(),
+            ));
+        }
+        let work = self
+            .load_work(&confirmation.work_id)?
+            .ok_or_else(|| ControlError::NotFound("replacement work not found".into()))?;
+        if work.revoked_at_ms.is_some() {
+            return Err(ControlError::Authority("work is revoked; replacement was not confirmed".into()));
+        }
+        let current = self
+            .load_current_revision(&confirmation.work_id)?
+            .ok_or_else(|| ControlError::NotFound("replacement revision not found".into()))?;
+        if current.revision != confirmation.revision || current.state != revision_state::OPEN {
+            return Err(ControlError::Authority("revision is no longer current".into()));
+        }
+        let grant = self
+            .load_grant(&confirmation.grant_id)?
+            .ok_or_else(|| ControlError::NotFound("replacement grant not found".into()))?;
+        if grant.work_id != confirmation.work_id
+            || grant.revision != confirmation.revision
+            || grant.revoked_at_ms.is_some()
+            || !grant.continuation
+        {
+            return Err(ControlError::Authority(
+                "grant/revision is not the current continuation right".into(),
+            ));
+        }
+        let connection = format!("logical:{session}");
+        let origin_bindings: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM binding WHERE work_id=?1 AND rev=?2 AND connection_id=?3 AND thread_id=?4",
+            params![confirmation.work_id, confirmation.revision as i64, connection, origin],
+            |row| row.get(0),
+        )?;
+        if origin_bindings == 0 {
+            return Err(ControlError::Authority(
+                "origin binding does not match the frozen primary".into(),
+            ));
+        }
+        let foreign_origin: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM assignment WHERE work_id=?1 AND origin_thread<>?2",
+            params![confirmation.work_id, origin],
+            |row| row.get(0),
+        )?;
+        if foreign_origin != 0 {
+            return Err(ControlError::Authority("assignment origin thread is immutable".into()));
+        }
+        let foreign_target: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM notification WHERE work_id=?1 AND target_thread<>?2",
+            params![confirmation.work_id, origin],
+            |row| row.get(0),
+        )?;
+        if foreign_target != 0 {
+            return Err(ControlError::Authority("notification origin thread is immutable".into()));
+        }
+        Ok(())
+    }
+
+    fn latest_replacement(&self, work_id: &str) -> Result<Option<ConfirmedAddressedReplacement>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM event WHERE work_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(params![work_id, KIND_REPLACEMENT_CONFIRMED], |row| row.get(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw).map(Some).map_err(|error| ControlError::Protocol(error.to_string()))
+    }
+
+    fn latest_prior_read(&self, work_id: &str, delivery_id: &str) -> Result<Option<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM event WHERE work_id=?1 AND kind=?2 ORDER BY rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![work_id, KIND_PRIOR_RESULT_READ], |row| row.get::<_, String>(0))?;
+        for raw in rows {
+            let value: serde_json::Value = serde_json::from_str(&raw?).unwrap_or(serde_json::Value::Null);
+            if value.get("delivery_id").and_then(|item| item.as_str()) == Some(delivery_id) {
+                let thread = value.get("thread").and_then(|item| item.as_str()).unwrap_or("").to_string();
+                let provider = value.get("provider").and_then(|item| item.as_str()).unwrap_or("").to_string();
+                return Ok(Some((thread, provider)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn revalidate_prior_grant(&self, delivery: &AddressedDelivery) -> Result<()> {
+        if delivery.grant_id.trim().is_empty() {
+            return Err(ControlError::Authority("prior_result_unauthorized".into()));
+        }
+        let grant = self.load_grant(&delivery.grant_id)?.ok_or_else(|| {
+            ControlError::Authority("prior_result_unauthorized".into())
+        })?;
+        if grant.revoked_at_ms.is_some()
+            || grant.work_id != delivery.recipient_work_id
+            || grant.revision != delivery.recipient_revision
+        {
+            return Err(ControlError::Authority("prior_result_unauthorized".into()));
+        }
+        let revision = self.load_current_revision(&delivery.recipient_work_id)?.ok_or_else(|| {
+            ControlError::Authority("prior_result_unauthorized".into())
+        })?;
+        if revision.revision != delivery.recipient_revision || revision.state != revision_state::OPEN {
+            return Err(ControlError::Authority("prior_result_unauthorized".into()));
+        }
+        let work = self.load_work(&delivery.recipient_work_id)?.ok_or_else(|| {
+            ControlError::Authority("prior_result_unauthorized".into())
+        })?;
+        if work.revoked_at_ms.is_some() {
+            return Err(ControlError::Authority("prior_result_unauthorized".into()));
+        }
+        Ok(())
+    }
+
+    fn load_result_row(&self, result_id: &str) -> Result<ResultArtifact> {
+        self.conn
+            .query_row(
+                "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
+                 FROM result WHERE id=?1",
+                params![result_id],
+                map_result,
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NotFound("addressed result not found".into()))
     }
 
     pub fn mark_notification_accepted(&mut self, id: &str) -> Result<bool> {
@@ -2306,21 +2632,40 @@ impl Store {
         target_connection: &str,
         target_thread: &str,
     ) -> Result<AddressedRead> {
+        self.read_addressed_delivery_for(delivery_id, recipient_id, target_connection, target_thread, "")
+    }
+
+    /// Read one stored result for this recipient. An empty provider is the
+    /// original Codex binding. `dsh` needs its own prior-read grant, including
+    /// when the native id string matches the frozen thread.
+    pub fn read_addressed_delivery_for(
+        &mut self,
+        delivery_id: &str,
+        recipient_id: &str,
+        target_connection: &str,
+        target_thread: &str,
+        live_provider: &str,
+    ) -> Result<AddressedRead> {
         self.require_writer()?;
         let current = self
             .load_addressed_delivery(delivery_id)?
             .ok_or_else(|| ControlError::NotFound("addressed delivery not found".into()))?;
-        ensure_addressed_identity(&current, recipient_id, target_connection, target_thread)?;
-        let result = self
-            .conn
-            .query_row(
-                "SELECT id,assignment_id,work_id,rev,status,text,bytes,sha256,reason,produced_at_ms \
-                 FROM result WHERE id=?1",
-                params![current.result_id],
-                map_result,
-            )
-            .optional()?
-            .ok_or_else(|| ControlError::NotFound("addressed result not found".into()))?;
+        let origin_binding = current.target_thread == target_thread
+            && (live_provider.is_empty() || live_provider == "codex");
+        let same_binding = current.recipient_id == recipient_id
+            && current.target_connection == target_connection
+            && origin_binding;
+        if !same_binding {
+            if current.recipient_id != recipient_id || current.target_connection != target_connection {
+                return Err(ControlError::Authority(
+                    "reader/native binding does not match the frozen addressed recipient".into(),
+                ));
+            }
+            if !self.prior_result_read_authorized_for(delivery_id, target_thread, live_provider)? {
+                return Err(ControlError::Authority("prior_result_unauthorized".into()));
+            }
+        }
+        let result = self.load_result_row(&current.result_id)?;
         let text = if current.visibility == delivery_visibility::RESULT {
             Some(result.text.clone())
         } else {
@@ -2747,6 +3092,199 @@ impl Store {
         Ok(self.conn.execute("UPDATE continuation SET state='unknown' WHERE id=?1 AND state='started'", params![id])? > 0)
     }
 
+    fn confirmed_receipt_thread(&self, notification: &Notification, thread_id: &str) -> Result<bool> {
+        let Some(confirmed) = self.confirmed_replacement(&notification.work_id)? else {
+            return Ok(false);
+        };
+        Ok(confirmed.replacement_thread_id == thread_id
+            && confirmed.origin_thread_id == notification.target_thread
+            && notification.target_connection == format!("logical:{}", confirmed.logical_session_id))
+    }
+
+    pub fn frozen_send_recipient(&self, work_id: &str, notification_id: &str) -> Result<Option<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT refs_json, payload_json FROM event WHERE work_id=?1 AND kind='notification.sending' ORDER BY rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![work_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (refs_raw, payload_raw) = row?;
+            let refs: serde_json::Value = serde_json::from_str(&refs_raw).unwrap_or(serde_json::Value::Null);
+            if refs.get("notification_id").and_then(|item| item.as_str()) != Some(notification_id) {
+                continue;
+            }
+            let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap_or(serde_json::Value::Null);
+            let thread = payload.get("recipient_thread").and_then(|item| item.as_str())
+                .or_else(|| refs.get("recipient_thread").and_then(|item| item.as_str()))
+                .unwrap_or("");
+            if thread.is_empty() {
+                return Ok(None);
+            }
+            let provider = payload.get("recipient_provider").and_then(|item| item.as_str())
+                .or_else(|| refs.get("recipient_provider").and_then(|item| item.as_str()))
+                .unwrap_or("")
+                .to_string();
+            return Ok(Some((thread.to_string(), provider)));
+        }
+        Ok(None)
+    }
+
+    fn continuation_recipient_ok(
+        &self,
+        notification: &Notification,
+        thread_id: &str,
+        turn_id: &str,
+        provider: &str,
+        attempt_id: &str,
+    ) -> Result<()> {
+        if let Some((frozen_thread, frozen_provider)) = self.frozen_send_recipient(&notification.work_id, &notification.id)? {
+            if thread_id != frozen_thread {
+                return Err(ControlError::Authority("original thread cannot acknowledge a replacement send".into()));
+            }
+            let coincident = frozen_thread == notification.target_thread && frozen_provider == "dsh";
+            if coincident && provider != "dsh" {
+                return Err(ControlError::Authority("a different provider with the same native id is not the dsh recipient".into()));
+            }
+            if !frozen_provider.is_empty() && !provider.is_empty() && provider != frozen_provider {
+                return Err(ControlError::Authority("return receipt provider does not match the frozen recipient".into()));
+            }
+            if turn_id.is_empty() {
+                if frozen_provider == "dsh" && provider == "dsh" && !attempt_id.is_empty() {
+                    return Ok(());
+                }
+                return Err(ControlError::Authority("native continuation requires a real turn id".into()));
+            }
+            return Ok(());
+        }
+        if turn_id.is_empty() {
+            return Err(ControlError::Authority("native continuation requires a real turn id".into()));
+        }
+        let same_target = notification.target_thread == thread_id;
+        let confirmed_replacement = if same_target {
+            false
+        } else {
+            self.confirmed_receipt_thread(notification, thread_id)?
+        };
+        if !same_target && !confirmed_replacement {
+            return Err(ControlError::Authority("continuation has no matching native receipt and target".into()));
+        }
+        Ok(())
+    }
+
+    /// Accept one native receipt and record its continuation in the same
+    /// transaction. A dsh terminal may omit the native turn id; the attempt,
+    /// epoch and dsh recipient are the proof, and no turn id is invented. The
+    /// origin thread cannot acknowledge a send that was frozen for dsh.
+    pub fn record_native_receipt(
+        &mut self,
+        notification_id: &str,
+        phase: &str,
+        thread_id: &str,
+        turn_id: &str,
+        provider: &str,
+        attempt_id: &str,
+        connection_epoch: u64,
+        detail: &str,
+    ) -> Result<String> {
+        self.require_writer()?;
+        if !matches!(phase, "accepted" | "completed" | "failed" | "cancelled" | "interrupted") {
+            return Err(ControlError::Protocol("return receipt phase is not a native terminal".into()));
+        }
+        let notification = self.load_notification(notification_id)?
+            .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
+        self.continuation_recipient_ok(&notification, thread_id, turn_id, provider, attempt_id)?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Notification = tx.query_row(
+            "SELECT id,assignment_id,work_id,rev,result_id,target_connection,target_thread,\
+             payload_text,delivery_id,state,created_at_ms,sending_at_ms,accepted_at_ms,\
+             observed_at_ms,continued_at_ms,last_error FROM notification WHERE id=?1",
+            params![notification_id],
+            map_notification,
+        ).optional()?.ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
+        if !matches!(current.state.as_str(), notification_state::SENDING | notification_state::ACCEPTED | notification_state::OBSERVED | notification_state::CONTINUED) {
+            return Err(ControlError::Authority("late receipt is inspect-only for this notification state".into()));
+        }
+        if current.state == notification_state::SENDING {
+            tx.execute(
+                "UPDATE notification SET state=?1,accepted_at_ms=?2,last_error=NULL WHERE id=?3 AND state=?4",
+                params![notification_state::ACCEPTED, now_ms(), notification_id, notification_state::SENDING],
+            )?;
+        }
+        let existing = tx.query_row(
+            "SELECT id,notification_id,work_id,rev,native_thread,turn_id,parent_turn,root_turn,\
+             started_at_ms,completed_at_ms,state,final_text FROM continuation WHERE notification_id=?1",
+            params![notification_id],
+            map_continuation,
+        ).optional()?;
+        let continuation = if let Some(existing) = existing {
+            if existing.native_thread != thread_id || existing.turn_id != turn_id {
+                return Err(ControlError::Conflict("continuation native identity does not match its receipt".into()));
+            }
+            existing
+        } else {
+            let continuation = Continuation {
+                id: new_id("cont"),
+                notification_id: current.id.clone(),
+                work_id: current.work_id.clone(),
+                revision: current.revision,
+                native_thread: thread_id.to_string(),
+                turn_id: turn_id.to_string(),
+                parent_turn: None,
+                root_turn: None,
+                started_at_ms: now_ms(),
+                completed_at_ms: None,
+                state: "started".to_string(),
+                final_text: None,
+            };
+            tx.execute(
+                "INSERT INTO continuation(id,notification_id,work_id,rev,native_thread,turn_id,\
+                 parent_turn,root_turn,started_at_ms,completed_at_ms,state,final_text) \
+                 VALUES(?1,?2,?3,?4,?5,?6,NULL,NULL,?7,NULL,?8,NULL)",
+                params![
+                    continuation.id, continuation.notification_id, continuation.work_id,
+                    continuation.revision as i64, continuation.native_thread, continuation.turn_id,
+                    continuation.started_at_ms, continuation.state
+                ],
+            )?;
+            insert_event(&tx, &EventDraft::host(
+                &continuation.work_id,
+                "continuation.started",
+                "control/owner",
+                env!("CARGO_PKG_VERSION"),
+                json!({
+                    "work_id": continuation.work_id,
+                    "revision": continuation.revision,
+                    "notification_id": continuation.notification_id,
+                    "continuation_id": continuation.id,
+                    "native_thread": continuation.native_thread,
+                    "native_turn": continuation.turn_id,
+                    "recipient_provider": provider,
+                }),
+                json!({
+                    "attempt_id": attempt_id,
+                    "connection_epoch": connection_epoch,
+                    "provider": provider,
+                    "native_turn_absent": turn_id.is_empty(),
+                }),
+            ).into_event())?;
+            continuation
+        };
+        let terminal = matches!(phase, "completed" | "failed" | "cancelled" | "interrupted");
+        if terminal && continuation.state == "started" {
+            let bounded = truncate_utf8(detail, 16 * 1024);
+            tx.execute(
+                "UPDATE continuation SET state=?1,completed_at_ms=?2,final_text=?3 WHERE id=?4",
+                params![phase, now_ms(), bounded, continuation.id],
+            )?;
+            tx.execute(
+                "UPDATE notification SET state=?1,continued_at_ms=?2 WHERE id=?3 AND state IN (?4,?5)",
+                params![notification_state::CONTINUED, now_ms(), notification_id, notification_state::ACCEPTED, notification_state::OBSERVED],
+            )?;
+        }
+        let id = continuation.id;
+        tx.commit()?;
+        Ok(id)
+    }
+
     pub fn create_continuation(
         &mut self,
         notification_id: &str,
@@ -2756,11 +3294,12 @@ impl Store {
         root_turn: Option<&str>,
     ) -> Result<Continuation> {
         self.require_writer()?;
-        if turn_id.is_empty() { return Err(ControlError::Authority("native continuation requires a real turn id".into())); }
         let notification = self
             .load_notification(notification_id)?
             .ok_or_else(|| ControlError::NotFound("notification not found".into()))?;
-        if notification.target_thread != thread_id || !matches!(notification.state.as_str(), notification_state::ACCEPTED|notification_state::OBSERVED|notification_state::CONTINUED) {
+        self.continuation_recipient_ok(&notification, thread_id, turn_id, "", "")?;
+        if !matches!(notification.state.as_str(), notification_state::ACCEPTED|notification_state::OBSERVED|notification_state::CONTINUED)
+        {
             return Err(ControlError::Authority("continuation has no matching native receipt and target".into()));
         }
         if let Some(existing) = self.conn.query_row(

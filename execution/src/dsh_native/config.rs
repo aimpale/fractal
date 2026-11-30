@@ -130,6 +130,66 @@ impl SessionSelection {
     }
 }
 
+/// The dsh request that reproduces a confirmed origin scope exactly.
+///
+/// The launch is headless, so it has no prompt channel: approval stays `never`
+/// and a would-be `ask` can only become a refusal, never a silent grant. Only
+/// `read-only` over this workspace and a write confined to this one workspace
+/// directory are representable; extra roots, unbounded access and an
+/// unconfirmed binding are refused visibly instead of guessed or widened.
+/// The confirmed origin scope as portable data, so this module also compiles
+/// standalone (its integration test target has no host admission types).
+pub enum ConfirmedScope<'a> {
+    ReadOnly { root: &'a Path },
+    Limited { roots: &'a [PathBuf] },
+    Unbounded,
+}
+
+pub fn request_for_confirmed_scope(
+    scope: ConfirmedScope<'_>,
+    confirmed: bool,
+    cwd: &Path,
+) -> std::result::Result<RightsRequest, String> {
+    use ConfirmedScope as ScopeKind;
+    if !confirmed {
+        return Err("область Codex не подтверждена; dsh не получит угаданных прав".into());
+    }
+    let at_cwd = |root: &Path| comparable(root) == comparable(cwd);
+    let request = |preset| RightsRequest {
+        preset,
+        approval: ApprovalPolicy::Never,
+        additional_dirs: Vec::new(),
+    };
+    match scope {
+        ScopeKind::ReadOnly { root } if at_cwd(root) => Ok(request(PermissionPreset::ReadOnly)),
+        ScopeKind::ReadOnly { root } => Err(format!(
+            "read-only Codex был ограничен каталогом {}; это не каталог сессии",
+            root.display()
+        )),
+        ScopeKind::Limited { roots } if roots.len() == 1 && at_cwd(&roots[0]) => {
+            Ok(request(PermissionPreset::WorkspaceWrite))
+        }
+        ScopeKind::Limited { roots } if roots.len() == 1 => Err(format!(
+            "Codex писал только в {}; dsh получил бы другой каталог",
+            roots[0].display()
+        )),
+        ScopeKind::Limited { roots } => Err(format!(
+            "подтверждённая запись Codex покрывает {} каталога; dsh ограничился бы одним",
+            roots.len()
+        )),
+        ScopeKind::Unbounded => Err(
+            "подтверждённая область Codex не ограничена каталогом; у dsh нет такого режима".into(),
+        ),
+    }
+}
+
+/// Two paths name the same directory only when both resolve to it. A path that
+/// does not resolve still compares lexically, so a missing directory refuses
+/// instead of accidentally matching a different one.
+fn comparable(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NativeCli {
     pub program: PathBuf,

@@ -36,7 +36,7 @@ use crate::protocol::{
     OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
     OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_PROVIDER_STATUS, OP_SESSION_CLOSE,
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
-    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
+    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SESSION_SWITCH_PROVIDER, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
     OP_TERMINAL_OPEN, OP_TERMINAL_ATTACH, OP_TERMINAL_SNAPSHOT, OP_TERMINAL_WRITE, OP_TERMINAL_RESIZE, OP_TERMINAL_CLOSE,
     OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
     OP_VIEWER_SAVE, OP_WORK_INSPECT, OP_WORK_READ,
@@ -290,6 +290,7 @@ struct LiveSession {
     binding_executable: String,
     binding_profile: String,
     binding_native: String,
+
     /// Auth observation from this exact session/actor instance. Cleared when
     /// the backend is dropped; a global last-known cache is separate.
     provider_auth: Option<ProviderAuthObservation>,
@@ -501,6 +502,7 @@ impl LiveSession {
             binding_executable: String::new(),
             binding_profile: String::new(),
             binding_native: String::new(),
+
             provider_auth: None,
             socket_endpoint: String::new(),
             #[cfg(windows)]
@@ -601,6 +603,28 @@ impl LiveSession {
     }
 }
 
+/// Why a finished primary's owner could not be moved into retained custody.
+/// The refusal is typed so the caller has to surface it; taking custody by
+/// overwriting a still-running previous owner is never silent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetainRefusal {
+    /// The same logical session still has an earlier retained owner holding
+    /// real processes. That owner is the existing writer, so the new provider
+    /// keeps the current binding instead of replacing it.
+    PriorOwnerUnsettled { session_id: String, active: Option<u32>, baseline: Option<u32> },
+}
+
+impl std::fmt::Display for RetainRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PriorOwnerUnsettled { session_id, active, baseline } => write!(
+                f,
+                "session {session_id} still has an earlier native owner holding real processes (active {active:?}, baseline {baseline:?}); the current binding stays in use"
+            ),
+        }
+    }
+}
+
 pub struct HostOptions {
     pub home: PathBuf,
     pub cwd: Option<PathBuf>,
@@ -669,6 +693,12 @@ pub struct Host {
     diagnostics: crate::health::Health,
     live: HashMap<String, LiveSession>,
     warm: HashMap<String, PreparedActor>,
+    /// Finished primary owners moved out of the active map by a same-session
+    /// provider change. Each keeps its whole LiveSession (Receiver, roots,
+    /// owned scope), so its queue stays open and its native job is not killed;
+    /// events are polled for its own lifecycle only, and it is shut down at a
+    /// real quiescent census or returned as the exact binding on rollback.
+    retained: HashMap<String, LiveSession>,
     bridge: Bridge,
     observer: work::Observer,
     pending_inspect: Option<String>,
@@ -769,6 +799,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         backend_factory: Arc::new(Backend::spawn),
         live: HashMap::new(),
         warm: HashMap::new(),
+        retained: HashMap::new(),
         bridge,
         observer,
         pending_inspect: None,
@@ -1167,7 +1198,8 @@ impl Host {
         let clients = self.server.client_count();
         let bridge_clients = self.live.values().filter(|live| live.bridge_retained()).count();
         let hosted_clients = self.live.values().filter(|live| live.hosted_retained()).count();
-        if clients + bridge_clients + hosted_clients > 0 {
+        // A retained writer is unsettled work: the host stays alive for it.
+        if clients + bridge_clients + hosted_clients > 0 || !self.retained.is_empty() {
             self.no_clients_since = None;
             self.closing_since = None;
             return;
@@ -1491,9 +1523,9 @@ impl Host {
         if let Some(existing) = self.journal.lookup(&request_id).cloned()
         {
             if existing.op == op && existing.target_hash == th && existing.payload_hash == ph {
-                // Renderer mutations must revalidate the current capability;
-                // a durable resize receipt is not a right for another window.
-                if !matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE | OP_TERMINAL_RESIZE) {
+                // Renderer mutations revalidate the current capability. A stored
+                // work.read body is not a right after the binding or grant changes.
+                if !matches!(op.as_str(), OP_TERMINAL_OPEN | OP_TERMINAL_ATTACH | OP_TERMINAL_CLOSE | OP_TERMINAL_RESIZE | OP_WORK_READ) {
                     let result = serde_json::from_str(&existing.result_json)
                         .unwrap_or(serde_json::Value::Null);
                     let receipt = CommandReceipt {
@@ -1567,6 +1599,7 @@ impl Host {
             OP_SESSION_CLOSE => self.command_close_session(&command),
             OP_SESSION_PREPARE => self.command_prepare(&command),
             OP_SESSION_CONTINUE => self.command_continue(&command),
+            OP_SESSION_SWITCH_PROVIDER => self.command_switch_provider(&command),
             OP_VIEWER_SAVE => self.command_viewer_save(&command),
             OP_DRAFT_SET => self.command_draft(&command),
             OP_CHAT_SEND => self.command_chat_send(&command),
@@ -2106,6 +2139,194 @@ impl Host {
         receipt
     }
 
+    /// Explicit named seam for the delegated-return path: the recipient a
+    /// pending result may rebind to after a verified same-session switch. It
+    /// answers `Some("dsh")` only once the new route has confirmed its own
+    /// native id, so such a result lands at most once and never into a thread
+    /// that does not exist yet. `None` means the origin recipient stands.
+    pub fn confirmed_switch_recipient(&self, session_id: &str) -> Option<&'static str> {
+        let session = self.state.session(session_id)?;
+        if session.provider != "dsh" || session.native_session_id.is_none() { return None; }
+        let origin = session.switch_origin.as_ref()?;
+        if origin.provider != "codex" { return None; }
+        Some("dsh")
+    }
+
+    /// Bounded history of this logical session handed to the new adapter with
+    /// the first explicit ordinary input after a switch. It carries
+    /// conversation text only, never a native thread address.
+    fn switch_continuation(session: &crate::model::Session) -> String {
+        const BODY_LIMIT: usize = 1_200;
+        const TOTAL_LIMIT: usize = 7_000;
+        let mut lines: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for message in session.messages.iter().rev() {
+            let label = match message.role.as_str() {
+                "you" => "ВЫ",
+                "assistant" => "АГЕНТ",
+                _ => continue,
+            };
+            let body = message.body.trim();
+            if body.is_empty() { continue; }
+            let mut text: String = body.chars().take(BODY_LIMIT).collect();
+            if body.chars().count() > BODY_LIMIT { text.push('…'); }
+            let line = format!("{label}: {text}");
+            used += line.chars().count() + 1;
+            lines.push(line);
+            if used >= TOTAL_LIMIT { break; }
+        }
+        if lines.is_empty() { return String::new(); }
+        lines.reverse();
+        let mut context = String::from("[Контекст продолжения этой логической сессии после проверенного переключения адаптера. Ниже — только её собственная история; нативная нить Codex не переносится и её адрес не передаётся. Продолжи незавершённую работу, не переспрашивая уже решённое.]\n");
+        for line in lines { context.push_str(&line); context.push('\n'); }
+        context
+    }
+
+    fn command_switch_provider(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let target = command.payload.get("provider").and_then(|value| value.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return self.reject(command, "invalid_argument", "provider is required");
+        }
+        if !crate::model::PROVIDERS.contains(&target.as_str()) {
+            return self.reject(command, "invalid_argument", format!("unknown provider {target:?}"));
+        }
+        let Some(session) = self.state.session(&id).cloned() else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if session.is_work() {
+            return self.reject(command, "unsupported", "coordinated work keeps its immutable origin; ordinary input can start a separate session");
+        }
+        if session.provider == target {
+            let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "provider already selected; nothing changed");
+            receipt.result = serde_json::json!({
+                "session_id": id,
+                "provider": session.provider,
+                "native_session_id": session.native_session_id,
+                "changed": false,
+            });
+            return receipt;
+        }
+        if !(session.provider == "codex" && target == "dsh") {
+            return self.reject(command, "unsupported", format!("only the verified codex -> dsh switch exists; {} -> {target} has no verified route; binding unchanged", session.provider));
+        }
+        if session.in_flight.is_some() || self.live.get(&id).is_some_and(|live| live.busy()) {
+            return self.reject(command, "busy", "a native turn is pending or active; finish it or confirm Stop first; binding unchanged");
+        }
+        if self.live.get(&id).is_some_and(|live| live.cleanup_pending) {
+            return self.reject(command, "busy", "the old possibly-sent attempt still owns cleanup; inspect that exact attempt first; binding unchanged");
+        }
+        // The dsh launch reproduces the confirmed Codex scope exactly: read-only
+        // over this workspace, or a write confined to this one workspace
+        // directory. Anything else — extra roots, unbounded access, a binding
+        // whose scope was never confirmed — is refused before the binding
+        // moves, and the Codex lane stays usable exactly as it was.
+        let Some((scope, scope_confirmed)) = self.live.get(&id).map(|live| (live.scope_kind.clone(), live.scope_confirmed)) else {
+            return self.reject(command, "unsupported", "no live Codex binding confirms this session's scope; dsh rights would be guessed; binding unchanged");
+        };
+        let cwd = match self.session_cwd(&id) {
+            Ok(cwd) => cwd,
+            Err(error) => return self.reject(command, "unsupported", format!("{error}; binding unchanged")),
+        };
+        let scope = match &scope {
+            ScopeKind::ReadOnly { root } => crate::dsh_native::ConfirmedScope::ReadOnly { root },
+            ScopeKind::Limited { roots } => crate::dsh_native::ConfirmedScope::Limited { roots },
+            ScopeKind::Unbounded => crate::dsh_native::ConfirmedScope::Unbounded,
+        };
+        let rights = match crate::dsh_native::request_for_confirmed_scope(scope, scope_confirmed, Path::new(&cwd)) {
+            Ok(rights) => rights,
+            Err(reason) => return self.reject(command, "unsupported", format!("{reason}; binding unchanged")),
+        };
+        if let Some(reason) = crate::backend::native_route_unavailable(&target) {
+            return self.reject(command, "native_unavailable", format!("{target}: {reason}; {} binding unchanged", session.provider));
+        }
+        let (executable, profile) = crate::backend::provider_identity(&target);
+        if executable.is_empty() || !Path::new(&executable).is_file() {
+            return self.reject(command, "native_unavailable", format!("dsh CLI is not installed at {executable:?}; {} binding unchanged", session.provider));
+        }
+        let continuation = Self::switch_continuation(&session);
+        let continuation_chars = continuation.chars().count();
+        let origin_provider = session.provider.clone();
+        let origin_native = session.native_session_id.clone();
+        let origin_mode = session.requested_mode.clone();
+        let origin_model = session.model.clone();
+        let origin_effort = session.effort.clone();
+        let Some(target_session) = self.state.session_mut(&id) else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        if let Some(native) = origin_native.clone() {
+            if !target_session.native_thread_history.contains(&native) {
+                target_session.native_thread_history.push(native);
+            }
+        }
+        target_session.provider = target.clone();
+        // The Codex thread address stops being current here. It survives only
+        // as the readable origin receipt and is never handed to dsh.
+        target_session.native_session_id = None;
+        target_session.native_binding_provisional = true;
+        // A Codex-requested mode is not a verified dsh effect, and a Codex
+        // model/effort is not a dsh setting. The active session clears all
+        // three instead of claiming them; the origin record keeps them for a
+        // rollback or a switch back.
+        target_session.requested_mode = String::new();
+        target_session.model = String::new();
+        target_session.effort = String::new();
+        // The launch preset is the mapped confirmed scope, carried in durable
+        // state so the next ordinary send starts dsh with those exact rights.
+        target_session.dsh_permission = Some(rights.preset.as_str().to_string());
+        target_session.switch_origin = Some(crate::model::SwitchOrigin {
+            provider: origin_provider.clone(),
+            native_session_id: origin_native.clone(),
+            requested_mode: origin_mode,
+            model: origin_model,
+            effort: origin_effort,
+            continuation,
+        });
+        target_session.config_revision = target_session.config_revision.saturating_add(1);
+        target_session.updated_at = now_ms();
+        let revision = target_session.config_revision;
+        if let Err(error) = self.save_state() {
+            if let Some(target) = self.state.session_mut(&id) {
+                target.provider = session.provider.clone();
+                target.native_session_id = session.native_session_id.clone();
+                target.native_binding_provisional = session.native_binding_provisional;
+                target.switch_origin = session.switch_origin.clone();
+                target.native_thread_history = session.native_thread_history.clone();
+                target.requested_mode = session.requested_mode.clone();
+                target.model = session.model.clone();
+                target.effort = session.effort.clone();
+                target.dsh_permission = session.dsh_permission.clone();
+                target.config_revision = session.config_revision;
+                target.updated_at = session.updated_at;
+            }
+            return self.reject(command, "storage_failed", error);
+        }
+        // The old Codex backend stays live and untouched: it is the exact
+        // usable binding a definite failure of the first dsh candidate still
+        // restores. It is dropped only once dsh confirms its own native id.
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "dsh prepared; the next explicit input carries the continuation context and confirms its own native id");
+        receipt.result = serde_json::json!({
+            "session_id": id,
+            "provider": target,
+            "changed": true,
+            "binding": "prepared",
+            "native_session_id": serde_json::Value::Null,
+            "origin_provider": origin_provider,
+            "origin_native_session_id": origin_native,
+            "origin_requested_mode": session.requested_mode,
+            "origin_model": session.model,
+            "origin_effort": session.effort,
+            "mode_contract": format!("{}/never", rights.preset.as_str()),
+            "executable": executable,
+            "profile": profile,
+            "continuation_chars": continuation_chars,
+            "config_revision": revision,
+        });
+        receipt
+    }
+
     fn command_native(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         let Some(id) = session_id_from(command) else {
             return self.reject(command, "invalid_argument", "session_id missing");
@@ -2329,18 +2550,28 @@ impl Host {
                 }
                 return Ok(());
             }
-            let pinned = self.live.get(session_id).is_some_and(|live| actor_pinned(session_id, self.work_session.as_deref(), session.is_work(), live));
-            if pinned {
+            let live = self.live.get(session_id).expect("existing backend");
+            let pinned = actor_pinned(session_id, self.work_session.as_deref(), session.is_work(), live);
+            let prepared_switch = session.provider == "dsh"
+                && live.binding_provider == "codex"
+                && session.switch_origin.as_ref().is_some_and(|origin|
+                    origin.provider == "codex" && origin.native_session_id.is_some());
+            if live.busy() || (pinned && !prepared_switch) {
                 return Err("pinned actor keeps its cwd/profile/policy binding".into());
             }
-            self.drop_backend(session_id);
+            if prepared_switch && (pinned || live.native_user_started) {
+                self.retain_backend(session_id).map_err(|refusal| refusal.to_string())?;
+            } else {
+                self.check_retained_owner(session_id).map_err(|refusal| refusal.to_string())?;
+                self.drop_backend(session_id);
+            }
         }
         self.expire_idle_actors(Instant::now());
-        let used = self.live.values().filter(|live| live.backend.is_some()).count()+self.warm.len();
+        let used = self.live.values().filter(|live| live.backend.is_some()).count()+self.warm.len()+self.retained.len();
         if used >= MAX_ORDINARY_ACTORS && !self.warm.is_empty() && !self.warm.contains_key(&session.provider) {
             if let Some(victim)=self.warm.keys().next().cloned(){self.warm.remove(&victim);}
         }
-        if self.live.values().filter(|l|l.backend.is_some()).count()+self.warm.len() >= MAX_ORDINARY_ACTORS && !self.warm.contains_key(&session.provider) {
+        if self.live.values().filter(|l|l.backend.is_some()).count()+self.warm.len()+self.retained.len() >= MAX_ORDINARY_ACTORS && !self.warm.contains_key(&session.provider) {
             let victim = self.live.iter().find(|(id, live)| {
                 id.as_str() != session_id && live.backend.is_some()
                     && !actor_pinned(id, self.work_session.as_deref(), self.state.session(id).is_some_and(|s| s.is_work()), live)
@@ -2362,7 +2593,13 @@ impl Host {
             (w.backend,w.events)
         } else {
             let (tx,rx)=crate::backend::event_channel();let backend=(self.backend_factory)(self.home.clone(),tx);
-            if !backend.send(NativeCommand::Connect{provider:session.provider.clone(),cwd:normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),model:session.model.clone(),effort:session.effort.clone(),resume:resume.clone()}) {return Err("native connect was not admitted".into());}
+            if !backend.send(NativeCommand::Connect{provider:session.provider.clone(),cwd:normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),model:session.model.clone(),effort:session.effort.clone(),resume:resume.clone(),permission:session.dsh_permission.clone()}) {
+                backend.shutdown();
+                if let Err(why) = self.rollback_prepared_switch(session_id) {
+                    return Err(format!("native connect refused; rollback: {why}"));
+                }
+                return Err("native connect was not admitted".into());
+            }
             (backend,rx)
         };
         let Some(live) = self.live.get_mut(session_id) else {
@@ -2391,6 +2628,75 @@ impl Host {
         live.commands_status = "unknown".into();
         live.status = format!("Подключение {}…", session.provider);
         Ok(())
+    }
+
+    fn check_retained_owner(&self, session_id: &str) -> Result<(), RetainRefusal> {
+        if let Some(previous) = self.retained.get(session_id).filter(|live| live.owned_scope_unresolved()) {
+            return Err(RetainRefusal::PriorOwnerUnsettled {
+                session_id: session_id.into(),
+                active: previous.owned_active,
+                baseline: previous.owned_baseline,
+            });
+        }
+        Ok(())
+    }
+
+    /// Move the finished primary's whole live owner into the retained slot and
+    /// give the same logical session a fresh owner for the new provider. The
+    /// old Receiver travels with it, so its queue stays open and its native
+    /// job keeps running; its roots and owned scope stay in that object.
+    ///
+    /// This is custody, not replacement: an earlier retained owner that still
+    /// holds real processes is refused by name and nothing moves.
+    fn retain_backend(&mut self, session_id: &str) -> Result<(), RetainRefusal> {
+        self.check_retained_owner(session_id)?;
+        let Some(old) = self.live.remove(session_id) else { return Ok(()) };
+        if let Some(previous) = self.retained.insert(session_id.to_string(), old) {
+            if let Some(backend) = previous.backend { let _ = backend.shutdown(); }
+        }
+        self.live.insert(session_id.to_string(), LiveSession::new(&self.home, self.e1_memory_epoch.clone(), self.e1_gate.clone()));
+        Ok(())
+    }
+
+    /// Polls retained owners for their own lifecycle only. Their events never
+    /// reach the active session's turn: no old text, permission or addressed
+    /// result can be replayed into the new primary. A real 8->7 census, or a
+    /// queue observed closed after it was fully drained, is the only release,
+    /// and it shuts that exact actor down.
+    fn poll_retained(&mut self) {
+        let mut release = Vec::new();
+        for (id, live) in self.retained.iter_mut() {
+            let mut queue_dead = false;
+            if let Some(events) = live.events.as_mut() {
+                loop {
+                    match events.try_recv() {
+                        Ok(NativeEvent::OwnedActivity { baseline, active }) => {
+                            if baseline.is_some() { live.owned_baseline = baseline; }
+                            live.owned_active = active;
+                        }
+                        Ok(_) => {}
+                        // Empty is a live owner with nothing new to report.
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        // A closed queue is death. The receiver reports it
+                        // only after every queued record was applied, so an
+                        // abnormal exit cannot look like a quiet owner that
+                        // keeps its last count forever.
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => { queue_dead = true; break; }
+                    }
+                }
+            }
+            let quiescent = queue_dead || match (live.owned_baseline, live.owned_active) {
+                (Some(baseline), Some(active)) => active <= baseline,
+                (_, Some(0)) => true,
+                _ => false,
+            };
+            if quiescent { release.push(id.clone()); }
+        }
+        for id in release {
+            if let Some(mut old) = self.retained.remove(&id) {
+                if let Some(backend) = old.backend.take() { let _ = backend.shutdown(); }
+            }
+        }
     }
 
     fn drop_backend(&mut self, session_id: &str) {
@@ -2583,6 +2889,12 @@ impl Host {
             others.push(admission::scope_limited(&format!("child:{}", work.work_id), vec![PathBuf::from(&work.project_root)]));
             return Ok(others);
         }
+        let parked_return = self.state.live_work().is_some_and(|work| {
+            work.mode == MODE_ADDRESSED_RETURN_V1 && self.work_stop.is_none()
+        });
+        if parked_return {
+            return Ok(others);
+        }
         let work = self.state.live_work().map(|work| (work.session_id.clone(), work.project_id.clone()));
         if let Some((work_session, project_id)) = work {
             if work_session != except && !others.iter().any(|scope| scope.session_id == work_session) {
@@ -2603,6 +2915,31 @@ impl Host {
     }
 
     fn admit_ordinary(&self, session_id: &str) -> Result<(), String> {
+        self.admit_ordinary_inner(session_id, false)
+    }
+
+    fn admit_ordinary_inner(&self, session_id: &str, releasing_own_queue: bool) -> Result<(), String> {
+        let own_attempt = if releasing_own_queue {
+            self.live.get(session_id).and_then(|live| live.queued.as_ref().map(|queued| queued.attempt_id.clone()))
+        } else {
+            None
+        };
+        let inflight = self.state.session(session_id).and_then(|session| session.in_flight.clone());
+        let own_inflight = own_attempt.as_ref().is_some_and(|attempt| inflight.as_deref() == Some(attempt.as_str()));
+        let live_blocked = self.live.get(session_id).is_some_and(|live| {
+            if let Some(queued_id) = own_attempt.as_deref() {
+                live.turn.pending_attempt.as_deref().is_some_and(|id| id != queued_id)
+                    || live.turn.attempt_id.as_deref().is_some_and(|id| id != queued_id)
+                    || live.native_background_pending()
+                    || live.cleanup_pending
+                    || !live.permissions.is_empty()
+            } else {
+                live.busy()
+            }
+        });
+        if (inflight.is_some() && !own_inflight) || live_blocked {
+            return Err("the selected primary already has one turn in flight; this turn was not started".into());
+        }
         if self.work_stop.is_some() && self.state.live_work().is_some_and(|work| {
             work.session_id == session_id && work.mode == MODE_ADDRESSED_RETURN_V1
         }) {
@@ -2635,6 +2972,18 @@ impl Host {
                 enforcement: admission::Enforcement::HostCooperative,
             });
         }
+        // A retained owner still holds its real confirmed scope for every
+        // other logical tab. Its old process lives outside the new primary's
+        // actor, so another session's claim must still conflict with it while
+        // its census is unresolved.
+        for (session_id, live) in &self.retained {
+            if session_id == except || !live.scope_confirmed || !live.owned_scope_unresolved() { continue; }
+            others.push(admission::Claim {
+                scope: WriteScope { session_id: session_id.clone(), kind: live.scope_kind.clone() },
+                owner: admission::ClaimOwner::own(),
+                enforcement: admission::Enforcement::HostCooperative,
+            });
+        }
         if let Some(work) = self.state.live_work().filter(|work| work.mode == MODE_ADDRESSED_RETURN_V1 && self.work_stop.is_some()) {
             others.push(admission::Claim::child(
                 &work.session_id,
@@ -2642,6 +2991,12 @@ impl Host {
                 vec![PathBuf::from(&work.project_root)],
                 admission::Enforcement::NativeProvider,
             ));
+            return Ok(others);
+        }
+        let parked_return = self.state.live_work().is_some_and(|work| {
+            work.mode == MODE_ADDRESSED_RETURN_V1 && self.work_stop.is_none()
+        });
+        if parked_return {
             return Ok(others);
         }
         let work = self.state.live_work().map(|work| (work.session_id.clone(), work.project_id.clone()));
@@ -4164,6 +4519,27 @@ impl Host {
             if let Err(e) = self.ensure_backend(&session_id) {
                 return self.reject(command, "native_unavailable", e);
             }
+        } else {
+            // A prepared switch leaves the previous provider's actor running
+            // until dsh confirms its own binding; the next ordinary send must
+            // select the switched candidate through the same entrypoint, not
+            // keep feeding the retained old actor.
+            let switched_candidate = self
+                .state
+                .session(&session_id)
+                .is_some_and(|session| session.switch_origin.is_some())
+                && self.live.get(&session_id).is_some_and(|live| {
+                    live.backend.is_some()
+                        && self
+                            .state
+                            .session(&session_id)
+                            .is_some_and(|session| live.binding_provider != session.provider)
+                });
+            if switched_candidate {
+                if let Err(e) = self.ensure_backend(&session_id) {
+                    return self.reject(command, "native_unavailable", e);
+                }
+            }
         }
         let attempt_id = new_id("turn");
         let origin_id = command
@@ -4412,7 +4788,7 @@ impl Host {
             }
             return Err("native readiness/configuration timeout; no Prompt was sent".into());
         }
-        let (connected, models_empty, catalog, has_backend) = {
+        let (connected, models_empty, catalog, has_backend, provider) = {
             let Some(live) = self.live.get(session_id) else {
                 return Ok(());
             };
@@ -4424,6 +4800,7 @@ impl Host {
                 live.catalog.models.is_empty(),
                 live.catalog.clone(),
                 live.backend.is_some(),
+                live.binding_provider.clone(),
             )
         };
         if !connected {
@@ -4432,7 +4809,9 @@ impl Host {
             }
             return Ok(());
         }
-        if models_empty {
+        // dsh reports no model catalogue by contract: its binding event is the
+        // readiness fact, and it creates its own native id on the first prompt.
+        if models_empty && provider != "dsh" {
             if let Some(live) = self.live.get_mut(session_id) {
                 live.status = "Ожидание реального каталога модели; отправка не выполнена".into();
             }
@@ -4450,7 +4829,7 @@ impl Host {
                 return Ok(());
             }
         }
-        if let Err(error) = self.admit_ordinary(session_id) {
+        if let Err(error) = self.admit_ordinary_inner(session_id, true) {
             let Some(queued) = self.live.get_mut(session_id).and_then(|live| live.queued.take()) else { return Ok(()); };
             self.fail_queued_before_send(session_id, &queued, "failed", &error);
             return Err(error);
@@ -4458,7 +4837,16 @@ impl Host {
         let Some(queued) = self.live.get_mut(session_id).and_then(|l| l.queued.take()) else {
             return Ok(());
         };
-        let model = if !queued.requested_model.is_empty() {
+        let model = if provider == "dsh" {
+            // The headless adapter takes no model selector and reports no
+            // catalogue; its own selection passes through and nothing is
+            // invented here.
+            if queued.requested_model.is_empty() {
+                self.state.session(session_id).map(|session| session.model.clone()).unwrap_or_default()
+            } else {
+                queued.requested_model.clone()
+            }
+        } else if !queued.requested_model.is_empty() {
             if !catalog.models.iter().any(|m| m.id == queued.requested_model) {
                 let message = format!(
                     "requested model {:?} is not in the provider-reported catalog; no native send",
@@ -4483,7 +4871,13 @@ impl Host {
             .find(|m| m.id == model)
             .map(|m| m.efforts.clone())
             .unwrap_or_default();
-        let effort = if !queued.requested_effort.is_empty() {
+        let effort = if provider == "dsh" {
+            if queued.requested_effort.is_empty() {
+                self.state.session(session_id).map(|session| session.effort.clone()).unwrap_or_default()
+            } else {
+                queued.requested_effort.clone()
+            }
+        } else if !queued.requested_effort.is_empty() {
             // With no model-local list there is no confirmed value to send.
             if efforts.is_empty() || !efforts.iter().any(|e| e.id == queued.requested_effort) {
                 let message = format!(
@@ -4602,7 +4996,16 @@ impl Host {
                     }
                 }
             }
+            let continuation = if !queued.native_command && queued.ctx.provider == "dsh" && queued.ctx.native_session_id.is_none() {
+                self.state.session(session_id).and_then(|session| session.switch_origin.as_ref()).map(|origin| origin.continuation.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            };
             let mut sent_text = String::new();
+            if !continuation.is_empty() {
+                sent_text.push_str(&continuation);
+                sent_text.push_str("\n\n");
+            }
             if !queued.instructions.reference_block.is_empty() {
                 sent_text.push_str(&queued.instructions.reference_block);
                 sent_text.push_str("\n\n");
@@ -5281,6 +5684,7 @@ impl Host {
             can_stop: false,
             primary_model_requested: requested_model.clone(),
             primary_effort_requested: requested_effort.clone(),
+            grant_id: grant_id.clone(),
             ..Default::default()
         };
         record.facts.push(fact(
@@ -5561,6 +5965,7 @@ impl Host {
             return_kind: "existing_thread".into(),
             native_thread_id: route.native_thread_id.clone(),
             native_connection_id: format!("logical:{session_id}"),
+            grant_id: grant_id.clone(),
             ..Default::default()
         };
         record.facts.push(fact(
@@ -5770,8 +6175,20 @@ impl Host {
             return self.reject(command, "not_recipient", "the addressed inbox belongs to another session");
         }
         let thread = self.live.get(&session_id).map(|live| live.binding_native.clone()).unwrap_or_default();
-        if thread.is_empty() {
+        let session_thread = self.state.session(&session_id).and_then(|session| session.native_session_id.clone()).unwrap_or_default();
+        let provider = self.state.session(&session_id).map(|session| session.provider.clone()).unwrap_or_default();
+        let attached = self.live.get(&session_id).is_some_and(|live| live.connected && !live.binding_native.is_empty());
+        if thread.is_empty() || thread != session_thread || !attached {
             return self.reject(command, "not_attached", "addressed receipt needs the exact live native binding");
+        }
+        if let Some(record) = self.state.work(&work_id) {
+            let frozen = record.stored_result_thread.clone();
+            let stored_provider = record.stored_result_provider.clone();
+            let covered = prior_read_covers(record, &thread, &provider);
+            let provider_drift = !stored_provider.is_empty() && stored_provider != provider;
+            if !frozen.is_empty() && (frozen != thread || provider_drift) && !covered {
+                return self.reject(command, "prior_result_unauthorized", "previously stored result requires a separate authorization for the current binding");
+            }
         }
         let delivery_id = command.target.get("delivery_id").and_then(|value| value.as_str()).map(str::to_string);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5779,6 +6196,8 @@ impl Host {
             work_id: work_id.clone(),
             logical_session_id: session_id.clone(),
             delivery_id,
+            live_thread: thread.clone(),
+            live_provider: provider.clone(),
             reply: tx,
         }).is_err() {
             return self.reject(command, "control_unavailable", "control bridge is not live");
@@ -5788,13 +6207,33 @@ impl Host {
             Ok(Err(error)) if error == "not_recipient" => {
                 return self.reject(command, "not_recipient", "no addressed inbox row for this exact recipient")
             }
+            Ok(Err(error)) if error == "prior_result_unauthorized" => {
+                return self.reject(command, "prior_result_unauthorized", "previously stored result requires a separate authorization for the current binding")
+            }
             Ok(Err(error)) => return self.reject(command, "control_error", error),
             Err(_) => return self.reject(command, "control_timeout", "addressed read did not answer"),
         };
         if read.delivery.logical_session_id != session_id || read.delivery.recipient_work_id != work_id {
             return self.reject(command, "not_recipient", "control returned another recipient's row");
         }
+        if !work.result_id.is_empty() && read.result.id != work.result_id {
+            return self.reject(command, "not_recipient", "stored result does not belong to this work");
+        }
+        if self.state.work(&work_id).is_some_and(|record| {
+            !record.stored_result_thread.is_empty() && record.stored_result_thread != read.delivery.target_thread
+        }) {
+            return self.reject(command, "not_recipient", "stored result thread does not match the frozen delivery");
+        }
+        let origin_read = read.delivery.target_thread == thread && matches!(provider.as_str(), "" | "codex");
+        let covered = origin_read || self.state.work(&work_id).is_some_and(|record| prior_read_covers(record, &thread, &provider));
+        if !covered {
+            return self.reject(command, "prior_result_unauthorized", "previously stored result requires a separate authorization for the current binding");
+        }
         if let Some(record) = self.state.work_mut(&work_id) {
+            if record.stored_result_thread.is_empty() {
+                record.stored_result_thread = read.delivery.target_thread.clone();
+                record.stored_result_provider = provider.clone();
+            }
             record.facts.push(crate::model::WorkFactRecord {
                 label: "Адресовано".into(),
                 value: format!("прочитано {} (delivery {})", read.delivery.id, read.delivery.state),
@@ -5881,7 +6320,7 @@ impl Host {
         }
         if self.work_stop.is_none() && current.mode == MODE_ADDRESSED_RETURN_V1 {
             if current.return_attempt.is_empty() {
-                if let Err(error) = self.note_return(&current.notification_id, "blocked", &current.native_thread_id, "", "trusted Stop before return; no native send") {
+                if let Err(error) = self.note_return(&current.notification_id, "blocked", &current.native_thread_id, "", "trusted Stop before return; no native send", "", "", 0) {
                     return self.reject(command, "control_unavailable", format!("pending return Stop outcome requires inspection: {error}"));
                 }
                 if let Some(record) = self.state.work_mut(&work_id) {
@@ -6000,6 +6439,28 @@ fn validate_config_fields(payload: &serde_json::Value) -> Result<(), (&'static s
         if !valid { return Err(("invalid_argument", format!("chat.config field {key} has an invalid JSON type"))); }
     }
     Ok(())
+}
+
+fn prior_read_covers(record: &WorkRecord, live_thread: &str, live_provider: &str) -> bool {
+    !record.grant_id.is_empty()
+        && record.prior_result_read_thread == live_thread
+        && !live_thread.is_empty()
+        && record.prior_result_read_provider == live_provider
+        && !live_provider.is_empty()
+        && record.prior_result_read_revision == record.revision
+        && record.prior_result_read_grant == record.grant_id
+}
+
+fn replacement_thread_if_current(work: &WorkRecord, live_thread: &str, dsh_attached: bool) -> String {
+    let ready = work.replacement_confirmed
+        && work.replacement_thread_id == live_thread
+        && !work.replacement_thread_id.is_empty()
+        && work.replacement_thread_id != work.native_thread_id
+        && work.replacement_revision == work.revision
+        && work.replacement_grant_id == work.grant_id
+        && !work.grant_id.is_empty()
+        && dsh_attached;
+    if ready { live_thread.to_string() } else { String::new() }
 }
 
 impl Host {
@@ -6657,6 +7118,7 @@ impl Host {
     }
 
     fn poll_native(&mut self) -> bool {
+        self.poll_retained();
         let ids = self.live.keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
         for id in ids {
@@ -6687,13 +7149,19 @@ impl Host {
             if let Some(batch) = batch {
                 changed |= self.apply_diagnostics(&id, batch);
             }
-            let queued_ready = self
-                .live
-                .get(&id)
-                .map(|l| l.queued.is_some() && l.connected && !l.catalog.models.is_empty())
-                .unwrap_or(false);
-            if queued_ready {
-                if let Err(e) = self.try_send_queued(&id) {
+            // Readiness is the adapter's own fact, and the send path already
+            // owns it: `try_send_queued` checks the handshake, the provider's
+            // readiness (dsh binds without a model catalogue) and the exact
+            // 30s pre-dispatch budget. Requiring a non-empty catalogue here
+            // duplicated that logic and starved an accepted dsh prompt that
+            // has no catalogue by contract. Every normal poll therefore hands
+            // the queued state to the one dispatcher and paints any change.
+            let before = self.live.get(&id).map(|l| (l.queued.is_some(), l.status.clone()));
+            if before.as_ref().is_some_and(|(queued, _)| *queued) {
+                let result = self.try_send_queued(&id);
+                let after = self.live.get(&id).map(|l| (l.queued.is_some(), l.status.clone()));
+                if after != before { changed = true; }
+                if let Err(e) = result {
                     self.log_error("native queued input", &e);
                     changed = true;
                 }
@@ -7243,6 +7711,14 @@ impl Host {
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.binding_executable = executable;
                     live.binding_profile = profile;
+                    // dsh has no long-lived handshake: the binding event is its
+                    // readiness fact, and its own native id arrives only with
+                    // the first explicit prompt.
+                    if live.binding_provider == "dsh" {
+                        live.phase = if live.busy() { "busy".into() } else { "ready".into() };
+                        live.connected = true;
+                        if !live.busy() { live.idle_since = Some(Instant::now()); }
+                    }
                 }
                 true
             }
@@ -7271,6 +7747,13 @@ impl Host {
                 true
             }
             NativeEvent::SessionReady { native_id } => {
+                // A prepared Codex→dsh switch has no inbound native address:
+                // the first id dsh reports is its own, so it is authoritative
+                // on arrival rather than provisional.
+                let unbound_switch = self.live.get(session_id).is_some_and(|live| live.binding_provider == "dsh")
+                    && self.state.session(session_id).is_some_and(|session| {
+                        session.switch_origin.is_some() && session.native_session_id.is_none()
+                    });
                 let context_generation = if let Some(target) = self.state.session_mut(session_id) {
                     let replaced = target
                         .native_session_id
@@ -7287,9 +7770,15 @@ impl Host {
                         }
                     }
                     if replaced || target.native_session_id.is_none() {
-                        target.native_binding_provisional = true;
+                        target.native_binding_provisional = !unbound_switch;
                     }
                     target.native_session_id = Some(native_id.clone());
+                    // The new route confirmed its own native id: the prepared
+                    // switch is committed, its one continuation handoff is
+                    // spent, and the old origin receipt stays readable.
+                    if let Some(origin) = target.switch_origin.as_mut() {
+                        origin.continuation.clear();
+                    }
                     target.context_lost_reason.clear();
                     target.updated_at = now_ms();
                     target.context_generation
@@ -7315,6 +7804,25 @@ impl Host {
                     }
                     if live.diagnostic.as_ref().is_none_or(|d| d.stage != crate::diagnostics::Stage::Turn) { live.diagnostic = None; }
                     live.status = "Соединение готово".into();
+                }
+                // dsh reports its native id only in this session event. The
+                // already-written attempt adopts that real id as its session,
+                // and no turn id is invented from it.
+                let written_attempt = self.live.get(session_id).and_then(|live| {
+                    (live.binding_provider == "dsh").then(|| live.turn.attempt_id.clone()).flatten()
+                });
+                if let Some(attempt) = written_attempt {
+                    if let Some(session) = self.state.session_mut(session_id) {
+                        if let Some(sent) = session.last_sent.as_mut().filter(|sent| sent.attempt_id == attempt) {
+                            sent.native_thread_id = native_id.clone();
+                        }
+                    }
+                    // This matching record is the attempt's effective native
+                    // acceptance. The terminal outcome stays a separate fact
+                    // and no external turn id is derived from it.
+                    if let Some(live) = self.live.get_mut(session_id) {
+                        live.turn.confirmed = true;
+                    }
                 }
                 self.dirty = true;
                 true
@@ -7577,6 +8085,20 @@ impl Host {
                 }
                 true
             }
+            NativeEvent::TaskWritten { attempt_id } => {
+                // The stdin frame landed in the official process. That is a
+                // write receipt, not native acceptance: no native session or
+                // turn id is stored until the CLI reports its own.
+                let matches = self.live.get(session_id).is_some_and(|live| {
+                    live.turn.attempt_id.as_deref() == Some(attempt_id.as_str())
+                        || live.turn.pending_attempt.as_deref() == Some(attempt_id.as_str())
+                });
+                if !matches {
+                    return false;
+                }
+                self.record_prompt_stage(session_id, "written", None);
+                true
+            }
             NativeEvent::TurnStarted { turn_id, attempt_id } => {
                 let matches = self
                     .live
@@ -7615,10 +8137,12 @@ impl Host {
                         "thread_id": self.state.session(session_id).and_then(|session| session.native_session_id.clone()),
                     }),
                 );
-                if attempt_id.starts_with("return-") {
+                if attempt_id.starts_with("return-") && !turn_id.is_empty() {
                     let notification_id = attempt_id.trim_start_matches("return-").to_string();
                     let thread = self.state.session(session_id).and_then(|s| s.native_session_id.clone()).unwrap_or_default();
-                    if let Ok(continuation_id) = self.note_return(&notification_id, "accepted", &thread, &turn_id, "") {
+                    let provider = self.state.session(session_id).map(|session| session.provider.clone()).unwrap_or_default();
+                    let epoch = self.live.get(session_id).map(|live| live.connection_epoch).unwrap_or(0);
+                    if let Ok(continuation_id) = self.note_return(&notification_id, "accepted", &thread, &turn_id, "", &provider, &attempt_id, epoch) {
                         if let Some(record) = self.state.works.iter_mut().rev().find(|w| w.session_id == session_id && w.return_attempt == attempt_id) {
                             record.continuation_id = continuation_id;
                             record.delivery_state = "accepted".into();
@@ -7677,7 +8201,43 @@ impl Host {
                 if !matches {
                     return false;
                 }
-                self.finish_direct_turn(session_id, status, detail)
+                let mut rolled_back = false;
+                let mut rollback_attach_error: Option<String> = None;
+                if status == "failed" {
+                    match self.rollback_prepared_switch(session_id) {
+                        Ok(true) => rolled_back = true,
+                        Ok(false) => {}
+                        Err(error) => {
+                            rolled_back = true;
+                            rollback_attach_error = Some(error);
+                        }
+                    }
+                }
+                let done = self.finish_direct_turn(session_id, status, detail);
+                if rolled_back {
+                    if let Some(live) = self.live.get_mut(session_id) {
+                        live.status = match &rollback_attach_error {
+                            Some(error) => format!("dsh не запустился: привязка Codex сохранена в состоянии, но повторное подключение не удалось: {error}; ввод остался в композере"),
+                            None => "dsh не запустился: исходная привязка Codex восстановлена; ввод остался в композере".into(),
+                        };
+                    }
+                    // The dsh process never started, so the task was definitely
+                    // not delivered: the attempt is a failure, not an uncertain
+                    // send, and the restored Codex session is idle and usable.
+                    if let Some(session) = self.state.session_mut(session_id) {
+                        if let Some(message) = session.messages.iter_mut().find(|message| message.id == format!("user-{attempt_id}")) {
+                            message.status = "failed".into();
+                        }
+                        session.recovery_state = "idle".into();
+                        session.updated_at = now_ms();
+                    }
+                    let notice = match &rollback_attach_error {
+                        Some(error) => format!("Привязка Codex сохранена в состоянии, но повторное подключение не удалось: {error}; автоматической повторной отправки нет."),
+                        None => "Привязка Codex восстановлена; автоматической повторной отправки нет.".to_string(),
+                    };
+                    self.push_system(session_id, "notice", &notice);
+                }
+                done
             }
             NativeEvent::StopPending { attempt_id } => {
                 if let Some(live) = self.live.get_mut(session_id) {
@@ -7794,12 +8354,61 @@ impl Host {
         }
     }
 
+    /// A prepared codex→dsh switch whose first dsh process definitely failed
+    /// (never took the task) restores the exact origin binding: same Codex
+    /// thread, mode, model and effort, with the input left in the composer.
+    /// An uncertain outcome never reaches this path and is never replayed.
+    fn rollback_prepared_switch(&mut self, session_id: &str) -> Result<bool, String> {
+        let Some(session) = self.state.session(session_id) else { return Ok(false) };
+        if session.provider != "dsh" || session.native_session_id.is_some() {
+            return Ok(false);
+        }
+        let Some(origin) = session.switch_origin.clone() else { return Ok(false) };
+        if origin.provider != "codex" || origin.native_session_id.is_none() {
+            return Ok(false);
+        }
+        let Some(target) = self.state.session_mut(session_id) else { return Ok(false) };
+        target.provider = origin.provider.clone();
+        target.native_session_id = origin.native_session_id.clone();
+        target.native_binding_provisional = false;
+        target.requested_mode = origin.requested_mode.clone();
+        target.model = origin.model.clone();
+        target.effort = origin.effort.clone();
+        // Only a verified switch to dsh ever sets this, so a rolled-back
+        // Codex binding never keeps a dsh preset.
+        target.dsh_permission = None;
+        target.switch_origin = None;
+        target.config_revision = target.config_revision.saturating_add(1);
+        target.updated_at = now_ms();
+        if let Err(error) = self.save_state() {
+            self.log_error("switch rollback save", &error);
+        }
+        // The retained owner is the exact old binding (its Receiver, roots and
+        // owned scope are untouched): put it back instead of starting a lane.
+        if let Some(old) = self.retained.remove(session_id) {
+            if let Some(dsh) = self.live.insert(session_id.to_string(), old) {
+                if let Some(backend) = dsh.backend { let _ = backend.shutdown(); }
+            }
+            return Ok(true);
+        }
+        // Re-attach the same native thread: a Codex lane resumed by the origin
+        // id, never a new conversation and never a dsh address.
+        self.drop_backend(session_id);
+        if let Err(error) = self.ensure_backend(session_id) {
+            self.log_error("switch rollback attach", &error);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     fn finish_direct_turn(&mut self,session_id:&str,status:String,detail:String)->bool {
         let source=if status=="unknown" {crate::model::OutcomeSource::TransportFailure}else{crate::model::OutcomeSource::AdapterRejection};
         self.finish_direct_turn_observed(session_id,status,detail,source,None)
     }
     fn finish_direct_turn_observed(&mut self, session_id: &str, status: String, detail: String, source:crate::model::OutcomeSource, native_turn_id:Option<String>) -> bool {
         let e1_home = self.home.clone();
+        let session_provider = self.state.session(session_id).map(|session| session.provider.clone()).unwrap_or_default();
+        let native_session = self.state.session(session_id).and_then(|session| session.native_session_id.clone()).unwrap_or_default();
         let Some(live) = self.live.get_mut(session_id) else {
             return false;
         };
@@ -7810,7 +8419,16 @@ impl Host {
             .or_else(|| live.turn.pending_attempt.clone())
             .or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone()));
         let confirmed = live.turn.confirmed;
-        let status = if (!confirmed || source!=crate::model::OutcomeSource::NativeTerminal) && matches!(status.as_str(), "completed" | "done" | "end_turn") { "unknown".into() } else { status };
+        let binding_provider = live.binding_provider.clone();
+        let binding_native = live.binding_native.clone();
+        let connection_epoch = live.connection_epoch;
+        let dsh_terminal = source == crate::model::OutcomeSource::NativeTerminal
+            && session_provider == "dsh"
+            && binding_provider == "dsh"
+            && !binding_native.is_empty()
+            && binding_native == native_session;
+        let proved_terminal = source == crate::model::OutcomeSource::NativeTerminal && (confirmed || dsh_terminal);
+        let status = if !proved_terminal && matches!(status.as_str(), "completed" | "done" | "end_turn") { "unknown".into() } else { status };
         let uncertain = status == "unknown" && source != crate::model::OutcomeSource::NativeTerminal;
         live.last_attempt = attempt.clone();
         live.turn.last_status = status.clone();
@@ -7885,13 +8503,20 @@ impl Host {
             let attempt_id = attempt.clone().unwrap_or_default();
             let notification_id = attempt_id.trim_start_matches("return-").to_string();
             let thread = observed.native_session_id.clone().unwrap_or_default();
-            let real_terminal = confirmed && observed.source == crate::model::OutcomeSource::NativeTerminal
-                && observed.native_turn_id.as_ref().is_some_and(|id| !id.is_empty());
+            let turn = observed.native_turn_id.clone().unwrap_or_default();
+            let epoch_matches = self.state.works.iter().any(|work| {
+                work.return_attempt == attempt_id && work.return_connection_epoch == connection_epoch
+            });
+            let real_terminal = if session_provider == "dsh" {
+                dsh_terminal && epoch_matches && thread == binding_native
+            } else {
+                confirmed && observed.source == crate::model::OutcomeSource::NativeTerminal && !turn.is_empty()
+            };
             let phase = if real_terminal {
                 match normalized_terminal(&status) { "completed" => "completed", "cancelled" => "cancelled", "failed" | "refused" | "max_tokens" => "failed", _ => "unknown" }
             } else { "unknown" };
             let note = if phase == "unknown" { detail.clone() } else { outcome.assistant_text.clone() };
-            let evidence = self.note_return(&notification_id, phase, &thread, observed.native_turn_id.as_deref().unwrap_or(""), &note);
+            let evidence = self.note_return(&notification_id, phase, &thread, &turn, &note, &session_provider, &attempt_id, connection_epoch);
             if let Some(record) = self.state.works.iter_mut().rev().find(|w| w.return_attempt == attempt_id) {
                 let known_terminal = phase != "unknown" && evidence.is_ok();
                 match evidence {
@@ -8042,8 +8667,13 @@ impl Host {
             record.terminal_at_ms = if park_return { None } else { Some(terminal_at) };
             record.primary_final_text = short_chars(&final_text, 12_000);
             record.binding_id = outcome.binding_id.clone().unwrap_or_default();
-            if outcome.thread_id.as_ref().is_some_and(|t| !t.is_empty()) {
-                record.native_thread_id = outcome.thread_id.clone().unwrap_or_default();
+            if let Some(incoming) = outcome.thread_id.clone().filter(|thread| !thread.is_empty()) {
+                let keep_origin = record.mode == MODE_ADDRESSED_RETURN_V1
+                    && !record.native_thread_id.is_empty()
+                    && record.native_thread_id != incoming;
+                if !keep_origin {
+                    record.native_thread_id = incoming;
+                }
             }
             record.assignment_id = outcome.assignment_id.clone().unwrap_or_default();
             record.attempt_id = outcome.attempt_id.clone().unwrap_or_default();
@@ -8118,11 +8748,14 @@ impl Host {
             r.mode == MODE_ADDRESSED_RETURN_V1 && r.terminal_at_ms.is_none() && r.delivery_state == "pending"
         });
         if park_return {
+            let replacement_waiting = self.state.work(work_id).is_some_and(|record| record.replacement_confirmed);
+            let notice = if replacement_waiting {
+                "Результат поручения записан. Возврат уйдёт подтверждённому свободному dsh этой же работы, когда ход свободен."
+            } else {
+                "Результат поручения записан. Возврат уйдёт в этот Codex thread, когда ход свободен."
+            };
             if let Some(target) = self.state.session_mut(&session_id) {
-                target.messages.push(ChatMessage::new(
-                    "notice", "СИСТЕМА",
-                    "Результат поручения записан. Возврат уйдёт в этот Codex thread, когда ход свободен.",
-                ));
+                target.messages.push(ChatMessage::new("notice", "СИСТЕМА", notice));
             }
             self.work_stop = None;
             self.status_line = format!("Addressed work {work_id} is waiting for the same primary");
@@ -8180,7 +8813,177 @@ impl Host {
         changed
     }
 
-    fn note_return(&mut self, notification_id: &str, phase: &str, thread_id: &str, turn_id: &str, detail: &str) -> Result<String, String> {
+    /// Integration hook for the Codex→dsh switch. Call it on the host thread
+    /// only after the replacement dsh is actually attached and authorized on
+    /// the same logical parent. This does not start dsh, open a window, rewrite
+    /// the origin, grant or revision, or authorize `work.read` of a previously
+    /// stored result. The same binding is a no-op. A different thread, another
+    /// session, a busy primary, a stale grant or revision, or a live binding
+    /// that is not this free dsh thread is refused and does not send. The
+    /// pending result is delivered later by the existing return drive, once,
+    /// and revalidated at send. Loss of the live binding before send, and an
+    /// unknown send, do not create a second effect. After the supported switch
+    /// `Session.provider` is `dsh` and the Codex thread stays on `switch_origin`.
+    /// A dsh id that only repeats the Codex string is not this binding.
+    pub fn confirm_addressed_replacement(
+        &mut self,
+        confirmation: crate::model::ConfirmedAddressedReplacement,
+    ) -> Result<(), String> {
+        let Some(work) = self.state.work(&confirmation.work_id).cloned() else {
+            return Err("replacement work was not found".into());
+        };
+        if work.mode != MODE_ADDRESSED_RETURN_V1
+            || work.session_id != confirmation.logical_session_id
+            || work.native_thread_id.is_empty()
+            || work.native_thread_id != confirmation.origin_thread_id
+            || work.revision != confirmation.revision
+            || work.grant_id.is_empty()
+            || work.grant_id != confirmation.grant_id
+        {
+            return Err("replacement does not match the frozen origin, grant and revision".into());
+        }
+        if confirmation.replacement_provider != "dsh"
+            || confirmation.replacement_thread_id.trim().is_empty()
+            || confirmation.replacement_thread_id == confirmation.origin_thread_id
+        {
+            return Err("replacement thread must be a different free dsh binding".into());
+        }
+        let origin_matches = self.state.session(&confirmation.logical_session_id).is_some_and(|session| {
+            session.provider == "dsh" && session.switch_origin.as_ref().is_some_and(|origin| {
+                origin.provider == "codex" && origin.native_session_id.as_deref() == Some(confirmation.origin_thread_id.as_str())
+            })
+        });
+        if !origin_matches {
+            return Err("replacement does not match the confirmed dsh session and Codex origin".into());
+        }
+        let same = work.replacement_confirmed
+            && work.replacement_thread_id == confirmation.replacement_thread_id
+            && work.replacement_grant_id == confirmation.grant_id
+            && work.replacement_revision == confirmation.revision;
+        if same {
+            return self.replacement_binding_ready(&confirmation.logical_session_id, &confirmation.replacement_thread_id)
+                .map(|_| ())
+                .map_err(|_| "confirmed replacement is no longer the free dsh binding; no second effect".into());
+        }
+        if work.replacement_confirmed {
+            return Err("a different replacement is already confirmed".into());
+        }
+        let left_pending = !work.return_attempt.is_empty()
+            || matches!(work.delivery_state.as_str(), "sending" | "unknown" | "accepted" | "observed" | "continued");
+        if left_pending {
+            return Err("return already left the pending state".into());
+        }
+        self.replacement_binding_ready(&confirmation.logical_session_id, &confirmation.replacement_thread_id)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bridge.tx.send(BridgeCommand::ConfirmAddressedReplacement { confirmation: confirmation.clone(), reply: tx })
+            .map_err(|_| "control bridge is not live".to_string())?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "replacement confirmation timed out".to_string())?
+            .map_err(|error| error)?;
+        if let Some(record) = self.state.work_mut(&confirmation.work_id) {
+            record.replacement_thread_id = confirmation.replacement_thread_id.clone();
+            record.replacement_provider = confirmation.replacement_provider.clone();
+            record.replacement_grant_id = confirmation.grant_id.clone();
+            record.replacement_revision = confirmation.revision;
+            record.replacement_confirmed = true;
+            self.dirty = true;
+        }
+        if let Err(error) = self.save_state() {
+            if let Some(record) = self.state.work_mut(&confirmation.work_id) {
+                record.replacement_thread_id.clear();
+                record.replacement_provider.clear();
+                record.replacement_grant_id.clear();
+                record.replacement_revision = 0;
+                record.replacement_confirmed = false;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Separate authorization to read one previously stored result on the
+    /// current live binding. The switch hook does not grant this. The live
+    /// thread is taken from the binding, and the result text is not copied
+    /// into the session.
+    pub fn authorize_stored_result_read(&mut self, work_id: &str, logical_session_id: &str) -> Result<crate::model::ResultRef, String> {
+        let Some(work) = self.state.work(work_id).cloned() else {
+            return Err("stored result work was not found".into());
+        };
+        if work.mode != MODE_ADDRESSED_RETURN_V1 || work.session_id != logical_session_id || work.grant_id.is_empty() {
+            return Err("prior_result_unauthorized".into());
+        }
+        let live_provider = self.state.session(logical_session_id).map(|session| session.provider.clone()).unwrap_or_default();
+        let live_thread = self.replacement_binding_ready(logical_session_id, "").or_else(|_| {
+            let session = self.state.session(logical_session_id).ok_or_else(|| "not_attached".to_string())?;
+            let live = self.live.get(logical_session_id).ok_or_else(|| "not_attached".to_string())?;
+            let thread = session.native_session_id.clone().unwrap_or_default();
+            if thread.is_empty() || !live.connected || live.binding_native != thread || live.binding_provider != session.provider || session.in_flight.is_some() || live.busy() {
+                return Err("not_attached".to_string());
+            }
+            if session.provider == "dsh" && session.switch_origin.as_ref().is_some_and(|origin| origin.native_session_id.as_deref() == Some(thread.as_str())) {
+                return Err("not_attached".to_string());
+            }
+            Ok(thread)
+        })?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bridge.tx.send(BridgeCommand::AuthorizeStoredRead {
+            work_id: work_id.to_string(),
+            logical_session_id: logical_session_id.to_string(),
+            live_thread: live_thread.clone(),
+            live_provider: live_provider.clone(),
+            reply: tx,
+        }).map_err(|_| "control bridge is not live".to_string())?;
+        let reference = rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "stored result authorization timed out".to_string())??;
+        if !work.result_id.is_empty() && reference.id != work.result_id {
+            return Err("not_recipient".into());
+        }
+        if let Some(record) = self.state.work_mut(work_id) {
+            record.prior_result_read_thread = live_thread;
+            record.prior_result_read_provider = live_provider;
+            record.prior_result_read_grant = record.grant_id.clone();
+            record.prior_result_read_revision = record.revision;
+            self.dirty = true;
+        }
+        let _ = self.save_state();
+        Ok(reference)
+    }
+
+    fn replacement_binding_ready(&self, session_id: &str, replacement: &str) -> Result<String, String> {
+        let session = self.state.session(session_id).ok_or_else(|| "replacement session was not found".to_string())?;
+        let live = self.live.get(session_id).ok_or_else(|| "replacement binding is not live".to_string())?;
+        let thread = session.native_session_id.clone().unwrap_or_default();
+        let required = if replacement.is_empty() { thread.as_str() } else { replacement };
+        let origin_ok = session.provider == "dsh" && session.switch_origin.as_ref().is_some_and(|origin| {
+            origin.provider == "codex" && origin.native_session_id.as_deref().is_some_and(|id| id != required)
+        });
+        let scope_ok = session.dsh_permission.is_some() || live.scope_confirmed;
+        if !origin_ok
+            || !scope_ok
+            || thread != required
+            || session.in_flight.is_some()
+            || !live.connected
+            || live.backend.is_none()
+            || live.binding_provider != "dsh"
+            || live.binding_native != required
+            || live.busy()
+        {
+            return Err("replacement dsh is not the free current binding".into());
+        }
+        Ok(thread)
+    }
+
+    fn note_return(
+        &mut self,
+        notification_id: &str,
+        phase: &str,
+        thread_id: &str,
+        turn_id: &str,
+        detail: &str,
+        provider: &str,
+        attempt_id: &str,
+        connection_epoch: u64,
+    ) -> Result<String, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.bridge.tx.send(BridgeCommand::NoteReturn {
             notification_id: notification_id.to_string(),
@@ -8188,6 +8991,9 @@ impl Host {
             thread_id: thread_id.to_string(),
             turn_id: turn_id.to_string(),
             detail: short_chars(detail, 4000),
+            provider: provider.to_string(),
+            attempt_id: attempt_id.to_string(),
+            connection_epoch,
             reply: tx,
         }).map_err(|_| "control bridge is not live".to_string())?;
         rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "control return note timed out".to_string())?
@@ -8201,7 +9007,47 @@ impl Host {
         if work.stage == "stop-requested" || work.revoke_requested_at_ms.is_some() { return false; }
         let session_id = work.session_id.clone();
         let Some(session) = self.state.session(&session_id).cloned() else { return false; };
+        let switched = session.provider == "dsh"
+            && session.switch_origin.as_ref().is_some_and(|origin| {
+                origin.provider == "codex" && origin.native_session_id.as_deref() == Some(work.native_thread_id.as_str())
+            })
+            && session.native_session_id.as_ref().is_some_and(|id| !id.is_empty());
+        let idle_for_switch = session.in_flight.is_none() && !self.live.get(&session_id).is_some_and(|live| live.busy());
+        if switched && !idle_for_switch {
+            return false;
+        }
+        if switched && !work.replacement_confirmed {
+            let thread = session.native_session_id.clone().unwrap_or_default();
+            let ready = thread != work.native_thread_id && self.live.get(&session_id).is_some_and(|live| {
+                live.connected && live.backend.is_some() && live.binding_provider == "dsh" && live.binding_native == thread
+                    && (session.dsh_permission.is_some() || live.scope_confirmed)
+            });
+            if ready {
+                let confirmation = crate::model::ConfirmedAddressedReplacement {
+                    work_id: work.work_id.clone(),
+                    logical_session_id: session_id.clone(),
+                    origin_thread_id: work.native_thread_id.clone(),
+                    replacement_thread_id: thread,
+                    replacement_provider: "dsh".into(),
+                    grant_id: work.grant_id.clone(),
+                    revision: work.revision,
+                };
+                if self.confirm_addressed_replacement(confirmation).is_err() {
+                    return false;
+                }
+            } else if self.live.get(&session_id).is_some_and(|live| {
+                live.binding_provider == "dsh" && live.binding_native == thread && thread != work.native_thread_id
+            }) {
+                return false;
+            }
+        }
+        let Some(work) = self.state.live_work().cloned() else { return false; };
+        let Some(session) = self.state.session(&session_id).cloned() else { return false; };
         let live_thread = session.native_session_id.clone().unwrap_or_default();
+        let dsh_attached = self.live.get(&session_id).is_some_and(|live| {
+            live.connected && live.backend.is_some() && live.binding_provider == "dsh" && live.binding_native == live_thread
+        });
+        let replacement = replacement_thread_if_current(&work, &live_thread, dsh_attached);
         let attached = self.live.get(&session_id).is_some_and(|live| {
             live.connected && live.backend.is_some() && !live.binding_native.is_empty() && live.binding_native == live_thread
         });
@@ -8218,7 +9064,7 @@ impl Host {
             target_session: session_id.clone(),
             target_thread: work.native_thread_id.clone(),
             live_session: session_id.clone(),
-            live_thread: live_thread,
+            live_thread: live_thread.clone(),
             viewer_session: self.state.active_session.clone().unwrap_or_default(),
             binding_attached: true,
             primary_idle: idle,
@@ -8229,6 +9075,8 @@ impl Host {
             current_revision: work.revision,
             continuation_right: true,
             host_authority: true,
+            authorized_replacement_thread: replacement.clone(),
+            live_provider: session.provider.clone(),
         });
         if action == fractal_control::route::ReturnAction::Block {
             if let Some(record) = self.state.work_mut(&work.work_id) {
@@ -8246,12 +9094,14 @@ impl Host {
             return true;
         }
         if action != fractal_control::route::ReturnAction::Deliver { return false; }
-        let model = if !session.model.is_empty() {
+        let model = if session.provider == "dsh" {
+            session.model.clone()
+        } else if !session.model.is_empty() {
             session.model.clone()
         } else {
             self.live.get(&session_id).map(|live| live.effective_model.clone()).unwrap_or_default()
         };
-        if model.is_empty() { return false; }
+        if model.is_empty() && session.provider != "dsh" { return false; }
         let (tx, rx) = std::sync::mpsc::channel();
         if self.bridge.tx.send(BridgeCommand::CommitReturn {
             work_id: work.work_id.clone(),
@@ -8261,6 +9111,7 @@ impl Host {
             pending_permission: permission,
             binding_attached: true,
             criteria: work.criteria.clone(),
+            replacement_thread: replacement.clone(),
             reply: tx,
         }).is_err() { return false; }
         let Ok(permit) = rx.recv_timeout(Duration::from_secs(5)) else { return false; };
@@ -8303,8 +9154,14 @@ impl Host {
                 return true;
             }
         };
-        if self.state.session(&session_id).and_then(|s| s.native_session_id.clone()).as_deref() != Some(thread_id.as_str()) {
-            let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "thread changed before send; no fresh thread");
+        let observed = self.state.session(&session_id).and_then(|session| session.native_session_id.clone()).unwrap_or_default();
+        let still_dsh = self.live.get(&session_id).is_some_and(|live| {
+            live.connected && live.backend.is_some() && live.binding_provider == "dsh" && live.binding_native == observed
+        });
+        let expected = replacement_thread_if_current(&work, &observed, still_dsh);
+        let target = if expected.is_empty() { work.native_thread_id.clone() } else { expected };
+        if observed != thread_id || target != thread_id {
+            let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "thread changed before send; no fresh thread", &session.provider, "", 0);
             if let Some(record) = self.state.work_mut(&work.work_id) {
                 record.delivery_state = "unknown".into();
                 record.stage = "unknown".into();
@@ -8326,7 +9183,7 @@ impl Host {
             expected_mode: String::new(),
         }));
         if !sent {
-            let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "return prompt was not queued; no retry");
+            let _ = self.note_return(&notification_id, "unknown", &thread_id, "", "return prompt was not queued; no retry", &session.provider, "", 0);
             if let Some(record) = self.state.work_mut(&work.work_id) {
                 record.delivery_state = "unknown".into();
                 record.stage = "unknown".into();
@@ -8355,6 +9212,7 @@ impl Host {
         }
         if let Some(record) = self.state.work_mut(&work.work_id) {
             record.return_attempt = attempt;
+            record.return_connection_epoch = self.live.get(&session_id).map(|live| live.connection_epoch).unwrap_or(0);
             record.delivery_state = "sending".into();
             record.stage = "return_sending".into();
             record.stage_label = stage_label("return_sending").into();
@@ -8596,7 +9454,14 @@ impl Host {
         record.result_sha256 = result.map(|r| r.sha256.clone()).unwrap_or_default();
         if let Some(found) = binding {
             record.binding_id = found.id.clone();
-            if !found.thread_id.is_empty() { record.native_thread_id = found.thread_id.clone(); }
+            if !found.thread_id.is_empty() {
+                let keep_origin = record.mode == MODE_ADDRESSED_RETURN_V1
+                    && !record.native_thread_id.is_empty()
+                    && record.native_thread_id != found.thread_id;
+                if !keep_origin {
+                    record.native_thread_id = found.thread_id.clone();
+                }
+            }
             if !found.connection_id.is_empty() { record.native_connection_id = found.connection_id.clone(); }
             record.primary_model_reported = found.model_reported.clone().unwrap_or_default();
             record.primary_effort_reported = found.effort_reported.clone().unwrap_or_default();

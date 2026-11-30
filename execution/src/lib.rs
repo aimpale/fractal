@@ -51,6 +51,7 @@ pub use presentation::{
 };
 
 pub use model::{
-    AppState, ChatMessage, Choice, CommandReceipt, ModelChoice, Project, ReceiptRecord, Session,
-    WorkFactRecord, WorkRecord, MODE_ADDRESSED_RETURN_V1, MODE_CHAT, MODE_CODEX_DSH_PRIVATE_V1, STATE_VERSION,
+    AppState, ChatMessage, Choice, CommandReceipt, ConfirmedAddressedReplacement, ModelChoice,
+    Project, ReceiptRecord, ResultRef, Session, WorkFactRecord, WorkRecord, MODE_ADDRESSED_RETURN_V1,
+    MODE_CHAT, MODE_CODEX_DSH_PRIVATE_V1, STATE_VERSION,
 };

@@ -227,10 +227,14 @@ fn terminal_packed_negotiation_rejects_oversized_legacy_without_rotating_capabil
     f.no_effect();
 }
 
+/// Serializes tests that own the process-wide `FRACTAL_DSH_CMD` variable.
+static DSH_CMD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Fixture {
     host: Host,
     native: Receiver<NativeCommand>,
     spawned: Arc<std::sync::Mutex<Vec<Receiver<NativeCommand>>>>,
+    event_senders: Arc<std::sync::Mutex<Vec<crate::queue::Sender<NativeEvent>>>>,
     bridge_commands: Receiver<BridgeCommand>,
     _bridge_events: Sender<BridgeEvent>,
     _dir: tempfile::TempDir,
@@ -331,13 +335,17 @@ impl Fixture {
         lives.insert(session, live);
         let spawned=Arc::new(std::sync::Mutex::new(Vec::new()));
         let factory_receivers=spawned.clone();
-        let factory=Arc::new(move |_:PathBuf,_:crate::queue::Sender<NativeEvent>| {
+        let event_senders=Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_events=event_senders.clone();
+        let factory=Arc::new(move |_:PathBuf,events:crate::queue::Sender<NativeEvent>| {
             let (backend,commands)=Backend::test_channel();
             factory_receivers.lock().unwrap().push(commands);
+            factory_events.lock().unwrap().push(events);
             backend
         });
         Self {
             host: Host {
+                retained: HashMap::new(),
                 backend_factory: factory,
                 home,
                 memory_owner: String::new(),
@@ -377,6 +385,7 @@ impl Fixture {
             },
             native,
             spawned,
+            event_senders,
             bridge_commands,
             _bridge_events: bridge_events,
             _dir: dir,
@@ -416,6 +425,7 @@ impl Fixture {
             criteria: "preserve task conditions".into(), delivery_state: "pending".into(),
             result_id: "res-1".into(), notification_id: "ntf-1".into(), attempt_id: "child-attempt".into(),
             stage: "return_deferred".into(), can_stop: true, can_revoke: true,
+            grant_id: "grant-1".into(),
             ..Default::default()
         });
         self.host.work_session = Some(id.clone());
@@ -4268,7 +4278,9 @@ fn stop_during_configuration_never_dispatches_the_queued_prompt() {
 #[test]
 fn direct_prepare_and_send_refuse_unconnected_providers_before_a_process() {
     let mut f = Fixture::new();
-    for provider in ["dsh", "grok"] {
+    // dsh is an ordinary route since BLOCK-20261130-02 and is covered by the
+    // switch test below; grok stays refuse-before-spawn.
+    for provider in ["grok"] {
         let session = f.host.state.new_session(provider).unwrap();
         let prepare = f.command(&format!("prepare-{provider}"), OP_SESSION_PREPARE,
             serde_json::json!({"session_id": session}), serde_json::Value::Null);
@@ -4295,6 +4307,298 @@ fn direct_prepare_and_send_refuse_unconnected_providers_before_a_process() {
 }
 
 #[test]
+fn switch_provider_codex_to_dsh_prepares_without_native_id_and_keeps_old_binding_on_failure() {
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let dir = tempfile::tempdir().unwrap();
+    let missing_dsh = dir.path().join("missing-dsh.cmd");
+    let marker_dsh = dir.path().join("marker-dsh.cmd");
+    std::fs::write(&marker_dsh, b"official headless stand-in").unwrap();
+    let previous_dsh_cmd = std::env::var("FRACTAL_DSH_CMD").ok();
+    // SAFETY: this test owns FRACTAL_DSH_CMD for its whole body and restores
+    // it at the end; DSH_CMD_LOCK keeps every reader serialized.
+    let set_dsh_cmd = |value: Option<&std::path::Path>| unsafe {
+        match value {
+            Some(path) => std::env::set_var("FRACTAL_DSH_CMD", path),
+            None => std::env::remove_var("FRACTAL_DSH_CMD"),
+        }
+    };
+    set_dsh_cmd(Some(&missing_dsh));
+    f.host.state.session_mut(&session).unwrap().draft = "draft-keep".into();
+    f.host.state.session_mut(&session).unwrap().messages.push(crate::model::ChatMessage {
+        id: "m-1".into(), role: "you".into(), author: "you".into(),
+        body: "закрой задачу из Codex и напиши отчёт".into(), status: "sent".into(), meta: String::new(),
+        updated_at: 1, display_mode: String::new(), display_raw: None, origin_id: String::new(),
+    });
+    let switch = |f: &Fixture, request: &str, id: &str| f.command(request, OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": id}), serde_json::json!({"provider": "dsh"}));
+
+    // Definite unavailability: the official dsh executable is absent, so
+    // nothing changes and the old Codex binding stays usable.
+    let before = f.host.state.session(&session).unwrap().clone();
+    let refused = f.host.handle_command(switch(&f, "switch-refused", &session)).receipt;
+    assert_eq!(refused.code, "native_unavailable", "{refused:?}");
+    assert!(refused.message.contains("binding unchanged"), "{refused:?}");
+    let after = f.host.state.session(&session).unwrap();
+    assert_eq!(after.provider, "codex", "{after:?}");
+    assert_eq!(after.native_session_id.as_deref(), Some("thread-a"));
+    assert_eq!(after.model, "fixture-model");
+    assert_eq!(after.effort, "low");
+    assert_eq!(after.draft, "draft-keep");
+    assert_eq!(after.config_revision, before.config_revision);
+    assert!(after.switch_origin.is_none());
+    assert!(f.host.live.get(&session).unwrap().backend.is_some(), "the old binding must stay usable");
+    assert!(f.spawned.lock().unwrap().is_empty());
+    f.no_effect();
+
+    // Ordinary verified switch: prepared, no native id invented, the Codex
+    // thread address survives only as the origin receipt.
+    set_dsh_cmd(Some(&marker_dsh));
+    let accepted = f.host.handle_command(switch(&f, "switch-ok", &session)).receipt;
+    assert_eq!(accepted.outcome, "accepted", "{accepted:?}");
+    assert_eq!(accepted.result["changed"], serde_json::json!(true));
+    assert_eq!(accepted.result["binding"], serde_json::json!("prepared"));
+    assert_eq!(accepted.result["native_session_id"], serde_json::Value::Null);
+    assert_eq!(accepted.result["origin_native_session_id"], serde_json::json!("thread-a"));
+    let switched = f.host.state.session(&session).unwrap();
+    assert_eq!(switched.provider, "dsh");
+    assert!(switched.native_session_id.is_none(), "a Codex id must never become a dsh id");
+    assert!(switched.native_binding_provisional);
+    let origin = switched.switch_origin.as_ref().expect("origin receipt");
+    assert_eq!(origin.provider, "codex");
+    assert_eq!(origin.native_session_id.as_deref(), Some("thread-a"));
+    assert_eq!(origin.model, "fixture-model");
+    assert_eq!(origin.effort, "low");
+    assert!(origin.continuation.contains("закрой задачу из Codex"), "{}", origin.continuation);
+    assert!(!origin.continuation.contains("thread-a"), "the continuation must not carry a native address");
+    assert!(switched.native_thread_history.iter().any(|id| id == "thread-a"));
+    assert_eq!(switched.model, "", "a Codex model is not a dsh setting");
+    assert_eq!(switched.effort, "");
+    assert_eq!(switched.draft, "draft-keep");
+    assert_eq!(switched.messages.len(), before.messages.len());
+    assert_eq!(switched.config_revision, before.config_revision + 1);
+    assert!(f.host.live.get(&session).unwrap().backend.is_some(), "the exact old Codex binding stays usable until dsh confirms");
+    assert!(f.spawned.lock().unwrap().is_empty(), "preparation spawns nothing");
+    assert!(f.host.confirmed_switch_recipient(&session).is_none(), "no recipient until dsh confirms its own id");
+
+    let mut event_sender = None;
+    // The finished Codex turn keeps real ownership (baseline 7, active 8).
+    // That alone must not stop the same logical session from sending to dsh:
+    // the whole old owner is retained, its Receiver stays open and its native
+    // job is never killed.
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.native_user_started = true;
+        live.owned_baseline = Some(7);
+        live.owned_active = Some(8);
+        // A real channel, sender held below: otherwise polling would see a
+        // disconnected queue and correctly reap the retained owner as dead.
+        let (event_tx, event_rx) = crate::queue::channel::<NativeEvent>(256, 256 * 1024,
+            |event| format!("{event:?}").len(), |event| event.clone());
+        live.events = Some(event_rx);
+        event_sender = Some(event_tx);
+        assert!(!live.busy(), "the turn is over");
+        assert!(live.owned_scope_unresolved(), "the real ownership is still held");
+    }
+    let current = f.host.state.session(&session).unwrap().clone();
+    assert_eq!(current.dsh_permission.as_deref(), Some("read-only"),
+        "a confirmed ReadOnly scope maps to the read-only preset");
+    let send = f.command("switch-send", OP_CHAT_SEND, serde_json::json!({"session_id": session}),
+        serde_json::json!({"text": "продолжи работу", "expected_draft_revision": current.draft_revision,
+            "expected_config_revision": current.config_revision, "client_edit_id": "case", "attachment_refs": []}));
+    let sent = f.host.handle_command(send).receipt;
+    assert_eq!(sent.outcome, "accepted", "{sent:?}");
+    f.host.poll_native();
+    // The dsh lane reports readiness on its own channel; the normal poll
+    // applies it and dispatches the queued prompt, never a private call.
+    let dsh_events = f.event_senders.lock().unwrap().pop().expect("dsh lane event sender");
+    dsh_events.send(NativeEvent::Binding { executable: marker_dsh.to_string_lossy().into_owned(), profile: "headless".into() }).unwrap();
+    f.host.poll_native();
+    f.host.poll_native();
+    assert!(f.host.live.get(&session).unwrap().queued.is_none(),
+        "the ordinary entrypoint handed the prompt to the dsh adapter");
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.binding_provider, "dsh", "the ordinary send created the dsh lane itself");
+    assert_eq!(live.binding_profile, "headless");
+    let retained = f.host.retained.get(&session).expect("the finished Codex owner is retained");
+    assert_eq!(retained.binding_provider, "codex",
+        "the retained slot holds the old owner object itself, receiver and roots included");
+    assert_eq!((retained.owned_baseline, retained.owned_active), (Some(7), Some(8)),
+        "the real ownership is preserved in the retained slot");
+    assert!(!f.host.retained.get(&session).unwrap().busy(),
+        "the retained origin is not a running turn and never steals the new primary's work");
+
+    let mut adapter = f.spawned.lock().unwrap().pop().expect("the dsh adapter lane");
+    let mut permission = None;
+    let mut prompts = Vec::new();
+    while let Ok(command) = adapter.try_recv() {
+        match command {
+            NativeCommand::Connect { provider, permission: preset, .. } => {
+                assert_eq!(provider, "dsh");
+                permission = preset;
+            }
+            NativeCommand::PromptInput { text, input, .. } => prompts.push((text, input)),
+            other => panic!("unexpected adapter command: {other:?}"),
+        }
+    }
+    assert_eq!(permission.as_deref(), Some("read-only"),
+        "the confirmed ReadOnly scope reaches the dsh Connect unchanged");
+    assert_eq!(prompts.len(), 1, "exactly one dsh Prompt, never a Codex one: {prompts:?}");
+    let (text, input) = prompts.pop().unwrap();
+    assert!(text.contains("закрой задачу из Codex"),
+        "the continuation carries the prior Codex task: {text}");
+    assert!(!text.contains("thread-a"), "no Codex native address crosses to dsh: {text}");
+    assert!(text.contains("продолжи работу"));
+    assert!(input.thread_id.is_empty(), "dsh's first prompt has no inbound native thread");
+    f.host.apply_native(&session, NativeEvent::SessionReady { native_id: "dsh-thread-1".into() });
+    let confirmed = f.host.state.session(&session).unwrap();
+    assert_eq!(confirmed.native_session_id.as_deref(), Some("dsh-thread-1"));
+    assert!(!confirmed.native_binding_provisional);
+    assert_eq!(confirmed.switch_origin.as_ref().unwrap().continuation, "", "the one continuation handoff is spent");
+    assert_eq!(f.host.confirmed_switch_recipient(&session), Some("dsh"));
+    set_dsh_cmd(previous_dsh_cmd.as_deref().map(std::path::Path::new));
+}
+
+#[test]
+fn switch_refuses_unconfirmed_or_unrepresentable_scope_and_keeps_codex_usable() {
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let dir = tempfile::tempdir().unwrap();
+    let marker_dsh = dir.path().join("marker-dsh.cmd");
+    std::fs::write(&marker_dsh, b"official headless stand-in").unwrap();
+    let previous_dsh_cmd = std::env::var("FRACTAL_DSH_CMD").ok();
+    // SAFETY: this test owns FRACTAL_DSH_CMD for its whole body and restores
+    // it at the end; DSH_CMD_LOCK keeps every reader serialized.
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", &marker_dsh); }
+    let switch = |f: &Fixture, request: &str, id: &str| f.command(request, OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": id}), serde_json::json!({"provider": "dsh"}));
+
+    // An unconfirmed scope has no verified rights to reproduce, so dsh cannot
+    // be granted anything and the switch is refused before any mutation.
+    f.host.live.get_mut(&session).unwrap().scope_confirmed = false;
+    let before = f.host.state.session(&session).unwrap().clone();
+    let refused = f.host.handle_command(switch(&f, "switch-unconfirmed", &session)).receipt;
+    assert_eq!(refused.code, "unsupported", "{refused:?}");
+    assert!(refused.message.contains("binding unchanged"), "{refused:?}");
+    let after = f.host.state.session(&session).unwrap();
+    assert_eq!(after.provider, "codex");
+    assert_eq!(after.native_session_id.as_deref(), Some("thread-a"));
+    assert_eq!(after.config_revision, before.config_revision);
+    assert!(after.dsh_permission.is_none(), "no preset is stored for a refused switch");
+    assert!(f.host.live.get(&session).unwrap().backend.is_some(), "the old Codex binding stays usable");
+    assert!(f.spawned.lock().unwrap().is_empty(), "a refusal spawns nothing");
+
+    // Two confirmed write roots cannot be expressed by one headless preset:
+    // refusing keeps the same usable Codex binding instead of narrowing it.
+    let live = f.host.live.get_mut(&session).unwrap();
+    live.scope_confirmed = true;
+    live.scope_kind = ScopeKind::Limited { roots: vec![PathBuf::from("C:/one"), PathBuf::from("C:/two")] };
+    let refused = f.host.handle_command(switch(&f, "switch-wide", &session)).receipt;
+    assert_eq!(refused.code, "unsupported", "{refused:?}");
+    assert!(refused.message.contains("binding unchanged"), "{refused:?}");
+    let after = f.host.state.session(&session).unwrap();
+    assert_eq!(after.provider, "codex");
+    assert_eq!(after.native_session_id.as_deref(), Some("thread-a"));
+    assert!(after.dsh_permission.is_none());
+    assert!(f.host.live.get(&session).unwrap().backend.is_some(), "Codex still usable");
+    assert!(f.spawned.lock().unwrap().is_empty());
+    unsafe {
+        match previous_dsh_cmd.as_deref() {
+            Some(value) => std::env::set_var("FRACTAL_DSH_CMD", value),
+            None => std::env::remove_var("FRACTAL_DSH_CMD"),
+        }
+    }
+}
+
+#[test]
+fn switch_definite_dsh_failure_restores_the_same_codex_thread_without_replay() {
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let dir = tempfile::tempdir().unwrap();
+    let marker_dsh = dir.path().join("marker-dsh.cmd");
+    std::fs::write(&marker_dsh, b"official headless stand-in").unwrap();
+    let previous_dsh_cmd = std::env::var("FRACTAL_DSH_CMD").ok();
+    // SAFETY: this test owns FRACTAL_DSH_CMD for its whole body and restores
+    // it at the end; DSH_CMD_LOCK keeps every reader serialized.
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", &marker_dsh) };
+    f.host.state.session_mut(&session).unwrap().draft = "draft-keep".into();
+    f.host.state.session_mut(&session).unwrap().requested_mode = "workspace-write".into();
+    let before = f.host.state.session(&session).unwrap().clone();
+    let switch = f.command("switch-fails", OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": session}), serde_json::json!({"provider": "dsh"}));
+    let prepared = f.host.handle_command(switch).receipt;
+    assert_eq!(prepared.outcome, "accepted", "{prepared:?}");
+    assert_eq!(f.host.state.session(&session).unwrap().provider, "dsh");
+
+    let current = f.host.state.session(&session).unwrap().clone();
+    let sent = f.host.handle_command(f.command("dsh-send", OP_CHAT_SEND,
+        serde_json::json!({"session_id": session}),
+        serde_json::json!({"text": "продолжи работу", "expected_draft_revision": current.draft_revision,
+            "expected_config_revision": current.config_revision, "client_edit_id": "case", "attachment_refs": []}))).receipt;
+    assert_eq!(sent.outcome, "accepted", "{sent:?}");
+    f.host.try_send_queued(&session).unwrap();
+    let attempt = {
+        let live = f.host.live.get(&session).unwrap();
+        live.turn.attempt_id.clone().or_else(|| live.turn.pending_attempt.clone()).expect("the dsh attempt")
+    };
+
+    // Definite failure: the dsh process never started, so the prepared switch
+    // rolls back to the exact origin binding.
+    assert!(f.host.apply_native(&session, NativeEvent::TurnDone {
+        attempt_id: attempt.clone(),
+        status: "failed".into(),
+        detail: "dsh process did not start".into(),
+    }));
+    let restored = f.host.state.session(&session).unwrap();
+    assert_eq!(restored.provider, "codex");
+    assert_eq!(restored.native_session_id.as_deref(), Some("thread-a"), "the same Codex thread");
+    assert_eq!(restored.model, "fixture-model");
+    assert_eq!(restored.effort, "low");
+    assert_eq!(restored.requested_mode, "workspace-write");
+    assert!(!restored.native_binding_provisional);
+    assert!(restored.switch_origin.is_none(), "no switch remains in effect");
+    assert_eq!(restored.draft, "draft-keep");
+    assert_eq!(restored.id, before.id, "the same logical session");
+    let kept: Vec<(String, String)> = restored.messages[..before.messages.len()].iter()
+        .map(|message| (message.id.clone(), message.status.clone())).collect();
+    let prior: Vec<(String, String)> = before.messages.iter()
+        .map(|message| (message.id.clone(), message.status.clone())).collect();
+    assert_eq!(kept, prior, "history from before the attempt is untouched");
+    let failed = restored.messages.iter().find(|message| message.id.starts_with("user-"))
+        .expect("the attempt stays in history");
+    assert_eq!(failed.status, "failed", "a definite start failure is not uncertain delivery");
+    assert!(restored.messages.iter().any(|message| message.role == "notice" && message.body.contains("Привязка Codex восстановлена")),
+        "the failure and the restored binding are visible in the tab");
+    assert_eq!(restored.recovery_state, "idle", "the restored binding is usable, not uncertain");
+    let live = f.host.live.get(&session).unwrap();
+    assert_eq!(live.binding_provider, "codex");
+    assert!(live.backend.is_some(), "the restored binding is usable");
+    assert!(live.queued.is_none(), "nothing is replayed automatically");
+    assert!(live.turn.ctx.is_none());
+    let mut lane = f.spawned.lock().unwrap().pop().expect("the restored Codex lane");
+    let resumed = loop {
+        match lane.try_recv().expect("the restored lane was attached") {
+            NativeCommand::Connect { provider, resume, .. } => {
+                assert_eq!(provider, "codex");
+                break resume;
+            }
+            other => panic!("unexpected adapter command: {other:?}"),
+        }
+    };
+    assert_eq!(resumed.as_deref(), Some("thread-a"), "resumed by the origin native id");
+    // SAFETY: this test owns FRACTAL_DSH_CMD for its whole body.
+    unsafe {
+        match previous_dsh_cmd.as_deref() {
+            Some(value) => std::env::set_var("FRACTAL_DSH_CMD", value),
+            None => std::env::remove_var("FRACTAL_DSH_CMD"),
+        }
+    }
+}
+
+#[test]
 fn codex_tab_warm_omits_unconnected_providers_without_failing() {
     let mut f = Fixture::new();
     let session = f.session();
@@ -4304,12 +4608,13 @@ fn codex_tab_warm_omits_unconnected_providers_without_failing() {
     let receipt = f.host.handle_command(prepare).receipt;
     assert_eq!(receipt.outcome, "accepted", "{receipt:?}");
     let omitted = receipt.result["omitted"].as_array().expect("omitted list");
-    for provider in ["dsh", "grok"] {
-        assert!(omitted.iter().any(|item| item.as_str().is_some_and(|text|
-            text.starts_with(&format!("{provider}:")) && text.contains("маршрут не подключён"))),
-            "{provider} was not omitted with its route reason: {omitted:?}");
-    }
-    assert!(f.host.warm.is_empty(), "an unconnected route created a warm actor");
+    assert!(omitted.iter().any(|item| item.as_str().is_some_and(|text|
+        text.starts_with("dsh:") && text.contains("starts on explicit input"))),
+        "dsh must be omitted truthfully instead of prewarmed: {omitted:?}");
+    assert!(omitted.iter().any(|item| item.as_str().is_some_and(|text|
+        text.starts_with("grok:") && text.contains("маршрут не подключён"))),
+        "grok keeps its static route reason: {omitted:?}");
+    assert!(f.host.warm.is_empty(), "an unconnected or pre-input route created a warm actor");
     assert_eq!(f.spawned.lock().unwrap().len(), 1,
         "only the Codex tab actor may reach the backend factory");
 }
@@ -4622,16 +4927,22 @@ fn prepare_reports_unconnected_providers_instead_of_skipping_them() {
     let live = f.host.live.get_mut(&session).unwrap();
     live.binding_executable = executable;
     live.binding_profile = profile;
+    let _dsh = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let previous = std::env::var("FRACTAL_DSH_CMD").ok();
+    // A real executable being present must not make dsh prewarmable: headless
+    // dsh has no session to warm or bind before its first input.
+    // SAFETY: this test owns FRACTAL_DSH_CMD for this block and restores it.
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", std::env::current_exe().unwrap()); }
     let reply = f.host.handle_command(f.command("warm", OP_SESSION_PREPARE, serde_json::json!({"session_id": session}), serde_json::json!({"prewarm_others": true})));
+    unsafe { match previous { Some(value) => std::env::set_var("FRACTAL_DSH_CMD", value), None => std::env::remove_var("FRACTAL_DSH_CMD") } }
     assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
     let omitted = reply.receipt.result["omitted"].to_string();
     assert!(!omitted.contains("no-session"));
-    for provider in ["dsh", "grok"] {
-        assert!(omitted.contains(&format!("{provider}:")), "{provider} is missing from {omitted}");
-        assert!(omitted.contains("маршрут не подключён"), "{omitted}");
-    }
-    assert!(f.host.warm.is_empty(), "an unconnected route received a prepare slot");
-    assert!(f.spawned.lock().unwrap().is_empty(), "an unconnected route reached the backend factory");
+    assert!(omitted.contains("dsh:starts on explicit input"),
+        "dsh must be omitted truthfully even with an executable present: {omitted}");
+    assert!(omitted.contains("grok:") && omitted.contains("маршрут не подключён"), "{omitted}");
+    assert!(f.host.warm.is_empty(), "an unconnected or pre-input route received a prepare slot");
+    assert!(f.spawned.lock().unwrap().is_empty(), "dsh or an unconnected route reached the backend factory");
     assert_eq!(f.host.state.iter_sessions().count(), 1);
     f.no_effect();
 }
@@ -5255,6 +5566,633 @@ fn changed_primary_thread_blocks_return_without_opening_a_replacement() {
     assert_eq!(f.host.state.work(&work_id).unwrap().native_thread_id,"thread-a");
     assert!(f.spawned.lock().unwrap().is_empty());
     f.no_effect();
+}
+
+const EXACT_CHILD_RESULT: &str = "exact-child-result-30430";
+
+fn bind_free_dsh(f: &mut Fixture, id: &str, thread: &str) {
+    let session = f.host.state.session_mut(id).unwrap();
+    session.provider = "dsh".into();
+    session.native_session_id = Some(thread.into());
+    session.in_flight = None;
+    session.dsh_permission = Some("read-only".into());
+    session.switch_origin = Some(crate::model::SwitchOrigin {
+        provider: "codex".into(),
+        native_session_id: Some("thread-a".into()),
+        ..Default::default()
+    });
+    let live = f.host.live.get_mut(id).unwrap();
+    live.binding_provider = "dsh".into();
+    live.binding_native = thread.into();
+    live.connected = true;
+    live.turn.attempt_id = None;
+    live.turn.pending_attempt = None;
+    assert!(live.backend.is_some());
+    assert!(!live.busy());
+}
+
+fn replacement(id: &str, work_id: &str, thread: &str) -> crate::model::ConfirmedAddressedReplacement {
+    crate::model::ConfirmedAddressedReplacement {
+        work_id: work_id.into(),
+        logical_session_id: id.into(),
+        origin_thread_id: "thread-a".into(),
+        replacement_thread_id: thread.into(),
+        replacement_provider: "dsh".into(),
+        grant_id: "grant-1".into(),
+        revision: 1,
+    }
+}
+
+fn bridge_script(
+    f: &mut Fixture,
+    mut handle: impl FnMut(&str, &Receiver<BridgeCommand>) -> Result<(), String> + Send + 'static,
+) -> (Sender<&'static str>, Receiver<Result<(), String>>, std::thread::JoinHandle<()>) {
+    let commands = std::mem::replace(&mut f.bridge_commands, mpsc::channel().1);
+    let (go_tx, go_rx) = mpsc::channel::<&'static str>();
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        while let Ok(step) = go_rx.recv() {
+            if step == "stop" { break; }
+            let result = handle(step, &commands);
+            if ack_tx.send(result).is_err() { break; }
+        }
+    });
+    (go_tx, ack_rx, worker)
+}
+
+fn addressed_read(work_id: &str, logical_session_id: &str) -> fractal_control::model::AddressedRead {
+    serde_json::from_value(serde_json::json!({
+        "delivery": {
+            "id": "delivery-a", "result_id": "res-1", "work_id": work_id,
+            "revision": 1, "assignment_id": "asg-1", "attempt_id": "child-attempt",
+            "recipient_id": logical_session_id, "logical_session_id": logical_session_id,
+            "target_connection": "logical:session", "target_thread": "thread-a",
+            "recipient_work_id": work_id, "recipient_revision": 1, "grant_id": "grant-1",
+            "continuation": true, "visibility": "result", "state": "read",
+            "created_at_ms": 1, "sending_at_ms": 2, "accepted_at_ms": 3,
+            "observed_at_ms": 4, "read_at_ms": 5, "received_at_ms": null,
+            "receipt_id": null, "last_error": null
+        },
+        "result": {
+            "id": "res-1", "work_id": work_id, "revision": 1, "assignment_id": "asg-1",
+            "attempt_id": "child-attempt", "status": "useful", "bytes": 14,
+            "sha256": "00", "produced_at_ms": 1
+        },
+        "text": "fixture result"
+    })).unwrap()
+}
+
+#[test]
+fn confirmed_replacement_delivers_one_exact_result_to_the_free_dsh() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let sibling = f.host.state.new_session("codex").unwrap();
+    bind_free_dsh(&mut f, &id, "thread-dsh");
+    assert_eq!(f.host.state.session(&id).unwrap().provider, "dsh");
+    assert_eq!(f.host.state.session(&id).unwrap().switch_origin.as_ref().unwrap().native_session_id.as_deref(), Some("thread-a"));
+    let (go, ack, worker) = bridge_script(&mut f, |step, commands| match step {
+        "confirm" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+            BridgeCommand::ConfirmAddressedReplacement { reply, .. } => {
+                reply.send(Ok(())).map_err(|_| "confirm reply dropped".to_string())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        },
+        "commit" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+            BridgeCommand::CommitReturn { native_thread_id, replacement_thread, reply, .. } => {
+                if native_thread_id != "thread-a" || replacement_thread != "thread-dsh" {
+                    return Err(format!("commit target {native_thread_id} replacement {replacement_thread}"));
+                }
+                reply.send(ReturnPermit::Deliver {
+                    notification_id: "ntf-1".into(),
+                    payload: EXACT_CHILD_RESULT.into(),
+                    thread_id: "thread-dsh".into(),
+                }).map_err(|_| "deliver reply dropped".to_string())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        },
+        "quiet" => match commands.try_recv() {
+            Err(TryRecvError::Empty) => Ok(()),
+            other => Err(format!("bridge effect {other:?}")),
+        },
+        other => Err(format!("unknown step {other}")),
+    });
+    go.send("confirm").unwrap();
+    f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    let again = f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh"));
+    go.send("quiet").unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert!(again.is_ok(), "the same confirmed binding is a no-op");
+    let refused = f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-other"));
+    assert!(refused.is_err());
+    go.send("quiet").unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    go.send("commit").unwrap();
+    assert!(f.host.drive_addressed_return());
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    match f.native.try_recv().unwrap() {
+        NativeCommand::Prompt { attempt_id, text, .. } => {
+            assert_eq!(attempt_id, "return-ntf-1");
+            assert_eq!(text, EXACT_CHILD_RESULT);
+        }
+        other => panic!("unexpected native command {other:?}"),
+    }
+    assert!(matches!(f.native.try_recv(), Err(TryRecvError::Empty)));
+    assert!(!f.host.drive_addressed_return());
+    go.send("quiet").unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    let record = f.host.state.work(&work_id).unwrap();
+    assert_eq!(record.native_thread_id, "thread-a");
+    assert_eq!(record.grant_id, "grant-1");
+    assert_eq!(record.revision, 1);
+    assert_eq!(record.replacement_thread_id, "thread-dsh");
+    assert_eq!(record.result_id, "res-1");
+    assert_eq!(f.host.state.works.len(), 1);
+    assert_eq!(f.host.state.session(&id).unwrap().provider, "dsh");
+    assert!(f.host.state.session(&sibling).unwrap().messages.is_empty());
+    assert!(f.host.state.session(&id).unwrap().messages.iter().any(|message| {
+        message.meta == "delegated_result" && message.body == EXACT_CHILD_RESULT
+    }));
+    assert!(f.host.admit_ordinary(&id).unwrap_err().contains("one turn in flight"));
+    assert!(f.spawned.lock().unwrap().is_empty());
+    go.send("stop").unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn confirmation_while_the_child_runs_delivers_once_when_the_result_parks() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    {
+        let record = f.host.state.work_mut(&work_id).unwrap();
+        record.delivery_state.clear();
+        record.stage = "worker_running".into();
+        record.result_id.clear();
+        record.notification_id.clear();
+    }
+    f.host.work_stop = Some(Arc::new(AtomicBool::new(false)));
+    bind_free_dsh(&mut f, &id, "thread-dsh");
+    let (go, ack, worker) = bridge_script(&mut f, |step, commands| match step {
+        "confirm" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+            BridgeCommand::ConfirmAddressedReplacement { reply, .. } => {
+                reply.send(Ok(())).map_err(|_| "confirm reply dropped".to_string())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        },
+        "commit" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+            BridgeCommand::CommitReturn { native_thread_id, replacement_thread, reply, .. } => {
+                if native_thread_id != "thread-a" || replacement_thread != "thread-dsh" {
+                    return Err(format!("commit target {native_thread_id} replacement {replacement_thread}"));
+                }
+                reply.send(ReturnPermit::Deliver {
+                    notification_id: "ntf-1".into(),
+                    payload: EXACT_CHILD_RESULT.into(),
+                    thread_id: "thread-dsh".into(),
+                }).map_err(|_| "deliver reply dropped".to_string())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        },
+        "quiet" => match commands.try_recv() {
+            Err(TryRecvError::Empty) => Ok(()),
+            other => Err(format!("bridge effect {other:?}")),
+        },
+        other => Err(format!("unknown step {other}")),
+    });
+    go.send("confirm").unwrap();
+    f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert!(!f.host.drive_addressed_return());
+    assert!(f.host.admit_ordinary(&id).is_err());
+    go.send("quiet").unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert!(matches!(f.native.try_recv(), Err(TryRecvError::Empty)));
+    {
+        let record = f.host.state.work_mut(&work_id).unwrap();
+        record.delivery_state = "pending".into();
+        record.result_id = "res-1".into();
+        record.notification_id = "ntf-1".into();
+        record.stage = "return_deferred".into();
+    }
+    f.host.work_stop = None;
+    go.send("commit").unwrap();
+    assert!(f.host.drive_addressed_return());
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    match f.native.try_recv().unwrap() {
+        NativeCommand::Prompt { attempt_id, text, .. } => {
+            assert_eq!(attempt_id, "return-ntf-1");
+            assert_eq!(text, EXACT_CHILD_RESULT);
+        }
+        other => panic!("unexpected native command {other:?}"),
+    }
+    assert!(!f.host.drive_addressed_return());
+    assert_eq!(f.host.state.work(&work_id).unwrap().native_thread_id, "thread-a");
+    go.send("stop").unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn arbitrary_replacement_is_blocked_and_unknown_send_is_not_retried() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    f.host.state.work_mut(&work_id).unwrap().grant_id.clear();
+    assert!(f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).is_err());
+    f.no_effect();
+    f.host.state.work_mut(&work_id).unwrap().grant_id = "grant-1".into();
+    f.host.state.session_mut(&id).unwrap().native_session_id = Some("thread-dsh".into());
+    f.host.live.get_mut(&id).unwrap().binding_native = "thread-dsh".into();
+    assert_eq!(f.host.live.get(&id).unwrap().binding_provider, "codex");
+    assert!(f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).is_err());
+    f.no_effect();
+    bind_free_dsh(&mut f, &id, "thread-dsh");
+    f.host.state.session_mut(&id).unwrap().in_flight = Some("busy-turn".into());
+    f.host.live.get_mut(&id).unwrap().turn.attempt_id = Some("busy-turn".into());
+    assert!(f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).is_err());
+    assert!(!f.host.state.work(&work_id).unwrap().replacement_confirmed);
+    f.no_effect();
+    f.host.state.session_mut(&id).unwrap().in_flight = None;
+    f.host.live.get_mut(&id).unwrap().turn.attempt_id = None;
+    assert!(f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-other")).is_err());
+    f.no_effect();
+    {
+        let session = f.host.state.session_mut(&id).unwrap();
+        session.provider = "codex".into();
+        session.switch_origin = None;
+        session.native_session_id = Some("thread-other".into());
+    }
+    let live = f.host.live.get_mut(&id).unwrap();
+    live.binding_provider = "codex".into();
+    live.binding_native = "thread-other".into();
+    assert!(f.host.drive_addressed_return());
+    f.no_effect();
+    assert_eq!(f.host.state.work(&work_id).unwrap().terminal_status, "return_blocked");
+    assert_eq!(f.host.state.work(&work_id).unwrap().native_thread_id, "thread-a");
+    assert!(matches!(f.native.try_recv(), Err(TryRecvError::Empty)));
+    assert!(f.spawned.lock().unwrap().is_empty());
+
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    bind_free_dsh(&mut f, &id, "thread-dsh");
+    let (go, ack, worker) = bridge_script(&mut f, |step, commands| match step {
+        "confirm" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+            BridgeCommand::ConfirmAddressedReplacement { reply, .. } => {
+                reply.send(Ok(())).map_err(|_| "confirm reply dropped".to_string())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        },
+        "unknown" => {
+            match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+                BridgeCommand::CommitReturn { reply, .. } => reply.send(ReturnPermit::Deliver {
+                    notification_id: "ntf-1".into(),
+                    payload: EXACT_CHILD_RESULT.into(),
+                    thread_id: "thread-other".into(),
+                }).map_err(|_| "deliver reply dropped".to_string())?,
+                other => return Err(format!("unexpected {other:?}")),
+            }
+            match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+                BridgeCommand::NoteReturn { reply, .. } => reply.send(Ok(String::new())).map_err(|_| "note reply dropped".to_string()),
+                other => Err(format!("unexpected {other:?}")),
+            }
+        }
+        "quiet" => match commands.try_recv() {
+            Err(TryRecvError::Empty) => Ok(()),
+            other => Err(format!("bridge effect {other:?}")),
+        },
+        other => Err(format!("unknown step {other}")),
+    });
+    go.send("confirm").unwrap();
+    f.host.confirm_addressed_replacement(replacement(&id, &work_id, "thread-dsh")).unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    go.send("unknown").unwrap();
+    assert!(f.host.drive_addressed_return());
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert!(matches!(f.native.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(f.host.state.work(&work_id).unwrap().delivery_state, "unknown");
+    assert!(!f.host.state.work(&work_id).unwrap().return_attempt.is_empty());
+    assert!(!f.host.drive_addressed_return());
+    go.send("quiet").unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert_eq!(f.host.state.work(&work_id).unwrap().native_thread_id, "thread-a");
+    go.send("stop").unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn work_read_replay_keeps_the_stored_result_until_a_separate_grant() {
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let sibling = f.host.state.new_session("codex").unwrap();
+    let (go, ack, worker) = bridge_script(&mut f, {
+        let expected_work = work_id.clone();
+        move |step, commands| match step {
+            "read" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+                BridgeCommand::ReadAddressed { work_id, logical_session_id, live_thread, reply, .. } => {
+                    if work_id != expected_work { return Err(format!("work {work_id}")); }
+                    reply.send(Ok(addressed_read(&work_id, &logical_session_id)))
+                        .map_err(|_| "read reply dropped".to_string())?;
+                    if live_thread != "thread-a" && live_thread != "thread-dsh" {
+                        return Err(format!("live thread {live_thread}"));
+                    }
+                    Ok(())
+                }
+                other => Err(format!("unexpected {other:?}")),
+            },
+            "authorize" => match commands.recv_timeout(Duration::from_secs(3)).map_err(|error| error.to_string())? {
+                BridgeCommand::AuthorizeStoredRead { live_thread, reply, .. } => {
+                    if live_thread != "thread-dsh" { return Err(format!("authorize thread {live_thread}")); }
+                    reply.send(Ok(fractal_control::model::ResultRef {
+                        id: "res-1".into(),
+                        work_id: expected_work.clone(),
+                        revision: 1,
+                        assignment_id: "asg-1".into(),
+                        attempt_id: Some("child-attempt".into()),
+                        status: "useful".into(),
+                        bytes: 14,
+                        sha256: "00".into(),
+                        produced_at_ms: 1,
+                    })).map_err(|_| "authorize reply dropped".to_string())
+                }
+                other => Err(format!("unexpected {other:?}")),
+            },
+            "quiet" => match commands.try_recv() {
+                Err(TryRecvError::Empty) => Ok(()),
+                other => Err(format!("bridge effect {other:?}")),
+            },
+            other => Err(format!("unknown step {other}")),
+        }
+    });
+    let read_request = |f: &Fixture, request_id: &str, session: &str| f.command(
+        request_id, OP_WORK_READ,
+        serde_json::json!({"session_id": session, "work_id": work_id}),
+        serde_json::json!({}),
+    );
+    go.send("read").unwrap();
+    let first = f.host.handle_command(read_request(&f, "read-addressed", &id));
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert_eq!(first.receipt.outcome, "accepted");
+    assert_eq!(first.receipt.result["text"], "fixture result");
+    assert_eq!(first.receipt.result["result"]["id"], "res-1");
+    assert_eq!(first.receipt.result["result"]["sha256"], "00");
+    assert_eq!(first.receipt.result["result"]["bytes"], 14);
+    go.send("read").unwrap();
+    let replay = f.host.handle_command(read_request(&f, "read-addressed", &id));
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert_eq!(replay.receipt.outcome, "accepted");
+    assert_eq!(replay.receipt.result["result"]["id"], "res-1");
+    assert_eq!(replay.receipt.result["result"]["sha256"], "00");
+    f.host.state.session_mut(&id).unwrap().native_session_id = Some("thread-dsh".into());
+    f.host.live.get_mut(&id).unwrap().binding_native = "thread-dsh".into();
+    let denied = f.host.handle_command(read_request(&f, "read-addressed", &id));
+    let fresh = f.host.handle_command(read_request(&f, "read-fresh", &id));
+    let other = f.host.handle_command(read_request(&f, "read-sibling", &sibling));
+    go.send("quiet").unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert_eq!(denied.receipt.code, "prior_result_unauthorized");
+    assert!(denied.receipt.result.is_null());
+    assert_eq!(fresh.receipt.code, "prior_result_unauthorized");
+    assert!(fresh.receipt.result.is_null());
+    assert_eq!(other.receipt.code, "not_recipient");
+    let journal = f.host.journal.lookup("read-addressed").unwrap();
+    assert_eq!(journal.outcome, "rejected");
+    assert!(!journal.result_json.contains("fixture result"));
+    assert!(f.host.state.session(&sibling).unwrap().messages.is_empty());
+    f.host.live.get_mut(&id).unwrap().binding_provider = "dsh".into();
+    f.host.state.session_mut(&id).unwrap().provider = "dsh".into();
+    f.host.state.session_mut(&id).unwrap().dsh_permission = Some("read-only".into());
+    f.host.state.session_mut(&id).unwrap().switch_origin = Some(crate::model::SwitchOrigin {
+        provider: "codex".into(),
+        native_session_id: Some("thread-a".into()),
+        ..Default::default()
+    });
+    let before_messages = f.host.state.session(&id).unwrap().messages.len();
+    go.send("authorize").unwrap();
+    let reference = f.host.authorize_stored_result_read(&work_id, &id).unwrap();
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert_eq!(reference.id, "res-1");
+    assert_eq!(reference.sha256, "00");
+    assert_eq!(reference.bytes, 14);
+    assert_eq!(f.host.state.session(&id).unwrap().messages.len(), before_messages);
+    assert!(f.host.state.session(&id).unwrap().messages.iter().all(|message| message.meta != "delegated_result"));
+    go.send("read").unwrap();
+    let restored = f.host.handle_command(read_request(&f, "read-addressed", &id));
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    go.send("read").unwrap();
+    let another = f.host.handle_command(read_request(&f, "read-after-grant", &id));
+    ack.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+    assert_eq!(restored.receipt.outcome, "accepted");
+    assert_eq!(restored.receipt.result["result"]["id"], "res-1");
+    assert_eq!(restored.receipt.result["result"]["sha256"], "00");
+    assert_eq!(restored.receipt.result["result"]["bytes"], 14);
+    assert_eq!(another.receipt.result["text"], "fixture result");
+    f.host.state.session_mut(&id).unwrap().provider = "codex".into();
+    let wrong_provider = f.host.handle_command(read_request(&f, "read-other-provider", &id));
+    assert_eq!(wrong_provider.receipt.code, "prior_result_unauthorized");
+    assert!(wrong_provider.receipt.result.is_null());
+    assert_eq!(f.host.state.works.len(), 1);
+    assert_eq!(f.host.state.work(&work_id).unwrap().result_id, "res-1");
+    assert_eq!(f.host.state.work(&work_id).unwrap().stored_result_thread, "thread-a");
+    assert!(f.host.state.session(&sibling).unwrap().messages.is_empty());
+    go.send("stop").unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn confirmed_switch_event_delivers_the_pending_child_without_a_model() {
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker-dsh.cmd");
+    std::fs::write(&marker, b"official headless stand-in").unwrap();
+    let previous = std::env::var("FRACTAL_DSH_CMD").ok();
+    let restore = |value: Option<&str>| unsafe {
+        match value {
+            Some(path) => std::env::set_var("FRACTAL_DSH_CMD", path),
+            None => std::env::remove_var("FRACTAL_DSH_CMD"),
+        }
+    };
+    restore(Some(&marker.to_string_lossy()));
+    let switch = f.command("switch-return", OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": id}), serde_json::json!({"provider": "dsh"}));
+    let accepted = f.host.handle_command(switch).receipt;
+    assert_eq!(accepted.outcome, "accepted", "{accepted:?}");
+    let switched = f.host.state.session(&id).unwrap();
+    assert_eq!(switched.provider, "dsh");
+    assert!(switched.model.is_empty());
+    assert!(switched.native_session_id.is_none());
+    assert_eq!(switched.switch_origin.as_ref().unwrap().provider, "codex");
+    assert_eq!(switched.switch_origin.as_ref().unwrap().native_session_id.as_deref(), Some("thread-a"));
+    f.host.ensure_backend(&id).unwrap();
+    assert!(f.host.retained.contains_key(&id), "the pinned Codex receiver stays available for rollback");
+    assert_eq!(f.host.live.get(&id).unwrap().binding_provider, "dsh");
+    f.host.apply_native(&id, NativeEvent::Binding { executable: marker.to_string_lossy().into_owned(), profile: "headless".into() });
+    f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "dsh-thread-1".into() });
+    f.host.poll_retained();
+    assert!(!f.host.retained.contains_key(&id), "an idle origin can be released after native confirmation");
+    assert_eq!(f.host.confirmed_switch_recipient(&id), Some("dsh"));
+    assert!(f.host.state.session(&id).unwrap().model.is_empty());
+    let mut adapter = f.spawned.lock().unwrap().pop().expect("dsh lane");
+    match adapter.try_recv().unwrap() {
+        NativeCommand::Connect { provider, .. } => assert_eq!(provider, "dsh"),
+        other => panic!("unexpected {other:?}"),
+    }
+    let (go, ack, worker) = bridge_script(&mut f, |step, commands| match step {
+        "deliver" => {
+            match commands.recv_timeout(std::time::Duration::from_secs(3)).map_err(|error| error.to_string())? {
+                BridgeCommand::ConfirmAddressedReplacement { reply, .. } => reply.send(Ok(())).map_err(|_| "confirm reply dropped".to_string())?,
+                other => return Err(format!("unexpected {other:?}")),
+            }
+            match commands.recv_timeout(std::time::Duration::from_secs(3)).map_err(|error| error.to_string())? {
+                BridgeCommand::CommitReturn { native_thread_id, replacement_thread, reply, .. } => {
+                    if native_thread_id != "thread-a" || replacement_thread != "dsh-thread-1" {
+                        return Err(format!("commit {native_thread_id} -> {replacement_thread}"));
+                    }
+                    reply.send(ReturnPermit::Deliver {
+                        notification_id: "ntf-1".into(),
+                        payload: EXACT_CHILD_RESULT.into(),
+                        thread_id: "dsh-thread-1".into(),
+                    }).map_err(|_| "deliver reply dropped".to_string())
+                }
+                other => Err(format!("unexpected {other:?}")),
+            }
+        }
+        "note" => match commands.recv_timeout(std::time::Duration::from_secs(3)).map_err(|error| error.to_string())? {
+            BridgeCommand::NoteReturn { phase, thread_id, turn_id, provider, attempt_id, connection_epoch, reply, .. } => {
+                if phase != "completed" || thread_id != "dsh-thread-1" || !turn_id.is_empty() || provider != "dsh" || attempt_id != "return-ntf-1" || connection_epoch == 0 {
+                    return Err(format!("note {phase} {thread_id} turn={turn_id} provider={provider} attempt={attempt_id} epoch={connection_epoch}"));
+                }
+                reply.send(Ok("cont-dsh".into())).map_err(|_| "note reply dropped".to_string())
+            }
+            other => Err(format!("unexpected {other:?}")),
+        },
+        other => Err(format!("unknown step {other}")),
+    });
+    go.send("deliver").unwrap();
+    assert!(f.host.drive_addressed_return());
+    ack.recv_timeout(std::time::Duration::from_secs(4)).unwrap().unwrap();
+    match adapter.try_recv().unwrap() {
+        NativeCommand::Prompt { attempt_id, text, model, .. } => {
+            assert_eq!(attempt_id, "return-ntf-1");
+            assert_eq!(text, EXACT_CHILD_RESULT);
+            assert!(model.is_empty(), "an empty dsh model does not block the return");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(adapter.try_recv(), Err(TryRecvError::Empty)));
+    go.send("note").unwrap();
+    assert!(f.host.apply_native(&id, NativeEvent::NativeTerminal {
+        attempt_id: "return-ntf-1".into(),
+        status: "completed".into(),
+        native_turn_id: None,
+    }));
+    ack.recv_timeout(std::time::Duration::from_secs(4)).unwrap().unwrap();
+    let record = f.host.state.work(&work_id).unwrap();
+    assert_eq!(record.native_thread_id, "thread-a");
+    assert_eq!(record.grant_id, "grant-1");
+    assert_eq!(record.delivery_state, "continued");
+    assert_eq!(record.terminal_status, "return_completed");
+    assert_eq!(record.continuation_id, "cont-dsh");
+    assert!(!f.host.drive_addressed_return());
+    assert!(matches!(adapter.try_recv(), Err(TryRecvError::Empty)));
+    restore(previous.as_deref());
+    go.send("stop").unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn coincident_dsh_id_is_not_the_codex_origin() {
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = Fixture::new();
+    let (id, work_id) = f.pending_addressed_return();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker-dsh.cmd");
+    std::fs::write(&marker, b"official headless stand-in").unwrap();
+    let previous = std::env::var("FRACTAL_DSH_CMD").ok();
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", &marker); }
+    let switch = f.command("switch-same-string", OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": id}), serde_json::json!({"provider": "dsh"}));
+    assert_eq!(f.host.handle_command(switch).receipt.outcome, "accepted");
+    f.host.ensure_backend(&id).unwrap();
+    f.host.apply_native(&id, NativeEvent::Binding { executable: marker.to_string_lossy().into_owned(), profile: "headless".into() });
+    f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "thread-a".into() });
+    assert!(f.host.drive_addressed_return());
+    let record = f.host.state.work(&work_id).unwrap();
+    assert_eq!(record.terminal_status, "return_blocked");
+    assert_eq!(record.native_thread_id, "thread-a");
+    assert!(!record.replacement_confirmed);
+    let mut adapter = f.spawned.lock().unwrap().pop().unwrap();
+    while let Ok(command) = adapter.try_recv() {
+        assert!(!matches!(command, NativeCommand::Prompt { .. }), "coincident id must not receive the return");
+    }
+    unsafe {
+        match previous {
+            Some(path) => std::env::set_var("FRACTAL_DSH_CMD", path),
+            None => std::env::remove_var("FRACTAL_DSH_CMD"),
+        }
+    }
+}
+
+#[test]
+fn pinned_prepared_switch_restores_the_held_codex_receiver() {
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut f = Fixture::new();
+    let (id, _) = f.pending_addressed_return();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker-dsh.cmd");
+    std::fs::write(&marker, b"official headless stand-in").unwrap();
+    let previous = std::env::var("FRACTAL_DSH_CMD").ok();
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", &marker); }
+    let switch = f.command("switch-park", OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": id}), serde_json::json!({"provider": "dsh"}));
+    assert_eq!(f.host.handle_command(switch).receipt.outcome, "accepted");
+    f.host.ensure_backend(&id).unwrap();
+    assert!(f.host.retained.contains_key(&id));
+    assert_eq!(f.spawned.lock().unwrap().len(), 1);
+    assert!(f.host.rollback_prepared_switch(&id).unwrap());
+    let live = f.host.live.get(&id).unwrap();
+    assert!(!f.host.retained.contains_key(&id));
+    assert_eq!(live.binding_provider, "codex");
+    assert_eq!(live.binding_native, "thread-a");
+    assert!(live.backend.is_some());
+    assert_eq!(f.spawned.lock().unwrap().len(), 1, "rollback reattaches the parked receiver instead of opening another Codex thread");
+    let session = f.host.state.session(&id).unwrap();
+    assert_eq!(session.provider, "codex");
+    assert_eq!(session.native_session_id.as_deref(), Some("thread-a"));
+    unsafe {
+        match previous {
+            Some(path) => std::env::set_var("FRACTAL_DSH_CMD", path),
+            None => std::env::remove_var("FRACTAL_DSH_CMD"),
+        }
+    }
+}
+
+#[test]
+fn independent_parent_is_admitted_while_the_child_runs_and_while_return_is_pending() {
+    let mut f = Fixture::new();
+    let (id, _) = f.pending_addressed_return();
+    let root_a = PathBuf::from(f.host.state.project_of_session(&id).unwrap().path.clone());
+    let other_dir = f._dir.path().join("other-parent");
+    std::fs::create_dir(&other_dir).unwrap();
+    f.host.state.ensure_project(&std::fs::canonicalize(&other_dir).unwrap());
+    let other = f.host.state.new_session("codex").unwrap();
+    let root_b = PathBuf::from(f.host.state.project_of_session(&other).unwrap().path.clone());
+    let (backend, _native) = Backend::test_channel();
+    let mut live = super::LiveSession::new(&f.host.home, f.host.e1_memory_epoch.clone(), f.host.e1_gate.clone());
+    live.backend = Some(backend);
+    live.connected = true;
+    live.binding_provider = "codex".into();
+    live.scope_confirmed = true;
+    live.scope_kind = super::ScopeKind::Limited { roots: vec![root_b.clone()] };
+    f.host.live.insert(other.clone(), live);
+    f.host.live.get_mut(&id).unwrap().scope_confirmed = true;
+    f.host.live.get_mut(&id).unwrap().scope_kind = super::ScopeKind::Limited { roots: vec![root_a.clone()] };
+    f.host.work_stop = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    assert!(f.host.admit_ordinary(&other).is_ok(), "a parent on another root is not blocked by the running child");
+    f.host.live.get_mut(&other).unwrap().scope_kind = super::ScopeKind::Limited { roots: vec![root_a.clone()] };
+    assert!(f.host.admit_ordinary(&other).is_err(), "the child's write on this root stays exclusive");
+    assert!(f.host.admit_ordinary(&id).unwrap_err().contains("owned dsh attempt"));
+    f.host.work_stop = None;
+    assert!(f.host.admit_ordinary(&other).is_ok(), "a pending return is not a writer");
+    assert!(f.host.admit_ordinary(&id).is_ok(), "the free parent can take its own turn once the child has parked");
 }
 
 #[test]
@@ -6034,4 +6972,130 @@ fn working_attachment_missing_queued_stage_restores_only_its_own_draft() {
         assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
         assert!(matches!(f.native.try_recv(),Err(TryRecvError::Empty)));
     }
+}
+
+/// A real retained owner keeps its confirmed write scope for every other
+/// logical tab, through the same claims the ordinary admission path reads.
+#[test]
+fn retained_confirmed_scope_conflicts_from_a_different_session() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let root = PathBuf::from(&f.host.state.project_of_session(&session).unwrap().path);
+    let (event_tx, event_rx) = crate::queue::channel::<NativeEvent>(64, 64 * 1024,
+        |event| format!("{event:?}").len(), |event| event.clone());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.native_user_started = true;
+        live.scope_confirmed = true;
+        live.scope_kind = ScopeKind::Limited { roots: vec![root.clone()] };
+        live.owned_baseline = Some(7);
+        live.owned_active = Some(8);
+        live.events = Some(event_rx);
+    }
+    f.host.retain_backend(&session).unwrap();
+    let _event_tx = event_tx;
+    let claims = f.host.active_claims("another-tab").unwrap();
+    assert!(claims.iter().any(|claim| claim.scope.session_id == session
+        && matches!(&claim.scope.kind, ScopeKind::Limited { roots } if roots == &vec![root.clone()])),
+        "the retained owner's confirmed scope is a real claim: {claims:?}");
+    let other = f.host.state.new_session("codex").unwrap();
+    let refused = f.host.admit_ordinary(&other).unwrap_err();
+    assert!(refused.contains("draft preserved"), "another session wrote over the retained owner: {refused}");
+}
+
+/// An open empty queue is a live owner, not a dead one; the release is the
+/// real 8->7 census on that retained owner's own channel.
+#[test]
+fn retained_census_releases_the_same_generation_at_eight_to_seven() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let (event_tx, event_rx) = crate::queue::channel::<NativeEvent>(64, 64 * 1024,
+        |event| format!("{event:?}").len(), |event| event.clone());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.native_user_started = true;
+        live.owned_baseline = Some(7);
+        live.owned_active = Some(8);
+        live.events = Some(event_rx);
+    }
+    f.host.retain_backend(&session).unwrap();
+    f.host.poll_retained();
+    assert!(f.host.retained.contains_key(&session), "an open empty queue was mistaken for death");
+    event_tx.send(NativeEvent::OwnedActivity { baseline: Some(7), active: Some(8) }).unwrap();
+    f.host.poll_retained();
+    assert!(f.host.retained.contains_key(&session), "8 of 7 still holds real processes");
+    event_tx.send(NativeEvent::OwnedActivity { baseline: Some(7), active: Some(7) }).unwrap();
+    f.host.poll_retained();
+    assert!(!f.host.retained.contains_key(&session), "the real return to baseline is the release");
+    assert!(matches!(f.native.try_recv(), Ok(NativeCommand::Disconnect)),
+        "exactly the retained actor generation is shut down");
+    assert!(f.host.live.get(&session).unwrap().backend.is_none(), "the fresh primary never owned that actor");
+}
+
+/// An abnormal exit closes the queue after its last count of 8; the host must
+/// reap that owner instead of pinning the session forever.
+#[test]
+fn retained_dead_queue_releases_after_abnormal_exit_at_last_count_eight() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let (event_tx, event_rx) = crate::queue::channel::<NativeEvent>(64, 64 * 1024,
+        |event| format!("{event:?}").len(), |event| event.clone());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.native_user_started = true;
+        live.owned_baseline = Some(7);
+        live.owned_active = Some(8);
+        live.events = Some(event_rx);
+    }
+    f.host.retain_backend(&session).unwrap();
+    event_tx.send(NativeEvent::OwnedActivity { baseline: Some(7), active: Some(8) }).unwrap();
+    f.host.poll_retained();
+    assert!(f.host.retained.contains_key(&session), "an open queue with 8 of 7 is still held");
+    drop(event_tx);
+    f.host.poll_retained();
+    assert!(!f.host.retained.contains_key(&session), "a closed queue is dead even at its last count 8");
+    assert!(matches!(f.native.try_recv(), Ok(NativeCommand::Disconnect)),
+        "the dead owner is evicted, not replaced");
+}
+
+/// A previously retained owner that still holds processes is never replaced:
+/// the refusal is typed and the current binding stays usable.
+#[test]
+fn retain_backend_refuses_an_unsettled_prior_owner_instead_of_replacing_it() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    let (event_tx, event_rx) = crate::queue::channel::<NativeEvent>(64, 64 * 1024,
+        |event| format!("{event:?}").len(), |event| event.clone());
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.native_user_started = true;
+        live.owned_baseline = Some(7);
+        live.owned_active = Some(8);
+        live.events = Some(event_rx);
+    }
+    f.host.retain_backend(&session).unwrap();
+    let _event_tx = event_tx;
+    let (current, current_commands) = Backend::test_channel();
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.backend = Some(current);
+        live.backend_started = true;
+        live.binding_provider = "dsh".into();
+        live.binding_profile = "headless".into();
+        live.native_user_started = true;
+        live.owned_baseline = Some(1);
+        live.owned_active = Some(1);
+    }
+    let refusal = f.host.retain_backend(&session).unwrap_err();
+    assert!(matches!(refusal, RetainRefusal::PriorOwnerUnsettled { .. }), "{refusal:?}");
+    let error = f.host.ensure_backend(&session).unwrap_err();
+    assert!(error.contains("earlier native owner"), "the refusal was swallowed: {error}");
+    let live = f.host.live.get(&session).unwrap();
+    assert!(live.backend.is_some(), "the current binding stays live on refusal");
+    assert_eq!(live.binding_provider, "dsh");
+    let retained = f.host.retained.get(&session).expect("the earlier owner is untouched");
+    assert_eq!((retained.owned_baseline, retained.owned_active), (Some(7), Some(8)));
+    assert!(matches!(current_commands.try_recv(), Err(TryRecvError::Empty)),
+        "the refused replacement killed the current binding");
+    assert!(f.spawned.lock().unwrap().is_empty(), "no actor was built over the refused binding");
 }

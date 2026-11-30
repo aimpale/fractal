@@ -243,6 +243,26 @@ pub struct ResultRef {
     pub produced_at_ms: i64,
 }
 
+/// Confirmed free dsh binding that may receive one pending child result of
+/// the same logical parent. The original native origin, grant and revision
+/// stay on the work; this record does not replace them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedAddressedReplacement {
+    pub work_id: String,
+    pub logical_session_id: String,
+    pub origin_thread_id: String,
+    pub replacement_thread_id: String,
+    /// Provider of the replacement binding. A matching thread string on
+    /// another provider is not this confirmation.
+    #[serde(default)]
+    pub replacement_provider: String,
+    pub grant_id: String,
+    pub revision: u64,
+}
+
+pub const KIND_REPLACEMENT_CONFIRMED: &str = "addressed_return.replacement_confirmed";
+pub const KIND_PRIOR_RESULT_READ: &str = "result_read.authorized";
+
 impl ResultArtifact {
     pub fn result_ref(&self, attempt_id: Option<String>) -> ResultRef {
         ResultRef {

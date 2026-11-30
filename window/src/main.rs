@@ -17,7 +17,7 @@ use fractal_execution::protocol::{
     CommandEnvelope, PermissionView, Snapshot,
     OP_CHAT_CONFIG, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_MEMORY_RULE,
     OP_MEMORY_STATE, OP_PROJECT_ENSURE, OP_SESSION_CLOSE, OP_SESSION_CREATE, OP_SESSION_INSPECT,
-    OP_SESSION_SELECT, OP_TERMINAL_LEASE, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
+    OP_SESSION_SELECT, OP_SESSION_SWITCH_PROVIDER, OP_TERMINAL_LEASE, OP_WORK_REVOKE, OP_WORK_START, PROTOCOL,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -1081,6 +1081,26 @@ fn permission_decisions(
         .collect()
 }
 
+enum ProviderSwitch {
+    Requested(String),
+    AwaitingBinding,
+    Unconfirmed(String),
+    Prepared,
+    Notice(String),
+}
+
+impl ProviderSwitch {
+    fn pending(&self) -> bool { matches!(self, Self::Requested(_) | Self::AwaitingBinding | Self::Unconfirmed(_)) }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Requested(_) | Self::AwaitingBinding => "Подключаю DeepSeek (dsh) к этой беседе…",
+            Self::Prepared => "DeepSeek (dsh) выбран. Отправьте сообщение, чтобы начать его первый ход.",
+            Self::Unconfirmed(message) | Self::Notice(message) => message,
+        }
+    }
+}
+
 struct Ui {
     home: PathBuf,
     client: Viewer,
@@ -1107,6 +1127,7 @@ struct Ui {
     last_session: Option<String>,
     draft_dirty: bool,
     pending: HashMap<String, Option<(String, String)>>,
+    provider_switches: HashMap<String, ProviderSwitch>,
     prepared: HashSet<String>,
     inspect_inflight: HashMap<String, String>,
     activity_inflight: bool,
@@ -2512,6 +2533,7 @@ impl Ui {
             last_session: None,
             draft_dirty: false,
             pending: HashMap::new(),
+            provider_switches: HashMap::new(),
             prepared: HashSet::new(),
             inspect_inflight: HashMap::new(),
             activity_inflight: false,
@@ -2634,6 +2656,9 @@ impl Ui {
 
     fn apply_snapshot(&mut self, mut snapshot: Snapshot) -> bool {
         if snapshot.host_epoch != self.snapshot.host_epoch {
+            for switch in self.provider_switches.values_mut().filter(|switch| switch.pending()) {
+                *switch = ProviderSwitch::Unconfirmed("Соединение с host сменилось. Исполнитель этой беседы требует сверки.".into());
+            }
             self.stop_notice = None;
             self.pending_stop_requests.clear();
             self.pending_memory_target = None;
@@ -2695,6 +2720,16 @@ impl Ui {
                 }
             }
             let previous = self.snapshot.state.session(&session.id);
+            if previous.is_some_and(|prior| prior.provider != session.provider) {
+                // Native choices for the previous binding cannot describe the next turn.
+                self.desk.model_catalogs.remove(&session.id);
+                self.desk.commands.remove(&session.id);
+                self.desk.config.remove(&session.id);
+                self.desk.note_observed_config(&session.id, session.config_revision, &session.model, &session.effort);
+                if let Some(row) = self.desk.sessions.iter_mut().find(|row| row.id == session.id) {
+                    row.provider.clone_from(&session.provider);
+                }
+            }
             let terminal = session.last_outcome.as_ref().map(|outcome| (&outcome.attempt_id, &outcome.state));
             let previous_terminal = previous.and_then(|item| item.last_outcome.as_ref()).map(|outcome| (&outcome.attempt_id, &outcome.state));
             if previous.is_some_and(|item| item.in_flight != session.in_flight) || terminal != previous_terminal {
@@ -2705,6 +2740,7 @@ impl Ui {
                     self.status.clear();
                 }
             }
+            self.observe_switch_binding(&session.id, &session.provider, session.native_session_id.is_some());
         }
         self.snapshot = snapshot;
         for (session, runtime) in &self.snapshot.runtime {
@@ -2808,6 +2844,7 @@ impl Ui {
     fn poll_host(&mut self) -> bool {
         let mut changed = false;
         for event in self.client.replies() {
+            let provider_receipt = event.command.op == OP_SESSION_SWITCH_PROVIDER;
             let optional_memory = self.optional_memory_requests.contains(&event.command.request_id);
             let inactive_attachment = event.command.op == desk::OP_ATTACHMENT_PREPARE
                 && event.command.target.get("session_id").and_then(Value::as_str) != self.active_id().as_deref();
@@ -2835,12 +2872,12 @@ impl Ui {
                         && self.status.starts_with("Ожидаю подтверждение host;") {
                         self.status.clear();
                     }
-                    if reply.receipt.outcome == "unknown" && !optional_memory && !inactive_attachment {
+                    if reply.receipt.outcome == "unknown" && !optional_memory && !inactive_attachment && !provider_receipt {
                         self.status = format!("Исход неизвестен ({}); повтора нет", reply.receipt.code);
                     }
                     let _ = source;
                     if let Some(snapshot) = reply.snapshot { self.apply_snapshot(snapshot); }
-                    if optional_memory || inactive_attachment {
+                    if optional_memory || inactive_attachment || provider_receipt {
                         self.optional_memory_requests.remove(&event.command.request_id);
                         changed = true;
                         continue;
@@ -2871,7 +2908,7 @@ impl Ui {
                     } else {
                         self.route_contract(&event.command, &reply);
                     }
-                    if optional_memory || inactive_attachment {
+                    if optional_memory || inactive_attachment || provider_receipt {
                         self.optional_memory_requests.remove(&event.command.request_id);
                         changed = true;
                         continue;
@@ -3080,6 +3117,36 @@ impl Ui {
             .or_else(|| command.payload.get("session_id").and_then(Value::as_str))
             .unwrap_or("");
         match command.op.as_str() {
+            OP_SESSION_SWITCH_PROVIDER => {
+                if !matches!(self.provider_switches.get(session), Some(ProviderSwitch::Requested(id)) if id == &host.request_id)
+                    || command.request_id != host.request_id || host.op != command.op
+                    || command.expected_epoch != Some(self.client.host_epoch) { return; }
+                let accepted = host.outcome == "accepted"
+                    && host.result.get("session_id").is_none_or(|id| id.as_str() == Some(session))
+                    && host.result.get("provider").is_none_or(|id| id.as_str() == Some("dsh"));
+                let reason = if host.message.is_empty() { &host.code } else { &host.message };
+                let switch = if accepted {
+                    ProviderSwitch::AwaitingBinding
+                } else if host.outcome == "rejected" {
+                    ProviderSwitch::Notice(format!("Не удалось сменить исполнителя: {}", short_chars(reason, 300)))
+                } else {
+                    // Reconcile an ambiguous receipt before another ordinary Send.
+                    let intent = self.desk.inspect_intent(session);
+                    self.inspect_inflight.remove(session);
+                    self.last_inspect_at.remove(session);
+                    if let Ok(request) = self.dispatch_intent(intent) {
+                        self.desk.note_inspect(request.clone(), session, false);
+                        self.inspect_inflight.insert(session.to_owned(), request);
+                        self.last_inspect_at.insert(session.to_owned(), Instant::now());
+                    }
+                    ProviderSwitch::Unconfirmed(format!("Смена исполнителя не подтверждена: {}", short_chars(reason, 300)))
+                };
+                self.provider_switches.insert(session.to_string(), switch);
+                if let Some(has_native) = self.state.session(session).filter(|row| accepted && row.provider == "dsh")
+                    .map(|row| row.native_session_id.is_some()) {
+                    self.observe_switch_binding(session, "dsh", has_native);
+                }
+            }
             desk::OP_SESSION_LIST => self.take_list("sessions", &command.request_id, &host),
             desk::OP_PROJECT_LIST => self.take_list("projects", &command.request_id, &host),
             desk::OP_ACTIVITY_PAGE => {
@@ -3114,7 +3181,8 @@ impl Ui {
                     self.on_terminal_verify_reply(command, &host);
                     return;
                 }
-                if self.inspect_inflight.get(session).is_some_and(|id| id == &command.request_id) { self.inspect_inflight.remove(session); }
+                let expected_inspect = self.inspect_inflight.get(session) == Some(&command.request_id);
+                if expected_inspect { self.inspect_inflight.remove(session); }
                 let inspected = matches!(self.desk.observe_inspect(session, &host), Ok(true));
                 self.on_terminal_inspect(session, &command.request_id, &host);
                 let view = if host.outcome == "accepted" {
@@ -3145,6 +3213,17 @@ impl Ui {
                             self.start_emergency(&view);
                         }
                         if view.summary.id == session {
+                            if expected_inspect && matches!(self.provider_switches.get(session), Some(ProviderSwitch::Unconfirmed(_))) {
+                                if view.summary.provider == "dsh" {
+                                    self.provider_switches.insert(session.to_owned(), ProviderSwitch::AwaitingBinding);
+                                } else {
+                                    self.provider_switches.insert(session.to_owned(), ProviderSwitch::Notice(format!(
+                                        "После сверки для этой беседы выбран {}.", r4::provider_label(&view.summary.provider))));
+                                }
+                            }
+                            if self.state.session(session).is_none_or(|row| row.provider == view.summary.provider) {
+                                self.observe_switch_binding(session, &view.summary.provider, !view.terminal.thread_id.is_empty());
+                            }
                             self.session_projects.insert(session.to_string(), view.summary.project_id.clone());
                             let native_id = self.state.session(session).or_else(|| self.inspected_sessions.get(session)).and_then(|item| item.native_session_id.clone());
                             let mut item = fractal_execution::Session::new(&view.summary.provider, &view.summary.title);
@@ -3510,6 +3589,10 @@ impl Ui {
     fn submit(&mut self, text: String) {
         if text.trim().is_empty() {
             return;
+        }
+        if let Some(id) = self.active_id() {
+            if self.provider_switches.get(&id).is_some_and(ProviderSwitch::pending) { return; }
+            self.provider_switches.remove(&id);
         }
         if self.correction_mode.is_some()
             && !correction_mode_matches(self.correction_mode.as_ref(), self.active_id().as_deref()) {
@@ -6251,6 +6334,7 @@ impl Ui {
     }
 
     fn close_local_view(&mut self, id: &str) {
+        self.provider_switches.remove(id);
         if self.pending_terminal_open.as_ref().is_some_and(|pending| pending.session_id == id) {
             self.cancel_terminal_open("Вкладка закрыта; открытие hosted terminal отменено, draft сохранён");
         }
@@ -6373,12 +6457,48 @@ impl Ui {
         };
     }
 
+    fn observe_switch_binding(&mut self, session: &str, provider: &str, has_native: bool) {
+        match self.provider_switches.get(session) {
+            Some(ProviderSwitch::AwaitingBinding | ProviderSwitch::Unconfirmed(_)) if provider == "dsh" && !has_native => {
+                self.provider_switches.insert(session.to_owned(), ProviderSwitch::Prepared);
+            }
+            Some(ProviderSwitch::AwaitingBinding | ProviderSwitch::Unconfirmed(_) | ProviderSwitch::Prepared)
+                if provider == "dsh" && has_native => { self.provider_switches.remove(session); }
+            Some(ProviderSwitch::Prepared) if provider != "dsh" => { self.provider_switches.remove(session); }
+            _ => {}
+        }
+    }
+
     fn switch_provider(&mut self, provider: String) {
-        self.correction_mode = None;
         if !["codex", "grok", "dsh"].contains(&provider.as_str()) {
             self.status = "Неизвестный CLI".into();
             return;
         }
+        if let Some(session) = self.active() {
+            let id = session.id.clone();
+            if self.provider_switches.get(&id).is_some_and(ProviderSwitch::pending) { return; }
+            if session.provider == provider && (provider == "dsh" || self.provider_switches.contains_key(&id)) {
+                self.provider_switches.remove(&id);
+                return;
+            }
+            if session.provider == "codex" && provider == "dsh" {
+                if self.session_is_busy(&id) || self.desk.stop_pending(&id) {
+                    self.status = "Идёт ход — дождитесь окончания или нажмите «Стоп».".into();
+                    return;
+                }
+                if self.terminal_owned_by_active() {
+                    self.status = "Ввод этой вкладки передан терминалу.".into();
+                    return;
+                }
+                let switch = match self.command(OP_SESSION_SWITCH_PROVIDER, serde_json::json!({"session_id": id}), serde_json::json!({"provider": provider})) {
+                    Ok(request) => ProviderSwitch::Requested(request),
+                    Err(error) => ProviderSwitch::Notice(format!("Не удалось запросить смену исполнителя: {}", short_chars(&error, 200))),
+                };
+                self.provider_switches.insert(id, switch);
+                return;
+            }
+        }
+        self.correction_mode = None;
         let existing = self.state.active_project().and_then(|p| {
             p.sessions.iter().filter(|s| s.provider == provider && !s.is_work())
                 .max_by_key(|s| s.updated_at).map(|s| s.id.clone())
@@ -7142,7 +7262,7 @@ impl Ui {
             self.desk.sessions.iter().map(|row| ChoiceEntry {
                 id: row.id.clone().into(),
                 title: if row.title.is_empty() { row.id.clone().into() } else { row.title.clone().into() },
-                detail: row.provider.clone().into(),
+                detail: self.state.session(&row.id).map(|session| session.provider.as_str()).unwrap_or(&row.provider).into(),
             }).collect()
         } else {
             self.state.iter_sessions().map(|session| ChoiceEntry {
@@ -7189,8 +7309,11 @@ impl Ui {
         ui.set_session_busy(self.busy);
         ui.set_navigation_open(true);
         ui.set_stopping(self.stopping);
-        ui.set_status(self.status.clone().into());
-        ui.set_note(self.status.clone().into());
+        let switch = self.provider_switches.get(&session.id);
+        ui.set_provider_switch_pending(switch.is_some_and(ProviderSwitch::pending));
+        let status = switch.map_or(self.status.as_str(), ProviderSwitch::message);
+        ui.set_status(status.into());
+        ui.set_note(status.into());
         ui.set_process_label(self.process_label.clone().into());
         ui.set_process_text(short_chars(&self.process_text, 360).into());
         ui.set_permission_pending(self.current_permission().is_some());
@@ -7278,6 +7401,7 @@ impl Ui {
     }
 
     fn paint_empty(&mut self, ui: &AppWindow) {
+        ui.set_provider_switch_pending(false);
         ui.set_draft("".into());
         ui.set_busy(false);
         ui.set_session_busy(false);

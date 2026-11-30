@@ -179,6 +179,12 @@ pub enum Event {
         turn_id: String,
         attempt_id: String,
     },
+    /// The task frame was definitely written to the launched official dsh
+    /// process. No native session or turn id exists yet, so this receipt never
+    /// carries one: the CLI's own session event supplies the native id later.
+    TaskWritten {
+        attempt_id: String,
+    },
     /// Exact response to the pending `turn/start`, carrying the components that
     /// survived the final fence and were actually serialized to native.
     TurnAccepted {
@@ -259,6 +265,10 @@ pub enum Command {
         model: String,
         effort: String,
         resume: Option<String>,
+        /// The dsh preset a verified switch mapped from the confirmed origin
+        /// scope. `None` and a value the adapter cannot launch are refused,
+        /// never widened.
+        permission: Option<String>,
     },
     Prompt {
         attempt_id: String,
@@ -691,6 +701,20 @@ impl Proc {
             .map_err(|e| format!("stdin possibly sent; no retry: {e}"))
     }
 
+    /// The ordinary dsh surface takes the whole task as one stdin frame and
+    /// reads until EOF, so the frame is written once and stdin closes behind
+    /// it. A timeout or short write may have delivered part of the task, so the
+    /// caller must report unknown delivery and never replay it.
+    fn write_task(&mut self, text: &str) -> Result<(), String> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.stdin
+            .write(bytes, Duration::from_secs(2))
+            .map_err(|error| format!("задача не передана dsh; повтора не будет: {error}"))?;
+        self.stdin.close();
+        Ok(())
+    }
+
     fn try_exit_code(&mut self) -> Option<i32> {
         // Both readers reached EOF. Give the OS a short bounded moment to make
         // the exit status observable; if it is still unknown, report only EOF.
@@ -737,36 +761,381 @@ impl Drop for Proc {
 
 enum Live {
     Codex(Codex),
+    /// The ordinary dsh main surface. The binding is a native session, not a
+    /// process: each ordinary turn is one official CLI launch that carries the
+    /// task on stdin, and later turns resume the native id the first one
+    /// reported.
+    Dsh(Dsh),
+}
+
+/// One dsh binding inside a logical session.
+/// Where a dsh launch failed. Before the child exists the task never reached a
+/// process, so the input is definitely unwritten and may stay in the composer.
+/// Once the child exists a failed stdin write may already be partial, so
+/// delivery is unknown: the turn ends as `unknown` and nothing is replayed.
+#[derive(Debug)]
+enum SpawnFailure {
+    Definite(String),
+    Unknown(String),
+}
+
+struct Dsh {
+    cwd: String,
+    /// Connection epoch. Turn epochs are derived from it and never equal it.
+    epoch: u64,
+    /// Whether the current launch already published its matching session
+    /// record; a resumed session confirms each turn exactly once.
+    session_confirmed: bool,
+    program: String,
+    profile: String,
+    permission_mode: String,
+    approval: String,
+    /// Confirmed native id, bound only from the CLI's own session evidence.
+    session_id: Option<String>,
+    current_attempt: Option<String>,
+    busy: bool,
+    cancel_pending: bool,
+    final_seen: bool,
+    /// Status a final event claimed for this turn. Completion still requires
+    /// the observed process exit; a final alone never ends the turn.
+    final_outcome: Option<(String, String)>,
+    text_open: bool,
+    text: String,
+    turns: u64,
+    proc: Option<Proc>,
+    dropped: Arc<AtomicU64>,
+    proto_tx: crate::queue::Sender<Wire>,
+    diag_tx: SyncSender<Wire>,
+}
+
+impl Dsh {
+    /// A reader fact from a finished turn can never touch the next turn: the
+    /// connection generation occupies the high bits and the turn counter the
+    /// low 20 bits, on disjoint fields, so two turns never share an epoch and
+    /// no turn epoch equals a connection generation.
+    fn next_epoch(&mut self) -> u64 {
+        self.turns = self.turns.wrapping_add(1);
+        (self.epoch << 20) | (self.turns & 0xF_FFFF)
+    }
+
+    fn current_epoch(&self) -> u64 {
+        self.proc.as_ref().map(|proc| proc.epoch).unwrap_or(self.epoch)
+    }
+
+    /// The ordinary launch: the same `headless` profile and argv shape the
+    /// adapter build derives, with the task as the only stdin frame.
+    fn spawn_turn(&mut self, text: &str) -> Result<(), SpawnFailure> {
+        let epoch = self.next_epoch();
+        let mut cmd = ProcessCommand::new(&self.program);
+        cmd.arg("--profile").arg(&self.profile).arg("--json");
+        if let Some(session) = &self.session_id {
+            cmd.arg("--session-id").arg(session);
+        }
+        cmd.arg("--permission-mode")
+            .arg(&self.permission_mode)
+            .arg("--approval-policy")
+            .arg(&self.approval)
+            .arg("-")
+            .current_dir(&self.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Ok(home) = std::env::var("FRACTAL_DSH_HOME") {
+            if !home.is_empty() {
+                cmd.env("DSH_HOME", home);
+            }
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let cwd = PathBuf::from(&self.cwd);
+        let mut proc = match spawn_command(
+            cmd, "dsh", &self.cwd, epoch, &cwd, &self.proto_tx, &self.diag_tx, &self.dropped,
+        ) {
+            Ok(proc) => proc,
+            Err(error) => return Err(SpawnFailure::Definite(error)),
+        };
+        // The child exists from here on: even a failed write keeps it retained,
+        // because only its own exit and stream can say what it actually got.
+        let written = proc.write_task(text).map_err(SpawnFailure::Unknown);
+        self.proc = Some(proc);
+        self.session_confirmed = false;
+        self.final_seen = false;
+        self.final_outcome = None;
+        self.text_open = false;
+        self.text.clear();
+        written
+    }
+
+    fn emit_done(&mut self, attempt: &str, tx: &crate::queue::Sender<Event>) {
+        if self.text_open {
+            self.text_open = false;
+            let text = std::mem::take(&mut self.text);
+            let _ = tx.send(Event::AssistantDone {
+                id: attempt.to_string(),
+                text,
+            });
+        } else {
+            self.text.clear();
+        }
+    }
+
+    /// Ends the current turn and retires its process. The binding survives.
+    fn finish(&mut self, status: &str, detail: String, tx: &crate::queue::Sender<Event>) {
+        let attempt = self.current_attempt.take().unwrap_or_default();
+        self.busy = false;
+        self.cancel_pending = false;
+        self.final_seen = false;
+        self.emit_done(&attempt, tx);
+        let _ = tx.send(Event::TurnDone {
+            attempt_id: attempt,
+            status: status.into(),
+            detail,
+        });
+        if let Some(mut proc) = self.proc.take() {
+            proc.kill();
+        }
+    }
+
+    fn on_json(&mut self, value: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
+        let Ok(line) = serde_json::to_string(&value) else {
+            return;
+        };
+        let event = match crate::dsh_native::parse_live_line(&line) {
+            Ok(event) => event,
+            Err(error) => {
+                let mut diagnostic = Diagnostic::new("dsh", self.current_epoch());
+                diagnostic.stage = DiagStage::Turn;
+                diagnostic.source = DiagSource::Stdout;
+                diagnostic.set_kind(DiagKind::ProtocolInvalid);
+                diag.emit(tx, diagnostic);
+                if self.busy {
+                    self.finish(
+                        "unknown",
+                        format!("неизвестный формат события dsh: {error}"),
+                        tx,
+                    );
+                }
+                return;
+            }
+        };
+        match event {
+            crate::dsh_native::LiveEvent::Session { session_id, cwd } => {
+                // The native id is confirmed only when the CLI's own evidence
+                // agrees with this turn's binding: the same id it was resumed
+                // with (or the fresh id of a binding that had none), opened in
+                // this session's own folder.
+                if let Some(native_cwd) = cwd.as_deref() {
+                    if !same_dir(native_cwd, &self.cwd) {
+                        self.finish(
+                            "failed",
+                            "dsh открыл сессию в другой папке; привязка не подтверждена".into(),
+                            tx,
+                        );
+                        return;
+                    }
+                }
+                match self.session_id.as_deref() {
+                    None => {
+                        self.session_id = Some(session_id.clone());
+                        self.session_confirmed = true;
+                        let _ = tx.send(Event::SessionReady { native_id: session_id });
+                    }
+                    Some(bound) if bound == session_id => {
+                        // A resumed turn re-opens the same native session; its
+                        // matching record is this attempt's acceptance evidence,
+                        // published once per launch and never a new id.
+                        if !self.session_confirmed {
+                            self.session_confirmed = true;
+                            let _ = tx.send(Event::SessionReady { native_id: session_id });
+                        }
+                    }
+                    Some(_) => {
+                        // An unapproved native-thread change is refused, never
+                        // adopted: the old binding stays the binding.
+                        self.finish(
+                            "failed",
+                            "dsh вернул другой native id; прежняя привязка сохранена".into(),
+                            tx,
+                        );
+                        return;
+                    }
+                }
+            }
+            crate::dsh_native::LiveEvent::Text { text, truncated } => {
+                if !text.is_empty() {
+                    let attempt = self.current_attempt.clone().unwrap_or_default();
+                    if !self.text_open {
+                        self.text_open = true;
+                        let _ = tx.send(Event::AssistantStart { id: attempt.clone() });
+                    }
+                    self.text.push_str(&text);
+                    let _ = tx.send(Event::AssistantDelta {
+                        id: attempt,
+                        delta: text,
+                    });
+                }
+                if truncated {
+                    let _ = tx.send(Event::Notice("ответ dsh усечён по лимиту".into()));
+                }
+            }
+            crate::dsh_native::LiveEvent::ToolCall { call_id, tool, .. } => {
+                let _ = tx.send(Event::Tool {
+                    evidence: None,
+                    id: call_id,
+                    title: tool,
+                    detail: String::new(),
+                    status: "running".into(),
+                });
+            }
+            crate::dsh_native::LiveEvent::ToolResult {
+                call_id,
+                status,
+                result,
+                truncated,
+                ..
+            } => {
+                let _ = tx.send(Event::Tool {
+                    evidence: None,
+                    id: call_id,
+                    title: String::new(),
+                    detail: if truncated {
+                        format!("{result}\n…(усечено)")
+                    } else {
+                        result
+                    },
+                    status: format!("{status:?}").to_ascii_lowercase(),
+                });
+            }
+            crate::dsh_native::LiveEvent::Final {
+                session_id,
+                reason,
+                text,
+                truncated,
+            } => {
+                // A final event may carry the native id of a first turn. It is
+                // confirmed here under the same rule as the session event; an
+                // id that contradicts the binding ends the turn instead of
+                // being adopted.
+                if let Some(native_id) = session_id {
+                    match self.session_id.as_deref() {
+                        None => {
+                            self.session_id = Some(native_id.clone());
+                            let _ = tx.send(Event::SessionReady { native_id });
+                        }
+                        Some(bound) if bound == native_id => {}
+                        Some(_) => {
+                            self.finish(
+                                "failed",
+                                "dsh вернул другой native id; прежняя привязка сохранена".into(),
+                                tx,
+                            );
+                            return;
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    let attempt = self.current_attempt.clone().unwrap_or_default();
+                    if !self.text_open {
+                        self.text_open = true;
+                        let _ = tx.send(Event::AssistantStart { id: attempt.clone() });
+                    }
+                    // `final.text` is the full committed answer and replaces
+                    // whatever streamed, so it is never appended after the
+                    // chunks: only an unstreamed answer is shown as one delta,
+                    // and Done publishes the same text once.
+                    if self.text.is_empty() {
+                        let _ = tx.send(Event::AssistantDelta {
+                            id: attempt,
+                            delta: text.clone(),
+                        });
+                    }
+                    self.text = text;
+                }
+                if truncated {
+                    let _ = tx.send(Event::Notice("итог dsh усечён по лимиту".into()));
+                }
+                self.final_seen = true;
+                // The turn status follows the durable reason, not its mere
+                // presence: an official success final also carries a reason
+                // (`completed`), and a final without one never committed an
+                // answer.
+                let (status, detail) = if self.cancel_pending {
+                    ("cancelled".to_string(), "остановлено пользователем".to_string())
+                } else {
+                    match reason {
+                        Some(reason) if reason.is_terminal_success() => {
+                            ("completed".to_string(), String::new())
+                        }
+                        Some(reason) if reason.is_cancel() => (
+                            "cancelled".to_string(),
+                            format!("dsh завершил ход: {}", reason.as_str()),
+                        ),
+                        Some(
+                            reason @ (crate::dsh_native::TurnReason::Failed
+                            | crate::dsh_native::TurnReason::Error
+                            | crate::dsh_native::TurnReason::MaxTurns),
+                        ) => (
+                            "failed".to_string(),
+                            format!("dsh завершил ход: {}", reason.as_str()),
+                        ),
+                        Some(reason) => (
+                            "unknown".to_string(),
+                            format!("причина завершения dsh не распознана: {}", reason.as_str()),
+                        ),
+                        None => (
+                            "unknown".to_string(),
+                            "итог dsh без подтверждённой причины".to_string(),
+                        ),
+                    }
+                };
+                // A final event is a claim, not a completion: the turn ends
+                // only when the process exit is observed too.
+                self.final_outcome = Some((status, detail));
+            }
+            crate::dsh_native::LiveEvent::Status { .. }
+            | crate::dsh_native::LiveEvent::Thinking { .. }
+            | crate::dsh_native::LiveEvent::Unknown { .. } => {}
+        }
+    }
 }
 
 impl Live {
     fn epoch(&self) -> u64 {
         match self {
             Live::Codex(c) => c.proc.epoch,
+            Live::Dsh(d) => d.current_epoch(),
         }
     }
 
     fn provider(&self) -> &str {
         match self {
             Live::Codex(_) => "codex",
+            Live::Dsh(_) => "dsh",
         }
     }
 
     fn dropped(&self) -> &Arc<AtomicU64> {
         match self {
             Live::Codex(c) => &c.proc.dropped,
+            Live::Dsh(d) => &d.dropped,
         }
     }
 
     fn turn_active(&self) -> bool {
         match self {
             Live::Codex(c) => c.busy || c.current_attempt.is_some(),
+            Live::Dsh(d) => d.busy,
         }
     }
 
     fn kill(&mut self) {
         match self {
             Live::Codex(c) => c.proc.kill(),
+            Live::Dsh(d) => {
+                if let Some(proc) = d.proc.as_mut() {
+                    proc.kill();
+                }
+            }
         }
     }
 }
@@ -983,6 +1352,10 @@ fn owner_loop(
     loop {
         let writer_fault = live.as_ref().is_some_and(|l| match l {
             Live::Codex(c) => c.proc.stdin.fault.get().is_some(),
+            Live::Dsh(d) => d
+                .proc
+                .as_ref()
+                .is_some_and(|proc| proc.stdin.fault.get().is_some()),
         });
         if event_tx.is_closed() || writer_fault {
             if let Some(mut connection) = live.take() {
@@ -1025,6 +1398,9 @@ fn owner_loop(
         if let Some(l) = live.as_mut() {
             let deadline = match l {
                 Live::Codex(c) => c.cancel_deadline,
+                // A dsh stop is the turn's own process ending, so there is no
+                // protocol deadline that could expire into StopUnknown.
+                Live::Dsh(_) => None,
             };
             if let Some(d) = deadline {
                 if Instant::now() >= d {
@@ -1032,6 +1408,10 @@ fn owner_loop(
                         Live::Codex(c) => {
                             c.cancel_deadline = None;
                             c.current_attempt.clone().unwrap_or_default()
+                        }
+                        Live::Dsh(d) => {
+                            d.cancel_pending = false;
+                            d.current_attempt.clone().unwrap_or_default()
                         }
                     };
                     let _ = event_tx.send(Event::StopUnknown { attempt_id });
@@ -1041,8 +1421,10 @@ fn owner_loop(
 
         let saturated = proto_n == DRAIN_BUDGET || diag_n == DRAIN_BUDGET;
         if let Some(actor)=live.as_mut() {
-            let proc=match actor {Live::Codex(c)=>&mut c.proc};
-            if proc.activity_checked.elapsed()>=Duration::from_millis(200){proc.observe_activity(&event_tx,false);}
+            let proc=match actor {Live::Codex(c)=>Some(&mut c.proc),Live::Dsh(d)=>d.proc.as_mut()};
+            if let Some(proc)=proc {
+                if proc.activity_checked.elapsed()>=Duration::from_millis(200){proc.observe_activity(&event_tx,false);}
+            }
         }
         let wait = if saturated {
             Duration::ZERO
@@ -1059,7 +1441,7 @@ fn owner_loop(
             }
             Ok(cmd) => {
                 let (cmd,prepare_only)=match cmd {
-                    Command::Prepare{provider,cwd}=>(Command::Connect{provider,cwd,model:String::new(),effort:String::new(),resume:None},true),
+                    Command::Prepare{provider,cwd}=>(Command::Connect{provider,cwd,model:String::new(),effort:String::new(),resume:None,permission:None},true),
                     other=>(other,false),
                 };
 
@@ -1069,6 +1451,7 @@ fn owner_loop(
                     model,
                     effort,
                     resume,
+                    permission,
                 } = cmd
                 {
                     if let Some(mut old) = live.take() {
@@ -1084,6 +1467,7 @@ fn owner_loop(
                         &model,
                         &effort,
                         resume,
+                        permission.as_deref(),
                         generation,
                         &home,
                         &proto_tx,
@@ -1093,7 +1477,12 @@ fn owner_loop(
                         &mut diag,
                     ) {
                         Ok(mut l) => {
-                            match &mut l {Live::Codex(c)=>c.proc.prepare_only=prepare_only}
+                            match &mut l {
+                                Live::Codex(c)=>c.proc.prepare_only=prepare_only,
+                                // A dsh connection has nothing to warm: the
+                                // binding appears with the first ordinary turn.
+                                Live::Dsh(_)=>{}
+                            }
                             live=Some(l);
                         },
                         Err(e) => {
@@ -1248,6 +1637,7 @@ fn handle_wire(
             };
             let exit = match l {
                 Live::Codex(c) => c.proc.try_exit_code(),
+                Live::Dsh(d) => d.proc.as_mut().and_then(|proc| proc.try_exit_code()),
             };
             let mut eof = Diagnostic::new(&provider, epoch);
             eof.stage = stage;
@@ -1261,6 +1651,47 @@ fn handle_wire(
                 exit_event.set_kind(DiagKind::Exit);
                 exit_event.code = Some(code);
                 diag.emit(event_tx, exit_event);
+            }
+            if let Live::Dsh(d) = l {
+                // One turn's process ending is not the connection ending: the
+                // binding is the native session, and the next ordinary turn
+                // resumes it. Completion needs both the final event and this
+                // observed exit; anything else is never success, and nothing
+                // is replayed.
+                if d.busy {
+                    let final_outcome = d.final_outcome.take();
+                    match (final_outcome, exit) {
+                        (Some((status, detail)), Some(0)) => {
+                            let attempt = d.current_attempt.clone().unwrap_or_default();
+                            // The headless CLI reports no per-turn native id,
+                            // so none is synthesized: this is the observed
+                            // terminal fact of the turn itself.
+                            let _ = event_tx.send(Event::NativeTerminal {
+                                attempt_id: attempt,
+                                status: status.clone(),
+                                native_turn_id: None,
+                            });
+                            d.finish(&status, detail, event_tx);
+                        }
+                        (Some((_, detail)), Some(code)) => d.finish(
+                            "failed",
+                            format!("{detail}dsh завершился с кодом {code}").trim().to_string(),
+                            event_tx,
+                        ),
+                        (Some((_, detail)), None) => d.finish(
+                            "unknown",
+                            format!("{detail}выход процесса dsh не подтверждён; повтора не будет").trim().to_string(),
+                            event_tx,
+                        ),
+                        (None, _) => d.finish(
+                            "unknown",
+                            "процесс dsh завершился без итогового события".into(),
+                            event_tx,
+                        ),
+                    }
+                }
+                let _ = event_tx.send(Event::Status("dsh готов к следующему ходу".into()));
+                return;
             }
             let _ = event_tx.send(Event::Disconnected(
                 "процесс подключения завершился".into(),
@@ -1276,6 +1707,7 @@ fn start_live(
     model: &str,
     effort: &str,
     resume: Option<String>,
+    permission: Option<&str>,
     epoch: u64,
     home: &Path,
     proto_tx: &crate::queue::Sender<Wire>,
@@ -1291,6 +1723,71 @@ fn start_live(
         return Err(format!("{p}: {reason}"));
     }
     let _ = event_tx.send(Event::Status(format!("Запуск {p}…")));
+    // The ordinary dsh route is one official CLI launch per turn, so the
+    // connection is the binding and nothing is spawned here. The first turn's
+    // own session event supplies the native id every later turn resumes.
+    if p == "dsh" {
+        // The launch reproduces only a preset a verified switch mapped from the
+        // confirmed origin scope. An unknown value refuses the connect instead
+        // of silently launching with different rights.
+        let permission_mode = match permission {
+            // No preset means no verified scope: refusing keeps a direct dsh
+            // session from silently acquiring write access it never had.
+            None => {
+                let _ = event_tx.send(Event::Error(
+                    "dsh: нет подтверждённого режима прав; запуск отклонён".into(),
+                ));
+                return Err("dsh: нет подтверждённого режима прав; запуск отклонён".into());
+            }
+            Some("workspace-write") => "workspace-write",
+            Some("read-only") => "read-only",
+            Some(other) => {
+                let _ = event_tx.send(Event::Error(format!(
+                    "dsh: неподтверждённый режим {other:?}; запуск отклонён, права не расширены"
+                )));
+                return Err(format!("dsh: неподтверждённый режим {other:?}; запуск отклонён"));
+            }
+        };
+        let program = dsh_executable();
+        if program.is_empty() || !Path::new(&program).is_file() {
+            let mut event = Diagnostic::new(&p, epoch);
+            event.stage = DiagStage::Spawn;
+            event.source = DiagSource::Spawn;
+            event.set_kind(DiagKind::SpawnFailed);
+            diag.emit(event_tx, event);
+            return Err(format!("dsh CLI не найден: {program}"));
+        }
+        let _ = event_tx.send(Event::Binding {
+            executable: program.clone(),
+            profile: "headless".into(),
+        });
+        let _ = event_tx.send(Event::Prepared {
+            provider: "dsh".into(),
+            stage: "connected".into(),
+        });
+        return Ok(Live::Dsh(Dsh {
+            cwd: cwd.to_string(),
+            epoch,
+            session_confirmed: false,
+            program,
+            profile: "headless".into(),
+            permission_mode: permission_mode.into(),
+            approval: "never".into(),
+            session_id: resume,
+            current_attempt: None,
+            busy: false,
+            cancel_pending: false,
+            final_seen: false,
+            final_outcome: None,
+            text_open: false,
+            text: String::new(),
+            turns: 0,
+            proc: None,
+            dropped: dropped_readers.clone(),
+            proto_tx: proto_tx.clone(),
+            diag_tx: diag_tx.clone(),
+        }));
+    }
     let proc = match spawn_proc(&p, cwd, epoch, home, proto_tx, diag_tx, dropped_readers) {
         Ok(proc) => proc,
         Err(error) => {
@@ -1415,6 +1912,16 @@ fn grok_executable() -> String {
         .unwrap_or_default()
 }
 
+/// Two spellings of the same folder are the same folder. Native cwd evidence is
+/// compared after canonicalisation, and case-insensitively when only strings
+/// are available.
+fn same_dir(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
 fn dsh_executable() -> String {
     std::env::var("FRACTAL_DSH_CMD")
         .ok()
@@ -1425,6 +1932,37 @@ fn dsh_executable() -> String {
                 .map(|p| p.to_string_lossy().into_owned())
         })
         .unwrap_or_default()
+}
+
+/// The working directory a batch shell actually keeps. `canonicalize` yields a
+/// verbatim `\\?\C:\…` path that cmd.exe drops, starting the turn in its own
+/// folder; a UNC share cannot be a process working directory for the shell at
+/// all, so it is a typed refusal instead of a turn run somewhere else.
+fn shell_launch_cwd(cwd: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let text = cwd.to_string_lossy();
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return Err(format!(
+                "dsh: сетевой путь \\\\{share} не удерживается оболочкой как рабочий каталог; запуск отклонён"
+            ));
+        }
+        let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        if plain.starts_with(r"\\") {
+            return Err(format!(
+                "dsh: сетевой путь {plain} не удерживается оболочкой как рабочий каталог; запуск отклонён"
+            ));
+        }
+        if plain.as_bytes().get(1) != Some(&b':') {
+            return Err(format!("dsh: {plain} не локальный диск; запуск отклонён"));
+        }
+        return Ok(PathBuf::from(plain));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cwd;
+        Err("dsh: запуск через оболочку поддерживается только в Windows".into())
+    }
 }
 
 // Select the native profile only for the Codex child. The child gets an
@@ -1452,10 +1990,7 @@ pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, 
         "grok" => {
             (grok_executable(), "none".into())
         }
-        "dsh" => {
-            // This source has no connected native dsh profile.
-            (dsh_executable(), "none".into())
-        }
+        "dsh" => (dsh_executable(), "headless".into()),
         _ => (String::new(), String::new()),
     }
 }
@@ -1465,7 +2000,7 @@ pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, 
 /// happens before any process is spawned and names no substitute CLI.
 pub fn native_route_unavailable(provider: &str) -> Option<String> {
     match provider.to_ascii_lowercase().as_str() {
-        "dsh" | "grok" => Some(
+        "grok" => Some(
             "маршрут не подключён; native process was not started".into(),
         ),
         _ => None,
@@ -1554,8 +2089,15 @@ fn spawn_command(
     let program = resolve_image(cmd.get_program())?;
     let cwd_path = cmd.get_current_dir().map(PathBuf::from)
         .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
-    let mut spec = NativeProcessSpec::new(program,
-        std::fs::canonicalize(cwd_path).map_err(|e| format!("native cwd: {e}"))?);
+    let mut cwd_path = std::fs::canonicalize(&cwd_path).map_err(|e| format!("native cwd: {e}"))?;
+    // A batch `dsh.cmd` runs through cmd.exe, which silently drops a verbatim
+    // `\\?\C:\…` working directory and starts in C:\Windows instead. The launch
+    // therefore gets a verified plain drive spelling, and a share the shell
+    // cannot hold is refused rather than run in the wrong folder.
+    if provider == "dsh" {
+        cwd_path = shell_launch_cwd(&cwd_path)?;
+    }
+    let mut spec = NativeProcessSpec::new(program, cwd_path);
     spec.args(cmd.get_args());
     for (key, value) in cmd.get_envs() {
         if let Some(value) = value { spec.env(key, value); }
@@ -2229,11 +2771,19 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 c.selected_model=model;c.selected_effort=effort;c.resume=resume;c.proc.prepare_only=false;
                 if c.proc.prepared {begin_codex_session(c,tx);}
             }
+            Live::Dsh(_)=>{
+                // A dsh binding is created by the first ordinary turn's own
+                // session event; there is nothing to prepare here.
+                let _=tx.send(Event::Error("dsh привязывается первым обычным ходом".into()));
+            }
         }
         return;
     }
     if let Command::Retire{attempt_id}=cmd {
-        let confirmed=match l { Live::Codex(c)=>c.proc.retire() };
+        let confirmed=match l {
+            Live::Codex(c)=>c.proc.retire(),
+            Live::Dsh(d)=>d.proc.as_mut().map(|proc| proc.retire()).unwrap_or(true),
+        };
         let _=tx.send(Event::Retired{attempt_id,confirmed});
         return;
     }
@@ -2244,6 +2794,60 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         return;
     }
     match (l, cmd) {
+        (
+            Live::Dsh(d),
+            Command::Prompt {
+                attempt_id,
+                text,
+                model: _,
+                effort: _,
+                expected_mode: _,
+            },
+        ) => {
+            if d.busy {
+                let _ = tx.send(Event::Error(
+                    "ход уже идёт; ввод сохранён, дождитесь завершения или нажмите Stop".into(),
+                ));
+                return;
+            }
+            d.current_attempt = Some(attempt_id.clone());
+            d.busy = true;
+            d.cancel_pending = false;
+            match d.spawn_turn(&text) {
+                Ok(()) => {
+                    // The official process has the whole task frame; it has not
+                    // reported any native id yet, so none is fabricated here.
+                    let _ = tx.send(Event::TaskWritten { attempt_id });
+                }
+                Err(SpawnFailure::Definite(error)) => {
+                    // The process never existed, so this is a definite
+                    // unwritten input: it stays in the composer and nothing is
+                    // replayed automatically.
+                    d.current_attempt = None;
+                    d.busy = false;
+                    turn_failed(tx, &attempt_id, error);
+                }
+                Err(SpawnFailure::Unknown(error)) => {
+                    // The child exists and may hold a partial task: the turn
+                    // ends as unknown and is never replayed automatically.
+                    d.finish("unknown", error, tx);
+                }
+            }
+        }
+        (Live::Dsh(d), Command::Cancel { attempt_id }) => {
+            if d.current_attempt.as_deref() != Some(attempt_id.as_str()) {
+                let _ = tx.send(Event::Notice(
+                    "остановка относится к другому ходу; ничего не отправлено".into(),
+                ));
+                return;
+            }
+            d.cancel_pending = true;
+            d.finish(
+                "cancelled",
+                "остановлено пользователем; исход хода неизвестен".into(),
+                tx,
+            );
+        }
         (
             Live::Codex(c),
             Command::Prompt {
@@ -2617,10 +3221,34 @@ fn close_turn_unknown(live: &mut Live, tx: &crate::queue::Sender<Event>, diag: &
                 detail: detail.into(),
             });
         }
+        Live::Dsh(d) => {
+            // The binding itself is untouched; only the open turn is closed as
+            // uncertain, and its process is retired.
+            let attempt = d.current_attempt.take().unwrap_or_default();
+            d.busy = false;
+            d.cancel_pending = false;
+            d.final_seen = false;
+            d.text_open = false;
+            d.text.clear();
+            let _ = tx.send(Event::TurnDone {
+                attempt_id: attempt,
+                status: "unknown".into(),
+                detail: detail.into(),
+            });
+            if let Some(proc) = d.proc.as_mut() {
+                proc.kill();
+            }
+        }
     }
 }
 
 fn handle_json(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
+    // dsh speaks its own record stream (`type`/`sessionId`), not JSON-RPC: it
+    // has no `method` or `id`, so it must be dispatched before the Codex arms.
+    if let Live::Dsh(d) = l {
+        d.on_json(v, tx, diag);
+        return;
+    }
     let id = v.get("id").and_then(|id| id.as_i64());
     if let Some(id) = id {
         if v.get("result").is_some() || v.get("error").is_some() {
@@ -2762,6 +3390,8 @@ fn emit_turn_timing(
 fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Event>, diag: &mut DiagEmitter) {
     let pending = match l {
         Live::Codex(c) => c.pending.remove(&id),
+        // The ordinary dsh surface has no JSON-RPC request ids to answer.
+        Live::Dsh(_) => return,
     };
     let Some(PendingRequest { kind: pending, epoch, attempt, components }) = pending else {
         return;
@@ -2769,6 +3399,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
     let error = v.get("error");
     let active_attempt = match &*l {
         Live::Codex(c) => c.current_attempt.as_deref(),
+        Live::Dsh(d) => d.current_attempt.as_deref(),
     };
     let retired = epoch != l.epoch()
         || (pending_stage(&pending) == DiagStage::Turn
@@ -2792,6 +3423,11 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
             Pending::CodexInit => {
                 let duration = match l {
                     Live::Codex(c) => c.proc.spawned_at.elapsed(),
+                    Live::Dsh(d) => d
+                        .proc
+                        .as_ref()
+                        .map(|proc| proc.spawned_at.elapsed())
+                        .unwrap_or_default(),
                 };
                 diag.stage(
                     tx,
@@ -2807,7 +3443,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 l.kill();
             }
             Pending::CodexAccount => {
-                let c = match l { Live::Codex(c) => c };
+                let Live::Codex(c) = l else { return };
                 let auth_error = is_auth_error(err, code);
                 let _ = tx.send(Event::ProviderAccount {
                     provider: "codex".into(),
@@ -2825,7 +3461,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 });
             }
             Pending::CodexTurn => {
-                let c = match l { Live::Codex(c) => c };
+                let Live::Codex(c) = l else { return };
                 let attempt = c.current_attempt.take().unwrap_or_default();
                 let timing = c.timing.turn_at.take();
                 emit_turn_timing(tx, diag, "codex", c.proc.epoch, timing,
@@ -2836,7 +3472,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
             }
             Pending::CodexThread => {
-                let c = match l { Live::Codex(c) => c };
+                let Live::Codex(c) = l else { return };
                 if c.resume_attempted && !c.resume_fallback_done {
                     c.resume_fallback_done = true;
                     c.resume_attempted = false;
@@ -3187,6 +3823,8 @@ fn handle_notification(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>,
     let params = v.get("params").cloned().unwrap_or(Value::Null);
     match l {
         Live::Codex(c) => handle_codex_notification(c, method, &params, tx, diag),
+        // dsh streams line events, never JSON-RPC notifications.
+        Live::Dsh(_) => {}
     }
 }
 
@@ -3576,6 +4214,9 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event
         .to_string();
     let params = v.get("params").cloned().unwrap_or(Value::Null);
     match l {
+        // dsh asks for permission through its own addressed lane, not JSON-RPC
+        // server requests, so there is nothing to answer here.
+        Live::Dsh(_) => {}
         Live::Codex(c) => {
             if params.get("threadId").and_then(Value::as_str).is_some_and(|id| c.thread_id.as_deref() != Some(id))
                 || params.get("turnId").and_then(Value::as_str).is_some_and(|id| c.turn_id.as_deref() != Some(id)) { return; }
@@ -5453,14 +6094,18 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
     #[test]
     fn start_live_refuses_unconnected_routes_before_spawn() {
         assert!(native_route_unavailable("codex").is_none());
-        for provider in ["dsh", "grok"] {
+        assert!(
+            native_route_unavailable("dsh").is_none(),
+            "dsh is the ordinary connected route now"
+        );
+        for provider in ["grok"] {
             let (event_tx, event_rx) = event_channel();
             let (proto_tx, _proto_rx) = wire_channel();
             let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
             let mut diag = DiagEmitter::new();
             let home = std::env::temp_dir();
             let result = start_live(
-                provider, ".", "", "", None, 1, &home, &proto_tx, &diag_tx,
+                provider, ".", "", "", None, None, 1, &home, &proto_tx, &diag_tx,
                 &Arc::new(AtomicU64::new(0)), &event_tx, &mut diag,
             );
             let error = match result {
@@ -5473,6 +6118,224 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
             assert!(!event_rx.try_iter().any(|event| matches!(event, Event::Status(text) if text.starts_with("Запуск"))),
                 "{provider} announced a launch before the refusal");
         }
+    }
+
+    /// A real official-shaped peer process: it takes the task on stdin, reports
+    /// its own native session, emits one final and exits 0. Completion must
+    /// come from that observed final+exit, and the terminal fact must name this
+    /// turn's own attempt with no synthesized native turn id.
+    #[test]
+    fn dsh_real_process_final_and_exit_emit_native_terminal_for_the_same_attempt() {
+        let home = std::env::temp_dir().join(crate::model::new_id("dsh-real-peer"));
+        std::fs::create_dir_all(&home).unwrap();
+        let work = home.to_string_lossy().to_string();
+        let script = home.join("dsh-peer.cmd");
+        // The peer reports the folder the shell actually received, so a launch
+        // that silently lands in C:\Windows fails this test instead of passing.
+        let mut body = String::from("@echo off\r\nmore >nul\r\n");
+        for line in [
+            r#"{"type":"session","sessionId":"native-real-1","cwd":"%CD:\=/%"}"#.to_string(),
+            r#"{"type":"final","sessionId":"native-real-1","reason":{"kind":"completed"},"text":"done"}"#.to_string(),
+        ] {
+            body.push_str(&format!("echo {line}\r\n"));
+        }
+        body.push_str("exit /b 0\r\n");
+        std::fs::write(&script, body).unwrap();
+
+        let (proto_tx, proto_rx) = wire_channel();
+        let (diag_tx, diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
+        let (event_tx, event_rx) = event_channel();
+        let mut dsh = Dsh {
+            cwd: work.clone(),
+            epoch: 1,
+            session_confirmed: false,
+            program: script.to_string_lossy().to_string(),
+            profile: "headless".into(),
+            permission_mode: "workspace-write".into(),
+            approval: "never".into(),
+            session_id: None,
+            current_attempt: None,
+            busy: false,
+            cancel_pending: false,
+            final_seen: false,
+            final_outcome: None,
+            text_open: false,
+            text: String::new(),
+            turns: 0,
+            proc: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            proto_tx: proto_tx.clone(),
+            diag_tx: diag_tx.clone(),
+        };
+        let mut live = Some(Live::Dsh(dsh));
+        let mut diag = DiagEmitter::new();
+        // The ordinary route: a plain GUI send, exactly as the composer issues.
+        handle_command(live.as_mut().unwrap(), Command::Prompt {
+            attempt_id: "attempt-real".into(),
+            text: "задача".into(),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &event_tx, &mut diag);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        // Closed keeps the retained binding alive, so the pump ends on the
+        // observed terminal fact, not on channel disconnection.
+        let mut terminal_seen = false;
+        loop {
+            assert!(Instant::now() < deadline, "dsh peer did not close its pipes");
+            while let Ok(wire) = diag_rx.try_recv() {
+                handle_wire(&mut live, wire, &mut diag, &event_tx);
+            }
+            match proto_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(wire) => handle_wire(&mut live, wire, &mut diag, &event_tx),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if let Some(Live::Dsh(d)) = &live {
+                if !d.busy && d.proc.is_none() {
+                    terminal_seen = true;
+                }
+            }
+            if terminal_seen { break; }
+        }
+        // The exit status may land on the diagnostic channel just after the
+        // terminal fact; give it one bounded drain before asserting.
+        let drain_deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < drain_deadline {
+            match diag_rx.try_recv() {
+                Ok(wire) => handle_wire(&mut live, wire, &mut diag, &event_tx),
+                Err(_) => break,
+            }
+        }
+        drop(event_tx);
+        let events: Vec<_> = event_rx.try_iter().collect();
+        let diagnostics: Vec<_> = diag.drain();
+        let Some(Live::Dsh(d)) = live else { panic!("the dsh binding did not survive the turn") };
+        assert!(d.proc.is_none(), "the finished process is retired");
+        assert_eq!(d.session_id.as_deref(), Some("native-real-1"), "the id is the CLI's own evidence");
+        assert!(events.iter().any(|event| matches!(event, Event::TaskWritten { attempt_id } if attempt_id == "attempt-real")),
+            "the write receipt names this very attempt: {events:?}");
+        assert!(events.iter().all(|event| !matches!(event, Event::TurnStarted { .. })),
+            "no native turn id is invented before the CLI reports one: {events:?}");
+        assert!(events.iter().any(|event| matches!(event, Event::SessionReady { native_id } if native_id == "native-real-1")),
+            "the native id came from the session event: {events:?}");
+        let terminals: Vec<_> = events.iter().filter_map(|event| match event {
+            Event::NativeTerminal { attempt_id, status, native_turn_id } => Some((attempt_id.clone(), status.clone(), native_turn_id.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(terminals, vec![("attempt-real".to_string(), "completed".to_string(), None)],
+            "one terminal fact for this very attempt, with no invented native turn id");
+        assert!(events.iter().any(|event| matches!(event, Event::TurnDone { attempt_id, status, .. } if attempt_id == "attempt-real" && status == "completed")),
+            "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, Event::AssistantDone { id, text } if id == "attempt-real" && text == "done")),
+            "{events:?}");
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.source == DiagSource::Exit && diagnostic.code == Some(0)),
+            "the process exit was actually observed: {diagnostics:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A resumed turn re-opens the id it was launched with. That matching
+    /// record is this attempt's acceptance evidence, published once per launch,
+    /// while the binding id stays exactly what the CLI reported earlier.
+    #[test]
+    fn dsh_resumed_turn_publishes_its_matching_session_evidence_once() {
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().to_string();
+        let (proto_tx, _proto_rx) = wire_channel();
+        let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
+        let (event_tx, event_rx) = event_channel();
+        let mut dsh = Dsh {
+            cwd: cwd.clone(),
+            epoch: 1,
+            session_confirmed: false,
+            program: "unused".into(),
+            profile: "headless".into(),
+            permission_mode: "read-only".into(),
+            approval: "never".into(),
+            session_id: Some("native-resumed-1".into()),
+            current_attempt: Some("attempt-resumed".into()),
+            busy: true,
+            cancel_pending: false,
+            final_seen: false,
+            final_outcome: None,
+            text_open: false,
+            text: String::new(),
+            turns: 0,
+            proc: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            proto_tx,
+            diag_tx,
+        };
+        let mut diag = DiagEmitter::new();
+        let record = serde_json::json!({
+            "type": "session", "sessionId": "native-resumed-1", "cwd": cwd.replace('\\', "/")
+        });
+        dsh.on_json(record.clone(), &event_tx, &mut diag);
+        dsh.on_json(record, &event_tx, &mut diag);
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert_eq!(events.iter().filter(|event| matches!(event, Event::SessionReady { native_id } if native_id == "native-resumed-1")).count(), 1,
+            "the matching record confirms the resumed attempt exactly once: {events:?}");
+        assert!(events.iter().all(|event| !matches!(event, Event::NativeTerminal { .. })),
+            "session evidence is not a terminal fact: {events:?}");
+        assert_eq!(dsh.session_id.as_deref(), Some("native-resumed-1"), "the binding id is unchanged");
+    }
+
+    /// A stdin timeout after the child exists may have delivered part of the
+    /// task. That is unknown delivery: one `TurnDone` unknown for this attempt,
+    /// no written receipt and no replay of the input.
+    #[test]
+    fn dsh_stdin_timeout_is_unknown_delivery_and_is_not_replayed() {
+        let home = test_home("dsh-stalled-stdin");
+        let work = home.to_string_lossy().to_string();
+        let script = home.join("dsh-stall.cmd");
+        // Never reads stdin, so the oversized frame cannot drain into the pipe.
+        std::fs::write(&script, "@echo off\r\nping -n 8 127.0.0.1 >nul\r\nexit /b 0\r\n").unwrap();
+        let (proto_tx, _proto_rx) = wire_channel();
+        let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
+        let (event_tx, event_rx) = event_channel();
+        let dsh = Dsh {
+            cwd: work,
+            epoch: 1,
+            session_confirmed: false,
+            program: script.to_string_lossy().to_string(),
+            profile: "headless".into(),
+            permission_mode: "workspace-write".into(),
+            approval: "never".into(),
+            session_id: None,
+            current_attempt: None,
+            busy: false,
+            cancel_pending: false,
+            final_seen: false,
+            final_outcome: None,
+            text_open: false,
+            text: String::new(),
+            turns: 0,
+            proc: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            proto_tx,
+            diag_tx,
+        };
+        let mut live = Live::Dsh(dsh);
+        let mut diag = DiagEmitter::new();
+        handle_command(&mut live, Command::Prompt {
+            attempt_id: "attempt-stall".into(),
+            text: "x".repeat(1024 * 1024),
+            model: String::new(),
+            effort: String::new(),
+            expected_mode: String::new(),
+        }, &event_tx, &mut diag);
+        drop(event_tx);
+        let events: Vec<_> = event_rx.try_iter().collect();
+        assert!(events.iter().all(|event| !matches!(event, Event::TaskWritten { .. } | Event::TurnStarted { .. })),
+            "a timed-out frame is never a written or started receipt: {events:?}");
+        let done: Vec<_> = events.iter().filter_map(|event| match event {
+            Event::TurnDone { attempt_id, status, .. } => Some((attempt_id.clone(), status.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(done, vec![("attempt-stall".to_string(), "unknown".to_string())],
+            "the turn ends unknown once and is not replayed: {events:?}");
+        assert!(events.iter().all(|event| !matches!(event, Event::AssistantStart { .. } | Event::NativeTerminal { .. })),
+            "nothing claims a native turn: {events:?}");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     fn unreachable_proc() -> Proc {

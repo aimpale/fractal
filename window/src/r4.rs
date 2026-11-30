@@ -526,9 +526,11 @@ pub fn project(ui: &AppWindow) {
         cs.set_model_label(label_of(&models, &model_id, ui.get_model_choice_state(), "модель"));
         cs.set_effort_label(label_of(&efforts, &effort_id, ui.get_effort_choice_state(), "усилие"));
         let running = ui.get_session_busy() || ui.get_busy();
-        let mode = if terminal { "terminal" } else if ui.get_stopping() { "stopping" } else if running { "running" } else { "idle" };
+        let mode = if terminal { "terminal" } else if ui.get_stopping() { "stopping" } else if running { "running" }
+            else if ui.get_provider_switch_pending() { "switching" } else { "idle" };
         cs.set_mode(ss(mode));
-        cs.set_provider_reason(ss(if running { "Идёт ход — дождитесь окончания или нажмите «Стоп»" } else if terminal { "Ввод этой вкладки передан терминалу" } else { "" }));
+        cs.set_provider_reason(ss(if running { "Идёт ход — дождитесь окончания или нажмите «Стоп»" } else if terminal { "Ввод этой вкладки передан терминалу" }
+            else if ui.get_provider_switch_pending() { "Дождитесь подтверждения смены исполнителя" } else { "" }));
         cs.set_input_reason(ss(if !ui.get_live() { "Нет соединения с host" } else if !ui.get_has_session() { "Откройте сессию из журнала или создайте новую" } else { "" }));
         cs.set_status_label(ss(if terminal { "Терминал" } else { plabel }));
         if !term_in_window { st.returning = false; }

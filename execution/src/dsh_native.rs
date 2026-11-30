@@ -51,7 +51,7 @@ pub use capability::{
 pub use config::{
     ADAPTER, ADAPTER_SCHEMA, ApprovalPolicy, COMPATIBILITY_JSON, Compatibility, DshNativeConfig,
     NativeCli, NativeSurface, PermissionPreset, RightsGrant, RightsRequest, SUPPORTED_DSH_VERSION,
-    SessionSelection, normalize_version,
+    ConfirmedScope, SessionSelection, normalize_version, request_for_confirmed_scope,
 };
 pub use error::{DshNativeError, Result};
 pub use event::{

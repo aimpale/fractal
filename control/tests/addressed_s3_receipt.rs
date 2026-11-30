@@ -131,6 +131,8 @@ fn ready(notification_state: &str) -> ReturnQuery {
         current_revision: 1,
         continuation_right: true,
         host_authority: true,
+        authorized_replacement_thread: String::new(),
+        live_provider: "codex".into(),
     }
 }
 

@@ -157,9 +157,19 @@ fn validate(state: &AppState) -> Result<(), String> {
             let Some(session) = project.sessions.iter().find(|s| s.id == work.session_id) else {
                 return Err("addressed work has no logical primary session".into());
             };
-            if session.is_work() || session.work_id.is_some() || session.provider != "codex"
-                || work.primary_provider != "codex" || work.worker_provider != "dsh"
-                || work.native_thread_id.is_empty() || work.return_kind != "existing_thread" {
+            let origin_thread = work.native_thread_id.as_str();
+            let codex_binding = session.provider == "codex"
+                && session.native_session_id.as_deref() == Some(origin_thread);
+            // A confirmed switch keeps the Codex thread on switch_origin and
+            // the live session provider is dsh. A dsh id that merely repeats
+            // the Codex string is not this origin; the origin receipt is.
+            let switched_dsh = session.provider == "dsh"
+                && session.switch_origin.as_ref().is_some_and(|origin| {
+                    origin.provider == "codex" && origin.native_session_id.as_deref() == Some(origin_thread)
+                });
+            if session.is_work() || session.work_id.is_some() || work.primary_provider != "codex"
+                || work.worker_provider != "dsh" || origin_thread.is_empty()
+                || work.return_kind != "existing_thread" || !(codex_binding || switched_dsh) {
                 return Err("addressed work does not match its ordinary Codex primary".into());
             }
             continue;

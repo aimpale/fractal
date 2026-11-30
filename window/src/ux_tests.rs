@@ -6,6 +6,7 @@
 //! r4 AppWindow uses Shell/ChatState instead of the old workbench geometry API.
 
 use super::*;
+mod provider_switch;
 
 #[test]
 fn optional_memory_error_keeps_completed_status_but_explicit_read_reports_error() {
@@ -2038,6 +2039,34 @@ fn terminal_runtime_rejects_late_inspect_before_the_session_header_consumer() {
     drop(early);
 }
 
+struct HostShutdown(PathBuf);
+impl Drop for HostShutdown {
+    fn drop(&mut self) {
+        let Ok(client) = fractal_execution::ipc::Client::attach(&self.0, "window") else { return; };
+        let command = |op: &str, target: Value, payload: Value| CommandEnvelope {
+            protocol: PROTOCOL, kind: "command".into(), request_id: new_id("qa-cleanup"), op: op.into(),
+            target, payload, expected_seq: None, expected_epoch: Some(client.host_epoch),
+        };
+        let timeout = Duration::from_secs(3);
+        // Stop only exact attempts observed in this test's fresh home.
+        if let Some(snapshot) = client.snapshot().ok().and_then(|reply| reply.snapshot) {
+            for (session, runtime) in snapshot.runtime {
+                if let Some(attempt) = runtime.attempt_id.filter(|_| runtime.busy) {
+                    let stop = command(OP_CHAT_STOP, serde_json::json!({"session_id":session}), serde_json::json!({"attempt_id":attempt}));
+                    let _ = client.call(stop, timeout);
+                }
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if client.snapshot().ok().and_then(|reply| reply.snapshot)
+                .is_some_and(|snapshot| snapshot.runtime.values().all(|runtime| !runtime.busy)) { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = client.call(command("host.shutdown", Value::Null, Value::Null), timeout);
+    }
+}
+
 /// Optional finite end-to-end check against an explicitly supplied compatible
 /// production host and owned synthetic native peer. Never uses a user home.
 #[test]
@@ -2055,31 +2084,6 @@ fn design_connected_host_path() {
         assert!(omitted.starts_with(&home) && !omitted.is_file(),"this UI proof launches only its owned Codex peer");
     }
     std::fs::create_dir_all(&home).unwrap();
-    struct HostShutdown(PathBuf);
-    impl Drop for HostShutdown {
-        fn drop(&mut self) {
-            if let Ok(client)=fractal_execution::ipc::Client::attach(&self.0,"window") {
-                // Only this fresh owned synthetic home exists here. On a test
-                // failure retire each exact observed own attempt, rather than
-                // leaving a held peer until its fixture lifetime expires.
-                if let Ok(reply)=client.snapshot() {
-                    if let Some(snapshot)=reply.snapshot {
-                        for (session,runtime) in snapshot.runtime {
-                            if let Some(attempt)=runtime.attempt_id.filter(|_|runtime.busy) {
-                                let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("qa-stop"),op:OP_CHAT_STOP.into(),target:serde_json::json!({"session_id":session}),payload:serde_json::json!({"attempt_id":attempt}),expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
-                            }
-                        }
-                    }
-                }
-                let deadline=Instant::now()+Duration::from_secs(3);
-                while Instant::now()<deadline {
-                    if client.snapshot().ok().and_then(|reply|reply.snapshot).is_some_and(|snapshot|snapshot.runtime.values().all(|runtime|!runtime.busy)) {break;}
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let _=client.call(CommandEnvelope{protocol:PROTOCOL,kind:"command".into(),request_id:new_id("qa-shutdown"),op:"host.shutdown".into(),target:Value::Null,payload:Value::Null,expected_seq:None,expected_epoch:Some(client.host_epoch)},Duration::from_secs(3));
-            }
-        }
-    }
     let _shutdown=HostShutdown(home.clone());
     Headless::install();
     let adapter=SOFTWARE_WINDOW.with(|slot|slot.borrow().as_ref().unwrap().clone());

@@ -214,6 +214,12 @@ pub struct ReturnQuery {
     pub current_revision: u64,
     pub continuation_right: bool,
     pub host_authority: bool,
+    /// Empty unless the host has already confirmed this exact free dsh thread
+    /// for the same logical parent. Any other live thread stays blocked.
+    pub authorized_replacement_thread: String,
+    /// Provider of the live binding. `dsh` is never the frozen Codex origin,
+    /// even when the native id string is the same.
+    pub live_provider: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,6 +232,8 @@ pub enum ReturnAction {
 
 /// Admit one return effect. `viewer_session` is ignored once `live_session`
 /// is the frozen target. A mismatched thread never starts a replacement.
+/// `authorized_replacement_thread` admits only that already confirmed dsh
+/// binding; every other live thread is still blocked.
 pub fn admit_return(q: &ReturnQuery) -> (ReturnAction, String) {
     if !q.host_authority {
         return (ReturnAction::Block, "caller text or a client authority flag cannot mint a return effect".into());
@@ -242,7 +250,18 @@ pub fn admit_return(q: &ReturnQuery) -> (ReturnAction, String) {
     if q.notification_state == "sending" || q.notification_state == "unknown" {
         return (ReturnAction::NoRetry, "possibly-sent or unknown return is not retried".into());
     }
-    if q.target_thread.is_empty() || q.live_thread != q.target_thread {
+    let replacement = q.authorized_replacement_thread.trim();
+    let live_provider = q.live_provider.trim();
+    let same_origin = !q.target_thread.is_empty()
+        && q.live_thread == q.target_thread
+        && replacement.is_empty()
+        && live_provider != "dsh";
+    let confirmed_replacement = !q.target_thread.is_empty()
+        && !replacement.is_empty()
+        && replacement != q.target_thread
+        && q.live_thread == replacement
+        && (live_provider.is_empty() || live_provider == "dsh");
+    if !same_origin && !confirmed_replacement {
         return (
             ReturnAction::Block,
             "native thread does not match the frozen primary; a fresh thread is not started".into(),
@@ -313,6 +332,8 @@ mod tests {
             current_revision: 1,
             continuation_right: true,
             host_authority: true,
+            authorized_replacement_thread: String::new(),
+            live_provider: "codex".into(),
         }
     }
 
@@ -453,6 +474,21 @@ mod tests {
         let mut moved = eligible();
         moved.live_thread = "thread-b".into();
         assert_eq!(admit_return(&moved).0, ReturnAction::Block);
+        let mut replaced = eligible();
+        replaced.live_thread = "thread-dsh".into();
+        replaced.authorized_replacement_thread = "thread-dsh".into();
+        replaced.live_provider = "dsh".into();
+        assert_eq!(admit_return(&replaced).0, ReturnAction::Deliver);
+        let mut coincident = eligible();
+        coincident.live_provider = "dsh".into();
+        coincident.authorized_replacement_thread = "thread-a".into();
+        assert_eq!(admit_return(&coincident).0, ReturnAction::Block);
+        let mut unexpected = replaced.clone();
+        unexpected.live_thread = "thread-other".into();
+        assert_eq!(admit_return(&unexpected).0, ReturnAction::Block);
+        unexpected.authorized_replacement_thread = "thread-other".into();
+        unexpected.live_thread = "thread-extra".into();
+        assert_eq!(admit_return(&unexpected).0, ReturnAction::Block);
         let mut forged = eligible();
         forged.host_authority = false;
         assert_eq!(admit_return(&forged).0, ReturnAction::Block);

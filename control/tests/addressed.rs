@@ -799,3 +799,90 @@ fn addressed_insert_fault_rolls_back_the_single_source_result() {
     assert_eq!(count, 0, "no result may survive without its delivery row");
 }
 
+#[test]
+fn stored_result_needs_a_separate_grant_on_a_new_binding_and_stays_one_row() {
+    let (_dir, mut owner, source, b) = source_owner();
+    let assignment = accept(&mut owner, &b, "SOURCE TASK");
+    let dependent = owner.issue_work(&req("DEPENDENT TASK")).unwrap();
+    let eligible = recipient("recipient-y", &dependent, "conn-y", "thread-y", true);
+    let inbox = recipient("recipient-inbox", &dependent, "conn-inbox", "thread-inbox", false);
+    let epoch = owner.epoch();
+    let stored = result(&source, &assignment.id, "304.30");
+    let stored_id = stored.id.clone();
+    let (stored, _note, deliveries) = owner
+        .store_mut()
+        .record_result_with_recipients(stored, None, vec![eligible, inbox], epoch)
+        .unwrap();
+    let delivery = deliveries.iter().find(|row| row.recipient_id == "recipient-y").unwrap().clone();
+    let inbox_row = deliveries.iter().find(|row| row.recipient_id == "recipient-inbox").unwrap().clone();
+    assert!(owner
+        .store_mut()
+        .read_addressed_delivery(&delivery.id, "recipient-y", "conn-y", "thread-new")
+        .is_err());
+    let unread = owner.store().load_addressed_delivery(&delivery.id).unwrap().unwrap();
+    assert!(unread.read_at_ms.is_none());
+    assert_eq!(unread.target_thread, "thread-y");
+    assert!(matches!(
+        owner.store_mut().authorize_prior_result_read(&inbox_row.id, "recipient-inbox", "thread-inbox-2"),
+        Err(fractal_control::ControlError::Authority(_))
+    ));
+    assert!(matches!(
+        owner.store_mut().authorize_prior_result_read(&delivery.id, "recipient-other", "thread-new"),
+        Err(fractal_control::ControlError::Authority(_))
+    ));
+    assert!(owner
+        .store_mut()
+        .read_addressed_delivery(&delivery.id, "recipient-other", "conn-y", "thread-y")
+        .is_err());
+    let reference = owner
+        .store_mut()
+        .authorize_prior_result_read(&delivery.id, "recipient-y", "thread-new")
+        .unwrap();
+    let again = owner
+        .store_mut()
+        .authorize_prior_result_read(&delivery.id, "recipient-y", "thread-new")
+        .unwrap();
+    assert_eq!(again, reference);
+    assert_eq!(reference.id, stored_id);
+    assert_eq!(reference.sha256, stored.sha256);
+    assert_eq!(reference.bytes, stored.bytes);
+    assert_eq!(reference.bytes, "304.30".len());
+    let read = owner
+        .store_mut()
+        .read_addressed_delivery(&delivery.id, "recipient-y", "conn-y", "thread-new")
+        .unwrap();
+    assert!(owner.store_mut().read_addressed_delivery_for(&delivery.id, "recipient-y", "conn-y", "thread-new", "dsh").is_err());
+    assert!(owner.store_mut().read_addressed_delivery_for(&delivery.id, "recipient-y", "conn-y", "thread-y", "dsh").is_err());
+    assert_eq!(read.result, reference);
+    assert_eq!(read.text.as_deref(), Some("304.30"));
+    let row = owner.store().load_addressed_delivery(&delivery.id).unwrap().unwrap();
+    assert_eq!(row.target_thread, "thread-y");
+    assert!(row.read_at_ms.is_some());
+    let read_at = row.read_at_ms;
+    assert_eq!(owner.inspect(&source.work.id).unwrap().results.len(), 1);
+    assert_eq!(
+        owner.store().events_for_work(&delivery.work_id, 100).unwrap().iter()
+            .filter(|event| event.kind == KIND_PRIOR_RESULT_READ).count(),
+        1
+    );
+    owner.revoke_local(&dependent.work.id, "grant closed", "test").unwrap();
+    assert!(owner
+        .store_mut()
+        .read_addressed_delivery(&delivery.id, "recipient-y", "conn-y", "thread-new")
+        .is_err());
+    assert_eq!(
+        owner.store().load_addressed_delivery(&delivery.id).unwrap().unwrap().read_at_ms,
+        read_at
+    );
+    assert!(owner
+        .store_mut()
+        .authorize_prior_result_read(&delivery.id, "recipient-y", "thread-new")
+        .is_err());
+    let original = owner
+        .store_mut()
+        .read_addressed_delivery(&delivery.id, "recipient-y", "conn-y", "thread-y")
+        .unwrap();
+    assert_eq!(original.result.id, stored_id);
+    assert_eq!(owner.inspect(&source.work.id).unwrap().results.len(), 1);
+}
+
