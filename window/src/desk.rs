@@ -2310,7 +2310,7 @@ fn fractal_command(command: &str) -> bool {
     matches!(
         command,
         "help" | "?" | "new" | "project" | "provider" | "session" | "sessions"
-            | "model" | "effort" | "stop" | "compact" | "work" | "revoke" | "clear"
+            | "model" | "effort" | "stop" | "compact" | "revoke" | "clear"
     )
 }
 

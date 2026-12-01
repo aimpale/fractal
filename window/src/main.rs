@@ -3772,10 +3772,6 @@ impl Ui {
     }
 
     fn fractal_submit(&mut self, text: &str) {
-        if text.starts_with("/work ") || text == "/work" {
-            self.work_command(&text);
-            return;
-        }
         if text.starts_with("/revoke ") {
             if let Some(work) = self.state.live_work().cloned().or_else(|| self.state.works.last().cloned()) {
                 let key = text.trim_start_matches("/revoke").trim().to_string();
@@ -3790,52 +3786,6 @@ impl Ui {
             return;
         }
         self.slash(text);
-    }
-
-    fn work_command(&mut self, text: &str) {
-        let goal = text.trim_start_matches("/work").trim().to_string();
-        if goal.is_empty() {
-            self.status = "Использование: /work <general task>".into();
-            return;
-        }
-        if goal.len() > 16 * 1024 {
-            self.status = "Work goal больше 16 KiB; ввод сохранён".into();
-            return;
-        }
-        let Some(session) = self.active().cloned() else {
-            self.status = "Нет выбранной сессии".into();
-            return;
-        };
-        if session.provider != "codex" {
-            self.status = "/work доступен только для selected Codex; скрытый primary не запускается".into();
-            return;
-        }
-        if self.state.live_work().is_some() {
-            self.status = "Уже есть незавершённая coordinated work".into();
-            return;
-        }
-        if !self.pending_inputs.is_empty() {
-            self.status = "Ожидаю исход предыдущего ввода; новый work input сохранён".into();
-            return;
-        }
-        let payload = serde_json::json!({
-            "project_id": self.state.project_of_session(&session.id).map(|p| p.id.clone()),
-            "goal": goal,
-            "criteria": "",
-            "model": session.model,
-            "effort": session.effort,
-            "from_session": session.id,
-        });
-        match self.command(OP_WORK_START, Value::Null, payload) {
-            Ok(_) => {
-                self.status = "Поручение отправлено для выбранной сессии. Ввод сохранён.".into();
-                self.suggested_page = Some(1);
-            }
-            Err(e) => {
-                eprintln!("fractal-window /work: {e}");
-                self.status = format!("/work не принят: {}", short_chars(&e, 300));
-            }
-        }
     }
 
     fn revoke_work(&mut self, work_id: &str) {
@@ -6978,7 +6928,7 @@ impl Ui {
             }
             page3.push(meta_card(format!("Сессии · {}. Переключение: /session <номер>", list.join(" · "))));
         }
-        page3.push(meta_card("Команды: /help · /project <путь> · /session <n> · /new · /model <id> · /effort <id> · /work <task> · /revoke <work-key>"));
+        page3.push(meta_card("Команды: /help · /project <путь> · /session <n> · /new · /model <id> · /effort <id> · /revoke <work-key>"));
         (page1, page2, page3)
     }
 

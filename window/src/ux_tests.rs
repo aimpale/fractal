@@ -2657,3 +2657,22 @@ fn explicit_tui_empty_history_still_fences_nonprovisional_saved_thread() {
     assert_eq!(commands.lock().unwrap().len(), 3, "replacement gets no lease or PTY");
     drop(recorder);
 }
+
+#[test]
+fn retired_local_work_text_never_constructs_work_start() {
+    let mut fixture = ViewerFixture::new();
+    let recorder = fixture.record_commands();
+    fixture.ui.submit("/fractal work summarize the report".into());
+    assert!(fixture.ui.status.contains("не из списка Fractal"), "{}", fixture.ui.status);
+    fixture.ui.submit("/work summarize the report".into());
+    assert!(!fixture.ui.status.contains("Поручение отправлено"), "{}", fixture.ui.status);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        assert!(
+            fixture.commands.lock().unwrap().iter().all(|command| command.op != OP_WORK_START),
+            "local /work text must not construct work.start; the typed Control path owns it"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(recorder);
+}

@@ -5,7 +5,7 @@
 `fractal.exe` — общий CLI и demand-started host; `fractal-window.exe` — клиент
 этого же host. Один владелец logical state/journal/native input на явный home,
 один control OwnerLease; [mem](../mem/README.md) не выдаёт control полномочия.
-Обычный чат Codex использует app-server. В свободной вкладке Codex выбор dsh сохраняет логическую сессию и черновик. Для первого хода dsh host передаёт разрешённый контекст беседы в штатный `headless` через stdin. Собственный ID сессии сообщает dsh. У Grok обычный ход возвращает `native_unavailable` до запуска процесса. [Выбор CLI и профиль dsh](resources/native-dsh/README.md)
+Обычный чат Codex использует app-server. В свободной вкладке Codex выбор dsh сохраняет логическую сессию и черновик. Для первого хода dsh host передаёт разрешённый контекст беседы в штатный `headless` через stdin. Собственный ID сессии сообщает dsh. У Grok обычный ход возвращает `native_unavailable` до запуска процесса. [Выбор CLI и профиль dsh](resources/native-dsh/README.md) Общая инструкция комплекта доставляется через обычный Prompt. Сверка понимания и предложение агента остаются сообщениями в беседе. Фактическая выдача имеет свой разрешённый вход Control. [Инструкция](resources/GLOBAL-INSTRUCTIONS-v1.md) · [Граница подключения](../../../main2/repo/paper/03-canons/DELEGATION.md#что-подтверждено)
 
 ## Пользование
 

@@ -1,15 +1,11 @@
 # fractal-release
 
-Production release verification and synthetic recovery utility for the d5 lane.
-It owns no second release registry, no installer, no GUI and no live user data.
-The current producer manifest (`releases/<id>/release.json`) is consumed directly.
+The release utility verifies the selected `release.json` and exercises recovery with explicit homes. The Windows scripts below stage that same manifest and select a tested release in the existing shortcut.
 
 ## What it proves
 
 1. **Release identity.** `verify` reads the selected manifest and checks the
-   declared source/runtime commit, every artifact path, byte count, SHA-256 and
-   the declared native profile. A wrong binary, profile or schema is refused
-   before any execution.
+   declared source/runtime commit, each artifact and runtime resource, their byte counts and SHA-256, and any declared native profile. Resources have their own entries.
 2. **Cold start.** `cold-start` runs only the declared `fractal.exe` with
    `host --home <fresh synthetic home>`. It requires state version 4 and a clean
    idle exit; it never starts the window, a model, an installer or a live home.
@@ -47,6 +43,26 @@ The current producer manifest (`releases/<id>/release.json`) is consumed directl
    sources are left untouched; an older archive with no conversation directory
    reports `scratch_missing_in_backup` with the exact session and relative path.
 
+## Stage and select a working release on Windows
+
+Run these commands from the clean product checkout. Supply an external Cargo target directory reserved for this build. The producer builds the window, host, release utility and graph CLI. It copies tracked runtime resources from the same revision, verifies the staged files, then publishes the release with one directory rename.
+
+```powershell
+$revision = git rev-parse HEAD
+$releaseId = 'workbench-' + $revision.Substring(0, 7)
+./packaging/stage.ps1 -DestinationRoot $releases -ReleaseId $releaseId -TargetDir $buildTarget
+$releaseDir = Join-Path $releases $releaseId
+```
+
+Set `$releases` to the product installation directory and `$buildTarget` to the temporary build directory. Exercise the exact staged pair in a separate Workbench and project. Check the existing user home with the selected reader before switching a live installation. After the trial, use the existing shortcut path as `$shortcut`.
+
+```powershell
+./packaging/activate.ps1 -Shortcut $shortcut -ReleaseRoot $releaseDir -ExpectedSource $revision
+./packaging/activate.ps1 -Shortcut $shortcut -ReleaseRoot $releaseDir -ExpectedSource $revision -VerifyOnly
+```
+
+The second command checks the physical launcher against the verified release. Publish the installed target and the observed result through the [paper release method](../../../main2/repo/paper/01-operation/CHECKS.md). Retire superseded build directories after their last consumer has the result.
+
 ## Commands
 
 ```powershell
@@ -65,8 +81,7 @@ unavailable (environment boundary, not a product effect).
 
 ## Boundaries
 
-- No GUI, desktop input, shortcut, installer, real profile contents, auth/history
-  or live user home.
+- The Rust verification probes use explicit test homes. The Windows activation helper changes only the named existing shortcut after the release trial.
 - A restore target must be new. Even a historical overwrite request is refused;
   the utility never deletes an existing target.
 - An old reader is executed only against a private copy under the evidence/work
@@ -82,4 +97,4 @@ unavailable (environment boundary, not a product effect).
 
 `tests/release/` contains the integration tests and the `release-probe` helper
 used for the real lifetime process. Pinned-release and real old-reader tests are
-explicit (`--ignored`) because they need the published release/evidence paths.
+explicit (`--ignored`). Set `FRACTAL_RELEASE_MANIFEST` for the chosen release or `FRACTAL_OLD_READER` for an old-reader check. The selected probe reports a missing input as a failure.

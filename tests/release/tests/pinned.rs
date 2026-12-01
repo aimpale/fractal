@@ -1,8 +1,8 @@
 //! Pinned-release and real-old-reader probes.
 //!
-//! The explicit (`--ignored`) cases are the actual delivery proof. They use
-//! the published manifest and old binary paths named by the d5 assignment, not
-//! a synthetic substitute.
+//! All three are explicit (`--ignored`) delivery probes against real fixtures.
+//! Each fails clearly when its environment file is missing or invalid; none
+//! silently skips, and the normal suite does not run them.
 
 use fractal_execution::model::AppState;
 use fractal_execution::store;
@@ -14,55 +14,64 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
 
-fn default_manifest() -> PathBuf {
-    PathBuf::from(r"C:\Users\admin\fractal\dev\work\e1\releases\working-window-8374288\release.json")
-}
-
-fn manifest_path() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("FRACTAL_RELEASE_MANIFEST") {
-        let path = PathBuf::from(value);
-        return path.is_file().then_some(path);
-    }
-    default_manifest().is_file().then(default_manifest)
-}
-
-fn default_old_reader() -> PathBuf {
-    PathBuf::from(
-        r"C:\Users\admin\fractal\dev\sol\execution-architecture-20261113\engineers\backend-sol\release\04f7a5591e2c0a422d8c9026bce5b9ebee1b0646\fractal.exe",
-    )
-}
-
-fn old_reader_path() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("FRACTAL_OLD_READER") {
-        let path = PathBuf::from(value);
-        return path.is_file().then_some(path);
-    }
-    default_old_reader().is_file().then(default_old_reader)
+fn required_env_file(name: &str) -> PathBuf {
+    let value = std::env::var_os(name)
+        .unwrap_or_else(|| panic!("{name} must name the selected real fixture file"));
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "{name} does not name a file: {}",
+        path.display()
+    );
+    path
 }
 
 #[test]
+#[ignore = "opt-in probe: needs FRACTAL_RELEASE_MANIFEST to name a real release.json"]
 fn published_manifest_bytes_and_source_verify() {
-    let Some(path) = manifest_path() else {
-        eprintln!("SKIP: no published release manifest at the default or FRACTAL_RELEASE_MANIFEST path");
-        return;
-    };
+    let path = required_env_file("FRACTAL_RELEASE_MANIFEST");
     let report = verify_manifest(&path).unwrap();
     assert!(report.ok);
     assert_eq!(report.source.len(), 40);
     assert!(report.host_binary.to_ascii_lowercase().ends_with("fractal.exe"));
-    assert!(report.artifacts.len() >= 2, "{report:?}");
     assert!(report.artifacts.iter().any(|a| a.role == "host_cli"));
     assert!(report.artifacts.iter().any(|a| a.role == "window_client"));
-    assert!(report.profile.as_ref().is_some_and(|p| p.exists && p.is_dir));
+    assert!(
+        report.artifacts.iter().all(|a| a.role != "runtime_resource"),
+        "a resource entered artifacts[]: {report:?}"
+    );
+    assert!(
+        !report.runtime_resources.is_empty(),
+        "the selected manifest declares no runtime resources: {report:?}"
+    );
+    assert!(
+        report
+            .runtime_resources
+            .iter()
+            .all(|r| r.role == "runtime_resource"),
+        "a runtime resource claimed an artifact role: {report:?}"
+    );
+    let window = report
+        .artifacts
+        .iter()
+        .find(|a| a.role == "window_client")
+        .expect("window_client artifact");
+    assert!(
+        report.runtime_resources.iter().all(|r| {
+            !r.path.eq_ignore_ascii_case(&report.host_binary)
+                && !r.path.eq_ignore_ascii_case(&window.path)
+        }),
+        "a runtime resource is the host or window binary: {report:?}"
+    );
+    if let Some(profile) = &report.profile {
+        assert!(profile.exists && profile.is_dir, "{profile:?}");
+    }
 }
 
 #[test]
 #[ignore = "runs the real host for the full 20s+ idle lifetime"]
 fn pinned_cold_start_reaches_current_state_and_clean_idle_exit() {
-    let Some(path) = manifest_path() else {
-        eprintln!("SKIP: no pinned release manifest");
-        return;
-    };
+    let path = required_env_file("FRACTAL_RELEASE_MANIFEST");
     let verified = verify_manifest(&path).unwrap();
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
@@ -90,10 +99,7 @@ fn pinned_cold_start_reaches_current_state_and_clean_idle_exit() {
 #[test]
 #[ignore = "runs the published v2 reader against a v4 home copy"]
 fn real_old_reader_refuses_v4_store_and_preserves_every_byte() {
-    let Some(old) = old_reader_path() else {
-        eprintln!("SKIP: no old reader binary at the default or FRACTAL_OLD_READER path");
-        return;
-    };
+    let old = required_env_file("FRACTAL_OLD_READER");
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();

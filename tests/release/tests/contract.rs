@@ -383,3 +383,66 @@ fn unknown_snapshot_schema_is_refused_without_publishing() {
     assert!(!target.exists(), "an incompatible snapshot published a target");
     let _ = root;
 }
+
+#[test]
+fn runtime_resource_bytes_are_checked_and_never_fill_host_or_window_roles() {
+    let dir = tempdir().unwrap();
+    let resources = dir.path().join("resources");
+    fs::create_dir_all(&resources).unwrap();
+    let exe_bytes = b"release-binary";
+    let resource_bytes = b"resource-bytes-1";
+    fs::write(dir.path().join("fractal.exe"), exe_bytes).unwrap();
+    fs::write(resources.join("GLOBAL-INSTRUCTIONS-v1.md"), resource_bytes).unwrap();
+    let manifest = json!({
+        "schema": "fractal-release/1",
+        "source": "a".repeat(40),
+        "artifacts": [{
+            "path": "fractal.exe",
+            "sha256": sha256_bytes(exe_bytes),
+            "bytes": exe_bytes.len()
+        }],
+        "runtime_resources": [{
+            "path": "resources/GLOBAL-INSTRUCTIONS-v1.md",
+            "git_path": "execution/resources/GLOBAL-INSTRUCTIONS-v1.md",
+            "sha256": sha256_bytes(resource_bytes),
+            "bytes": resource_bytes.len()
+        }]
+    });
+    let path = dir.path().join("release.json");
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    let report = verify_manifest(&path).unwrap();
+    assert_eq!(report.artifacts.len(), 1);
+    assert_eq!(report.runtime_resources.len(), 1);
+    assert_eq!(report.runtime_resources[0].role, "runtime_resource");
+    assert!(report.host_binary.to_ascii_lowercase().ends_with("fractal.exe"));
+
+    // Same byte count, different content: a resource gets the artifact byte check.
+    let tampered = b"resource-BYTES-1";
+    assert_eq!(tampered.len(), resource_bytes.len());
+    fs::write(resources.join("GLOBAL-INSTRUCTIONS-v1.md"), tampered).unwrap();
+    let error = verify_manifest(&path).unwrap_err();
+    assert_eq!(error.code, "resource_hash_mismatch", "{error}");
+
+    // A resource named like the host still cannot satisfy the host role.
+    fs::write(resources.join("fractal.exe"), exe_bytes).unwrap();
+    fs::write(dir.path().join("fractal-window.exe"), exe_bytes).unwrap();
+    let resource_only = dir.path().join("resource-only.json");
+    let value = json!({
+        "schema": "fractal-release/1",
+        "source": "a".repeat(40),
+        "artifacts": [{
+            "path": "fractal-window.exe",
+            "sha256": sha256_bytes(exe_bytes),
+            "bytes": exe_bytes.len()
+        }],
+        "runtime_resources": [{
+            "path": "resources/fractal.exe",
+            "sha256": sha256_bytes(exe_bytes),
+            "bytes": exe_bytes.len()
+        }]
+    });
+    fs::write(&resource_only, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    let error = verify_manifest(&resource_only).unwrap_err();
+    assert_eq!(error.code, "host_binary_missing", "{error}");
+}

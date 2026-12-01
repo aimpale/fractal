@@ -1,8 +1,11 @@
 //! Release manifest identity and artifact verification.
 //!
 //! The current producer manifest is the existing `releases/<id>/release.json`
-//! shape (`source`, `runtime_source`, `artifacts[]`, `profile`). This module
-//! accepts those bytes directly and adds no new release registry.
+//! shape (`source`, `runtime_source`, `artifacts[]`, `runtime_resources[]`,
+//! `profile`). This module accepts those bytes directly and adds no new
+//! release registry. `artifacts[]` names the release EXEs; `runtime_resources[]`
+//! names the committed files copied under `resources/`. Both groups are
+//! byte-checked, but only `artifacts[]` can fill the host and window roles.
 
 use crate::error::{ReleaseError, Result};
 use crate::hash::{is_commit_hex, is_sha256_hex, sha256_file};
@@ -23,6 +26,7 @@ pub struct ReleaseManifest {
     pub runtime_source: Option<String>,
     pub profile: Option<String>,
     pub artifacts: Vec<Artifact>,
+    pub runtime_resources: Vec<Artifact>,
     pub saved_utc: Option<String>,
 }
 
@@ -59,6 +63,7 @@ pub struct VerifyReport {
     pub profile: Option<ProfileCheck>,
     pub host_binary: String,
     pub artifacts: Vec<VerifiedArtifact>,
+    pub runtime_resources: Vec<VerifiedArtifact>,
     pub warnings: Vec<String>,
     pub verified_at_ms: u64,
 }
@@ -75,6 +80,80 @@ pub fn load_manifest(path: &Path) -> Result<ReleaseManifest> {
     let bytes = fs::read(path)?;
     serde_json::from_slice(&bytes)
         .map_err(|e| ReleaseError::new("manifest_json", format!("{}: {e}", path.display())))
+}
+
+/// Byte-check one declared file and reserve its canonical path.
+///
+/// Artifacts and runtime resources share this pass, so a resource is never
+/// accepted on a weaker check than an EXE. `kind` keeps diagnostics precise
+/// (`artifact_hash_mismatch` vs `resource_hash_mismatch`).
+fn verify_declared(
+    parent: &Path,
+    item: &Artifact,
+    kind: &str,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(PathBuf, u64, String)> {
+    if item.path.trim().is_empty() {
+        return Err(ReleaseError::new(
+            format!("{kind}_empty_path"),
+            format!("{kind} path is empty"),
+        ));
+    }
+    if !is_sha256_hex(&item.sha256) {
+        return Err(ReleaseError::new(
+            format!("{kind}_bad_sha256"),
+            format!("{}: declared sha256 is not 64 hex", item.path),
+        ));
+    }
+    let named = Path::new(&item.path);
+    let resolved = if named.is_absolute() {
+        named.to_path_buf()
+    } else {
+        parent.join(named)
+    };
+    let canonical = fs::canonicalize(&resolved).map_err(|e| {
+        ReleaseError::new(
+            format!("{kind}_missing"),
+            format!("{}: {e}", resolved.display()),
+        )
+    })?;
+    if !seen.insert(canonical.clone()) {
+        return Err(ReleaseError::new(
+            format!("duplicate_{kind}"),
+            canonical.display().to_string(),
+        ));
+    }
+    let metadata = fs::metadata(&canonical)?;
+    if !metadata.is_file() {
+        return Err(ReleaseError::new(
+            format!("{kind}_not_file"),
+            canonical.display().to_string(),
+        ));
+    }
+    if metadata.len() != item.bytes {
+        return Err(ReleaseError::new(
+            format!("{kind}_size_mismatch"),
+            format!(
+                "{}: declared {} bytes, actual {}",
+                canonical.display(),
+                item.bytes,
+                metadata.len()
+            ),
+        ));
+    }
+    let actual_sha = sha256_file(&canonical)?;
+    if actual_sha != item.sha256.to_ascii_lowercase() {
+        return Err(ReleaseError::new(
+            format!("{kind}_hash_mismatch"),
+            format!(
+                "{}: declared {}, actual {}",
+                canonical.display(),
+                item.sha256,
+                actual_sha
+            ),
+        ));
+    }
+    Ok((canonical, metadata.len(), actual_sha))
 }
 
 pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
@@ -104,64 +183,13 @@ pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
     }
 
     let mut artifacts = Vec::with_capacity(manifest.artifacts.len());
+    let mut runtime_resources = Vec::with_capacity(manifest.runtime_resources.len());
     let mut seen = HashSet::new();
     let mut host_binary: Option<PathBuf> = None;
     let mut warnings = Vec::new();
     for artifact in &manifest.artifacts {
-        if artifact.path.trim().is_empty() {
-            return Err(ReleaseError::new("artifact_empty_path", "artifact path is empty"));
-        }
-        if !is_sha256_hex(&artifact.sha256) {
-            return Err(ReleaseError::new(
-                "artifact_bad_sha256",
-                format!("{}: declared sha256 is not 64 hex", artifact.path),
-            ));
-        }
-        let named = Path::new(&artifact.path);
-        let resolved = if named.is_absolute() {
-            named.to_path_buf()
-        } else {
-            parent.join(named)
-        };
-        let canonical = fs::canonicalize(&resolved).map_err(|e| {
-            ReleaseError::new("artifact_missing", format!("{}: {e}", resolved.display()))
-        })?;
-        if !seen.insert(canonical.clone()) {
-            return Err(ReleaseError::new(
-                "duplicate_artifact",
-                canonical.display().to_string(),
-            ));
-        }
-        let metadata = fs::metadata(&canonical)?;
-        if !metadata.is_file() {
-            return Err(ReleaseError::new(
-                "artifact_not_file",
-                canonical.display().to_string(),
-            ));
-        }
-        if metadata.len() != artifact.bytes {
-            return Err(ReleaseError::new(
-                "artifact_size_mismatch",
-                format!(
-                    "{}: declared {} bytes, actual {}",
-                    canonical.display(),
-                    artifact.bytes,
-                    metadata.len()
-                ),
-            ));
-        }
-        let actual_sha = sha256_file(&canonical)?;
-        if actual_sha != artifact.sha256.to_ascii_lowercase() {
-            return Err(ReleaseError::new(
-                "artifact_hash_mismatch",
-                format!(
-                    "{}: declared {}, actual {}",
-                    canonical.display(),
-                    artifact.sha256,
-                    actual_sha
-                ),
-            ));
-        }
+        let (canonical, bytes, actual_sha) =
+            verify_declared(parent, artifact, "artifact", &mut seen)?;
         let name = canonical
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -179,7 +207,20 @@ pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
         artifacts.push(VerifiedArtifact {
             role: role.into(),
             path: canonical.display().to_string(),
-            bytes: metadata.len(),
+            bytes,
+            sha256: actual_sha,
+        });
+    }
+
+    // Resources use the same byte pass but never enter the artifact roles
+    // above: a resource named fractal.exe cannot satisfy the host check.
+    for resource in &manifest.runtime_resources {
+        let (canonical, bytes, actual_sha) =
+            verify_declared(parent, resource, "resource", &mut seen)?;
+        runtime_resources.push(VerifiedArtifact {
+            role: "runtime_resource".into(),
+            path: canonical.display().to_string(),
+            bytes,
             sha256: actual_sha,
         });
     }
@@ -233,6 +274,7 @@ pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
         profile,
         host_binary: host_binary.display().to_string(),
         artifacts,
+        runtime_resources,
         warnings,
         verified_at_ms: now_ms(),
     })

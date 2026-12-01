@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const GLOBAL_SOURCE_ID: &str = "fractal.global-instructions.v1";
-pub const GLOBAL_SHA256: &str = "b6a77522f8e61ecbb1ae45b519de472a8481e824c8825e1b2153bb8d7bc80535";
+pub const GLOBAL_SHA256: &str = "f8b26e867e435c05a8d5427adbc5133d8084d055662e505b48a72e567d6813ec";
 pub const GLOBAL_FILE: &str = "GLOBAL-INSTRUCTIONS-v1.md";
 pub const GLOBAL_LIMIT: usize = 256 * 1024;
 pub const PROJECT_SOURCE_ID: &str = "fractal.project-passport";

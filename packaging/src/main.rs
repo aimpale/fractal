@@ -154,12 +154,13 @@ fn command_verify(args: &Args) -> Result<()> {
         emit(&report, true)?;
     } else {
         println!(
-            "OK manifest={} sha256={} source={} host={} artifacts={} warnings={}",
+            "OK manifest={} sha256={} source={} host={} artifacts={} resources={} warnings={}",
             report.manifest_path,
             report.manifest_sha256,
             report.source,
             report.host_binary,
             report.artifacts.len(),
+            report.runtime_resources.len(),
             report.warnings.len()
         );
     }
