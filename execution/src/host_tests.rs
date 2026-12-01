@@ -4025,6 +4025,66 @@ fn stop_before_handshake_cancels_the_local_queue_and_cannot_later_send_prompt() 
     });
     f.host.poll_native();
     f.no_effect();
+
+    // The stopped input is the user's own record: the switch after it carries
+    // only confirmed conversation, and the follow-up frame keeps the fresh
+    // input while the stopped text stays local.
+    let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("dsh-after-stop.cmd");
+    std::fs::write(&marker, b"@echo off\r\n").unwrap();
+    struct RestoreCmd(Option<String>);
+    impl Drop for RestoreCmd { fn drop(&mut self) { unsafe { match &self.0 { Some(value) => std::env::set_var("FRACTAL_DSH_CMD", value), None => std::env::remove_var("FRACTAL_DSH_CMD") } } } }
+    let _restore_cmd = RestoreCmd(std::env::var("FRACTAL_DSH_CMD").ok());
+    unsafe { std::env::set_var("FRACTAL_DSH_CMD", &marker); }
+    let project = f.host.state.project_of_session(&session).unwrap().clone();
+    {
+        let live = f.host.live.get_mut(&session).unwrap();
+        live.scope_confirmed = true;
+        live.scope_kind = ScopeKind::ReadOnly { root: PathBuf::from(&project.path) };
+    }
+    f.host.state.session_mut(&session).unwrap().messages.push(crate::model::ChatMessage {
+        id: "m-done".into(), role: "you".into(), author: "you".into(),
+        body: "отчёт уже доставлен".into(), status: "done".into(), meta: String::new(),
+        updated_at: 1, display_mode: String::new(), display_raw: None, origin_id: String::new(),
+    });
+    let switch = f.command("switch-after-stop", OP_SESSION_SWITCH_PROVIDER,
+        serde_json::json!({"session_id": &session}), serde_json::json!({"provider": "dsh"}));
+    let switched = f.host.handle_command(switch).receipt;
+    assert_eq!(switched.outcome, "accepted", "{switched:?}");
+    let origin = f.host.state.session(&session).unwrap().switch_origin.clone().expect("origin receipt");
+    assert!(origin.continuation.contains("отчёт уже доставлен"),
+        "a distinct completed message survives the switch: {}", origin.continuation);
+    assert!(!origin.continuation.contains("keep my queued draft"),
+        "the input stopped before the native send is never carried into the continuation: {}", origin.continuation);
+    let current = f.host.state.session(&session).unwrap().clone();
+    assert_eq!(current.draft, "keep my queued draft", "the stopped draft stays the user's own");
+    assert_eq!(current.messages.iter().find(|m| m.id == format!("user-{attempt}")).unwrap().status, "cancelled",
+        "the stopped row is retained after the switch");
+    let send = f.command("send-after-stop-switch", OP_CHAT_SEND, serde_json::json!({"session_id": &session}),
+        serde_json::json!({"text": "продолжи после остановки", "expected_draft_revision": current.draft_revision,
+            "expected_config_revision": current.config_revision, "client_edit_id": "case", "attachment_refs": []}));
+    assert_eq!(f.host.handle_command(send).receipt.outcome, "accepted");
+    f.host.poll_native();
+    let dsh_events = f.event_senders.lock().unwrap().pop().expect("dsh lane event sender");
+    dsh_events.send(NativeEvent::Binding { executable: marker.display().to_string(), profile: "headless".into() }).unwrap();
+    f.host.poll_native();
+    f.host.poll_native();
+    let mut adapter = f.spawned.lock().unwrap().pop().expect("the dsh adapter lane");
+    let mut prompts = Vec::new();
+    while let Ok(command) = adapter.try_recv() {
+        match command {
+            NativeCommand::Connect { provider, .. } => assert_eq!(provider, "dsh"),
+            NativeCommand::PromptInput { text, .. } => prompts.push(text),
+            other => panic!("unexpected adapter command: {other:?}"),
+        }
+    }
+    assert_eq!(prompts.len(), 1, "exactly one follow-up frame: {prompts:?}");
+    let frame = prompts.pop().unwrap();
+    assert!(frame.contains("отчёт уже доставлен"), "confirmed history reaches the frame: {frame}");
+    assert!(frame.contains("продолжи после остановки"), "the fresh explicit input is delivered: {frame}");
+    assert!(!frame.contains("keep my queued draft"),
+        "the input stopped before the native send never reaches the delivered frame: {frame}");
 }
 
 fn mode_view(id: &str, supported: bool) -> crate::presentation::CapabilityView {
@@ -4328,7 +4388,7 @@ fn switch_provider_codex_to_dsh_prepares_without_native_id_and_keeps_old_binding
     f.host.state.session_mut(&session).unwrap().draft = "draft-keep".into();
     f.host.state.session_mut(&session).unwrap().messages.push(crate::model::ChatMessage {
         id: "m-1".into(), role: "you".into(), author: "you".into(),
-        body: "закрой задачу из Codex и напиши отчёт".into(), status: "sent".into(), meta: String::new(),
+        body: "закрой задачу из Codex и напиши отчёт".into(), status: "done".into(), meta: String::new(),
         updated_at: 1, display_mode: String::new(), display_raw: None, origin_id: String::new(),
     });
     let switch = |f: &Fixture, request: &str, id: &str| f.command(request, OP_SESSION_SWITCH_PROVIDER,
@@ -6245,7 +6305,14 @@ fn check_first_child_input(report_native_terminal: bool) {
     let (session_id, work_id) = f.pending_addressed_return();
     {
         let session = f.host.state.session_mut(&session_id).unwrap();
-        session.messages.push(ChatMessage::new("you", "you", "закрой задачу"));
+        session.messages.push(ChatMessage { id: "m-1".into(), role: "you".into(), author: "you".into(),
+            body: "закрой задачу".into(), status: "done".into(), meta: String::new(),
+            updated_at: 1, display_mode: String::new(), display_raw: None, origin_id: String::new() });
+        // BLOCK-20261201-03: an input stopped before the native send is the
+        // user's own record; the child-driven first frame must not carry it.
+        session.messages.push(ChatMessage { id: "m-stopped".into(), role: "you".into(), author: "you".into(),
+            body: "остановлено до отправки".into(), status: "cancelled".into(), meta: String::new(),
+            updated_at: 2, display_mode: String::new(), display_raw: None, origin_id: String::new() });
         session.messages.push(ChatMessage::new("codex", "codex", "готово"));
         session.in_flight = None;
         session.draft = "keep-draft".into();
@@ -6264,6 +6331,8 @@ fn check_first_child_input(report_native_terminal: bool) {
     assert!(session.native_session_id.is_none());
     let handoff = session.switch_origin.as_ref().unwrap().continuation.clone();
     assert!(handoff.contains("закрой задачу"));
+    assert!(!handoff.contains("остановлено до отправки"),
+        "a stopped-before-send input never reaches the child's first frame: {handoff}");
     assert!(!handoff.contains("keep-draft"));
     assert_eq!(session.draft, "keep-draft");
     assert!(f.spawned.lock().unwrap().is_empty());
@@ -6614,11 +6683,11 @@ fn work_start_refusal_names_the_write_claim_and_starts_no_worker() {
     document["captured_at_ms"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
     document["host_sha256"] = serde_json::json!(sha("src/host.rs"));
     document["host_tests_sha256"] = serde_json::json!(sha("src/host_tests.rs"));
-    let report_dir = std::env::var_os("FRACTAL_TEST_REPORT_DIR").map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("fractal-d1-receipt-{}", std::process::id())));
-    std::fs::create_dir_all(&report_dir).unwrap();
-    std::fs::write(report_dir.join("R9-D1-RECEIPT.json"),
-        serde_json::to_string_pretty(&document).unwrap()).unwrap();
+    if let Some(report_dir) = std::env::var_os("FRACTAL_TEST_REPORT_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&report_dir).unwrap();
+        std::fs::write(report_dir.join("R9-D1-RECEIPT.json"),
+            serde_json::to_string_pretty(&document).unwrap()).unwrap();
+    }
     f.no_effect();
 }
 

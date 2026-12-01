@@ -6128,10 +6128,9 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
     /// turn's own attempt with no synthesized native turn id.
     #[test]
     fn dsh_real_process_final_and_exit_emit_native_terminal_for_the_same_attempt() {
-        let home = std::env::temp_dir().join(crate::model::new_id("dsh-real-peer"));
-        std::fs::create_dir_all(&home).unwrap();
-        let work = home.to_string_lossy().to_string();
-        let script = home.join("dsh-peer.cmd");
+        let home = tempfile::tempdir().unwrap();
+        let work = home.path().to_string_lossy().to_string();
+        let script = home.path().join("dsh-peer.cmd");
         // The peer reports the folder the shell actually received, so a launch
         // that silently lands in C:\Windows fails this test instead of passing.
         let mut body = String::from("@echo off\r\nmore >nul\r\n");

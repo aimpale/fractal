@@ -4,8 +4,8 @@
 //! `ab_tab_terminal_tests::ab_tab_terminal_is_owned_and_routed_per_session`
 //! (production `Ui` handlers over `Viewer::over_transport` with a recording
 //! transport). A binary crate cannot be imported by this test, so this file
-//! guards the regression from being deleted or weakened and binds the guarded
-//! source hash; it does not claim to have executed the GUI.
+//! guards the regression from being deleted or weakened; it does not claim to
+//! have executed the GUI.
 //!
 //! The former `contains()` divergence oracle in `qa::bind` is retired here: a
 //! text classifier can false-positive a correct same-owner reuse and cannot
@@ -26,8 +26,7 @@ fn window_ab_terminal_regression_is_present_and_distinguishes_the_tabs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let main_path = root.join("window/src/main.rs");
     let main_raw = fs::read_to_string(&main_path).expect("window/src/main.rs");
-    let sha = fractal_control::ids::sha256_hex(main_raw.as_bytes());
-    // Normalised for extraction only; the recorded hash is over the real bytes.
+    // Normalised for extraction only.
     let main = main_raw.replace("\r\n", "\n");
 
     assert!(
@@ -70,23 +69,6 @@ fn window_ab_terminal_regression_is_present_and_distinguishes_the_tabs() {
         body.contains("msg-a1") && body.contains("msg-b1"),
         "A/B history heads are not distinguished"
     );
-
-    let dir = root.join("evidence/coordination");
-    fs::create_dir_all(&dir).unwrap();
-    let record = serde_json::json!({
-        "guarded_file": "window/src/main.rs",
-        "guarded_sha256": sha,
-        "test": "ab_tab_terminal_tests::ab_tab_terminal_is_owned_and_routed_per_session",
-        "behavioural_proof": "window crate test run (red before fix, green after), receipt under evidence/window/",
-        "this_file": "deletion/weakening guard only; it does not execute the GUI",
-        "handoff": {
-            "command": "cargo test --locked --offline --manifest-path window/Cargo.toml -j2 ab_tab_terminal",
-            "red": "src/main.rs:8145 panic: B did not become writable; trace ends session.prepare B with no terminal.attach/open for B",
-            "green": "test result: ok. 1 passed; 0 failed; 146 filtered out",
-            "evidence": "evidence/window/r9-green-attempt.log, evidence/window/R9-AB-HANDOFF.md"
-        },
-    });
-    fs::write(dir.join("ab-regression-guard.json"), serde_json::to_string_pretty(&record).unwrap()).unwrap();
 }
 
 #[test]
@@ -94,7 +76,6 @@ fn window_fast_input_regression_is_present_and_binds_the_mechanism() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let main_path = root.join("window/src/main.rs");
     let main_raw = fs::read_to_string(&main_path).expect("window/src/main.rs");
-    let sha = fractal_control::ids::sha256_hex(main_raw.as_bytes());
     let main = main_raw.replace("\r\n", "\n");
 
     assert!(
@@ -153,31 +134,6 @@ fn window_fast_input_regression_is_present_and_binds_the_mechanism() {
     ] {
         assert!(unknown.contains(marker), "unknown test lost its check: {marker}");
     }
-
-    let dir = root.join("evidence/coordination");
-    fs::create_dir_all(&dir).unwrap();
-    let record = serde_json::json!({
-        "guarded_file": "window/src/main.rs",
-        "guarded_sha256": sha,
-        "module": "fast_terminal_input_tests",
-        "tests": [
-            "fast_terminal_input_tests::fast_input_burst_is_admitted_fifo_and_never_silently_lost",
-            "fast_terminal_input_tests::deferred_input_is_frozen_to_its_receipt_terminal",
-            "fast_terminal_input_tests::unknown_write_is_not_retried_and_following_bytes_keep_order"
-        ],
-        "command": "cargo test --locked --offline --manifest-path window/Cargo.toml -j2 fast_terminal_input_tests",
-        "handoff": {
-            "red": "got 152 of 380 bytes; refused at [8..19]; status=\"Hosted terminal write не отправлен: viewer control lane full; command was not admitted\"",
-            "green": "3 passed; 0 failed"
-        },
-        "mechanism": "TerminalInputTarget{session_id,terminal_id,renderer_token,host_epoch,binding} frozen at receipt; per-session intent queue; known-not-admitted retained and retried in order; admitted never retried; unknown surfaced without a second effect; at most one admitted write per PTY; capacity not enlarged; delayed bytes not projected as text; close/return refuses while an unsent tail is queued; a replaced PTY never gets the old tail",
-        "this_file": "deletion/weakening guard only; the proof is the window behavioural run"
-    });
-    fs::write(
-        dir.join("fast-input-guard.json"),
-        serde_json::to_string_pretty(&record).unwrap(),
-    )
-    .unwrap();
 }
 
 #[test]
@@ -185,7 +141,6 @@ fn window_lifecycle_mixed_close_regression_is_present() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let main_path = root.join("window/src/main.rs");
     let main_raw = fs::read_to_string(&main_path).expect("window/src/main.rs");
-    let sha = fractal_control::ids::sha256_hex(main_raw.as_bytes());
     let main = main_raw.replace("\r\n", "\n");
 
     assert!(
@@ -213,26 +168,4 @@ fn window_lifecycle_mixed_close_regression_is_present() {
     ] {
         assert!(body.contains(marker), "mixed-close test lost its check: {marker}");
     }
-
-    let dir = root.join("evidence/coordination");
-    fs::create_dir_all(&dir).unwrap();
-    let record = serde_json::json!({
-        "guarded_file": "window/src/main.rs",
-        "guarded_sha256": sha,
-        "module": "lifecycle_mixed_close_tests",
-        "test": "lifecycle_mixed_close_tests::mixed_background_then_b_open_survives_provisional_thread_advance",
-        "command": "cargo test --locked --offline --manifest-path window/Cargo.toml -j2 mixed_background_then_b_open_survives_provisional_thread_advance",
-        "handoff": {
-            "red": "B did not obtain its own PTY: no terminal.open; lease B x2; accepted A background lost/thread not adopted",
-            "green": "1 passed; 0 failed",
-            "full_suites": "1/3/1/3/2/8"
-        },
-        "mechanism": "safe phase: provisional thread advance only from empty/provisional; exact endpoint/lease/owner/epoch/token comparison; late cross-session receipts resolved per session; A keeps its accepted background PTY/id",
-        "this_file": "deletion/weakening guard only; the proof is the window behavioural run"
-    });
-    fs::write(
-        dir.join("lifecycle-guard.json"),
-        serde_json::to_string_pretty(&record).unwrap(),
-    )
-    .unwrap();
 }

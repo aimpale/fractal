@@ -51,9 +51,10 @@ possibly-sent после crash остаются unsupported.
 Потеря ACK или ошибка после possible send оставляет Unknown без automatic retry.
 
 Control [фиксирует](../control/README.md) grant/assignment/attempt, atomic
-result+outbox и same-binding return. Native received/accepted/observed,
-continuation terminal и independent accepted/useful — разные факты. Пустое
-независимое assessment не заменяется model self-report.
+result+outbox и return по logical work и authorized recipient. Native
+received/accepted/observed, continuation terminal и independent
+accepted/useful — разные факты. Пустое независимое assessment не заменяется
+model self-report.
 
 Host не принадлежит viewer-owned kill-on-close Job. Закрытие viewer не отменяет
 разрешённое bounded work; reattach к тому же живому host поддержан. Native

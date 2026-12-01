@@ -2140,9 +2140,12 @@ impl Host {
     }
 
 
-    /// Bounded history of this logical session handed to the new adapter with
-    /// the first explicit ordinary input after a switch. It carries
-    /// conversation text only, never a native thread address.
+    /// Bounded prior-conversation payload for both dsh first-input paths: the
+    /// first ordinary send after a switch and the first child-driven input.
+    /// User text is carried only when its own row shows the native turn began
+    /// (`done`, set on TurnStarted); unconfirmed, stopped or failed input is
+    /// local to the user's tab and draft and is never forwarded. An empty
+    /// history never blocks a new explicit input.
     fn switch_continuation(session: &crate::model::Session) -> String {
         const BODY_LIMIT: usize = 1_200;
         const TOTAL_LIMIT: usize = 7_000;
@@ -2150,7 +2153,7 @@ impl Host {
         let mut used = 0usize;
         for message in session.messages.iter().rev() {
             let label = match message.role.as_str() {
-                "you" => "ВЫ",
+                "you" if message.status == "done" => "ВЫ",
                 "assistant" => "АГЕНТ",
                 _ => continue,
             };

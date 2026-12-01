@@ -1,10 +1,27 @@
-//! D1 invariant on the real handler receipt.
+//! D1 invariant on a deliberately fresh handler receipt.
 //!
 //! Source of the artifact: `host::tests::work_start_refusal_names_the_write_claim_and_starts_no_worker`
 //! (synthetic in-process writer, real `Host::handle_command(work.start)`, no
 //! model turn). This test validates the captured `CommandReceipt` and the test
 //! that produced it; it does not re-run the host and does not claim a real
 //! native turn.
+//!
+//! The receipt is read only from the explicit `FRACTAL_TEST_REPORT_DIR`: there
+//! is no dev-tree fallback and this test writes no report of its own. It is
+//! opt-in because the receipt has to be produced immediately beforehand, with
+//! the same directory (Git Bash, repository root):
+//!
+//! ```text
+//! FRACTAL_TEST_REPORT_DIR=C:/Temp/r9-d1 cargo test --offline --locked \
+//!   --manifest-path execution/Cargo.toml --lib \
+//!   work_start_refusal_names_the_write_claim_and_starts_no_worker
+//! FRACTAL_TEST_REPORT_DIR=C:/Temp/r9-d1 cargo test --offline --locked \
+//!   --manifest-path tests/after-working-window/Cargo.toml \
+//!   --test d1_work_start_receipt -- --ignored
+//! ```
+//!
+//! Without the variable the consumer fails closed instead of reading a stale
+//! receipt from any other location.
 
 use std::fs;
 use std::path::Path;
@@ -14,22 +31,15 @@ fn read(root: &Path, rel: &str) -> String {
 }
 
 #[test]
+#[ignore = "opt-in: needs R9-D1-RECEIPT.json produced by the execution lib test with the same FRACTAL_TEST_REPORT_DIR (see module docs)"]
 fn work_start_receipt_names_the_write_claim_and_blocks_dispatch() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // Explicit report dir wins (the clean-source path); the dev tree keeps the
-    // historical evidence location as a fallback only.
-    let (receipt_path, receipt_source) = match std::env::var_os("FRACTAL_TEST_REPORT_DIR") {
-        Some(dir) => {
-            let path = std::path::PathBuf::from(dir).join("R9-D1-RECEIPT.json");
-            (path, "FRACTAL_TEST_REPORT_DIR")
-        }
-        None => (
-            root.join("evidence/native/R9-D1-RECEIPT.json"),
-            "evidence/native fallback",
-        ),
-    };
+    let report_dir = std::env::var_os("FRACTAL_TEST_REPORT_DIR").unwrap_or_else(|| {
+        panic!("FRACTAL_TEST_REPORT_DIR must name the directory holding the fresh R9-D1-RECEIPT.json")
+    });
+    let receipt_path = std::path::PathBuf::from(report_dir).join("R9-D1-RECEIPT.json");
     let receipt_text = fs::read_to_string(&receipt_path)
-        .unwrap_or_else(|e| panic!("native receipt {}: {e}", receipt_path.display()));
+        .unwrap_or_else(|e| panic!("fresh receipt {}: {e}", receipt_path.display()));
     let receipt: serde_json::Value = serde_json::from_str(&receipt_text).expect("receipt json");
 
     assert_eq!(receipt["op"], "work.start", "not a work.start receipt");
@@ -81,8 +91,8 @@ fn work_start_receipt_names_the_write_claim_and_blocks_dispatch() {
     }
 
     // Content binding: the receipt must name the exact host.rs/host_tests.rs it
-    // was produced from. Stronger than mtime and immune to later touches of an
-    // unchanged file.
+    // was produced from. This is the freshness basis and is immune to later
+    // touches of an unchanged file.
     let host_sha = fractal_control::ids::sha256_hex(&fs::read(root.join("execution/src/host.rs")).unwrap());
     let tests_sha = fractal_control::ids::sha256_hex(host_tests.as_bytes());
     let bound_host = receipt["host_sha256"]
@@ -97,44 +107,4 @@ fn work_start_receipt_names_the_write_claim_and_blocks_dispatch() {
         receipt["captured_at_ms"].as_u64().is_some(),
         "the receipt lacks captured_at_ms"
     );
-
-    // Auxiliary timestamp signal (not authoritative after content binding).
-    let receipt_mtime = fs::metadata(&receipt_path).unwrap().modified().unwrap();
-    let mut stale_sources = Vec::new();
-    for source in ["execution/src/host.rs", "execution/src/host_tests.rs"] {
-        let mtime = fs::metadata(root.join(source)).unwrap().modified().unwrap();
-        if mtime > receipt_mtime {
-            stale_sources.push(source);
-        }
-    }
-
-    let record = serde_json::json!({
-        "receipt": "R9-D1-RECEIPT.json",
-        "receipt_source": receipt_source,
-        "receipt_sha256": fractal_control::ids::sha256_hex(receipt_text.as_bytes()),
-        "host_sha256": host_sha,
-        "host_tests_sha256": tests_sha,
-        "captured_at_ms": receipt["captured_at_ms"].as_u64(),
-        "fresh": true,
-        "freshness_basis": "receipt host_sha256 and host_tests_sha256 equal the current files",
-        "timestamp_stale_sources": stale_sources,
-        "test": "host::tests::work_start_refusal_names_the_write_claim_and_starts_no_worker",
-        "kind": "protocol-level handler receipt with a synthetic in-process writer; NOT a real model turn",
-        "verified": [
-            "outcome rejected / busy / no result payload",
-            "owner label own-writer + host-local cooperative coverage",
-            "explicitly not a global process cap or OS sandbox",
-            "no coordinated worker started",
-            "native test asserts no work record and no BridgeCommand::Issue",
-            "receipt host_sha256/host_tests_sha256 equal the current files"
-        ],
-        "limit": "the conflicting writer is synthetic state; a live native turn is still unproven"
-    });
-    let dir = root.join("evidence/coordination");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("d1-workstart-invariant.json"),
-        serde_json::to_string_pretty(&record).unwrap(),
-    )
-    .unwrap();
 }
