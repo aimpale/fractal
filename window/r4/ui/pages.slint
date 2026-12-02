@@ -128,6 +128,20 @@ component KV inherits HorizontalLayout { in property <string> k; in property <st
     if root.mono: Mono { text: root.v; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
 }
 
+export component HelpPage inherits Rectangle {
+    VerticalLayout {
+        x: 24px; y: 16px; width: min(parent.width - 48px, 760px); alignment: start; spacing: 14px;
+        PageHead { title: "Справка Fractal"; note: ""; }
+        Copy { wrap: word-wrap; text: "Основной исполнитель отвечает в выбранной вкладке. Одиночный / показывает команды; родной TUI открывается по явному выбору."; }
+        Copy { wrap: word-wrap; text: "Значок i у папки открывает сведения проекта. Условия поручения появляются в исходной беседе, а за работой в фоне можно следить справа."; }
+        Copy { wrap: word-wrap; text: "Если Codex не нашёл прежнюю беседу, проверьте привязку. Продолжение с новым нативным адресом требует подтверждения; черновик остаётся во вкладке."; }
+        HorizontalLayout { alignment: start; spacing: 8px;
+            Btn { label: "Диагностика"; kind: "soft"; activated => { Shell.settings-sub = ""; Shell.settings-section = "diag"; Shell.overlay = "settings"; } }
+            Btn { label: "Вернуться"; kind: "soft"; activated => { Shell.overlay = ""; } }
+        }
+    }
+}
+
 export component SettingsPage inherits Rectangle {
     // r4: top-level page enters with a short fade (Fluent 2 "top level" transition).
     opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }

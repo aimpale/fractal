@@ -163,7 +163,12 @@ export component RightRail inherits Rectangle {
         PanelTab { id: "media"; label: "Медиа"; icon: @image-url("../assets/glyphs/music.svg"); }
         Hair { height: 13px; }
         Rectangle { vertical-stretch: 1;
-            if Shell.right-panel == "assistant": MiniChat {
+            if Shell.right-panel == "assistant" && Shell.assistant-label == "": VerticalLayout {
+                alignment: start; spacing: 8px;
+                Caption { text: "Отдельный ассистент не подключён. Вопрос о задаче можно задать основному исполнителю во вкладке."; wrap: word-wrap; }
+                Btn { label: "Справка по окну"; kind: "soft"; activated => { Shell.overlay = "help"; } }
+            }
+            if Shell.right-panel == "assistant" && Shell.assistant-label != "": MiniChat {
                 width: parent.width; height: parent.height;
                 msgs: SideState.assistant; placeholder: "Спросить ассистента…";
                 send(t) => { SideState.assistant-send(t); }

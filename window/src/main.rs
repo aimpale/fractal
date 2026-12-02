@@ -7395,7 +7395,10 @@ impl Ui {
         ui.set_models_text(format!("модель · {}", if session.model.is_empty() { "—".to_string() } else { short_chars(&session.model, 18) }).into());
         ui.set_efforts_text(format!("усилие · {}", if session.effort.is_empty() { "—".to_string() } else { short_chars(&session.effort, 26) }).into());
         if let Some(page) = self.suggested_page.take() { ui.set_event_page(page); }
-        if self.force_help { ui.set_help_open(true); self.force_help = false; }
+        if self.force_help {
+            ui.global::<Shell>().set_overlay("help".into());
+            self.force_help = false;
+        }
         ui.set_event_demo(true);
         ui.set_live(true);
         if self.initial_focus_pending {

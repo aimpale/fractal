@@ -7,7 +7,7 @@ import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, De
 import { LeftRail, RightRail, SidePanel } from "rails.slint";
 import { DirectoryPage, DirectorySession, DirectoryWork } from "directory.slint";
 export { DirectorySession, DirectoryWork }
-import { JournalPage, SettingsPage, DiffPage, WebPage } from "pages.slint";
+import { JournalPage, SettingsPage, DiffPage, WebPage, HelpPage } from "pages.slint";
 import { MascotFrames } from "mascot-frames.slint";
 import { Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample } from "facade.slint";
 
@@ -782,6 +782,7 @@ export component AppWindow inherits Window {
                     open-session(id) => { root.directory-session-picked(id); }
                 }
                 if Shell.overlay == "journal": JournalPage { width: parent.width; height: parent.height; }
+                if Shell.overlay == "help": HelpPage { width: parent.width; height: parent.height; }
                 if Shell.overlay == "settings": SettingsPage { width: parent.width; height: parent.height; }
                 if Shell.overlay == "diff": DiffPage { width: parent.width; height: parent.height; }
             }
