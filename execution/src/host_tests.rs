@@ -7537,3 +7537,24 @@ fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
     f.host.state.works[0].terminal_at_ms=None;
     assert!(f.host.save_state().is_err(), "unfinished return must keep the original primary binding");
 }
+
+#[test]
+fn shutdown_names_the_native_owner_until_job_count_settles() {
+    let mut f = Fixture::new();
+    let session = f.attached_primary();
+    assert!(f.host.state.live_work().is_none());
+    let live = f.host.live.get_mut(&session).unwrap();
+    live.native_user_started = true;
+    live.owned_baseline = Some(2);
+    live.owned_active = Some(4);
+    let command = f.command("close-with-processes", OP_SHUTDOWN, serde_json::Value::Null, serde_json::Value::Null);
+    let refused = f.host.handle_command(command).receipt;
+    assert_eq!(refused.code, "busy");
+    assert!(refused.message.contains(&session) && refused.message.contains("owned_processes_unresolved"), "{}", refused.message);
+    assert!(refused.message.contains("active=4") && refused.message.contains("baseline=2"));
+    assert!(!f.host.shutdown);
+    f.host.live.get_mut(&session).unwrap().owned_active = Some(2);
+    let retry = f.command("close-after-settlement", OP_SHUTDOWN, serde_json::Value::Null, serde_json::Value::Null);
+    assert_eq!(f.host.handle_command(retry).receipt.outcome, "accepted");
+    assert!(f.host.shutdown);
+}

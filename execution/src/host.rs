@@ -6612,8 +6612,19 @@ impl Host {
     }
 
     fn command_shutdown(&mut self, command: &CommandEnvelope) -> CommandReceipt {
-        if self.state.live_work().is_some() || self.work_session.is_some() || self.live.values().any(LiveSession::scope_retained) {
-            return self.reject(command, "busy", "cannot shutdown with accepted undelivered work; Stop/revoke first");
+        if let Some(work) = self.state.live_work() {
+            return self.reject(command, "busy", format!("work {} is still active; Stop/revoke first", work.work_id));
+        }
+        if let Some(session) = &self.work_session {
+            return self.reject(command, "busy", format!("coordinated work session {session} is still active"));
+        }
+        if let Some((id, live)) = self.live.iter().find(|(_, live)| live.scope_retained()) {
+            let reason = live.hold_reason().unwrap_or_else(|| "native_scope_retained".into());
+            let counts = if reason == "owned_processes_unresolved" {
+                let show = |n: Option<u32>| n.map_or_else(|| "unknown".into(), |v| v.to_string());
+                format!(", active={}, baseline={}", show(live.owned_active), show(live.owned_baseline))
+            } else { String::new() };
+            return self.reject(command, "busy", format!("session {id} retains native scope ({reason}{counts})"));
         }
         self.shutdown = true;
         CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "graceful shutdown")
