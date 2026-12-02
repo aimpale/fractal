@@ -1255,13 +1255,16 @@ fn claim_refusal_message(refusal: &admission::ClaimRefusal) -> String {
     )
 }
 
-fn declared_basis(command: &CommandEnvelope) -> Vec<crate::source_impact::BasisLink> {
-    command.payload.get("basis").cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default()
+fn declared_basis(command: &CommandEnvelope) -> Result<Vec<crate::source_impact::BasisLink>, String> {
+    match command.payload.get("basis") {
+        None => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid declared basis: {error}")),
+    }
 }
 
 fn classify_basis(
+    project_root: &Path,
     basis: &[crate::source_impact::BasisLink],
     impact: Option<&serde_json::Value>,
 ) -> Result<Option<crate::source_impact::SourceImpact>, String> {
@@ -1278,6 +1281,7 @@ fn classify_basis(
             classification.freshness, classification.coverage, reasons.join("; ")
         ));
     }
+    crate::source_impact::check_current_file(project_root, &classification.fragment)?;
     Ok(Some(classification))
 }
 
@@ -5731,12 +5735,16 @@ impl Host {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let mut basis = declared_basis(command);
+        let mut basis = match declared_basis(command) {
+            Ok(basis) => basis,
+            Err(reason) => return self.reject(command, "invalid_argument", reason),
+        };
         for link in &mut basis { if link.work_id.is_empty() { link.work_id = command.request_id.clone(); } }
         let impact = command.payload.get("impact").cloned();
-        if let Err(message) = classify_basis(&basis, impact.as_ref()) {
-            return self.reject(command, "basis_stale", message);
-        }
+        let checked_basis = match classify_basis(&project_root, &basis, impact.as_ref()) {
+            Ok(checked) => checked,
+            Err(reason) => return self.reject(command, "basis_stale", reason),
+        };
         let request = GeneralWorkRequest {
             request_id: command.request_id.clone(),
             project_label: project.name.clone(),
@@ -5763,6 +5771,9 @@ impl Host {
             Ok(issued) => issued,
             Err((code, message)) => return self.reject(command, &code, message),
         };
+        if let Err(reason) = self.recheck_issued_basis(&work_id, &project_root, checked_basis.as_ref()) {
+            return self.reject(command, "basis_stale", reason);
+        }
         self.persist_basis(&work_id, &basis, impact.as_ref());
         let title = format!("Работа · {} · {MODE_CODEX_DSH_PRIVATE_V1}", short_chars(&goal, 56));
         let previous_project = self.state.active_project.clone();
@@ -6004,12 +6015,16 @@ impl Host {
         if (!requested_model.is_empty() && requested_model != model) || (!requested_effort.is_empty() && requested_effort != effort) {
             return self.reject(command, "config_mismatch", "configure the existing primary with chat.config before delegation; work.start cannot silently replace its model or effort");
         }
-        let mut basis = declared_basis(command);
+        let mut basis = match declared_basis(command) {
+            Ok(basis) => basis,
+            Err(reason) => return self.reject(command, "invalid_argument", reason),
+        };
         for link in &mut basis { if link.work_id.is_empty() { link.work_id = command.request_id.clone(); } }
         let impact = command.payload.get("impact").cloned();
-        if let Err(message) = classify_basis(&basis, impact.as_ref()) {
-            return self.reject(command, "basis_stale", message);
-        }
+        let checked_basis = match classify_basis(&project_root, &basis, impact.as_ref()) {
+            Ok(checked) => checked,
+            Err(reason) => return self.reject(command, "basis_stale", reason),
+        };
         let request = GeneralWorkRequest {
             request_id: command.request_id.clone(),
             project_label: project.name.clone(),
@@ -6041,6 +6056,9 @@ impl Host {
             Ok(issued) => issued,
             Err((code, message)) => return self.reject(command, &code, message),
         };
+        if let Err(reason) = self.recheck_issued_basis(&work_id, &project_root, checked_basis.as_ref()) {
+            return self.reject(command, "basis_stale", reason);
+        }
         self.persist_basis(&work_id, &basis, impact.as_ref());
         let current = self.state.session(&session_id);
         let current_binding = self.live.get(&session_id);
@@ -6260,6 +6278,18 @@ impl Host {
 
     /// Persist the bounded basis classification after the work id exists. The
     /// stored payload keeps hashes/classification only, never the excerpt body.
+    fn recheck_issued_basis(&self, work_id: &str, root: &Path,
+        checked: Option<&crate::source_impact::SourceImpact>) -> Result<(), String> {
+        let Some(known) = checked else { return Ok(()); };
+        if let Err(reason) = crate::source_impact::check_current_file(root, &known.fragment) {
+            // Control can take time to issue the grant. An outdated observation must not start a worker.
+            self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.to_owned(), reason: reason.clone() })
+                .map_err(|_| format!("{reason}; Control недоступен для отзыва выданного права {work_id}"))?;
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     fn persist_basis(&mut self, work_id: &str, basis: &[crate::source_impact::BasisLink], impact: Option<&serde_json::Value>) {
         if basis.is_empty() {
             return;

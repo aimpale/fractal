@@ -6786,6 +6786,10 @@ fn work_start_uses_the_real_fgraph_fragment_before_and_after_a_source_change() {
     let id = f.attached_primary();
     f.host.state.session_mut(&id).unwrap().session_trust = true;
     let project = f.host.state.active_project.clone().unwrap();
+    let source = f._dir.path().join("project-a/src/a.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let observed_bytes = fragment["excerpt"].as_str().unwrap().as_bytes();
+    std::fs::write(&source, observed_bytes).unwrap();
     let request = f.command("basis-fresh", OP_WORK_START, serde_json::Value::Null, serde_json::json!({
         "project_id": project, "from_session": id, "goal": "basis probe",
         "basis": basis, "impact": before
@@ -6798,6 +6802,16 @@ fn work_start_uses_the_real_fgraph_fragment_before_and_after_a_source_change() {
     let id = f.attached_primary();
     f.host.state.session_mut(&id).unwrap().session_trust = true;
     let project = f.host.state.active_project.clone().unwrap();
+    let source = f._dir.path().join("project-a/src/a.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"pub fn alpha() -> u32 { 2 }").unwrap();
+    let held = f.command("basis-held", OP_WORK_START, serde_json::Value::Null, serde_json::json!({
+        "project_id": project, "from_session": id, "goal": "basis probe", "basis": basis, "impact": before
+    }));
+    let response = f.host.handle_command(held);
+    assert_eq!(response.receipt.code, "basis_stale");
+    assert!(response.receipt.message.contains("src/a.rs"));
+    assert!(f.bridge_commands.try_recv().is_err(), "an old FRESH observation reached Control after a real edit");
     let request = f.command("basis-stale", OP_WORK_START, serde_json::Value::Null, serde_json::json!({
         "project_id": project, "from_session": id, "goal": "basis probe",
         "basis": basis, "impact": after

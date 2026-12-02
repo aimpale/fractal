@@ -121,6 +121,25 @@ pub fn relate(fragment: &FragmentInput, links: &[BasisLink]) -> SourceImpact {
     }
 }
 
+/// Reconcile the caller's saved observation with the file this work will actually use.
+pub fn check_current_file(project_root: &std::path::Path, fragment: &FragmentInput) -> Result<(), String> {
+    use std::path::{Component, Path};
+
+    let relative = Path::new(&fragment.path);
+    if relative.as_os_str().is_empty() || fragment.path.contains(':') ||
+        !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+        return Err("Основание должно указывать на файл внутри выбранного проекта.".into());
+    }
+    // This is a separate host admission budget; the current graph producer indexes at most 4 MiB.
+    const HOST_READ_LIMIT: usize = 8 * 1024 * 1024;
+    let bytes = crate::owned_io::read_snapshot(&project_root.join(relative), HOST_READ_LIMIT)
+        .map_err(|error| format!("Не удалось подтвердить основание {}: {error}", fragment.path))?;
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(&fragment.file_sha256) {
+        return Err(format!("Основание {} изменилось после наблюдения fgraph.", fragment.path));
+    }
+    Ok(())
+}
+
 pub fn fragment_from_value(value: &serde_json::Value) -> Result<FragmentInput, String> {
     let fragment = value.get("fragment").unwrap_or(value);
     if fragment.get("schema").and_then(|item| item.as_str()) != Some(FRAGMENT_SCHEMA) {
