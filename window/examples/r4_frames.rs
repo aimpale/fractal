@@ -158,7 +158,7 @@ fn main() {
     ui.set_live_page1(main_feed(vec![ev("permission", "Codex просит запустить команду", "cargo test -p fractal-window\nC:\\Users\\admin\\fractal")])); r4::project(&ui);
     render(&ui, &win, 1440, 900, &out, "17-permission-dark");
     // 18 emergency external CLI (tab locked)
-    base(&ui); ui.set_live_page1(main_feed(vec![])); r4::set_external_terminal(true); r4::project(&ui);
+    base(&ui); ui.set_live_page1(main_feed(vec![])); r4::set_external_terminal(Some("Ввод этой вкладки передан внешнему CLI.")); r4::project(&ui);
     render(&ui, &win, 1440, 900, &out, "18-emergency-cli-dark");
-    r4::set_external_terminal(false);
+    r4::set_external_terminal(None);
 }
