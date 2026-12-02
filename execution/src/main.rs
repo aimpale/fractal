@@ -532,17 +532,19 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     if !printed {
         println!("STATUS {}", final_snapshot.status_line);
     }
+    report_chat_completion(completion, failed, &admitted.attempt_id)
+}
+
+fn report_chat_completion(completion: ChatCompletion, had_failed_item: bool, attempt: &str) -> Result<(), CliError> {
     match completion {
-        ChatCompletion::Pending | ChatCompletion::Unconfirmed => return Err(CliError::code(
-            format!("chat attempt {} has no confirmed completed native outcome; inspect unknown/partial output; no retry performed", admitted.attempt_id), 3)),
-        ChatCompletion::Failed => return Err(CliError::code(
-            format!("chat attempt {} ended without success; inspect retained output; no retry performed", admitted.attempt_id), 2)),
-        ChatCompletion::Completed => {},
+        ChatCompletion::Pending | ChatCompletion::Unconfirmed => Err(CliError::code(
+            format!("chat attempt {attempt} has no confirmed completed native outcome; inspect unknown/partial output; no retry performed"), 3)),
+        ChatCompletion::Failed => Err(CliError::code(
+            format!("chat attempt {attempt} ended without success; inspect retained output; no retry performed"), 2)),
+        ChatCompletion::Completed if had_failed_item => Err(CliError::code(
+            format!("native chat attempt {attempt} completed; its history contains a failed or incomplete item. Check the requested result before any retry"), 2)),
+        ChatCompletion::Completed => Ok(()),
     }
-    if failed {
-        return Err(CliError::code("chat turn not confirmed complete; inspect unknown/partial output", 2));
-    }
-    Ok(())
 }
 
 fn chat_history(args: &[String]) -> Result<(), CliError> {
@@ -901,6 +903,18 @@ mod chat_completion_tests {
         let mut session = fractal_execution::Session::new("codex", "fixture");
         session.native_session_id = Some("fixture-native".into());
         session
+    }
+
+    #[test]
+    fn completed_turn_and_intermediate_failure_are_reported_separately() {
+        let mixed = super::report_chat_completion(super::ChatCompletion::Completed, true, "turn-a").unwrap_err();
+        assert_eq!(mixed.code, 2);
+        assert!(mixed.message.contains("turn-a completed"));
+        assert!(mixed.message.contains("item"));
+        let unknown = super::report_chat_completion(super::ChatCompletion::Unconfirmed, true, "turn-b").unwrap_err();
+        assert_eq!(unknown.code, 3);
+        assert!(!unknown.message.contains("turn-b completed"));
+        assert!(super::report_chat_completion(super::ChatCompletion::Completed, false, "turn-c").is_ok());
     }
 
     #[test]
