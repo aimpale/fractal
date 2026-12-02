@@ -1362,7 +1362,10 @@ fn provider_status_is_read_only_and_distinguishes_live_from_cached_auth() {
     assert_eq!(reply.receipt.outcome, "accepted");
     f.no_effect();
     let statuses: Vec<ProviderStatus> = serde_json::from_value(reply.receipt.result.clone()).unwrap();
-    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses.len(), crate::model::PROVIDERS.len());
+    let mlai = statuses.iter().find(|status| status.id == "mlai").unwrap();
+    assert_eq!(mlai.label, "ML.AI");
+    assert_eq!(mlai.auth, "unknown");
     let codex = statuses.iter().find(|status| status.id == "codex").unwrap();
     assert_eq!(codex.label, "Codex");
     assert_eq!(codex.auth, "ok");

@@ -177,10 +177,10 @@ fn short_id(id: &str) -> String {
     if id.chars().count() <= 12 { id.to_string() } else { id.chars().take(12).collect::<String>() + "…" }
 }
 fn provider_index(provider: &str) -> i32 {
-    match provider { "grok" => 1, "dsh" => 2, _ => 0 }
+    match provider { "grok" => 1, "dsh" => 2, "mlai" => 3, _ => 0 }
 }
 fn provider_display(provider: &str) -> &'static str {
-    match provider { "grok" => "GROK", "dsh" => "DSH", _ => "CODEX" }
+    match provider { "grok" => "GROK", "dsh" => "DSH", "mlai" => "ML.AI", _ => "CODEX" }
 }
 fn looks_like_allow(option: &str) -> bool {
     matches!(option, "allow-once" | "allow_once" | "accept" | "grant")
@@ -399,7 +399,7 @@ fn clean_tab_payload(state: &AppState) -> Option<Value> {
         || !state.projects.is_empty() || state.iter_sessions().next().is_some() {
         return None;
     }
-    let provider = if matches!(state.last_provider.as_str(), "codex" | "grok" | "dsh") {
+    let provider = if fractal_execution::model::PROVIDERS.contains(&state.last_provider.as_str()) {
         state.last_provider.clone()
     } else {
         "codex".into()
@@ -3912,7 +3912,7 @@ impl Ui {
             }
             "/provider" => {
                 if rest.is_empty() {
-                    self.status = "Использование: /provider codex|grok|dsh".into();
+                    self.status = "Использование: /provider codex|grok|dsh|mlai".into();
                 } else {
                     self.switch_provider(rest.to_ascii_lowercase());
                 }
@@ -6450,7 +6450,7 @@ impl Ui {
     }
 
     fn switch_provider(&mut self, provider: String) {
-        if !["codex", "grok", "dsh"].contains(&provider.as_str()) {
+        if !fractal_execution::model::PROVIDERS.contains(&provider.as_str()) {
             self.status = "Неизвестный CLI".into();
             return;
         }

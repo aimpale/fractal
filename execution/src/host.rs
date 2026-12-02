@@ -1144,7 +1144,7 @@ impl Host {
             host_epoch: self.epoch,
             phase: if live.phase.is_empty() { "detached".into() } else { live.phase.clone() },
             busy: live.busy() || live.cleanup_pending || session.is_some_and(|s| s.in_flight.is_some()),
-            ready: !live.cleanup_pending && live.connected && !live.catalog.models.is_empty(),
+            ready: !live.cleanup_pending && live.connected && (!live.catalog.models.is_empty() || matches!(live.binding_provider.as_str(), "dsh" | "mlai")),
             observed_at: now_ms(),
             cause: safe_cause(live),
             timings: live.timings.clone(),
@@ -3108,7 +3108,9 @@ impl Host {
         let session = self.state.session(session_id);
         let live = self.selected_live(session_id);
         let provider = session.map(|s| s.provider.as_str()).unwrap_or("");
-        let requested_mode = session.map(|s| s.dsh_launch_permission().unwrap_or(&s.requested_mode).to_string()).unwrap_or_default();
+        let requested_mode = session.map(|s| {
+            if s.provider == "mlai" { "ask" } else { s.dsh_launch_permission().unwrap_or(&s.requested_mode) }
+        }).unwrap_or_default().to_string();
         let modes = if let Some(live) = live {
             if !live.modes.is_empty() {
                 live.modes.clone()
@@ -4953,7 +4955,7 @@ impl Host {
         }
         // dsh reports no model catalogue by contract: its binding event is the
         // readiness fact, and it creates its own native id on the first prompt.
-        if models_empty && provider != "dsh" {
+        if models_empty && !matches!(provider.as_str(), "dsh" | "mlai") {
             if let Some(live) = self.live.get_mut(session_id) {
                 live.status = "Ожидание реального каталога модели; отправка не выполнена".into();
             }
@@ -4979,7 +4981,7 @@ impl Host {
         let Some(queued) = self.live.get_mut(session_id).and_then(|l| l.queued.take()) else {
             return Ok(());
         };
-        let model = if provider == "dsh" {
+        let model = if matches!(provider.as_str(), "dsh" | "mlai") {
             // The headless adapter takes no model selector and reports no
             // catalogue; its own selection passes through and nothing is
             // invented here.
@@ -5480,6 +5482,7 @@ fn provider_display(provider: &str) -> &'static str {
     match provider {
         "grok" => "GROK",
         "dsh" => "DSH",
+        "mlai" => "ML.AI",
         _ => "CODEX",
     }
 }
@@ -5488,6 +5491,7 @@ fn provider_label(provider: &str) -> &'static str {
     match provider {
         "grok" => "Grok",
         "dsh" => "DSH",
+        "mlai" => "ML.AI",
         _ => "Codex",
     }
 }
@@ -7882,7 +7886,7 @@ impl Host {
                     // dsh has no long-lived handshake: the binding event is its
                     // readiness fact, and its own native id arrives only with
                     // the first explicit prompt.
-                    if live.binding_provider == "dsh" {
+                    if matches!(live.binding_provider.as_str(), "dsh" | "mlai") {
                         live.phase = if live.busy() { "busy".into() } else { "ready".into() };
                         live.connected = true;
                         if !live.busy() { live.idle_since = Some(Instant::now()); }
@@ -7926,6 +7930,7 @@ impl Host {
                 // A prepared Codex→dsh switch has no inbound native address:
                 // the first id dsh reports is its own, so it is authoritative
                 // on arrival rather than provisional.
+                let mlai_session = self.live.get(session_id).is_some_and(|live| live.binding_provider == "mlai");
                 let unbound_switch = self.live.get(session_id).is_some_and(|live| live.binding_provider == "dsh")
                     && self.state.session(session_id).is_some_and(|session| {
                         session.switch_origin.is_some() && session.native_session_id.is_none()
@@ -7946,7 +7951,7 @@ impl Host {
                         }
                     }
                     if replaced || target.native_session_id.is_none() {
-                        target.native_binding_provisional = !unbound_switch;
+                        target.native_binding_provisional = !(unbound_switch || mlai_session);
                     }
                     target.native_session_id = Some(native_id.clone());
                     // The new route confirmed its own native id: the prepared

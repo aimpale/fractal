@@ -2439,6 +2439,7 @@ fn provider_mapping_is_opaque_and_stable() {
     assert_eq!(provider_index("codex"), 0);
     assert_eq!(provider_index("grok"), 1);
     assert_eq!(provider_index("dsh"), 2);
+    assert_eq!(provider_index("mlai"), 3);
     assert_eq!(provider_index("unknown"), 0);
 }
 

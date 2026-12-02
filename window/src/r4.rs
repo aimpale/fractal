@@ -83,11 +83,11 @@ fn activity_work(entry: &ChoiceEntry) -> WorkItem {
 fn rows<T: Clone + 'static>(m: ModelRc<T>) -> Vec<T> { m.iter().collect() }
 
 pub fn provider_label(p: &str) -> &'static str {
-    match p { "grok" => "Grok", "dsh" => "DeepSeek (dsh)", _ => "Codex" }
+    match p { "grok" => "Grok", "dsh" => "DeepSeek (dsh)", "mlai" => "ML.AI", _ => "Codex" }
 }
-fn tab_label(p: &str) -> &'static str { match p { "grok" => "Grok", "dsh" => "DeepSeek", _ => "Codex" } }
+fn tab_label(p: &str) -> &'static str { match p { "grok" => "Grok", "dsh" => "DeepSeek", "mlai" => "ML.AI", _ => "Codex" } }
 fn provider_short(p: &str) -> &'static str {
-    match p { "grok" => "grok", "dsh" => "deepseek", _ => "codex" }
+    match p { "grok" => "grok", "dsh" => "deepseek", "mlai" => "mlai", _ => "codex" }
 }
 
 // Exact alacritty Flags bit positions. The producer sends the original u16
@@ -528,7 +528,7 @@ pub fn project(ui: &AppWindow) {
             efforts.iter().map(|m| m.id.to_string()).collect::<Vec<_>>(), model_id, effort_id, ui.get_model_choice_state(), ui.get_effort_choice_state());
         if sig != st.choices {
             st.choices = sig;
-            cs.set_providers(model(["codex", "grok", "dsh"].iter().map(|id| Choice { id: ss(provider_short(id)), title: ss(provider_label(id)),
+            cs.set_providers(model(fractal_execution::model::PROVIDERS.iter().map(|id| Choice { id: ss(provider_short(id)), title: ss(provider_label(id)),
                 detail: ss("родной CLI · статус входа неизвестен"), enabled: true }).collect()));
             cs.set_models(model(models.iter().map(choice).collect()));
             cs.set_efforts(model(efforts.iter().map(choice).collect()));
@@ -538,6 +538,7 @@ pub fn project(ui: &AppWindow) {
         let label_of = |list: &[ChoiceEntry], id: &str, state: SharedString, empty: &str| -> SharedString {
             if let Some(e) = list.iter().find(|e| e.id.as_str() == id) { return if e.title.is_empty() { e.id.clone() } else { e.title.clone() }; }
             if !id.is_empty() { return ss(id); }
+            if provider == "mlai" && list.is_empty() { return ss(&format!("{empty} · из профиля ML.AI")); }
             if provider == "dsh" && list.is_empty() { return ss(&format!("{empty} · из профиля dsh")); }
             if state.as_str() == "ready" { ss(empty) } else { ss(&format!("{empty} · каталог не получен")) }
         };
@@ -593,6 +594,7 @@ pub fn project(ui: &AppWindow) {
         if provider == "dsh" && !terminal && !preset.is_empty() {
             live_status.push_str(&format!(" · Права запуска dsh: {preset}/never"));
         }
+        if provider == "mlai" && !terminal { live_status.push_str(" · ML.AI Ask: ответы и чтение"); }
         cs.set_status_live(ss(&live_status));
         let (context_known, context_percent) = context_projection(ui.get_context_known(), ui.get_context());
         cs.set_context_known(context_known);
@@ -606,7 +608,7 @@ pub fn project(ui: &AppWindow) {
             Choice { id: ss("compact"), title: ss("Сжать контекст (/compact)"), detail: ss(if compact.is_some() { "Родная команда CLI: сожмёт историю в изложение. Лента остаётся." } else { "Родной /compact этот CLI не объявил." }), enabled: can && compact.is_some() },
             Choice { id: ss("clear"), title: ss("Очистить контекст (/clear)…"), detail: ss(if clear.is_some() { "Родная команда CLI: контекст начнётся заново в этой вкладке. Сессия не удаляется." } else { "Родной /clear этот CLI не объявил — начните новую беседу (Ctrl+T)." }), enabled: can && clear.is_some() },
         ]));
-        cs.set_slash_source(ss(match provider.as_str() { "grok" => "grok", "dsh" => "dsh", _ => "codex" }));
+        cs.set_slash_source(ss(match provider.as_str() { "grok" => "grok", "dsh" => "dsh", "mlai" => "mlai", _ => "codex" }));
 
         // ---- draft: facade -> composer only when the bridge changed it ----
         let draft = ui.get_draft().to_string();
@@ -665,8 +667,8 @@ pub fn project(ui: &AppWindow) {
             st.statics_done = true;
             sh.set_delete_available(false);
             sh.set_settings(model(settings_rows(sh.get_motion())));
-            sh.set_natives(model(["codex", "grok", "dsh"].iter().map(|id| ProviderRow { id: ss(provider_short(id)), title: ss(provider_label(id)),
-                detail: ss(&format!("{} · родной CLI", match *id { "grok" => "grok", "dsh" => "dsh", _ => "codex" })), state: ss(""), status: ss("статус неизвестен") }).collect()));
+            sh.set_natives(model(fractal_execution::model::PROVIDERS.iter().map(|id| ProviderRow { id: ss(provider_short(id)), title: ss(provider_label(id)),
+                detail: ss(&format!("{} · родной CLI", match *id { "grok" => "grok", "dsh" => "dsh", "mlai" => "mlai", _ => "codex" })), state: ss(""), status: ss("статус неизвестен") }).collect()));
             sh.set_aggregators(model(Vec::new()));
             sh.set_agg_candidates(model(Vec::new()));
         }
@@ -865,7 +867,7 @@ pub fn bind(ui: &AppWindow) {
                 sh.set_sub_title(ss(provider_label(match id.as_str() { "deepseek" => "dsh", x => x })));
                 sh.set_sub_detail(ss("Родной CLI. Модели и усилие приходят из его фактического каталога."));
                 sh.set_sub_state(ss("")); sh.set_sub_status(ss("статус входа неизвестен — host не сообщает (запрос provider.status у Sol)"));
-                sh.set_sub_path(ss(match id.as_str() { "grok" => "grok", "deepseek" => "dsh", _ => "codex" })); sh.set_sub_payer(ss(""));
+                sh.set_sub_path(ss(match id.as_str() { "grok" => "grok", "deepseek" => "dsh", "mlai" => "mlai", _ => "codex" })); sh.set_sub_payer(ss(""));
                 sh.set_sub_rows(model(Vec::new()));
                 sh.set_settings_sub(ss(&format!("native:{id}")));
             }

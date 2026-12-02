@@ -133,7 +133,7 @@ export component SettingsPage inherits Rectangle {
     opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
     property <length> colw: min(root.width - 56px, 900px);
     property <string> sub: Shell.settings-sub;
-    property <bool> sub-native: sub == "native:codex" || sub == "native:grok" || sub == "native:deepseek";
+    property <bool> sub-native: sub == "native:codex" || sub == "native:grok" || sub == "native:deepseek" || sub == "native:mlai";
     property <bool> sub-agg: sub == "agg:openrouter" || sub == "agg:ollama";
     VerticalLayout { x: (root.width - root.colw) / 2; width: root.colw; spacing: 6px; padding-bottom: 16px;
         PageHead { title: "Настройки"; note: "Слева — разделы, справа — один раздел"; }

@@ -103,6 +103,27 @@ fn session_fixture() -> (ViewerFixture, AppWindow, String, String) {
 }
 
 #[test]
+fn mlai_picker_requests_a_separate_session_without_copying_codex_rights() {
+    let (fixture, ui, origin, _) = session_fixture();
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui, state.clone());
+    r4::bind(&ui);
+    state.borrow_mut().sync(&ui);
+    let chat = ui.global::<ChatState>();
+    let offered = chat.get_providers().iter().find(|row| row.id == "mlai" && row.enabled).unwrap();
+    assert_eq!(offered.title.as_str(), "ML.AI");
+    chat.invoke_provider_picked(offered.id);
+    let command = loop {
+        let event = fixture.server.incoming.recv_timeout(Duration::from_secs(3)).unwrap();
+        if let ServerIncoming::Command { command, .. } = event { break command; }
+    };
+    assert_eq!(command.op, OP_SESSION_CREATE);
+    assert_eq!(command.payload, serde_json::json!({"provider":"mlai","project_id":state.borrow().state.active_project}));
+    assert!(command.target.is_null());
+    assert_eq!(state.borrow().state.session(&origin).unwrap().native_session_id.as_deref(), Some("selected-codex-thread"));
+}
+
+#[test]
 fn picker_refusal_stays_with_its_source_after_a_tab_change() {
     let (fixture, ui, origin, neighbor) = session_fixture();
     let state = Rc::new(RefCell::new(fixture.ui));

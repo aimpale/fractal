@@ -368,7 +368,7 @@ fn code_suffix(code: Option<i32>) -> String {
 /// stored.
 pub fn safe_provider(provider: &str) -> String {
     match provider {
-        "codex" | "grok" | "dsh" => provider.to_string(),
+        "codex" | "grok" | "dsh" | "mlai" => provider.to_string(),
         _ => "native".to_string(),
     }
 }
@@ -378,6 +378,7 @@ fn provider_label(provider: &str) -> &'static str {
         "codex" => "Codex",
         "grok" => "Grok",
         "dsh" => "dsh",
+        "mlai" => "ML.AI",
         _ => "Native CLI",
     }
 }

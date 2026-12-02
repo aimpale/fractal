@@ -77,7 +77,7 @@ fn usage() {
          Commands:\n\
            host     --home DIR [--cwd DIR]            internal demand host (foreground)\n\
            status   --home DIR [--json]               live host or offline read-only state inspection\n\
-           chat send --home DIR --text TEXT|--text-file FILE [--session ID|--provider codex|grok|dsh]\n\
+           chat send --home DIR --text TEXT|--text-file FILE [--session ID|--provider codex|grok|dsh|mlai]\n\
                      [--project DIR] [--model ID] [--effort ID] [--request-id ID] [--wait-secs N]\n\
            chat history --home DIR --session ID [--cursor-file FILE]   bounded JSON page and next cursor\n\
            work start --home DIR --project DIR (--goal TEXT|--goal-file FILE)\n\
@@ -453,7 +453,7 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     let mut view:fractal_execution::presentation::SessionView=serde_json::from_value(request(&client,OP_SESSION_INSPECT,target.clone(),json!({}),None,Duration::from_secs(10))?.receipt.result)
         .map_err(|e|CliError::new(format!("session inspect: {e}")))?;
     let choose_model = value(args,"--model").is_some() || value(args,"--effort").is_some();
-    if choose_model || session.provider == "dsh" {
+    if choose_model || matches!(session.provider.as_str(), "dsh" | "mlai") {
         request(&client,OP_SESSION_PREPARE,target.clone(),json!({"prewarm_others":false}),None,Duration::from_secs(10))?;
     }
     if choose_model {

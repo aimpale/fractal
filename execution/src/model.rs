@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROVIDERS: [&str; 3] = ["codex", "grok", "dsh"];
+pub const PROVIDERS: [&str; 4] = ["codex", "grok", "dsh", "mlai"];
 pub const STATE_VERSION: u32 = 4;
 pub const MODE_CHAT: &str = "chat";
 pub const MODE_CODEX_DSH_PRIVATE_V1: &str = "codex-dsh-private-v1";
