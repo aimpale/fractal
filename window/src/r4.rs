@@ -980,6 +980,8 @@ pub fn bind(ui: &AppWindow) {
     } }); }
     { let w = ui.as_weak(); cs.on_feed_act(move |act, r| { if let Some(ui) = w.upgrade() {
         match act.as_str() {
+            "issue-proposal" => ui.invoke_decide_proposal(r, "issue".into()),
+            "decline-proposal" => ui.invoke_decide_proposal(r, "decline".into()),
             "permission" => ui.invoke_permission_option(r),
             "work" => {
                 let key = format!("w{r}");

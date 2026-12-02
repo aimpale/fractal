@@ -377,7 +377,7 @@ component ChatPane inherits Rectangle {
             }
         }
         Rectangle { vertical-stretch: 1; clip: true;
-        feed := Feed { visible: !ChatState.term-inline; x: 0; y: 0; width: parent.width; height: parent.height; items: ChatState.feed; column: root.colw - 16px;
+        feed := Feed { visible: !ChatState.term-inline; x: 0; y: 0; width: parent.width; height: parent.height; items: ChatState.feed; offer: ChatState.offer; column: root.colw - 16px;
             empty-hint: ChatState.empty; empty-mark: @image-url("../assets/brand/fractal-mark-ds.svg"); live: ChatState.mode == "running"; empty-title: "Новая беседа"; empty-body: "Проект не обязателен. Выберите исполнителя и модель под строкой ввода — или просто напишите.";
             toggle(i) => { ChatState.feed-toggle(i); } act(a, r) => { ChatState.feed-act(a, r); } }
             if ChatState.term-inline: TermView { x: (parent.width - root.colw) / 2 + 8px; y: 6px; width: root.colw - 16px; height: parent.height - 12px; }
@@ -606,6 +606,7 @@ export component AppWindow inherits Window {
     callback decision-action(string, string, string); // session, request, kind:operation | open
     callback recheck-native();
     callback restart-native(string, string);
+    callback decide-proposal(string, string);
     callback terminal-open-native(bool); // true requests the native command menu after the explicit TUI action
     callback terminal-emergency();   // r4 session menu "Открыть в терминале (аварийно)"
     callback terminal-reclaim();     // r4 "Вернуть управление"

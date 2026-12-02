@@ -1,5 +1,5 @@
 import { Choice } from "widgets.slint";
-import { FeedItem } from "feed.slint";
+import { FeedItem, DelegationOffer } from "feed.slint";
 
 export struct TabInfo { id: int, kind: string, provider: string, title: string, note: string }
 export struct NavItem { id: string, title: string, detail: string, kind: string, active: bool, state: string }
@@ -55,6 +55,7 @@ export struct TermSpan {
 // Everything that belongs to the active chat tab. Rust swaps it on tab change.
 export global ChatState {
     in-out property <[FeedItem]> feed;
+    in-out property <DelegationOffer> offer;
     in-out property <string> title;
     in-out property <string> subtitle;
     in-out property <string> provider-id;

@@ -675,6 +675,42 @@ fn recovery_confirmation_cannot_rebind_another_thread_after_focus_changes() {
     assert!(f.commands.lock().unwrap().is_empty());
 }
 
+#[test]
+fn addressed_proposal_in_the_feed_uses_the_shown_session_and_current_binding() {
+    Headless::install();
+    let mut f = ViewerFixture::new();
+    let _recorder = f.record_commands();
+    let session_id = f.ui.active_id().unwrap();
+    let project = f.ui.state.project_of_session(&session_id).unwrap().clone();
+    let session = f.ui.state.session_mut(&session_id).unwrap();
+    session.native_session_id = Some("parent-thread".into());
+    session.delegation_proposal = Some(serde_json::from_value(serde_json::json!({
+        "id":"proposal-1", "goal":"Сверить файл", "criteria":"Проверяемая сумма", "status":"pending",
+        "project_root":project.path, "project_id":project.id, "native_thread_id":"parent-thread",
+        "native_turn_id":"turn-1", "attempt_id":"attempt-1","call_id":"call-1",
+        "context_generation":session.context_generation, "config_revision":session.config_revision
+    })).unwrap());
+    let card = f.ui.current_offer(Some(&session_id));
+    assert_eq!(card.goal, "Сверить файл");
+    assert_eq!(card.criteria, "Проверяемая сумма");
+    assert_eq!(card.project.as_str(), project.path.as_str());
+    assert!(card.can_issue && card.can_decline);
+    f.ui.decide_proposal("another-proposal", "issue");
+    assert!(f.commands.lock().unwrap().is_empty());
+
+    f.ui.decide_proposal("proposal-1", "issue");
+    wait_for_command_count(&f.commands, 1);
+    let command = f.commands.lock().unwrap()[0].clone();
+    assert_eq!(command.op, fractal_execution::protocol::OP_WORK_PROPOSAL_DECIDE);
+    assert_eq!(command.target["session_id"], session_id.as_str());
+    assert_eq!(command.payload, serde_json::json!({"proposal_id":"proposal-1","decision":"issue"}));
+
+    f.ui.state.session_mut(&session_id).unwrap().native_session_id = Some("new-thread".into());
+    assert!(!f.ui.current_offer(Some(&session_id)).can_decline);
+    f.ui.decide_proposal("proposal-1", "decline");
+    assert_eq!(f.commands.lock().unwrap().len(), 1);
+}
+
 struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
 struct CommandRecorder {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,

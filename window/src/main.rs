@@ -2667,6 +2667,60 @@ impl Ui {
         };
     }
 
+    fn current_offer(&self, selected: Option<&str>) -> DelegationOffer {
+        let Some(session) = selected.and_then(|id| self.state.session(id)) else {
+            return DelegationOffer::default();
+        };
+        let Some(offer) = session.delegation_proposal.as_ref() else {
+            return DelegationOffer::default();
+        };
+        let current = session.provider == "codex"
+            && session.native_session_id.as_deref() == Some(offer.native_thread_id.as_str())
+            && session.context_generation == offer.context_generation
+            && session.config_revision == offer.config_revision
+            && self.state.project_of_session(&session.id).is_some_and(|p| p.id == offer.project_id);
+        let pending = current && offer.status == "pending";
+        let held = self.session_is_busy(&session.id) || self.desk.runtime_face(&session.id, self.client.host_epoch)
+            .is_some_and(|runtime| runtime.scope_hold_reason.is_some());
+        let stage = match offer.status.as_str() {
+            "pending" if !current => "предложение относится к прежней привязке",
+            "pending" if held => "выдача ожидает освобождения основного",
+            "pending" => "предложение поручения",
+            "issuing" => "идёт выдача поручения",
+            "issued" => "поручение выдано",
+            "declined" => "предложение отклонено",
+            "stale" => "условия предложения изменились",
+            _ => "исход выдачи не подтверждён",
+        };
+        DelegationOffer {
+            id: offer.id.clone().into(),
+            goal: offer.goal.clone().into(),
+            criteria: offer.criteria.clone().into(),
+            project: offer.project_root.clone().into(),
+            stage: stage.into(),
+            can_issue: pending && !held,
+            can_decline: pending,
+        }
+    }
+
+    fn decide_proposal(&mut self, proposal_id: &str, decision: &str) {
+        let Some(session) = self.active_id() else { return; };
+        let offer = self.current_offer(Some(&session));
+        let allowed = match decision {
+            "issue" => offer.can_issue,
+            "decline" => offer.can_decline,
+            _ => false,
+        };
+        if !allowed || offer.id.is_empty() || offer.id != proposal_id {
+            self.status = "Условия поручения изменились. Проверьте предложение в исходной беседе.".into();
+            return;
+        }
+        if let Err(reason) = self.command(fractal_execution::protocol::OP_WORK_PROPOSAL_DECIDE, serde_json::json!({"session_id": session}),
+            serde_json::json!({"proposal_id": proposal_id, "decision": decision})) {
+            self.status = reason;
+        }
+    }
+
     fn selected_project_id(&self) -> Option<String> {
         let Some(id) = self.active_id() else { return self.desk.selected_project.clone(); };
         self.session_projects.get(&id).cloned().unwrap_or_else(|| {
@@ -7124,6 +7178,8 @@ impl Ui {
         let chat = ui.global::<ChatState>();
         chat.set_missing_native_session(missing_session.into());
         chat.set_missing_native_thread(missing_thread.into());
+        let offer = self.current_offer(selected.as_deref());
+        if chat.get_offer() != offer { chat.set_offer(offer); }
         self.busy = selected.as_deref().is_some_and(|id| self.session_is_busy(id));
         self.stopping = selected.as_deref().is_some_and(|id| self.desk.stop_pending(id));
         self.connected = selected.as_ref().is_some_and(|id| self.snapshot.connected_sessions.contains(id));
@@ -7588,6 +7644,17 @@ fn parse_arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_decide_proposal(move |proposal, decision| {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.decide_proposal(proposal.as_str(), decision.as_str());
+                state.sync(&ui);
+            }
+        });
+    }
     {
         let weak = ui.as_weak();
         let state = state.clone();

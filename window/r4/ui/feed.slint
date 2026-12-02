@@ -5,6 +5,8 @@ export struct DiffRow { sign: string, text: string, old: int, new: int }
 // One row of a turn. A turn = head + quiet process + analysis + answer + tools/diff.
 export struct FeedItem { kind: string, title: string, body: string, meta: string, open: bool, lines: [DiffRow], action: string, link: string, adds: int, dels: int, options: [Choice] }
 
+export struct DelegationOffer { id: string, goal: string, criteria: string, project: string, stage: string, can-issue: bool, can-decline: bool }
+
 component Para inherits Text {
     in property <length> max-w;
     max-width: root.max-w; min-width: 0px;
@@ -16,6 +18,7 @@ component Para inherits Text {
 
 export component Feed inherits Flickable {
     in property <[FeedItem]> items;
+    in property <DelegationOffer> offer;
     in property <length> column: min(root.width - 48px, 780px);
     in property <bool> empty-hint: false;
     in property <bool> live: false;          // r4: a turn is being written -> quiet caret after the last row
@@ -209,6 +212,19 @@ export component Feed inherits Flickable {
                 Hair { }
                 Caption { text: it.title; font-size: 11.5px; horizontal-stretch: 0; color: Palette.tertiary; }
                 Hair { }
+            }
+        }
+        if root.offer.id != "": VerticalLayout {
+            spacing: 5px; padding-top: 12px; padding-bottom: 8px;
+            Caption { text: "Codex · " + root.offer.stage; }
+            Para { text: root.offer.goal; max-w: root.column; }
+            if root.offer.criteria != "": Para { text: "Критерий: " + root.offer.criteria; max-w: root.column; }
+            if root.offer.project != "": Para { text: "dsh · разрешается запись в папке " + root.offer.project; max-w: root.column; font-size: 13px; }
+            if root.offer.can-decline: HorizontalLayout {
+                alignment: start; spacing: 8px;
+                Btn { label: "Выдать dsh"; enabled: root.offer.can-issue; kind: "strong";
+                    activated => { root.act("issue-proposal", root.offer.id); } }
+                Btn { label: "Отклонить"; kind: "soft"; activated => { root.act("decline-proposal", root.offer.id); } }
             }
         }
         // r4: streaming caret (soft pulse, ~1.1s period; solid when motion is off).
