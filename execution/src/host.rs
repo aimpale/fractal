@@ -36,7 +36,7 @@ use crate::protocol::{
     OP_CHAT_NATIVE, OP_CHAT_PERMISSION, OP_CHAT_SEND, OP_CHAT_STOP, OP_DRAFT_SET, OP_HISTORY,
     OP_MEMORY_RULE, OP_MEMORY_STATE, OP_PROJECT_CREATE, OP_PROJECT_ENSURE, OP_PROJECT_LIST, OP_PROVIDER_STATUS, OP_SESSION_CLOSE,
     OP_SESSION_CONTINUE, OP_SESSION_CREATE, OP_SESSION_INSPECT, OP_SESSION_LIST,
-    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SESSION_SWITCH_PROVIDER, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
+    OP_SESSION_PREPARE, OP_SESSION_SELECT, OP_SESSION_SWITCH_PROVIDER, OP_SESSION_RESTART_NATIVE, OP_SHUTDOWN, OP_SNAPSHOT, OP_TERMINAL_LEASE,
     OP_TERMINAL_OPEN, OP_TERMINAL_ATTACH, OP_TERMINAL_SNAPSHOT, OP_TERMINAL_WRITE, OP_TERMINAL_RESIZE, OP_TERMINAL_CLOSE,
     OP_TERMINAL_BACKGROUND, OP_TERMINAL_TERMINATE, OP_WINDOW_CLOSE,
     OP_VIEWER_SAVE, OP_WORK_INSPECT, OP_WORK_READ,
@@ -241,6 +241,7 @@ struct LiveSession {
     connection_epoch: u64,
     native_epoch: u64,
     backend_started: bool,
+    native_restart_pending: bool,
     catalog: CatalogView,
     queued: Option<QueuedPrompt>,
     turn: TurnState,
@@ -466,6 +467,7 @@ impl LiveSession {
             connection_epoch: 0,
             native_epoch: 0,
             backend_started: false,
+            native_restart_pending: false,
             catalog: CatalogView::default(),
             queued: None,
             turn: TurnState::default(),
@@ -1600,6 +1602,7 @@ impl Host {
             OP_SESSION_PREPARE => self.command_prepare(&command),
             OP_SESSION_CONTINUE => self.command_continue(&command),
             OP_SESSION_SWITCH_PROVIDER => self.command_switch_provider(&command),
+            OP_SESSION_RESTART_NATIVE => self.command_restart_native(&command),
             OP_VIEWER_SAVE => self.command_viewer_save(&command),
             OP_DRAFT_SET => self.command_draft(&command),
             OP_CHAT_SEND => self.command_chat_send(&command),
@@ -1880,7 +1883,19 @@ impl Host {
         if session.is_work() {
             return CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "coordinated session keeps its owner; ordinary warm was not started");
         }
-        if let Err(error) = self.ensure_backend(&id) {
+        let recheck = command.payload.get("recheck_native_id");
+        if let Some(expected) = recheck {
+            if session.provider != "codex" || expected.as_str().is_none_or(str::is_empty)
+                || expected.as_str() != session.native_session_id.as_deref() {
+                return self.reject(command, "stale_binding", "the native conversation address has changed");
+            }
+        }
+        if session.context_lost_reason == "codex_rollout_missing" && recheck.is_none() {
+            let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "Файл беседы отсутствует. Ожидается выбор пользователя.");
+            receipt.result = serde_json::json!({"prepared":[],"cause":"codex_rollout_missing","sent":false});
+            return receipt;
+        }
+        if let Err(error) = self.ensure_backend_for_binding(&id, false) {
             return self.reject(command, "native_unavailable", error);
         }
         let mut prepared=vec![id.clone()];let mut omitted=Vec::new();
@@ -2179,6 +2194,44 @@ impl Host {
             .and_then(|session| session.switch_origin.as_ref())
             .map(|origin| origin.continuation.as_str())
             .unwrap_or("")
+    }
+
+    fn command_restart_native(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(id) = session_id_from(command) else {
+            return self.reject(command, "invalid_argument", "session_id missing");
+        };
+        let Some(session) = self.state.session(&id) else {
+            return self.reject(command, "not_found", "session not found");
+        };
+        let expected = command.payload.get("expected_native_id").and_then(|v| v.as_str());
+        if expected.is_none_or(str::is_empty) || expected != session.native_session_id.as_deref() {
+            return self.reject(command, "stale_binding", "the native conversation address has changed");
+        }
+        if command.payload.get("confirm_new_context").and_then(|v| v.as_bool()) != Some(true)
+            || session.is_work() || session.provider != "codex" || session.context_lost_reason != "codex_rollout_missing" {
+            return self.reject(command, "not_available", "a confirmed missing Codex conversation and explicit consent are required");
+        }
+        if session.in_flight.is_some()
+            || self.state.works.iter().any(|w| w.session_id == id && w.terminal_at_ms.is_none())
+            || self.retained.get(&id).is_some_and(|owner| owner.owned_scope_unresolved())
+            || self.live.get(&id).is_some_and(|l| l.busy() || l.backend.is_some() || l.native_restart_pending
+                || l.input_lease != "gui" || l.e1_fence.is_closing()) {
+            return self.reject(command, "busy", "the current native binding is in use");
+        }
+        if !self.current_client_valid_for(&id) {
+            return self.reject(command, "stale_client", "input belongs to another GUI client");
+        }
+        if let Err(error) = self.bind_gui_owner(&id) {
+            return self.reject(command, "lease_held", error);
+        }
+        // Keep the durable address until thread/start confirms a new native ID.
+        if let Err(error) = self.ensure_backend_for_binding(&id, true) {
+            return self.reject(command, "native_unavailable", error);
+        }
+        if let Some(live) = self.live.get_mut(&id) { live.native_restart_pending = true; }
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1), "Подготовка нового контекста Codex в этой вкладке.");
+        receipt.result = serde_json::json!({"session_id":id,"binding":"preparing","sent":false});
+        receipt
     }
 
     fn command_switch_provider(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -2515,6 +2568,13 @@ fn request_id_key(record: &ReceiptRecord) -> &str {
 
 impl Host {
     fn ensure_backend(&mut self, session_id: &str) -> Result<(), String> {
+        if self.state.session(session_id).is_some_and(|s| s.context_lost_reason == "codex_rollout_missing") {
+            return Err("codex_rollout_missing".into());
+        }
+        self.ensure_backend_for_binding(session_id, false)
+    }
+
+    fn ensure_backend_for_binding(&mut self, session_id: &str, restart_missing: bool) -> Result<(), String> {
         if self.live.get(session_id).is_some_and(|l|l.cleanup_pending) {
             return Err("the old possibly-sent actor still owns cleanup; inspect or stop that exact attempt".into());
         }
@@ -2583,7 +2643,7 @@ impl Host {
         // A provisional empty thread has no rollout to resume. Start a fresh
         // provisional thread lazily on the first ordinary Send instead of
         // turning `no rollout found` into codex_resume_unconfirmed.
-        let resume = if session.native_binding_provisional { None } else { session.native_session_id.clone() };
+        let resume = if restart_missing || session.native_binding_provisional { None } else { session.native_session_id.clone() };
         let warm=self.warm.remove(&session.provider).filter(|w|w.cwd==cwd&&w.executable==executable&&w.profile==profile);
         let mut warmed=None;
         let (backend,rx)=if let Some(w)=warm {
@@ -2706,6 +2766,7 @@ impl Host {
             live.events = None;
             live.connected = false;
             live.backend_started = false;
+            live.native_restart_pending = false;
             live.permissions.clear();
             live.permission_replies.clear();
             live.catalog = CatalogView::default();
@@ -4519,6 +4580,9 @@ impl Host {
         };
         if session.is_work() {
             return self.reject(command, "unsupported", "coordinated work session does not accept ordinary chat input; start a new work");
+        }
+        if session.provider == "codex" && session.context_lost_reason == "codex_rollout_missing" {
+            return self.reject(command, "codex_rollout_missing", "Восстановите беседу или подтвердите новый контекст. Черновик сохранён.");
         }
         // The live-chat route is refused at admission, not left waiting for a
         // catalog that no actor will ever deliver.
@@ -7809,6 +7873,14 @@ impl Host {
                 true
             }
             NativeEvent::SessionReady { native_id } => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if live.native_restart_pending && self.state.session(session_id)
+                        .is_some_and(|s| s.native_session_id.as_deref() == Some(&native_id)) {
+                        self.drop_backend(session_id);
+                        return false;
+                    }
+                    live.native_restart_pending = false;
+                }
                 // A prepared Codex→dsh switch has no inbound native address:
                 // the first id dsh reports is its own, so it is authoritative
                 // on arrival rather than provisional.
@@ -8027,6 +8099,22 @@ impl Host {
                     crate::delegation::remember_tool(&mut live.turn.tools, record);
                     live.status = "Инструмент".into();
                 }
+                true
+            }
+            NativeEvent::CodexResumeFailed { native_id, reason } => {
+                let Some(session) = self.state.session_mut(session_id) else { return false };
+                if session.provider != "codex" || session.native_session_id.as_deref() != Some(&native_id) { return false; }
+                if reason == crate::backend::CodexResumeFailure::RolloutMissing {
+                    session.context_lost_reason = "codex_rollout_missing".into();
+                } else if session.context_lost_reason == "codex_rollout_missing" {
+                    session.context_lost_reason.clear();
+                }
+                // A prompt still held in the local queue never reached turn/start.
+                // Other attempts retain their own terminal or unknown evidence.
+                if let Some(queued) = self.live.get_mut(session_id).and_then(|l| l.queued.take()) {
+                    self.fail_queued_before_send(session_id, &queued, "failed", reason.detail());
+                }
+                self.dirty = true;
                 true
             }
             NativeEvent::Error(text) => {

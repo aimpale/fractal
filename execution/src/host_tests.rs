@@ -7374,3 +7374,69 @@ fn retain_backend_refuses_an_unsettled_prior_owner_instead_of_replacing_it() {
         "the refused replacement killed the current binding");
     assert!(f.spawned.lock().unwrap().is_empty(), "no actor was built over the refused binding");
 }
+
+#[test]
+fn missing_resume_restores_only_the_current_unsent_draft_and_quiets_automatic_prepare() {
+    for newer_edit in [false, true] {
+        let mut f = Fixture::new();
+        let id = f.attached_primary();
+        f.host.live.get_mut(&id).unwrap().connected = false;
+        working_attachment_draft(&mut f, &id, "held locally");
+        assert_eq!(working_attachment_send(&mut f, &id, "held locally", vec![]).outcome, "accepted");
+        if newer_edit { working_attachment_draft(&mut f, &id, "subsequent edit"); }
+        f.host.apply_native(&id, NativeEvent::CodexResumeFailed {
+            native_id:"thread-a".into(), reason:crate::backend::CodexResumeFailure::RolloutMissing,
+        });
+        f.host.apply_native(&id, NativeEvent::Disconnected("rollout missing".into()));
+        let s = f.host.state.session(&id).unwrap();
+        assert_eq!(s.context_lost_reason,"codex_rollout_missing");
+        assert_eq!(s.native_session_id.as_deref(),Some("thread-a"));
+        assert_eq!(s.draft,if newer_edit { "subsequent edit" } else { "held locally" });
+        assert!(s.in_flight.is_none());
+        let target = serde_json::json!({"session_id":id});
+        let passive = f.command("passive", OP_SESSION_PREPARE, target.clone(), serde_json::json!({}));
+        assert_eq!(f.host.handle_command(passive).receipt.result["sent"], false);
+        assert!(f.spawned.lock().unwrap().is_empty());
+        let recheck = f.command("manual", OP_SESSION_PREPARE, target, serde_json::json!({"recheck_native_id":"thread-a"}));
+        assert_eq!(f.host.handle_command(recheck).receipt.outcome, "accepted");
+        let spawned = f.spawned.lock().unwrap();
+        assert_eq!(spawned.len(),1);
+        assert!(matches!(spawned[0].try_recv(),Ok(NativeCommand::Connect { resume:Some(old), .. }) if old=="thread-a"));
+        assert!(matches!(spawned[0].try_recv(),Err(TryRecvError::Empty)));
+    }
+}
+
+#[test]
+fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
+    let mut f = Fixture::new();
+    let id = f.attached_primary();
+    f.host.drop_backend(&id);
+    let s = f.host.state.session_mut(&id).unwrap();
+    s.context_lost_reason = "codex_rollout_missing".into();
+    s.draft = "keep this edit".into();
+    let op = |f: &Fixture, request: &str, expected: &str, confirm: bool| f.command(
+        request, "session.restart_native", serde_json::json!({"session_id": &id}),
+        serde_json::json!({"expected_native_id":expected,"confirm_new_context":confirm}),
+    );
+    let stale = f.host.handle_command(op(&f,"stale-restart","different",true)).receipt;
+    assert_ne!(stale.outcome, "accepted");
+    let unconfirmed = f.host.handle_command(op(&f,"unconfirmed-restart","thread-a",false)).receipt;
+    assert_ne!(unconfirmed.outcome, "accepted");
+    let ready = f.host.handle_command(op(&f,"explicit-restart","thread-a",true)).receipt;
+    assert_eq!(ready.outcome, "accepted", "{ready:?}");
+    assert_eq!(f.host.state.session(&id).unwrap().native_session_id.as_deref(), Some("thread-a"));
+    assert_eq!(f.host.state.session(&id).unwrap().draft, "keep this edit");
+    {
+        let spawned = f.spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1);
+        assert!(matches!(spawned[0].try_recv(), Ok(NativeCommand::Connect { resume: None, .. })));
+        assert!(matches!(spawned[0].try_recv(), Err(TryRecvError::Empty)));
+    }
+    f.host.apply_native(&id, NativeEvent::SessionReady {native_id:"new-native".into()});
+    let s = f.host.state.session(&id).unwrap();
+    assert_eq!(s.native_session_id.as_deref(),Some("new-native"));
+    assert!(s.native_thread_history.iter().any(|id|id=="thread-a"));
+    assert!(s.native_binding_provisional && s.context_lost_reason.is_empty());
+    assert_eq!(s.draft,"keep this edit");
+    assert!(s.in_flight.is_none());
+}

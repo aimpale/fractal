@@ -133,6 +133,7 @@ pub enum Event {
     SessionReady {
         native_id: String,
     },
+    CodexResumeFailed { native_id: String, reason: CodexResumeFailure },
     AssistantStart {
         id: String,
     },
@@ -1219,7 +1220,7 @@ enum Pending {
     CodexInit,
     CodexAccount,
     CodexModels,
-    CodexThread,
+    CodexThread { resume: Option<String> },
     CodexTurn,
     CodexInterrupt,
 }
@@ -1295,8 +1296,6 @@ struct Codex {
     actual_model: String,
     actual_effort: String,
     resume: Option<String>,
-    resume_attempted: bool,
-    resume_fallback_done: bool,
     models: Vec<ModelChoice>,
     model_efforts: HashMap<String, Vec<Choice>>,
     permissions: HashMap<String, PermissionEntry>,
@@ -1829,8 +1828,6 @@ fn start_live(
                 actual_model: String::new(),
                 actual_effort: String::new(),
                 resume,
-                resume_attempted: false,
-                resume_fallback_done: false,
                 models: Vec::new(),
                 model_efforts: HashMap::new(),
                 permissions: HashMap::new(),
@@ -3272,7 +3269,8 @@ fn pending_label(p: &Pending) -> String {
         Pending::CodexInit => "initialize",
         Pending::CodexAccount => "account/read",
         Pending::CodexModels => "model/list",
-        Pending::CodexThread => "thread/start|resume",
+        Pending::CodexThread { resume: Some(_) } => "thread/resume",
+        Pending::CodexThread { resume: None } => "thread/start",
         Pending::CodexTurn => "turn/start",
         Pending::CodexInterrupt => "turn/interrupt",
     }
@@ -3283,7 +3281,7 @@ fn pending_stage(p: &Pending) -> DiagStage {
     match p {
         Pending::CodexInit | Pending::CodexAccount => DiagStage::Handshake,
         Pending::CodexModels => DiagStage::Catalog,
-        Pending::CodexThread => DiagStage::Session,
+        Pending::CodexThread { .. } => DiagStage::Session,
         Pending::CodexTurn | Pending::CodexInterrupt => DiagStage::Turn,
     }
 }
@@ -3328,8 +3326,41 @@ fn is_auth_error(err: &Value, code: Option<i32>) -> bool {
     matches!(kind, Some("unauthorized"))
 }
 
-/// Only a bounded integer is taken from a protocol error. The arbitrary
-/// `message`/`data`/`additionalDetails` strings are deliberately not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum CodexResumeFailure {
+    RolloutMissing,
+    ProviderUnavailable,
+    Unconfirmed,
+}
+
+impl CodexResumeFailure {
+    fn from_rpc(native_id: &str, err: &Value) -> Self {
+        if safe_rpc_code(err) != Some(-32600) { return Self::Unconfirmed; }
+        let message = err.get("message").and_then(Value::as_str).unwrap_or("");
+        if uuid::Uuid::parse_str(native_id).is_ok()
+            && message.strip_prefix("no rollout found for thread id ") == Some(native_id)
+        {
+            return Self::RolloutMissing;
+        }
+        let provider = message.strip_prefix("This chat uses model provider “")
+            .and_then(|rest| rest.strip_suffix("”, which is no longer configured. Restore this provider’s configuration to continue."));
+        if provider.is_some_and(|name| !name.is_empty() && name.len() <= 128
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))) {
+            return Self::ProviderUnavailable;
+        }
+        Self::Unconfirmed
+    }
+
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            Self::RolloutMissing => "В профиле Codex отсутствует файл этой беседы. Восстановите файл в исходном профиле или выберите новый контекст в этой вкладке.",
+            Self::ProviderUnavailable => "Провайдер этой беседы отсутствует в конфигурации Codex. Восстановите его в исходном профиле и повторите подключение.",
+            Self::Unconfirmed => "codex_resume_unconfirmed: Codex не подтвердил подключение. Проверьте исходный профиль и повторите подключение. Привязка сохранена.",
+        }
+    }
+}
+
+/// Arbitrary provider text stays out of the public diagnostic.
 fn safe_rpc_code(err: &Value) -> Option<i32> {
     err.get("code")
         .and_then(Value::as_i64)
@@ -3473,23 +3504,14 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 c.cancel_deadline = None;
                 let _ = tx.send(Event::TurnDone { attempt_id:attempt, status:"unknown".into(), detail:format!("{safe_text}; possibly sent, no retry") });
             }
-            Pending::CodexThread => {
-                let Live::Codex(c) = l else { return };
-                if c.resume_attempted && !c.resume_fallback_done {
-                    c.resume_fallback_done = true;
-                    c.resume_attempted = false;
-                    // A generic resume RPC error is not proof that the thread is
-                    // missing or that the previous effect did not happen.
-                    let _ = tx.send(Event::Notice(
-                        "native Codex resume failed; generic error is not NotFound; no fresh thread and no replay".into(),
-                    ));
-                    let _ = tx.send(Event::Error("codex_resume_unconfirmed".into()));
-                    let _ = tx.send(Event::Disconnected(
-                        "resume outcome unknown; no silent fresh session".into(),
-                    ));
-                    return;
-                }
-                let _ = tx.send(Event::Error(safe_text));
+            Pending::CodexThread { resume: Some(native_id) } => {
+                let reason = CodexResumeFailure::from_rpc(&native_id, err);
+                let detail = reason.detail();
+                let _ = tx.send(Event::CodexResumeFailed { native_id, reason });
+                let _ = tx.send(Event::Disconnected(detail.into()));
+            }
+            Pending::CodexThread { resume: None } => {
+                let _ = tx.send(Event::Disconnected(safe_text));
             }
             _ => {
                 let _ = tx.send(Event::Error(safe_text));
@@ -3575,14 +3597,13 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
 
             }
         }
-        (Live::Codex(c), Pending::CodexThread) => {
+        (Live::Codex(c), Pending::CodexThread { resume }) => {
             let thread = result.get("thread").cloned().unwrap_or(Value::Null);
             let id = thread.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if id.is_empty() {
-                let _ = tx.send(Event::Error("Codex не вернул thread id".into()));
+            if id.is_empty() || resume.as_deref().is_some_and(|expected| id != expected) {
+                let _ = tx.send(Event::Disconnected("Codex не подтвердил запрошенный адрес беседы. Привязка сохранена.".into()));
                 return;
             }
-            c.thread_id = Some(id.to_string());
             if let Some(started) = c.timing.catalog_at.or(c.timing.init_at) {
                 diag.stage(tx, "codex", c.proc.epoch, DiagStage::Session,
                     started.elapsed(), None, true);
@@ -3593,6 +3614,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                 c.proc.kill();
                 return;
             }
+            c.thread_id = Some(id.to_string());
             c.proc.observe_activity(tx,true);
             let _ = tx.send(Event::SessionReady {
                 native_id: id.to_string(),
@@ -3736,15 +3758,14 @@ fn begin_codex_session(c:&mut Codex,tx:&crate::queue::Sender<Event>) {
                 if !c.selected_model.is_empty() && c.models.iter().any(|m| m.id == c.selected_model) {
                     params["model"] = json!(c.selected_model);
                 }
-                let method = if let Some(thread_id) = resume {
+                let method = if let Some(thread_id) = &resume {
                     params["threadId"] = json!(thread_id);
                     params["excludeTurns"] = json!(true);
-                    c.resume_attempted = true;
                     "thread/resume"
                 } else {
                     "thread/start"
                 };
-                if let Err(e) = send_codex_request(c, method, params, Pending::CodexThread) {
+                if let Err(e) = send_codex_request(c, method, params, Pending::CodexThread { resume }) {
                     let _ = tx.send(Event::Error(e));
                 }
 }
@@ -3872,6 +3893,8 @@ fn handle_codex_notification(
     // The notification carries the new native ID; rebind before the ordinary
     // thread filter drops it as "another thread".
     if method == "thread/started" {
+        // Initial identity and scope are accepted only from our matched RPC response.
+        if c.thread_id.is_none() { return; }
         let id = p
             .get("threadId")
             .and_then(Value::as_str)
@@ -4396,8 +4419,6 @@ pub(crate) mod test_support {
             actual_model: String::new(),
             actual_effort: String::new(),
             resume: None,
-            resume_attempted: false,
-            resume_fallback_done: false,
             models: Vec::new(),
             model_efforts: HashMap::new(),
             permissions: HashMap::new(),
@@ -4987,8 +5008,6 @@ mod tests {
             actual_model: String::new(),
             actual_effort: String::new(),
             resume: None,
-            resume_attempted: false,
-            resume_fallback_done: false,
             models: Vec::new(),
             model_efforts: HashMap::new(),
             permissions: HashMap::new(),
@@ -5510,6 +5529,47 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn codex_resume_classifies_only_the_native_answer_for_the_requested_id() {
+        let id = "01234567-89ab-4cde-8123-456789abcdef";
+        let failure = |code, message: &str| CodexResumeFailure::from_rpc(id, &json!({"code":code,"message":message}));
+        assert_eq!(failure(-32600,&format!("no rollout found for thread id {id}")),CodexResumeFailure::RolloutMissing);
+        for (code,message) in [(-32600,"no rollout found for thread id somebody-else"),(-32600,"no rollout found"),
+            (-32600,"no rollout found for thread id 01234567-89ab-4cde-8123-456789abcdef additional text"),
+            (-32600,"arbitrary provider error"),(-32601,&format!("no rollout found for thread id {id}"))] {
+            assert_eq!(failure(code,message),CodexResumeFailure::Unconfirmed);
+        }
+        assert_eq!(failure(-32600,"This chat uses model provider “loopback”, which is no longer configured. Restore this provider’s configuration to continue."),CodexResumeFailure::ProviderUnavailable);
+    }
+
+    #[test]
+    fn codex_resume_requires_its_own_rpc_identity_and_scope_before_ready() {
+        let expected = "01234567-89ab-4cde-8123-456789abcdef";
+        for returned in [expected, "unrelated-native-id"] {
+            let home = test_home("resume-rpc-binding");
+            let body = format!(r#"
+import sys,json
+r=json.loads(sys.stdin.readline())
+assert r['method']=='thread/resume' and r['params']['threadId']=='{expected}'
+assert r['params']['excludeTurns'] and r['params']['sandbox']=='workspace-write'
+print(json.dumps({{'method':'thread/started','params':{{'thread':{{'id':'unrelated-notification'}}}}}}),flush=True)
+print(json.dumps({{'id':r['id'],'result':{{'thread':{{'id':'{returned}'}},'cwd':r['params']['cwd'],'sandbox':{{'type':'readOnly'}}}}}}),flush=True)
+"#);
+            let mut peer = python_peer(&home, &body);
+            peer.creation_flags(CREATE_NO_WINDOW);
+            let (initial, _) = event_channel();
+            let (events, _) = collect_until_closed(&home,peer,6,|c| {
+                c.cwd=home.to_string_lossy().into_owned();
+                c.resume=Some(expected.into());
+                begin_codex_session(c,&initial);
+            });
+            let ready: Vec<_> = events.iter().filter_map(|e| if let Event::SessionReady{native_id}=e {Some(native_id.as_str())} else {None}).collect();
+            if returned == expected { assert_eq!(ready, [expected]); } else { assert!(ready.is_empty()); }
+            assert!(!events.iter().any(|e| matches!(e,Event::TurnStarted{..}|Event::AssistantStart{..})));
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
     #[test]
     fn codex_thread_preparation_requests_native_restriction_without_a_prompt() {
         let home=test_home("fractal-codex-restricted-prepare");
