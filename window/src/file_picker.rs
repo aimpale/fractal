@@ -22,13 +22,13 @@ mod native {
     use super::*;
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::{
-        core::{HRESULT, PWSTR},
+        core::{HRESULT, PWSTR, Interface},
         Win32::{
             Foundation::{ERROR_CANCELLED, HWND, RPC_E_CHANGED_MODE},
             System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
             UI::{
-                Shell::{FileOpenDialog, IFileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT,
+                Shell::{FileOpenDialog, IFileOpenDialog, IModalWindow, FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT,
                     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
                     FOS_PICKFOLDERS, SIGDN_FILESYSPATH},
                 WindowsAndMessaging::GetWindowThreadProcessId,
@@ -53,6 +53,19 @@ mod native {
     struct ShellPath(PWSTR);
     impl Drop for ShellPath {
         fn drop(&mut self) { unsafe { CoTaskMemFree(Some(self.0.0.cast())) } }
+    }
+
+    fn dialog_accepted(hr: HRESULT) -> Result<bool, String> {
+        if hr.0 == 0 { return Ok(true); }
+        if hr == HRESULT::from_win32(ERROR_CANCELLED.0) || hr.0 == ERROR_CANCELLED.0 as i32 {
+            return Ok(false);
+        }
+        Err(format!("IFileDialog::Show: 0x{:08X}", hr.0 as u32))
+    }
+
+    fn selected_path(units: &[u16]) -> Result<PathBuf, String> {
+        if units.is_empty() { return Err("Проводник вернул пустой путь.".into()); }
+        Ok(PathBuf::from(OsString::from_wide(units)))
     }
 
     fn options(default: FILEOPENDIALOGOPTIONS, kind: PickerKind) -> FILEOPENDIALOGOPTIONS {
@@ -81,22 +94,44 @@ mod native {
         }
         let _apartment = Apartment::enter()?;
         let dlg = dialog(kind).map_err(|e| format!("Не удалось подготовить диалог выбора: {e}"))?;
-        if let Err(e) = unsafe { dlg.Show(Some(hwnd)) } {
-            if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) { return Ok(None); }
-            return Err(format!("Ошибка диалога выбора: {e}"));
-        }
+        // The generated Show wrapper turns every nonnegative HRESULT into Ok(()).
+        // Keep the original value to distinguish an actual selection from cancellation.
+        let modal: &IModalWindow = &dlg;
+        let hr = unsafe { (modal.vtable().Show)(modal.as_raw(), hwnd) };
+        if !dialog_accepted(hr)? { return Ok(None); }
         let selected = unsafe { dlg.GetResult().and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH)) }
             .map_err(|e| format!("Не удалось получить выбранный путь: {e}"))?;
         let path = ShellPath(selected);
         if path.0.is_null() { return Err("Проводник вернул пустой путь.".into()); }
-        let value = OsString::from_wide(unsafe { path.0.as_wide() });
-        if value.is_empty() { return Err("Проводник вернул пустой путь.".into()); }
-        Ok(Some(PathBuf::from(value)))
+        selected_path(unsafe { path.0.as_wide() }).map(Some)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn wide_paths_keep_unicode_prefixes_and_lengths_past_max_path() {
+            use std::os::windows::ffi::OsStrExt;
+            for expected in [r"C:\Папка\файл.txt".to_owned(), format!(r"C:\😀{}", "я".repeat(280)),
+                format!(r"\\?\C:\{}", "д".repeat(400)), "б".repeat(32_767)] {
+                let units: Vec<_> = expected.encode_utf16().collect();
+                let path = selected_path(&units).unwrap();
+                assert!(path.as_os_str().encode_wide().eq(units));
+            }
+            assert!(selected_path(&[]).is_err());
+        }
+
+        #[test]
+        fn cancel_codes_are_not_errors_and_other_hresults_keep_the_code() {
+            assert_eq!(dialog_accepted(HRESULT(0)), Ok(true));
+            assert_eq!(dialog_accepted(HRESULT::from_win32(ERROR_CANCELLED.0)), Ok(false));
+            assert_eq!(dialog_accepted(HRESULT(ERROR_CANCELLED.0 as i32)), Ok(false));
+            for code in [1, 0x80004005u32 as i32] {
+                let error = dialog_accepted(HRESULT(code)).unwrap_err();
+                assert!(error.contains("IFileDialog::Show") && error.contains(&format!("0x{code:08X}")), "{error}");
+            }
+        }
+
         #[test]
         fn invalid_owner_fails_before_show() {
             assert!(pick(0, PickerKind::File).is_err());

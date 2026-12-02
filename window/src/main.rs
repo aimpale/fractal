@@ -45,6 +45,10 @@ mod r4;
 // Root-owned native Windows file/folder dialog. This module is supplied by
 // root; the window only consumes the two typed calls below.
 mod file_picker;
+mod emergency;
+use emergency::EmergencyTerminal;
+#[cfg(test)]
+use emergency::EmergencyPhase;
 mod picker_ui;
 
 mod terminal;
@@ -1208,9 +1212,8 @@ struct Ui {
     pending_stop_requests: HashMap<String, StopNotice>,
     stop_notice: Option<StopNotice>,
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
-    pending_emergency: Option<String>,
-    emergency: Option<std::process::Child>,
-    emergency_endpoint: String,
+    pending_emergency: Option<(String, Instant)>,
+    emergency: Option<EmergencyTerminal>,
     suggested_page: Option<i32>,
     force_help: bool,
     force_scroll: bool,
@@ -2598,7 +2601,6 @@ impl Ui {
     stop_notice: None,
     pending_emergency: None,
     emergency: None,
-    emergency_endpoint: String::new(),
             suggested_page: None,
             force_help: false,
             force_scroll: false,
@@ -3231,6 +3233,7 @@ impl Ui {
                 let view = if host.outcome == "accepted" {
                     serde_json::from_value::<fractal_execution::presentation::SessionView>(host.result.clone()).ok()
                 } else { None };
+                self.emergency_inspected(command, &host, view.as_ref());
                 if let Some(refresh_session) = journal_refresh {
                     let summary = host.result.get("summary").unwrap_or(&host.result);
                     let alive = summary.get("terminal_alive").and_then(Value::as_bool);
@@ -3251,10 +3254,6 @@ impl Ui {
                 }
                 if inspected {
                     if let Some(view) = view {
-                        if self.pending_emergency.as_deref() == Some(session) {
-                            self.pending_emergency = None;
-                            self.start_emergency(&view);
-                        }
                         if view.summary.id == session {
                             if expected_inspect && matches!(self.provider_switches.get(session), Some(ProviderSwitch::Unconfirmed(_))) {
                                 if view.summary.provider == "dsh" {
@@ -5090,6 +5089,7 @@ impl Ui {
     }
 
     fn on_terminal_lease(&mut self, command: &CommandEnvelope, host: &desk::HostReply) {
+        if self.emergency_lease_reply(command, host) { return; }
         let open = self.pending_terminal_open.as_ref()
             .is_some_and(|pending| pending.step == TerminalStep::Lease && pending.request_id == command.request_id);
         if open {
@@ -5507,96 +5507,8 @@ impl Ui {
         }
     }
 
-    // grokbot: emergency path only. The standard E1 terminal view (native
-    // menu / and /clear inside the Fractal window, GUI -> terminal -> GUI)
-    // stays on open_terminal/start_terminal above; its view technology is an
-    // open question to Sol (REQUESTS-SOL.md, question 3).
-    fn open_emergency(&mut self) {
-        let Some(session_id) = self.state.active_session.clone() else {
-            self.status = "Сначала откройте сессию".into();
-            return;
-        };
-        if self.emergency.is_some() { self.status = "Аварийный терминал уже открыт".into(); return; }
-        if self.terminal().is_some() || self.pending_terminal_open.is_some()
-            || self.pending_terminal_remote.is_some() || self.pending_terminal_return.is_some()
-        {
-            self.status = "Сначала завершите переход hosted terminal".into();
-            return;
-        }
-        match self.command(OP_SESSION_INSPECT, serde_json::json!({"session_id": session_id.clone()}), serde_json::json!({})) {
-            Ok(_) => {
-                self.pending_emergency = Some(session_id);
-                self.status = "Аварийный терминал: запрашиваю приватный native endpoint…".into();
-            }
-            Err(error) => self.status = format!("Аварийный терминал недоступен: {}", short_chars(&error, 300)),
-        }
-    }
-
-    fn start_emergency(&mut self, view: &fractal_execution::presentation::SessionView) {
-        let terminal = &view.terminal;
-        if !terminal.available {
-            self.status = format!("Аварийный терминал недоступен: {}", if terminal.reason.is_empty() { "socket backend is not active" } else { &terminal.reason });
-            return;
-        }
-        if self.state.session(&view.summary.id).is_some_and(|session| session.in_flight.is_some()) {
-            self.status = "Аварийный терминал ждёт завершения текущего хода".into();
-            return;
-        }
-        let thread = if terminal.history { Some(terminal.thread_id.as_str()) } else { None };
-        let profile = std::env::var("FRACTAL_CODEX_HOME").ok();
-        // Same lease as the in-window path: the GUI stops writing to this thread.
-        let _ = self.command(
-            OP_TERMINAL_LEASE,
-            serde_json::json!({"session_id": view.summary.id}),
-            serde_json::json!({"owner":"terminal","endpoint":terminal.endpoint,"thread_id":terminal.thread_id}),
-        );
-        match terminal::spawn_codex_console(&terminal.endpoint, thread, &terminal.cwd, profile.as_deref()) {
-            Ok(child) => {
-                self.emergency = Some(child);
-                self.emergency_endpoint = terminal.endpoint.clone();
-                r4::set_external_terminal(true);
-                self.status = format!("Аварийный терминал открыт во внешнем окне · {}", if terminal.history { "resume" } else { "new thread" });
-            }
-            Err(error) => {
-                let _ = self.command(
-                    OP_TERMINAL_LEASE,
-                    serde_json::json!({"session_id": view.summary.id}),
-                    serde_json::json!({"owner":"gui","endpoint":terminal.endpoint}),
-                );
-                self.status = format!("Аварийный терминал не запущен: {}", short_chars(&error, 300));
-            }
-        }
-    }
-
-    fn poll_emergency(&mut self) {
-        let exited = self.emergency.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
-        if exited { self.reclaim_emergency(); }
-    }
-
-    // Решение Юрия/Sol 18.11: штатный выход. Fractal never kills the
-    // emergency CLI; input returns only after the user exits it.
-    fn reclaim_emergency(&mut self) {
-        if let Some(child) = self.emergency.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                self.status = "Аварийный CLI ещё работает: выйдите из него в его окне (/exit или Ctrl+C) — ввод вернётся во вкладку сам".into();
-                return;
-            }
-        }
-        if let Some(mut child) = self.emergency.take() { let _ = child.wait(); }
-        if !self.emergency_endpoint.is_empty() {
-            let _ = self.command(
-                OP_TERMINAL_LEASE,
-                serde_json::json!({"session_id": self.state.active_session.clone().unwrap_or_default()}),
-                serde_json::json!({"owner":"gui","endpoint":self.emergency_endpoint}),
-            );
-            self.emergency_endpoint.clear();
-        }
-        r4::set_external_terminal(false);
-        self.status = "Аварийный CLI завершён; запрошен возврат ввода Fractal".into();
-    }
-
     fn terminal_reclaim(&mut self) {
-        if self.emergency.is_some() || !self.emergency_endpoint.is_empty() { self.reclaim_emergency(); }
+        if self.emergency.is_some() { self.reclaim_emergency(); }
         else if self.terminal_open || self.terminal().is_some() { self.terminal_close(); }
     }
 
@@ -7084,6 +6996,7 @@ impl Ui {
     fn sync(&mut self, ui: &AppWindow) {
         self.poll_terminal(ui);
         self.poll_emergency();
+        r4::set_external_terminal(self.emergency_status());
         self.sync_bridge(ui);
         let owned = self.terminal_owned_by_active();
         ui.set_terminal_status(if owned { self.terminal_status.clone() } else { String::new() }.into());

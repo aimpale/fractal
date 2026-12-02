@@ -21,7 +21,7 @@ struct R4 {
     feed_keys: Vec<String>,
     opened: HashSet<String>,
     pushed_draft: Option<String>,
-    external_terminal: bool,
+    external_terminal: Option<&'static str>,
     returning: bool,
     statics_done: bool,
     choices: String,
@@ -400,7 +400,7 @@ fn apply_terminal_projection(cs: &ChatState, snapshot: Option<&RemoteSnapshot>) 
 }
 
 /// Emergency external terminal (r4 "Открыть в терминале (аварийно)").
-pub fn set_external_terminal(on: bool) { ST.with(|s| s.borrow_mut().external_terminal = on); }
+pub fn set_external_terminal(status: Option<&'static str>) { ST.with(|s| s.borrow_mut().external_terminal = status); }
 
 pub fn toast(ui: &AppWindow, text: &str) {
     let sh = ui.global::<Shell>();
@@ -430,7 +430,7 @@ pub fn project(ui: &AppWindow) {
         let provider = ui.get_provider().to_string();
         let plabel = provider_label(&provider);
         let term_in_window = ui.get_terminal_open();
-        let terminal = term_in_window || st.external_terminal;
+        let terminal = term_in_window || st.external_terminal.is_some();
 
         // ---- tabs (open sessions) ----
         let mut ids = Vec::new();
@@ -577,7 +577,7 @@ pub fn project(ui: &AppWindow) {
         cs.set_terminal_provider(ss(&attached));
         let status_attached = if attached.is_empty() { plabel.to_string() } else { attached.clone() };
         cs.set_status_live(ss(&match mode {
-            "terminal" if st.external_terminal => format!("та же родная сессия {status_attached} продолжается во внешнем терминале (аварийный CLI), без обработки Fractal. Ввод этой вкладки заблокирован."),
+            "terminal" if st.external_terminal.is_some() => st.external_terminal.unwrap_or_default().into(),
             "terminal" if st.returning => "возвращаю управление…".into(),
             "terminal" => format!("родной TUI {status_attached} работает в этой вкладке. Команды, клавиши и диалоги {status_attached} доступны в этой вкладке. «Вернуть управление» возвращает ввод в чат."),
             _ if !status.is_empty() => memory_notice(status.as_str()),

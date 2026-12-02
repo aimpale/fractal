@@ -699,6 +699,20 @@ fn wait_for_command_count(
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+fn wait_for_recorded_command(
+    commands: &std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>,
+    request_id: &str,
+) -> CommandEnvelope {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(command) = commands.lock().unwrap().iter().find(|c| c.request_id == request_id) {
+            return command.clone();
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fixture request {request_id}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 struct FixtureHome(PathBuf);
 struct FixtureServer(Option<fractal_execution::ipc::ServerHandle>);
 impl FixtureServer {
@@ -2650,8 +2664,18 @@ fn explicit_tui_open_switching_tab_cancels_prepare_without_writing_to_another_se
     let detached = tui_inspect_view(&session, "thread-saved", "", false, "", "", 0, true);
     tui_route(&mut fixture, &inspect, OP_SESSION_INSPECT, &session, "accepted", detached);
     assert_eq!(fixture.ui.pending_terminal_open.as_ref().unwrap().step, TerminalStep::Prepare);
+    let prepare = fixture.ui.pending_terminal_open.as_ref().unwrap().request_id.clone();
+    wait_for_command_count(&commands, 2);
+    assert_eq!(commands.lock().unwrap()[1].request_id, prepare);
     let before_switch = commands.lock().unwrap().len();
     fixture.ui.select_session(&other);
+    tui_route(&mut fixture, &prepare, desk::OP_SESSION_PREPARE, &session, "accepted",
+        serde_json::json!({"session_id": session}));
+    fixture.ui.pump_terminal_open();
+    // Command submission is asynchronous. Once this read has reached the listener,
+    // the recorded sequence also contains commands queued by the late reply.
+    let barrier = fixture.ui.command(OP_SESSION_INSPECT, serde_json::json!({"session_id":other}), Value::Null).unwrap();
+    wait_for_recorded_command(&commands, &barrier);
     assert!(fixture.ui.pending_terminal_open.is_none());
     assert!(!fixture.ui.terminal_open);
     let later: Vec<_> = commands.lock().unwrap().iter().skip(before_switch).cloned().collect();
@@ -2856,5 +2880,109 @@ fn retired_local_work_text_never_constructs_work_start() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener"]
+fn emergency_handback_after_tab_switch_targets_original_endpoint() {
+    let mut fixture = ViewerFixture::new();
+    let original = fixture.ui.active_id().unwrap();
+    let other = fixture.ui.state.new_session("grok").unwrap();
+    fixture.ui.state.active_session = Some(other);
+    let recorder = fixture.record_commands();
+    let mut process = std::process::Command::new(std::env::current_exe().unwrap());
+    process.args(["--list", "--exact", "unused"]).stdout(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut process, 0x08000000); // CREATE_NO_WINDOW
+    let mut child = process.spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    fixture.ui.emergency = Some(EmergencyTerminal {
+        session: original.clone(),
+        binding: TerminalBinding { endpoint: "original-endpoint".into(), thread_id: "native-id".into() },
+        epoch: fixture.ui.client.host_epoch,
+        lease_token: "host-token".into(),
+        phase: EmergencyPhase::External(child),
+        requested_at: Instant::now(),
+    });
+    fixture.ui.poll_emergency();
+    assert_eq!(fixture.ui.emergency_status(), None, "another tab must not display this lease");
+    wait_for_command_count(&fixture.commands, 1);
+    let sent = fixture.commands.lock().unwrap()[0].clone();
+    assert_eq!(sent.target["session_id"], original);
+    assert_eq!(sent.payload["endpoint"], "original-endpoint");
+    assert_eq!(sent.payload["lease_token"], "host-token");
+    assert!(matches!(fixture.ui.emergency.as_ref().unwrap().phase, EmergencyPhase::Returning(_)));
+    tui_route(&mut fixture, &sent.request_id, OP_TERMINAL_LEASE, &original, "rejected", Value::Null);
+    assert!(matches!(fixture.ui.emergency.as_ref().unwrap().phase, EmergencyPhase::ReturnNeeded));
+
+    fixture.ui.reclaim_emergency();
+    wait_for_command_count(&fixture.commands, 2);
+    let retry = fixture.commands.lock().unwrap()[1].clone();
+    let mut result = serde_json::json!({"session_id":original,"host_epoch":1,"endpoint":"other-endpoint",
+        "owner":"gui","thread_id":"new-native-after-clear","lease_token":"returned-token"});
+    tui_route(&mut fixture, &retry.request_id, OP_TERMINAL_LEASE, &original, "accepted", result.clone());
+    assert!(fixture.ui.emergency.is_some(), "a different endpoint cannot release the source");
+    fixture.ui.reclaim_emergency();
+    wait_for_command_count(&fixture.commands, 3);
+    let last = fixture.commands.lock().unwrap()[2].clone();
+    result["endpoint"] = serde_json::json!("original-endpoint");
+    tui_route(&mut fixture, &retry.request_id, OP_TERMINAL_LEASE, &original, "accepted", result.clone());
+    assert!(fixture.ui.emergency.is_some(), "a stale request cannot release the source");
+    tui_route(&mut fixture, &last.request_id, OP_TERMINAL_LEASE, &original, "accepted", result);
+    assert!(fixture.ui.emergency.is_none());
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener"]
+fn emergency_lost_grant_reconciles_only_the_original_route() {
+    let mut fixture = ViewerFixture::new();
+    let original = fixture.ui.active_id().unwrap();
+    let other = fixture.ui.state.new_session("grok").unwrap();
+    fixture.ui.state.active_session = Some(other);
+    let recorder = fixture.record_commands();
+    fixture.ui.emergency = Some(EmergencyTerminal {
+        session: original.clone(),
+        binding: TerminalBinding { endpoint: "endpoint-saved".into(), thread_id: "thread-saved".into() },
+        epoch: fixture.ui.client.host_epoch,
+        lease_token: String::new(),
+        phase: EmergencyPhase::ReturnNeeded,
+        requested_at: Instant::now(),
+    });
+    fixture.ui.reclaim_emergency();
+    wait_for_command_count(&fixture.commands, 1);
+    let inspect = fixture.commands.lock().unwrap()[0].clone();
+    assert_eq!(inspect.op, OP_SESSION_INSPECT);
+    assert_eq!(inspect.target["session_id"], original);
+    tui_route(&mut fixture, &inspect.request_id, OP_SESSION_INSPECT, &original, "rejected", Value::Null);
+    assert!(matches!(fixture.ui.emergency.as_ref().unwrap().phase, EmergencyPhase::ReturnNeeded));
+    assert_eq!(fixture.commands.lock().unwrap().len(), 1);
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener"]
+fn emergency_requires_an_addressed_grant_before_opening_a_console() {
+    let mut fixture = ViewerFixture::new();
+    let source = fixture.ui.active_id().unwrap();
+    let recorder = fixture.record_commands();
+    fixture.ui.open_emergency();
+    wait_for_command_count(&fixture.commands, 1);
+    let inspect = fixture.commands.lock().unwrap()[0].clone();
+    let mut view = tui_inspect_view(&source, "thread-saved", "endpoint-saved", true, "gui", "prior-token", 1, true);
+    view["summary"]["provider"] = serde_json::json!("codex");
+    tui_route(&mut fixture, "unrelated", OP_SESSION_INSPECT, &source, "accepted", view.clone());
+    assert!(fixture.ui.emergency.is_none());
+    tui_route(&mut fixture, &inspect.request_id, OP_SESSION_INSPECT, &source, "accepted", view);
+    let Some(EmergencyTerminal { phase: EmergencyPhase::Opening { request, .. }, .. }) = &fixture.ui.emergency else {
+        panic!("no addressed lease request: {}", fixture.ui.status);
+    };
+    let lease = wait_for_recorded_command(&fixture.commands, request);
+    assert_eq!(lease.op, OP_TERMINAL_LEASE);
+    assert_eq!(lease.payload["owner"], "terminal");
+    tui_route(&mut fixture, &lease.request_id, OP_TERMINAL_LEASE, &source, "rejected", Value::Null);
+    assert!(fixture.ui.emergency.is_none(), "a refused external lease cannot start a child");
+    assert_eq!(fixture.commands.lock().unwrap().iter().filter(|c| c.op == OP_TERMINAL_LEASE).count(), 1);
     drop(recorder);
 }
