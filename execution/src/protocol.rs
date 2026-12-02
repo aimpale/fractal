@@ -60,6 +60,7 @@ pub const OP_CHAT_STOP: &str = "chat.stop";
 pub const OP_CHAT_PERMISSION: &str = "chat.permission";
 pub const OP_CHAT_CONFIG: &str = "chat.config";
 pub const OP_WORK_START: &str = "work.start";
+pub const OP_WORK_PROPOSAL_DECIDE: &str = "work.proposal.decide";
 pub const OP_WORK_STATUS: &str = "work.status";
 pub const OP_WORK_INSPECT: &str = "work.inspect";
 pub const OP_WORK_READ: &str = "work.read";

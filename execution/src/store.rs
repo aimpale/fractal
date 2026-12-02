@@ -167,9 +167,13 @@ fn validate(state: &AppState) -> Result<(), String> {
                 && session.switch_origin.as_ref().is_some_and(|origin| {
                     origin.provider == "codex" && origin.native_session_id.as_deref() == Some(origin_thread)
                 });
+            // A completed return retains its original address after an explicit
+            // same-tab context change. Historical evidence cannot admit delivery.
+            let archived_origin = work.terminal_at_ms.is_some() && work.delivery_state != "pending"
+                && session.native_thread_history.iter().any(|old| old == origin_thread);
             if session.is_work() || session.work_id.is_some() || work.primary_provider != "codex"
                 || work.worker_provider != "dsh" || origin_thread.is_empty()
-                || work.return_kind != "existing_thread" || !(codex_binding || switched_dsh) {
+                || work.return_kind != "existing_thread" || !(codex_binding || switched_dsh || archived_origin) {
                 return Err("addressed work does not match its ordinary Codex primary".into());
             }
             continue;

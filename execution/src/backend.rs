@@ -134,6 +134,7 @@ pub enum Event {
         native_id: String,
     },
     CodexResumeFailed { native_id: String, reason: CodexResumeFailure },
+    DelegationProposed { rpc_id: Option<Value>, call: crate::proposal::ProposalCall },
     AssistantStart {
         id: String,
     },
@@ -258,6 +259,7 @@ pub enum Event {
 
 #[derive(Clone, Debug)]
 pub enum Command {
+    DelegationReceipt { rpc_id: Value, native_thread_id: String, turn_id: String, recorded: bool },
     Prepare { provider: String, cwd: String },
     Bind { model: String, effort: String, resume: Option<String> },
     Connect {
@@ -1868,7 +1870,7 @@ fn start_live(
                     "title": null,
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "capabilities": null
+                "capabilities": {"experimentalApi":true}
             });
             send_codex_request(&mut c, "initialize", params, Pending::CodexInit)?;
             Ok(Live::Codex(c))
@@ -2791,6 +2793,13 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         }
         other => other,
     };
+    if let Command::DelegationReceipt { rpc_id, native_thread_id, turn_id, recorded } = cmd {
+        if let Live::Codex(c) = l {
+            let current = c.thread_id.as_deref() == Some(&native_thread_id) && c.turn_id.as_deref() == Some(&turn_id);
+            respond_to_proposal(c, rpc_id, recorded && current);
+        }
+        return;
+    }
     if let Command::Bind{model,effort,resume}=cmd {
         match l {
             Live::Codex(c)=>{
@@ -3786,8 +3795,17 @@ fn begin_codex_session(c:&mut Codex,tx:&crate::queue::Sender<Event>) {
                 let method = if let Some(thread_id) = &resume {
                     params["threadId"] = json!(thread_id);
                     params["excludeTurns"] = json!(true);
+                    // Codex persists dynamic tools at thread creation. Older rollouts
+                    // accept a scoped MCP config on resume, without profile edits.
+                    if let Ok(exe) = std::env::current_exe() {
+                        params["config"][crate::proposal::MCP_CONFIG_KEY] = json!({
+                            "command":exe,"args":["proposal-mcp"],"enabled":true,
+                            "enabled_tools":[crate::proposal::MCP_TOOL]
+                        });
+                    }
                     "thread/resume"
                 } else {
+                    params["dynamicTools"] = json!([crate::proposal::dynamic_tool()]);
                     "thread/start"
                 };
                 if let Err(e) = send_codex_request(c, method, params, Pending::CodexThread { resume }) {
@@ -4092,6 +4110,12 @@ fn handle_codex_notification(
             let item = p.get("item").cloned().unwrap_or(Value::Null);
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if typ == "mcpToolCall" && crate::proposal::is_mcp_receipt(&item) {
+                if let Some(call) = proposal_from_native(c, p["threadId"].as_str().unwrap_or(""),
+                    p["turnId"].as_str().unwrap_or(""), id, &item["arguments"]) {
+                    let _ = tx.send(Event::DelegationProposed { rpc_id:None, call });
+                }
+            }
             if typ == "contextCompaction" {
                 let thread_id = p.get("threadId").and_then(Value::as_str).unwrap_or("");
                 if !id.is_empty() && !thread_id.is_empty() {
@@ -4255,6 +4279,22 @@ fn emit_tool_activity(tx:&crate::queue::Sender<Event>,id:&str,pending:bool) {
     let _=tx.send(Event::ToolActivity{id,pending});
 }
 
+fn respond_to_proposal(c: &mut Codex, rpc_id: Value, recorded: bool) {
+    let text = if recorded { "Workbench recorded this proposal for the user. No worker has been started. End this turn and wait for the user's choice." }
+        else { "Workbench could not record this proposal in the current project conversation. No work was issued." };
+    let _ = c.proc.write(&codex_message(json!({"id":rpc_id,"result":{"success":recorded,"contentItems":[{"type":"inputText","text":text}]}})));
+}
+
+fn proposal_from_native(c: &Codex, thread: &str, turn: &str, call_id: &str, args: &Value) -> Option<crate::proposal::ProposalCall> {
+    if !c.busy || thread.is_empty() || turn.is_empty() || c.thread_id.as_deref() != Some(thread)
+        || c.turn_id.as_deref() != Some(turn) || call_id.is_empty() || call_id.len() > 256 { return None; }
+    let (goal, criteria) = crate::proposal::arguments(args)?;
+    Some(crate::proposal::ProposalCall {
+        attempt_id:c.current_attempt.clone()?,thread_id:thread.into(),turn_id:turn.into(),
+        call_id:call_id.into(),goal,criteria,
+    })
+}
+
 fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>) {
     let id = v.get("id").cloned().unwrap_or(Value::Null);
     let method = v
@@ -4268,6 +4308,16 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event
         // server requests, so there is nothing to answer here.
         Live::Dsh(_) => {}
         Live::Codex(c) => {
+            if method == "item/tool/call" {
+                let call = (params["tool"] == "fractal_delegate" && params["namespace"].is_null())
+                    .then(|| proposal_from_native(c, params["threadId"].as_str()?, params["turnId"].as_str()?,
+                        params["callId"].as_str()?, &params["arguments"])).flatten();
+                if let Some(call) = call {
+                    if tx.send(Event::DelegationProposed { rpc_id:Some(id.clone()), call }).is_ok() { return; }
+                }
+                respond_to_proposal(c, id, false);
+                return;
+            }
             if params.get("threadId").and_then(Value::as_str).is_some_and(|id| c.thread_id.as_deref() != Some(id))
                 || params.get("turnId").and_then(Value::as_str).is_some_and(|id| c.turn_id.as_deref() != Some(id)) { return; }
             match method.as_str() {

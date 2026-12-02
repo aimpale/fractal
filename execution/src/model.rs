@@ -157,9 +157,30 @@ pub struct SwitchOrigin {
     pub continuation: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegationProposal {
+    pub id: String,
+    pub status: String,
+    pub goal: String,
+    pub criteria: String,
+    pub project_root: String,
+    pub project_id: String,
+    pub native_thread_id: String,
+    pub native_turn_id: String,
+    pub attempt_id: String,
+    pub call_id: String,
+    pub context_generation: u64,
+    pub config_revision: u64,
+    pub prior_grant: Option<(String, u64, String)>,
+    pub work_id: Option<String>,
+    pub grant_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_proposal: Option<DelegationProposal>,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -485,6 +506,7 @@ impl Session {
             title: title.to_string(),
             provider: provider.to_string(),
             native_session_id: None,
+            delegation_proposal: None,
             native_thread_history: Vec::new(),
             native_binding_provisional: false,
             switch_origin: None,

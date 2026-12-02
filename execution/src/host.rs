@@ -6,6 +6,9 @@
 //! authority state or the store. The IPC door is bounded and never on the native
 //! pump path.
 
+#[path = "host_proposals.rs"]
+mod proposals;
+
 use crate::admission::{self, ScopeKind, WriteScope};
 use crate::backend::{Backend, Command as NativeCommand, Event as NativeEvent, InputIdentity, PermissionRequest, TurnComponents};
 #[cfg(windows)]
@@ -1631,6 +1634,7 @@ impl Host {
             OP_ATTACHMENT_PREPARE => self.command_attachment_prepare(&command),
             OP_ATTACHMENT_REMOVE => self.command_attachment_remove(&command),
             OP_WORK_START => self.command_work_start(&command),
+            crate::protocol::OP_WORK_PROPOSAL_DECIDE => self.decide_proposal(&command),
             OP_WORK_STATUS | OP_WORK_INSPECT => self.command_work_view(&command),
             OP_WORK_READ => self.command_work_read(&command),
             OP_PROVIDER_STATUS => self.command_provider_status(&command),
@@ -2219,7 +2223,7 @@ impl Host {
             return self.reject(command, "not_available", "a confirmed missing Codex conversation and explicit consent are required");
         }
         if session.in_flight.is_some()
-            || self.state.works.iter().any(|w| w.session_id == id && w.terminal_at_ms.is_none())
+            || self.state.works.iter().any(|work| work.session_id == id && (work.terminal_at_ms.is_none() || work.delivery_state == "pending"))
             || self.retained.get(&id).is_some_and(|owner| owner.owned_scope_unresolved())
             || self.live.get(&id).is_some_and(|l| l.busy() || l.backend.is_some() || l.native_restart_pending
                 || l.input_lease != "gui" || l.e1_fence.is_closing()) {
@@ -8137,6 +8141,19 @@ impl Host {
                     crate::delegation::remember_tool(&mut live.turn.tools, record);
                     live.status = "Инструмент".into();
                 }
+                true
+            }
+            NativeEvent::DelegationProposed { rpc_id, call } => {
+                let result = self.record_proposal(session_id, &call);
+                if let Some(rpc_id) = rpc_id {
+                    if let Some(backend) = self.live.get(session_id).and_then(|live| live.backend.as_ref()) {
+                        let _ = backend.send(NativeCommand::DelegationReceipt {
+                            rpc_id, native_thread_id:call.thread_id, turn_id:call.turn_id,
+                            recorded:result.is_ok(),
+                        });
+                    }
+                }
+                if let Err(reason) = result { self.status_line = reason; }
                 true
             }
             NativeEvent::CodexResumeFailed { native_id, reason } => {

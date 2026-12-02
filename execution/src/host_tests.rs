@@ -7443,6 +7443,65 @@ fn missing_resume_restores_only_the_current_unsent_draft_and_quiets_automatic_pr
 }
 
 #[test]
+fn native_proposal_is_durable_and_only_one_exact_human_decision_issues() {
+    fn propose(f: &mut Fixture, id: &str) -> String {
+        let session=f.host.state.session_mut(id).unwrap();
+        session.last_sent=Some(crate::model::SentTurn {
+            native_thread_id:"thread-a".into(),native_turn_id:"turn-proposed".into(),attempt_id:"attempt".into(),
+            ..Default::default()
+        });
+        let live=f.host.live.get_mut(id).unwrap();
+        live.turn.attempt_id=Some("attempt".into());
+        let call=crate::proposal::ProposalCall {attempt_id:"attempt".into(),thread_id:"thread-a".into(),
+            turn_id:"turn-proposed".into(),call_id:"origin-call".into(),goal:"review project".into(),criteria:"report one result".into()};
+        let mut wrong=call.clone();wrong.turn_id="neighbor-turn".into();
+        assert!(f.host.record_proposal(id,&wrong).is_err());
+        f.host.record_proposal(id,&call).unwrap();f.host.record_proposal(id,&call).unwrap();
+        assert!(f.host.state.works.is_empty());f.no_effect();
+        f.host.live.get_mut(id).unwrap().turn.attempt_id=None;
+        f.host.state.session(id).unwrap().delegation_proposal.as_ref().unwrap().id.clone()
+    }
+    let decide=|f:&Fixture,id:&str,p:&str,k:&str,n:&str| f.command(n,crate::protocol::OP_WORK_PROPOSAL_DECIDE,
+        serde_json::json!({"session_id":id}),serde_json::json!({"proposal_id":p,"decision":k}));
+    for kind in ["decline","generation","grant","issue"] {
+        let mut f=Fixture::new();let id=f.attached_primary();
+        let other=f.host.state.new_session("codex").unwrap();let key=propose(&mut f,&id);
+        let wrong=f.host.handle_command(decide(&f,&other,&key,"issue","neighbor")).receipt;
+        assert_ne!(wrong.outcome,"accepted");f.no_effect();
+        let mut spoof=decide(&f,&id,&key,"issue","spoof");
+        spoof.payload["authorize"]=serde_json::json!(true);
+        assert_eq!(f.host.handle_command(spoof).receipt.code,"invalid_argument");f.no_effect();
+        if kind=="decline" {
+            assert_eq!(f.host.handle_command(decide(&f,&id,&key,"decline","decline")).receipt.outcome,"accepted");
+            assert_eq!(f.host.handle_command(decide(&f,&id,&key,"issue","late")).receipt.code,"proposal_closed");
+            f.no_effect();continue;
+        }
+        if kind=="generation" {f.host.state.session_mut(&id).unwrap().context_generation+=1;}
+        if kind=="grant" {
+            f.host.state.works.push(WorkRecord {
+                work_id:"another-work".into(), mode:MODE_ADDRESSED_RETURN_V1.into(), project_id:f.host.state.active_project.clone().unwrap(),
+                primary_provider:"codex".into(), worker_provider:"dsh".into(), return_kind:"existing_thread".into(),
+                native_thread_id:"thread-a".into(), session_id:id.clone(), revision:2, grant_id:"changed-grant".into(), ..Default::default()
+            });
+        }
+        if kind!="issue" {
+            assert_eq!(f.host.handle_command(decide(&f,&id,&key,"issue","stale")).receipt.code,"stale_proposal");f.no_effect();continue;
+        }
+        f._bridge_events.send(BridgeEvent::Issued {request_id:format!("proposal-{key}"),work_id:"one-work".into(),
+            revision:1,grant_id:"one-grant".into()}).unwrap();
+        let accepted=f.host.handle_command(decide(&f,&id,&key,"issue","click")).receipt;
+        assert_eq!(accepted.outcome,"accepted","{accepted:?}");
+        let reused=f.host.handle_command(decide(&f,&id,&key,"issue","second-click")).receipt;
+        assert_eq!(reused.result["grant_id"],"one-grant");
+        assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Issue(request) if request.goal=="review project" && request.criteria=="report one result" && request.addressed.as_ref().is_some_and(|a| a.native_thread_id=="thread-a")));
+        assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Run{work_id,..} if work_id=="one-work"));
+        f.no_effect();assert_eq!(f.host.state.works.len(),1);
+        f.host.state.works[0].grant_id="replacement-grant".into();
+        assert_eq!(f.host.handle_command(decide(&f,&id,&key,"issue","regrant")).receipt.code,"stale_grant");f.no_effect();
+    }
+}
+
+#[test]
 fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
     let mut f = Fixture::new();
     let id = f.attached_primary();
@@ -7450,6 +7509,13 @@ fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
     let s = f.host.state.session_mut(&id).unwrap();
     s.context_lost_reason = "codex_rollout_missing".into();
     s.draft = "keep this edit".into();
+    f.host.state.works.push(WorkRecord {
+        work_id: "closed-work".into(), mode: MODE_ADDRESSED_RETURN_V1.into(),
+        project_id: f.host.state.active_project.clone().unwrap(), session_id: id.clone(),
+        primary_provider: "codex".into(), worker_provider: "dsh".into(), return_kind: "existing_thread".into(),
+        native_thread_id: "thread-a".into(), terminal_at_ms: Some(12), delivery_state: "continued".into(),
+        ..Default::default()
+    });
     let op = |f: &Fixture, request: &str, expected: &str, confirm: bool| f.command(
         request, "session.restart_native", serde_json::json!({"session_id": &id}),
         serde_json::json!({"expected_native_id":expected,"confirm_new_context":confirm}),
@@ -7475,4 +7541,7 @@ fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
     assert!(s.native_binding_provisional && s.context_lost_reason.is_empty());
     assert_eq!(s.draft,"keep this edit");
     assert!(s.in_flight.is_none());
+    f.host.save_state().expect("completed return still has the old native address");
+    f.host.state.works[0].terminal_at_ms=None;
+    assert!(f.host.save_state().is_err(), "unfinished return must keep the original primary binding");
 }

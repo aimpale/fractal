@@ -37,6 +37,7 @@ pub mod native_display;
 pub mod native_socket;
 pub mod presentation;
 pub mod protocol;
+pub mod proposal;
 pub mod source_impact;
 pub mod store;
 pub mod work;

@@ -31,6 +31,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         "host" => command_host(&args[1..]),
+        "proposal-mcp" => fractal_execution::proposal::serve_mcp().map_err(|e|CliError::new(e.to_string())),
         "status" => command_status(&args[1..]),
         "chat" => command_chat(&args[1..]),
         "work" => command_work(&args[1..]),
