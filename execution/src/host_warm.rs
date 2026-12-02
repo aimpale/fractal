@@ -3,14 +3,13 @@ use super::*;
 
 impl Host {
     pub(super) fn prepare_provider(&mut self,provider:&str,cwd:&str)->Result<(),String> {
-        // A route that is not connected is reported through `omitted` without
-        // creating a native actor or starting a process.
-        if let Some(reason)=crate::backend::native_route_unavailable(provider){return Err(reason);}
-        // Headless dsh reports its native session only after the task's first
+        // Headless Grok and dsh report a native session only after the first
         // input, so there is nothing to warm or bind before then. A prepare
         // actor would take a budget slot and hold a process with no work, even
         // when an executable happens to be installed.
-        if matches!(provider, "dsh" | "mlai"){return Err("starts on explicit input; no prewarm actor".into());}
+        if matches!(provider, "dsh" | "mlai" | "grok") {
+            return Err("starts on explicit input; no prewarm actor".into());
+        }
         self.expire_idle_actors(Instant::now());
         let (executable,profile)=crate::backend::provider_identity(provider);
         if !Path::new(&executable).is_file(){return Err("executable_missing; auth unknown".into());}

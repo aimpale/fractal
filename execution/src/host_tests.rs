@@ -4339,34 +4339,24 @@ fn stop_during_configuration_never_dispatches_the_queued_prompt() {
 }
 
 #[test]
-fn direct_prepare_and_send_refuse_unconnected_providers_before_a_process() {
+fn grok_prepare_and_send_refuse_an_ambiguous_saved_address_before_a_process() {
     let mut f = Fixture::new();
-    // dsh is an ordinary route since BLOCK-20261130-02 and is covered by the
-    // switch test below; grok stays refuse-before-spawn.
-    for provider in ["grok"] {
-        let session = f.host.state.new_session(provider).unwrap();
-        let prepare = f.command(&format!("prepare-{provider}"), OP_SESSION_PREPARE,
-            serde_json::json!({"session_id": session}), serde_json::Value::Null);
-        let receipt = f.host.handle_command(prepare).receipt;
-        assert_eq!(receipt.code, "native_unavailable", "{receipt:?}");
-        assert!(receipt.message.contains("маршрут не подключён"), "{receipt:?}");
-        assert!(f.host.live.get(&session).and_then(|live| live.backend.as_ref()).is_none(),
-            "{provider} created a native actor");
-        assert!(f.spawned.lock().unwrap().is_empty(), "{provider} reached the backend factory");
+    let session = f.host.state.new_session("grok").unwrap();
+    f.host.state.session_mut(&session).unwrap().native_session_id = Some("a native title".into());
+    let prepare = f.command("prepare-grok", OP_SESSION_PREPARE,
+        serde_json::json!({"session_id": session}), serde_json::Value::Null);
+    let receipt = f.host.handle_command(prepare).receipt;
+    assert_eq!(receipt.code, "native_unavailable", "{receipt:?}");
 
-        let send = f.command(&format!("send-{provider}"), OP_CHAT_SEND,
-            serde_json::json!({"session_id": session}), send_payload("never sent"));
-        let receipt = f.host.handle_command(send).receipt;
-        assert_eq!(receipt.code, "native_unavailable", "{receipt:?}");
-        assert!(receipt.message.contains("маршрут не подключён"), "{receipt:?}");
-        assert!(f.host.live.get(&session).is_none_or(|live| live.queued.is_none()),
-            "{provider} queued a prompt that no actor can send");
-        assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
-        assert!(f.host.state.session(&session).unwrap().messages.is_empty(),
-            "{provider} recorded a user turn for a route that was never connected");
-        assert!(f.spawned.lock().unwrap().is_empty(), "{provider} reached the backend factory");
-        f.no_effect();
-    }
+    let send = f.command("send-grok", OP_CHAT_SEND,
+        serde_json::json!({"session_id": session}), send_payload("never sent"));
+    let receipt = f.host.handle_command(send).receipt;
+    assert_eq!(receipt.code, "native_unavailable", "{receipt:?}");
+    assert!(f.host.live.get(&session).is_none_or(|live| live.queued.is_none() && live.backend.is_none()));
+    assert!(f.host.state.session(&session).unwrap().in_flight.is_none());
+    assert!(f.host.state.session(&session).unwrap().messages.is_empty());
+    assert!(f.spawned.lock().unwrap().is_empty());
+    f.no_effect();
 }
 
 #[test]
@@ -4699,9 +4689,9 @@ fn codex_tab_warm_omits_unconnected_providers_without_failing() {
         text.starts_with("dsh:") && text.contains("starts on explicit input"))),
         "dsh must be omitted truthfully instead of prewarmed: {omitted:?}");
     assert!(omitted.iter().any(|item| item.as_str().is_some_and(|text|
-        text.starts_with("grok:") && text.contains("маршрут не подключён"))),
-        "grok keeps its static route reason: {omitted:?}");
-    assert!(f.host.warm.is_empty(), "an unconnected or pre-input route created a warm actor");
+        text.starts_with("grok:") && text.contains("starts on explicit input"))),
+        "grok also binds at explicit input: {omitted:?}");
+    assert!(f.host.warm.is_empty(), "a pre-input route created a warm actor");
     assert_eq!(f.spawned.lock().unwrap().len(), 1,
         "only the Codex tab actor may reach the backend factory");
 }
@@ -5027,7 +5017,7 @@ fn prepare_reports_unconnected_providers_instead_of_skipping_them() {
     assert!(!omitted.contains("no-session"));
     assert!(omitted.contains("dsh:starts on explicit input"),
         "dsh must be omitted truthfully even with an executable present: {omitted}");
-    assert!(omitted.contains("grok:") && omitted.contains("маршрут не подключён"), "{omitted}");
+    assert!(omitted.contains("grok:starts on explicit input"), "{omitted}");
     assert!(f.host.warm.is_empty(), "an unconnected or pre-input route received a prepare slot");
     assert!(f.spawned.lock().unwrap().is_empty(), "dsh or an unconnected route reached the backend factory");
     assert_eq!(f.host.state.iter_sessions().count(), 1);
@@ -7013,14 +7003,13 @@ fn b03_changed_binding_retires_old_receiver_and_connects_new_identity_without_pr
         assert_eq!(f.host.state.session(&id).unwrap().draft, "keep changed-binding draft");
         assert!(f.host.state.session(&id).unwrap().in_flight.is_none());
     }
-    // A Codex tab switched to a route that is not connected is refused before
-    // the old actor is retired or a new process is created.
+    // A saved opaque Codex address cannot be passed to Grok as a title.
     let mut f = b03_bound_fixture();
     let id = f.session();
     f.host.state.session_mut(&id).unwrap().provider = "grok".into();
     let receipt = b03_prepare(&mut f, "changed-provider", &id);
     assert_eq!(receipt.code, "native_unavailable", "{}", receipt.message);
-    assert!(receipt.message.contains("маршрут не подключён"), "{}", receipt.message);
+    assert!(receipt.message.contains("Grok CLI"), "{}", receipt.message);
     assert!(f.host.live[&id].backend.is_some(), "the old Codex actor was retired before the refusal");
     f.no_effect();
 }

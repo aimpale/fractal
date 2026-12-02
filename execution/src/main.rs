@@ -453,7 +453,7 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     let mut view:fractal_execution::presentation::SessionView=serde_json::from_value(request(&client,OP_SESSION_INSPECT,target.clone(),json!({}),None,Duration::from_secs(10))?.receipt.result)
         .map_err(|e|CliError::new(format!("session inspect: {e}")))?;
     let choose_model = value(args,"--model").is_some() || value(args,"--effort").is_some();
-    if choose_model || matches!(session.provider.as_str(), "dsh" | "mlai") {
+    if choose_model || matches!(session.provider.as_str(), "dsh" | "mlai" | "grok") {
         request(&client,OP_SESSION_PREPARE,target.clone(),json!({"prewarm_others":false}),None,Duration::from_secs(10))?;
     }
     if choose_model {

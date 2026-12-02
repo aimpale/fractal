@@ -1144,7 +1144,7 @@ impl Host {
             host_epoch: self.epoch,
             phase: if live.phase.is_empty() { "detached".into() } else { live.phase.clone() },
             busy: live.busy() || live.cleanup_pending || session.is_some_and(|s| s.in_flight.is_some()),
-            ready: !live.cleanup_pending && live.connected && (!live.catalog.models.is_empty() || matches!(live.binding_provider.as_str(), "dsh" | "mlai")),
+            ready: !live.cleanup_pending && live.connected && (!live.catalog.models.is_empty() || matches!(live.binding_provider.as_str(), "dsh" | "grok" | "mlai")),
             observed_at: now_ms(),
             cause: safe_cause(live),
             timings: live.timings.clone(),
@@ -2302,9 +2302,6 @@ impl Host {
             Ok(rights) => rights,
             Err(reason) => return self.reject(command, "unsupported", format!("{reason}; binding unchanged")),
         };
-        if let Some(reason) = crate::backend::native_route_unavailable(&target) {
-            return self.reject(command, "native_unavailable", format!("{target}: {reason}; {} binding unchanged", session.provider));
-        }
         let (executable, profile) = crate::backend::provider_identity(&target);
         if executable.is_empty() || !Path::new(&executable).is_file() {
             return self.reject(command, "native_unavailable", format!("dsh CLI is not installed at {executable:?}; {} binding unchanged", session.provider));
@@ -2595,15 +2592,22 @@ impl Host {
         if session.is_work() {
             return Ok(());
         }
-        if let Some(reason) = crate::backend::native_route_unavailable(&session.provider) {
-            return Err(format!("{}: {reason}", session.provider));
+        let (executable, profile) = crate::backend::provider_identity(&session.provider);
+        if session.provider == "grok" {
+            crate::backend::check_grok_binding(&executable, session.native_session_id.as_deref())?;
+            if let Some(id) = session.native_session_id.as_deref() {
+                if self.state.iter_sessions().any(|other| other.id != session_id && other.provider == "grok"
+                    && other.native_session_id.as_deref().is_some_and(|other_id| other_id.eq_ignore_ascii_case(id)))
+                {
+                    return Err("UUID Grok CLI привязан к нескольким вкладкам. Продолжение отклонено.".into());
+                }
+            }
         }
         if !self.live.contains_key(session_id) {
             self.live.insert(session_id.to_string(), LiveSession::new(&self.home, self.e1_memory_epoch.clone(), self.e1_gate.clone()));
         }
         let cwd = self.session_cwd(session_id)?;
         let policy = if session.requested_mode.is_empty() { "unspecified".to_string() } else { session.requested_mode.clone() };
-        let (executable, profile) = crate::backend::provider_identity(&session.provider);
         let native_id = session.native_session_id.clone().unwrap_or_default();
         if self.live.get(session_id).is_some_and(|live| live.backend.is_some()) {
             let compatible = self.live.get(session_id).is_some_and(|live| {
@@ -2654,7 +2658,11 @@ impl Host {
         // A provisional empty thread has no rollout to resume. Start a fresh
         // provisional thread lazily on the first ordinary Send instead of
         // turning `no rollout found` into codex_resume_unconfirmed.
-        let resume = if restart_missing || session.native_binding_provisional { None } else { session.native_session_id.clone() };
+        let resume = if restart_missing || (session.native_binding_provisional && session.provider != "grok") {
+            None
+        } else {
+            session.native_session_id.clone()
+        };
         let warm=self.warm.remove(&session.provider).filter(|w|w.cwd==cwd&&w.executable==executable&&w.profile==profile);
         let mut warmed=None;
         let (backend,rx)=if let Some(w)=warm {
@@ -2689,6 +2697,9 @@ impl Host {
         live.binding_policy = policy;
         live.binding_executable = executable;
         live.binding_profile = profile;
+        if session.provider == "grok" {
+            live.binding_native = resume.unwrap_or_default();
+        }
         live.scope_kind = ScopeKind::Unbounded;
         live.scope_confirmed = false;
         live.scope_reason.clear();
@@ -2981,6 +2992,7 @@ impl Host {
 
     fn mode_request_supported(&self, session_id: &str, provider: &str, mode: &str) -> bool {
         if mode.is_empty() { return true; }
+        if provider == "grok" { return mode == crate::backend::grok_native::MODE; }
         if provider == "codex" && mode == "workspace-write" { return true; }
         self.selected_live(session_id).is_some_and(|live| live.modes.iter().any(|item| item.id == mode && item.supported))
     }
@@ -3108,10 +3120,19 @@ impl Host {
         let session = self.state.session(session_id);
         let live = self.selected_live(session_id);
         let provider = session.map(|s| s.provider.as_str()).unwrap_or("");
-        let requested_mode = session.map(|s| {
-            if s.provider == "mlai" { "ask" } else { s.dsh_launch_permission().unwrap_or(&s.requested_mode) }
+        let requested_mode = session.map(|s| match s.provider.as_str() {
+            "mlai" => "ask", "grok" => crate::backend::grok_native::MODE,
+            _ => s.dsh_launch_permission().unwrap_or(&s.requested_mode),
         }).unwrap_or_default().to_string();
-        let modes = if let Some(live) = live {
+        let modes = if provider == "grok" {
+            vec![presentation::CapabilityView {
+                id: crate::backend::grok_native::MODE.into(),
+                label: "Grok CLI · Plan".into(),
+                supported: false,
+                enforcement: "native".into(),
+                reason: Some(crate::backend::grok_native::MODE_DETAIL.into()),
+            }]
+        } else if let Some(live) = live {
             if !live.modes.is_empty() {
                 live.modes.clone()
             } else if provider == "codex" {
@@ -4602,10 +4623,12 @@ impl Host {
         if session.provider == "codex" && session.context_lost_reason == "codex_rollout_missing" {
             return self.reject(command, "codex_rollout_missing", "Восстановите беседу или подтвердите новый контекст. Черновик сохранён.");
         }
-        // The live-chat route is refused at admission, not left waiting for a
-        // catalog that no actor will ever deliver.
-        if let Some(reason) = crate::backend::native_route_unavailable(&session.provider) {
-            return self.reject(command, "native_unavailable", format!("{}: {reason}", session.provider));
+        if session.provider == "grok" && session.native_session_id.is_none()
+            && session.last_outcome.as_ref().is_some_and(|outcome|
+                outcome.state == "unknown" && outcome.source == crate::model::OutcomeSource::TransportFailure)
+        {
+            return self.reject(command, "unconfirmed_resume",
+                "Исход первого хода Grok CLI неизвестен, UUID сессии не подтверждён. Для нового разговора откройте новую вкладку.");
         }
         if self.live.get(&session_id).is_some_and(|live| live.input_lease != "gui") {
             return self.reject(command, "lease_held", "native TUI owns input; return the lease to GUI first");
@@ -4655,7 +4678,7 @@ impl Host {
                 return self.reject(command, "scope_rejected", format!("ordinary writable project overlaps authority home: {error}"));
             }
         }
-        if !self.live.contains_key(&session_id) {
+        if session.provider == "grok" || !self.live.contains_key(&session_id) {
             if let Err(e) = self.ensure_backend(&session_id) {
                 return self.reject(command, "native_unavailable", e);
             }
@@ -4953,9 +4976,9 @@ impl Host {
             }
             return Ok(());
         }
-        // dsh reports no model catalogue by contract: its binding event is the
-        // readiness fact, and it creates its own native id on the first prompt.
-        if models_empty && !matches!(provider.as_str(), "dsh" | "mlai") {
+        // Headless providers can dispatch on their binding without a catalogue.
+        let headless = matches!(provider.as_str(), "dsh" | "grok" | "mlai");
+        if models_empty && !headless {
             if let Some(live) = self.live.get_mut(session_id) {
                 live.status = "Ожидание реального каталога модели; отправка не выполнена".into();
             }
@@ -4981,10 +5004,7 @@ impl Host {
         let Some(queued) = self.live.get_mut(session_id).and_then(|l| l.queued.take()) else {
             return Ok(());
         };
-        let model = if matches!(provider.as_str(), "dsh" | "mlai") {
-            // The headless adapter takes no model selector and reports no
-            // catalogue; its own selection passes through and nothing is
-            // invented here.
+        let model = if headless {
             if queued.requested_model.is_empty() {
                 self.state.session(session_id).map(|session| session.model.clone()).unwrap_or_default()
             } else {
@@ -5015,7 +5035,7 @@ impl Host {
             .find(|m| m.id == model)
             .map(|m| m.efforts.clone())
             .unwrap_or_default();
-        let effort = if provider == "dsh" {
+        let effort = if headless {
             if queued.requested_effort.is_empty() {
                 self.state.session(session_id).map(|session| session.effort.clone()).unwrap_or_default()
             } else {
@@ -7883,10 +7903,8 @@ impl Host {
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.binding_executable = executable;
                     live.binding_profile = profile;
-                    // dsh has no long-lived handshake: the binding event is its
-                    // readiness fact, and its own native id arrives only with
-                    // the first explicit prompt.
-                    if matches!(live.binding_provider.as_str(), "dsh" | "mlai") {
+                    // Headless adapters bind before the first explicit input.
+                    if matches!(live.binding_provider.as_str(), "dsh" | "grok" | "mlai") {
                         live.phase = if live.busy() { "busy".into() } else { "ready".into() };
                         live.connected = true;
                         if !live.busy() { live.idle_since = Some(Instant::now()); }
@@ -7951,7 +7969,9 @@ impl Host {
                         }
                     }
                     if replaced || target.native_session_id.is_none() {
-                        target.native_binding_provisional = !(unbound_switch || mlai_session);
+                        target.native_binding_provisional = !(unbound_switch || mlai_session || provider == "grok");
+                    } else if provider == "grok" {
+                        target.native_binding_provisional = false;
                     }
                     target.native_session_id = Some(native_id.clone());
                     // The new route confirmed its own native id: the prepared
@@ -7986,11 +8006,12 @@ impl Host {
                     if live.diagnostic.as_ref().is_none_or(|d| d.stage != crate::diagnostics::Stage::Turn) { live.diagnostic = None; }
                     live.status = "Соединение готово".into();
                 }
-                // dsh reports its native id only in this session event. The
+                // Headless adapters confirm a native id on the written turn. The
                 // already-written attempt adopts that real id as its session,
                 // and no turn id is invented from it.
                 let written_attempt = self.live.get(session_id).and_then(|live| {
-                    (live.binding_provider == "dsh").then(|| live.turn.attempt_id.clone()).flatten()
+                    matches!(live.binding_provider.as_str(), "dsh" | "grok")
+                        .then(|| live.turn.attempt_id.clone()).flatten()
                 });
                 if let Some(attempt) = written_attempt {
                     if let Some(session) = self.state.session_mut(session_id) {
@@ -8178,6 +8199,12 @@ impl Host {
                 true
             }
             NativeEvent::Error(text) => {
+                if provider == "grok" && self.live.get(session_id).is_some_and(|live| !live.connected) {
+                    if let Some(queued) = self.live.get_mut(session_id).and_then(|live| live.queued.take()) {
+                        self.fail_queued_before_send(session_id, &queued, "failed", &text);
+                    }
+                    self.drop_backend(session_id);
+                }
                 if let Some(live) = self.live.get_mut(session_id) {
                     live.status = text.clone();
                 }
@@ -8775,7 +8802,11 @@ impl Host {
             target.last_outcome=Some(observed);
             target.recovery_state=if ok {"idle"}else if cancelled {"interrupted"}else{"unknown"}.into();
             target.recovery_basis=target.recovery_basis.saturating_add(1);
-            if !uncertain && (!confirmed || (!ok && !cancelled)) {
+            let grok_delivered = session_provider == "grok" && (confirmed || (cancelled
+                && target.last_sent.as_ref().is_some_and(|sent| {
+                    Some(&sent.attempt_id) == attempt.as_ref() && prompt_stage_rank(&sent.stage) >= prompt_stage_rank("written")
+                })));
+            if !uncertain && !grok_delivered && (!confirmed || (!ok && !cancelled)) {
                 if let Some(text) = original {
                     if let Some(attempt)=&attempt {store::restore_draft(target,attempt,&text);}
                 }

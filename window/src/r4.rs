@@ -540,6 +540,7 @@ pub fn project(ui: &AppWindow) {
             if !id.is_empty() { return ss(id); }
             if provider == "mlai" && list.is_empty() { return ss(&format!("{empty} · из профиля ML.AI")); }
             if provider == "dsh" && list.is_empty() { return ss(&format!("{empty} · из профиля dsh")); }
+            if provider == "grok" && list.is_empty() { return ss(&format!("{empty} · из профиля Grok")); }
             if state.as_str() == "ready" { ss(empty) } else { ss(&format!("{empty} · каталог не получен")) }
         };
         cs.set_model_label(label_of(&models, &model_id, ui.get_model_choice_state(), "модель"));
@@ -595,6 +596,7 @@ pub fn project(ui: &AppWindow) {
             live_status.push_str(&format!(" · Права запуска dsh: {preset}/never"));
         }
         if provider == "mlai" && !terminal { live_status.push_str(" · ML.AI Ask: ответы и чтение"); }
+        if provider == "grok" && !terminal { live_status.push_str(" · Grok Plan: правка только файла плана"); }
         cs.set_status_live(ss(&live_status));
         let (context_known, context_percent) = context_projection(ui.get_context_known(), ui.get_context());
         cs.set_context_known(context_known);

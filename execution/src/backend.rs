@@ -1,10 +1,8 @@
-//! One-process-per-provider adapters for the Codex app-server.
+//! Native conversation adapters for Codex, dsh, Grok and ML.AI.
 //!
 //! Verified against the installed CLI on this Windows host on 2026-11-12:
 //! Codex CLI 0.167.1 app-server. The adapter only speaks the CLI's own
-//! protocol; it does not create a second model loop or read auth. The dsh and
-//! grok live-chat routes are not connected in this slice: `start_live` refuses
-//! them before a process exists, and their adapters arrive as separate diffs.
+//! protocol; it does not create a second model loop or read auth.
 //!
 //! The backend owns its child processes and stdin. A reader thread per child
 //! forwards newline-delimited JSON to the owner thread; the UI only sees typed
@@ -27,6 +25,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+#[path = "grok_native.rs"]
+pub(crate) mod grok_native;
+use grok_native::Grok;
 
 /// One stdout record is bounded before parsing. A larger record is drained and
 /// reported as an explicit protocol rejection; it is not a delivered RPC.
@@ -771,6 +773,7 @@ enum Live {
     /// task on stdin, and later turns resume the native id the first one
     /// reported.
     Headless(Headless),
+    Grok(Grok),
 }
 
 /// Where a dsh launch failed. Before the child exists the task never reached a
@@ -783,7 +786,7 @@ enum SpawnFailure {
     Unknown(String),
 }
 
-const DSH_INPUT_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADLESS_INPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One native process per ordinary prompt, with a durable native session ID.
 struct Headless {
@@ -1124,10 +1127,19 @@ impl Headless {
 }
 
 impl Live {
+    fn poll_input(&mut self, tx: &crate::queue::Sender<Event>) {
+        match self {
+            Live::Codex(_) => {}
+            Live::Headless(h) => h.poll_input(tx, HEADLESS_INPUT_TIMEOUT),
+            Live::Grok(g) => g.poll_input(tx, HEADLESS_INPUT_TIMEOUT),
+        }
+    }
+
     fn epoch(&self) -> u64 {
         match self {
             Live::Codex(c) => c.proc.epoch,
             Live::Headless(d) => d.current_epoch(),
+            Live::Grok(g) => g.proc.as_ref().map_or(g.epoch, |proc| proc.epoch),
         }
     }
 
@@ -1135,6 +1147,7 @@ impl Live {
         match self {
             Live::Codex(_) => "codex",
             Live::Headless(d) => d.provider,
+            Live::Grok(_) => "grok",
         }
     }
 
@@ -1142,6 +1155,7 @@ impl Live {
         match self {
             Live::Codex(c) => &c.proc.dropped,
             Live::Headless(d) => &d.dropped,
+            Live::Grok(g) => &g.dropped,
         }
     }
 
@@ -1149,6 +1163,7 @@ impl Live {
         match self {
             Live::Codex(c) => c.busy || c.current_attempt.is_some(),
             Live::Headless(d) => d.busy,
+            Live::Grok(g) => g.active(),
         }
     }
 
@@ -1157,6 +1172,11 @@ impl Live {
             Live::Codex(c) => c.proc.kill(),
             Live::Headless(d) => {
                 if let Some(proc) = d.proc.as_mut() {
+                    proc.kill();
+                }
+            }
+            Live::Grok(g) => {
+                if let Some(proc) = g.proc.as_mut() {
                     proc.kill();
                 }
             }
@@ -1372,15 +1392,15 @@ fn owner_loop(
     pause_each: Duration,
 ) {
     loop {
-        if let Some(Live::Headless(dsh)) = live.as_mut() {
-            dsh.poll_input(&event_tx, DSH_INPUT_TIMEOUT);
-        }
+        if let Some(actor) = live.as_mut() { actor.poll_input(&event_tx); }
         let writer_fault = live.as_ref().is_some_and(|l| match l {
             Live::Codex(c) => c.proc.stdin.fault.get().is_some(),
             Live::Headless(d) => d
                 .proc
                 .as_ref()
                 .is_some_and(|proc| proc.stdin.fault.get().is_some()),
+            // Grok handles bounded stdin write failures on its own turn.
+            Live::Grok(_) => false,
         });
         if event_tx.is_closed() || writer_fault {
             if let Some(mut connection) = live.take() {
@@ -1425,7 +1445,7 @@ fn owner_loop(
                 Live::Codex(c) => c.cancel_deadline,
                 // A dsh stop is the turn's own process ending, so there is no
                 // protocol deadline that could expire into StopUnknown.
-                Live::Headless(_) => None,
+                Live::Headless(_) | Live::Grok(_) => None,
             };
             if let Some(d) = deadline {
                 if Instant::now() >= d {
@@ -1438,6 +1458,7 @@ fn owner_loop(
                             d.cancel_pending = false;
                             d.current_attempt.clone().unwrap_or_default()
                         }
+                        Live::Grok(_) => unreachable!("only Codex sets a Stop deadline"),
                     };
                     let _ = event_tx.send(Event::StopUnknown { attempt_id });
                 }
@@ -1446,7 +1467,7 @@ fn owner_loop(
 
         let saturated = proto_n == DRAIN_BUDGET || diag_n == DRAIN_BUDGET;
         if let Some(actor)=live.as_mut() {
-            let proc=match actor {Live::Codex(c)=>Some(&mut c.proc),Live::Headless(d)=>d.proc.as_mut()};
+            let proc=match actor {Live::Codex(c)=>Some(&mut c.proc),Live::Headless(d)=>d.proc.as_mut(),Live::Grok(_)=>None};
             if let Some(proc)=proc {
                 if proc.activity_checked.elapsed()>=Duration::from_millis(200){proc.observe_activity(&event_tx,false);}
             }
@@ -1479,6 +1500,10 @@ fn owner_loop(
                     permission,
                 } = cmd
                 {
+                    if prepare_only && provider.eq_ignore_ascii_case("grok") {
+                        let _ = event_tx.send(Event::Error("Grok CLI starts on explicit input; no prewarm actor".into()));
+                        continue;
+                    }
                     if let Some(mut old) = live.take() {
                         close_live(&mut old);
                         old.kill();
@@ -1506,7 +1531,7 @@ fn owner_loop(
                                 Live::Codex(c)=>c.proc.prepare_only=prepare_only,
                                 // A dsh connection has nothing to warm: the
                                 // binding appears with the first ordinary turn.
-                                Live::Headless(_)=>{}
+                                Live::Headless(_) | Live::Grok(_)=>{}
                             }
                             live=Some(l);
                         },
@@ -1583,9 +1608,7 @@ fn handle_wire(
     diag: &mut DiagEmitter,
     event_tx: &crate::queue::Sender<Event>,
 ) {
-    if let Some(Live::Headless(dsh)) = live.as_mut() {
-        dsh.poll_input(event_tx, DSH_INPUT_TIMEOUT);
-    }
+    if let Some(actor) = live.as_mut() { actor.poll_input(event_tx); }
     match wire {
         Wire::Json(epoch, value) => {
             if let Some(l) = live.as_mut() {
@@ -1597,6 +1620,10 @@ fn handle_wire(
         Wire::Rejected { epoch, bytes } => {
             let Some(l) = live.as_mut() else { return };
             if l.epoch() != epoch {
+                return;
+            }
+            if let Live::Grok(g) = l {
+                g.fail_unknown("Поток Grok CLI повреждён или превысил лимит.", event_tx);
                 return;
             }
             resolve_rejected(l, bytes, event_tx, diag);
@@ -1666,6 +1693,7 @@ fn handle_wire(
             let exit = match l {
                 Live::Codex(c) => c.proc.try_exit_code(),
                 Live::Headless(d) => d.proc.as_mut().and_then(|proc| proc.try_exit_code()),
+                Live::Grok(g) => g.proc.as_mut().and_then(|proc| proc.try_exit_code()),
             };
             let mut eof = Diagnostic::new(&provider, epoch);
             eof.stage = stage;
@@ -1679,6 +1707,10 @@ fn handle_wire(
                 exit_event.set_kind(DiagKind::Exit);
                 exit_event.code = Some(code);
                 diag.emit(event_tx, exit_event);
+            }
+            if let Live::Grok(g) = l {
+                g.on_exit(exit, event_tx);
+                return;
             }
             if let Live::Headless(d) = l {
                 // One turn's process ending is not the connection ending: the
@@ -1748,10 +1780,9 @@ fn start_live(
     diag: &mut DiagEmitter,
 ) -> Result<Live, String> {
     let p = provider.to_ascii_lowercase();
-    // A route that is not connected refuses before any spawn. This is a typed
-    // adapter refusal, not a silent substitution of another CLI.
-    if let Some(reason) = native_route_unavailable(&p) {
-        return Err(format!("{p}: {reason}"));
+    if p == "grok" {
+        return Grok::bind(grok_executable(), cwd, resume, epoch, proto_tx.clone(),
+            diag_tx.clone(), dropped_readers.clone(), event_tx).map(Live::Grok);
     }
     let _ = event_tx.send(Event::Status(format!("Запуск {p}…")));
     // The ordinary dsh route is one official CLI launch per turn, so the
@@ -2010,7 +2041,7 @@ pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, 
     match provider {
         "codex" => (codex_executable(), codex_profile(args)),
         "grok" => {
-            (grok_executable(), "none".into())
+            (grok_executable(), grok_native::PROFILE.into())
         }
         "dsh" => (dsh_executable(), "headless".into()),
         "mlai" => (mlai::executable(), "ask".into()),
@@ -2018,16 +2049,9 @@ pub fn provider_identity_with_args(provider: &str, args: &[String]) -> (String, 
     }
 }
 
-/// Providers whose live-chat route is deliberately not connected in this
-/// slice. `None` means the caller may attempt the ordinary route. A refusal
-/// happens before any process is spawned and names no substitute CLI.
-pub fn native_route_unavailable(provider: &str) -> Option<String> {
-    match provider.to_ascii_lowercase().as_str() {
-        "grok" => Some(
-            "маршрут не подключён; native process was not started".into(),
-        ),
-        _ => None,
-    }
+/// Ordinary Grok connectivity can be refused before a prompt is admitted.
+pub(crate) fn check_grok_binding(executable: &str, native_id: Option<&str>) -> Result<(), String> {
+    grok_native::check_binding(executable, native_id)
 }
 
 /// Executable path and profile selector for this host lifetime. The profile
@@ -2148,8 +2172,9 @@ fn spawn_command(
     let stdout_tx = proto_tx.clone();
     let stdout_diag = diag_tx.clone();
     let stdout_dropped = dropped_readers.clone();
+    let strict_stdout = provider == "grok";
     thread::spawn(move || {
-        pump_stdout(stdout, epoch, &stdout_tx, &stdout_diag, &stdout_dropped);
+        pump_native_stdout(stdout, epoch, &stdout_tx, &stdout_diag, &stdout_dropped, strict_stdout);
         // stdout EOF ends the native protocol. The grace waits for stderr's
         // final counters, not for the stderr handle to close.
         finish_stdout(epoch, stdout_tx);
@@ -2509,12 +2534,24 @@ fn report_faults(
     }
 }
 
+#[cfg(test)]
 fn pump_stdout<R: Read>(
+    reader: R,
+    epoch: u64,
+    proto: &crate::queue::Sender<Wire>,
+    diag: &SyncSender<Wire>,
+    dropped: &AtomicU64,
+) {
+    pump_native_stdout(reader, epoch, proto, diag, dropped, false);
+}
+
+fn pump_native_stdout<R: Read>(
     mut reader: R,
     epoch: u64,
     proto: &crate::queue::Sender<Wire>,
     diag: &SyncSender<Wire>,
     dropped: &AtomicU64,
+    strict: bool,
 ) {
     let mut line = LineBuffer::new(STDOUT_RECORD_LIMIT);
     let mut faults = ReaderFaults::default();
@@ -2554,6 +2591,10 @@ fn pump_stdout<R: Read>(
                         let _ = send_proto(proto, Wire::Rejected { epoch, bytes });
                     }
                 });
+                if strict && (faults.invalid_json > 0 || faults.invalid_utf8 > 0) {
+                    let _ = send_proto(proto, Wire::Rejected { epoch, bytes: faults.bytes });
+                    return;
+                }
                 report_faults(diag, dropped, epoch, DiagSource::Stdout, &mut faults,
                     &mut last_report, false);
             }
@@ -2586,6 +2627,9 @@ fn pump_stdout<R: Read>(
             let _ = send_proto(proto, Wire::Rejected { epoch, bytes });
         }
     });
+    if strict && (faults.invalid_json > 0 || faults.invalid_utf8 > 0 || faults.read_error) {
+        let _ = send_proto(proto, Wire::Rejected { epoch, bytes: faults.bytes });
+    }
     report_faults(diag, dropped, epoch, DiagSource::Stdout, &mut faults, &mut last_report, true);
 }
 
@@ -2803,6 +2847,9 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 c.selected_model=model;c.selected_effort=effort;c.resume=resume;c.proc.prepare_only=false;
                 if c.proc.prepared {begin_codex_session(c,tx);}
             }
+            Live::Grok(_) => {
+                let _ = tx.send(Event::Error("Grok CLI starts on explicit input".into()));
+            }
             Live::Headless(d)=>{
                 // A headless binding is created by the first ordinary turn's own
                 // session event; there is nothing to prepare here.
@@ -2815,6 +2862,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         let confirmed=match l {
             Live::Codex(c)=>c.proc.retire(),
             Live::Headless(d)=>d.proc.as_mut().map(|proc| proc.retire()).unwrap_or(true),
+            Live::Grok(g)=>g.retire(),
         };
         let _=tx.send(Event::Retired{attempt_id,confirmed});
         return;
@@ -2823,6 +2871,10 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
         // The connected adapter advertises no slash-prompt route. The typed
         // refusal keeps the input out of the ordinary prompt path.
         turn_failed(tx,&attempt_id,"this native route has no advertised slash prompt path");
+        return;
+    }
+    if let Live::Grok(g) = l {
+        g.handle(cmd, e1_fence.as_ref().zip(e1_input.as_ref()), tx);
         return;
     }
     match (l, cmd) {
@@ -2846,7 +2898,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             d.busy = true;
             d.cancel_pending = false;
             match d.spawn_turn(&text) {
-                Ok(()) => d.poll_input(tx, DSH_INPUT_TIMEOUT),
+                Ok(()) => d.poll_input(tx, HEADLESS_INPUT_TIMEOUT),
                 Err(SpawnFailure::Definite(error)) => {
                     // The process never existed, so this is a definite
                     // unwritten input: it stays in the composer and nothing is
@@ -3236,6 +3288,7 @@ fn close_turn_unknown(live: &mut Live, tx: &crate::queue::Sender<Event>, diag: &
     // recorder-specific cause and counters stay on the diagnostic lane.
     let detail = "подключение прервано; исход хода неизвестен";
     match live {
+        Live::Grok(g) => g.fail_unknown("Транспорт Grok CLI прерван.", tx),
         Live::Codex(c) => {
             let attempt = c.current_attempt.take().unwrap_or_default();
             let timing = c.timing.turn_at.take();
@@ -3276,6 +3329,10 @@ fn handle_json(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>, diag: &
     // has no `method` or `id`, so it must be dispatched before the Codex arms.
     if let Live::Headless(d) = l {
         d.on_json(v, tx, diag);
+        return;
+    }
+    if let Live::Grok(g) = l {
+        g.on_json(v, tx);
         return;
     }
     let id = v.get("id").and_then(|id| id.as_i64());
@@ -3454,7 +3511,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
     let pending = match l {
         Live::Codex(c) => c.pending.remove(&id),
         // The ordinary dsh surface has no JSON-RPC request ids to answer.
-        Live::Headless(_) => return,
+        Live::Headless(_) | Live::Grok(_) => return,
     };
     let Some(PendingRequest { kind: pending, epoch, attempt, components }) = pending else {
         return;
@@ -3463,6 +3520,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
     let active_attempt = match &*l {
         Live::Codex(c) => c.current_attempt.as_deref(),
         Live::Headless(d) => d.current_attempt.as_deref(),
+        Live::Grok(_) => None,
     };
     let retired = epoch != l.epoch()
         || (pending_stage(&pending) == DiagStage::Turn
@@ -3491,6 +3549,7 @@ fn handle_response(l: &mut Live, id: i64, v: Value, tx: &crate::queue::Sender<Ev
                         .as_ref()
                         .map(|proc| proc.spawned_at.elapsed())
                         .unwrap_or_default(),
+                    Live::Grok(_) => Duration::ZERO,
                 };
                 diag.stage(
                     tx,
@@ -3886,7 +3945,7 @@ fn handle_notification(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event>,
     match l {
         Live::Codex(c) => handle_codex_notification(c, method, &params, tx, diag),
         // dsh streams line events, never JSON-RPC notifications.
-        Live::Headless(_) => {}
+        Live::Headless(_) | Live::Grok(_) => {}
     }
 }
 
@@ -4302,7 +4361,7 @@ fn handle_server_request(l: &mut Live, v: Value, tx: &crate::queue::Sender<Event
     match l {
         // dsh asks for permission through its own addressed lane, not JSON-RPC
         // server requests, so there is nothing to answer here.
-        Live::Headless(_) => {}
+        Live::Headless(_) | Live::Grok(_) => {}
         Live::Codex(c) => {
             if method == "item/tool/call" {
                 let call = (params["tool"] == "fractal_delegate" && params["namespace"].is_null())
@@ -6225,32 +6284,12 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
     }
 
     #[test]
-    fn start_live_refuses_unconnected_routes_before_spawn() {
-        assert!(native_route_unavailable("codex").is_none());
-        assert!(
-            native_route_unavailable("dsh").is_none(),
-            "dsh is the ordinary connected route now"
-        );
-        for provider in ["grok"] {
-            let (event_tx, event_rx) = event_channel();
-            let (proto_tx, _proto_rx) = wire_channel();
-            let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
-            let mut diag = DiagEmitter::new();
-            let home = std::env::temp_dir();
-            let result = start_live(
-                provider, ".", "", "", None, None, 1, &home, &proto_tx, &diag_tx,
-                &Arc::new(AtomicU64::new(0)), &event_tx, &mut diag,
-            );
-            let error = match result {
-                Err(error) => error,
-                Ok(_) => panic!("{provider} started a live route"),
-            };
-            assert!(error.contains(provider), "{error}");
-            assert!(error.contains("маршрут не подключён"), "{error}");
-            assert!(!error.contains("CLI не найден"), "refusal waited for an executable: {error}");
-            assert!(!event_rx.try_iter().any(|event| matches!(event, Event::Status(text) if text.starts_with("Запуск"))),
-                "{provider} announced a launch before the refusal");
-        }
+    fn grok_binding_rejects_missing_image_and_non_uuid_address() {
+        assert!(check_grok_binding("", None).unwrap_err().contains("grok.exe"));
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        assert!(check_grok_binding(exe, Some("same title")).unwrap_err().contains("UUID"));
+        assert!(check_grok_binding(exe, Some("e44457f6-b512-4ce8-994c-0230f357c7d9")).is_ok());
     }
 
     /// A real official-shaped peer process: it takes the task on stdin, reports
