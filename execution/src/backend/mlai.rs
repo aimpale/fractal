@@ -74,6 +74,13 @@ impl Headless {
                 }
                 self.native_run = Some(run.to_string());
                 let _ = tx.send(Event::ModeCurrent { id: "ask".into() });
+                // A new native run supersedes a prior login refusal. The run
+                // itself carries no account identity or entitlement check.
+                let _ = tx.send(Event::ProviderAccount {
+                    provider: "mlai".into(), auth: "unknown".into(), reason: None,
+                    source: "native-run-started".into(), observed_at: crate::model::now_ms(),
+                    connection_epoch: self.epoch,
+                });
                 if let Some(attempt_id) = self.current_attempt.clone() {
                     let _ = tx.send(Event::TurnStarted { attempt_id, turn_id: run.to_string() });
                 }
@@ -152,6 +159,7 @@ mod tests {
         assert_eq!(turn.final_outcome.as_ref().unwrap().0, "completed");
         let facts: Vec<_> = rx.try_iter().collect();
         assert_eq!(facts.iter().filter(|v| matches!(v,Event::TurnStarted { attempt_id, turn_id } if attempt_id == "issued" && turn_id=="run-one")).count(),1);
+        assert!(facts.iter().any(|v| matches!(v, Event::ProviderAccount {auth, source, ..} if auth=="unknown" && source=="native-run-started")));
         assert!(facts.iter().all(|v| !matches!(v,Event::NativeTerminal { .. })), "a final still needs process exit");
     }
 
