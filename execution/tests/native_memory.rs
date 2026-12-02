@@ -23,7 +23,7 @@ fn record_tool(tools: &mut Vec<ToolRecord>, record: ToolRecord) {
 fn native_turn(home: &Path, project: &Path, provider: &str, prompt: &str) -> serde_json::Value {
     let (tx, rx) = backend::event_channel();
     let backend = Backend::spawn(home.to_path_buf(), tx);
-    backend.send(Command::Connect { provider:provider.into(), cwd:project.to_string_lossy().into(), model:String::new(), effort:String::new(), resume:None });
+    backend.send(Command::Connect { provider:provider.into(), cwd:project.to_string_lossy().into(), model:String::new(), effort:String::new(), resume:None, permission: None });
     let deadline = Instant::now()+Duration::from_secs(90);
     let mut native = None;
     let mut catalog = None;
@@ -172,6 +172,7 @@ fn socket_backend_reaches_thread_ready_without_a_model_turn() {
         model: String::new(),
         effort: String::new(),
         resume: None,
+        permission: None,
     });
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut endpoint = None;
@@ -336,7 +337,7 @@ fn probe_turn(home: &std::path::Path, project: &std::path::Path, provider: &str,
     let fixture_before=fixture_hashes(project);
     let (tx, rx) = backend::event_channel();
     let backend = Backend::spawn(home.to_path_buf(), tx);
-    backend.send(Command::Connect { provider: provider.into(), cwd: project.to_string_lossy().into(), model: String::new(), effort: String::new(), resume: None });
+    backend.send(Command::Connect { provider: provider.into(), cwd: project.to_string_lossy().into(), model: String::new(), effort: String::new(), resume: None, permission: None });
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut native = None;
     let mut catalog = None;
