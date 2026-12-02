@@ -199,9 +199,8 @@ pub struct Session {
     pub last_sent: Option<SentTurn>,
     /// A native session-wide approval may outlive this process binding.
     pub permission_scope_expanded: bool,
-    /// The one dsh preset a verified switch derived from the confirmed Codex
-    /// scope. Empty means no switch decided one; dsh is never launched with a
-    /// preset that was not mapped from a confirmed origin scope.
+    /// The dsh launch ceiling for this logical session. A switch may carry
+    /// only the exact preset mapped from the confirmed origin scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_permission: Option<String>,
     pub config_revision: u64,
@@ -503,7 +502,7 @@ impl Session {
             last_outcome: None,
             last_sent: None,
             permission_scope_expanded: false,
-            dsh_permission: None,
+            dsh_permission: (provider == "dsh").then(|| "read-only".into()),
             config_revision: 0,
             requested_mode: String::new(),
             attachments: Vec::new(),
@@ -559,6 +558,13 @@ impl Session {
         } else {
             self.title.clone()
         }
+    }
+
+    pub fn dsh_launch_permission(&self) -> Option<&str> {
+        if self.provider != "dsh" || self.is_work() { return None; }
+        // Older directly created tabs had no preset. Direct ordinary input
+        // runs under the read-only ceiling. An incomplete switch still refuses.
+        self.dsh_permission.as_deref().or_else(|| self.switch_origin.is_none().then_some("read-only"))
     }
 
     pub fn is_work(&self) -> bool {

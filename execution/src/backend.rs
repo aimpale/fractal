@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use fractal_control::process::{NativeProcessSpec, OwnedProcess};
-use fractal_control::transport::BoundedWriter;
+use fractal_control::transport::{BoundedWriter, WriteReceipt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -706,14 +706,14 @@ impl Proc {
     /// reads until EOF, so the frame is written once and stdin closes behind
     /// it. A timeout or short write may have delivered part of the task, so the
     /// caller must report unknown delivery and never replay it.
-    fn write_task(&mut self, text: &str) -> Result<(), String> {
+    fn write_task(&mut self, text: &str) -> Result<WriteReceipt, String> {
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(b'\n');
-        self.stdin
-            .write(bytes, Duration::from_secs(2))
-            .map_err(|error| format!("задача не передана dsh; повтора не будет: {error}"))?;
+        let receipt = self.stdin.begin_write(bytes).map_err(|error| error.to_string())?;
+        // Closing the queue makes the owned writer close stdin after flush.
+        // Headless reads to EOF before it emits its first session event.
         self.stdin.close();
-        Ok(())
+        Ok(receipt)
     }
 
     fn try_exit_code(&mut self) -> Option<i32> {
@@ -780,6 +780,8 @@ enum SpawnFailure {
     Unknown(String),
 }
 
+const DSH_INPUT_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct Dsh {
     cwd: String,
     /// Connection epoch. Turn epochs are derived from it and never equal it.
@@ -791,6 +793,7 @@ struct Dsh {
     profile: String,
     permission_mode: String,
     approval: String,
+    pending_input: Option<WriteReceipt>,
     /// Confirmed native id, bound only from the CLI's own session evidence.
     session_id: Option<String>,
     current_attempt: Option<String>,
@@ -864,7 +867,23 @@ impl Dsh {
         self.final_outcome = None;
         self.text_open = false;
         self.text.clear();
-        written
+        self.pending_input = Some(written?);
+        Ok(())
+    }
+
+    fn poll_input(&mut self, tx: &crate::queue::Sender<Event>, timeout: Duration) {
+        // A cold npm launch on Windows took 12s to drain its first 5282-byte
+        // frame. Keep Stop available while the pipe writer waits for the CLI.
+        let Some(result) = self.pending_input.as_ref().and_then(|input| input.poll(timeout)) else { return };
+        self.pending_input = None;
+        match result {
+            Ok(()) => {
+                if let Some(attempt_id) = self.current_attempt.clone() {
+                    let _ = tx.send(Event::TaskWritten { attempt_id });
+                }
+            }
+            Err(error) => self.finish("unknown", format!("Исход передачи ввода dsh неизвестен; автоматический повтор отключён: {error}"), tx),
+        }
     }
 
     fn emit_done(&mut self, attempt: &str, tx: &crate::queue::Sender<Event>) {
@@ -883,6 +902,7 @@ impl Dsh {
     /// Ends the current turn and retires its process. The binding survives.
     fn finish(&mut self, status: &str, detail: String, tx: &crate::queue::Sender<Event>) {
         let attempt = self.current_attempt.take().unwrap_or_default();
+        self.pending_input = None;
         self.busy = false;
         self.cancel_pending = false;
         self.final_seen = false;
@@ -1349,6 +1369,9 @@ fn owner_loop(
     pause_each: Duration,
 ) {
     loop {
+        if let Some(Live::Dsh(dsh)) = live.as_mut() {
+            dsh.poll_input(&event_tx, DSH_INPUT_TIMEOUT);
+        }
         let writer_fault = live.as_ref().is_some_and(|l| match l {
             Live::Codex(c) => c.proc.stdin.fault.get().is_some(),
             Live::Dsh(d) => d
@@ -1557,6 +1580,9 @@ fn handle_wire(
     diag: &mut DiagEmitter,
     event_tx: &crate::queue::Sender<Event>,
 ) {
+    if let Some(Live::Dsh(dsh)) = live.as_mut() {
+        dsh.poll_input(event_tx, DSH_INPUT_TIMEOUT);
+    }
     match wire {
         Wire::Json(epoch, value) => {
             if let Some(l) = live.as_mut() {
@@ -1661,6 +1687,10 @@ fn handle_wire(
                     let final_outcome = d.final_outcome.take();
                     match (final_outcome, exit) {
                         (Some((status, detail)), Some(0)) => {
+                            if d.pending_input.is_some() {
+                                d.finish("unknown", "dsh завершился до подтверждения передачи задачи".into(), event_tx);
+                                return;
+                            }
                             let attempt = d.current_attempt.clone().unwrap_or_default();
                             // The headless CLI reports no per-turn native id,
                             // so none is synthesized: this is the observed
@@ -1726,12 +1756,9 @@ fn start_live(
     // connection is the binding and nothing is spawned here. The first turn's
     // own session event supplies the native id every later turn resumes.
     if p == "dsh" {
-        // The launch reproduces only a preset a verified switch mapped from the
-        // confirmed origin scope. An unknown value refuses the connect instead
-        // of silently launching with different rights.
+        // The ordinary host selects the direct read-only ceiling or the
+        // switch's mapped origin grant. A missing or unknown preset refuses.
         let permission_mode = match permission {
-            // No preset means no verified scope: refusing keeps a direct dsh
-            // session from silently acquiring write access it never had.
             None => {
                 let _ = event_tx.send(Event::Error(
                     "dsh: нет подтверждённого режима прав; запуск отклонён".into(),
@@ -1768,6 +1795,7 @@ fn start_live(
             cwd: cwd.to_string(),
             epoch,
             session_confirmed: false,
+            pending_input: None,
             program,
             profile: "headless".into(),
             permission_mode: permission_mode.into(),
@@ -2813,11 +2841,7 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
             d.busy = true;
             d.cancel_pending = false;
             match d.spawn_turn(&text) {
-                Ok(()) => {
-                    // The official process has the whole task frame; it has not
-                    // reported any native id yet, so none is fabricated here.
-                    let _ = tx.send(Event::TaskWritten { attempt_id });
-                }
+                Ok(()) => d.poll_input(tx, DSH_INPUT_TIMEOUT),
                 Err(SpawnFailure::Definite(error)) => {
                     // The process never existed, so this is a definite
                     // unwritten input: it stays in the composer and nothing is
@@ -2841,8 +2865,9 @@ fn handle_command(l: &mut Live, cmd: Command, tx: &crate::queue::Sender<Event>, 
                 return;
             }
             d.cancel_pending = true;
+            let outcome = if d.pending_input.is_some() { "unknown" } else { "cancelled" };
             d.finish(
-                "cancelled",
+                outcome,
                 "остановлено пользователем; исход хода неизвестен".into(),
                 tx,
             );
@@ -6210,6 +6235,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
             cwd: work.clone(),
             epoch: 1,
             session_confirmed: false,
+            pending_input: None,
             program: script.to_string_lossy().to_string(),
             profile: "headless".into(),
             permission_mode: "workspace-write".into(),
@@ -6308,6 +6334,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
             cwd: cwd.clone(),
             epoch: 1,
             session_confirmed: false,
+            pending_input: None,
             program: "unused".into(),
             profile: "headless".into(),
             permission_mode: "read-only".into(),
@@ -6348,7 +6375,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         let home = test_home("dsh-stalled-stdin");
         let work = home.to_string_lossy().to_string();
         let script = home.join("dsh-stall.cmd");
-        // Never reads stdin, so the oversized frame cannot drain into the pipe.
+        // The frame is admitted and larger than a pipe buffer; the child never reads it.
         std::fs::write(&script, "@echo off\r\nping -n 8 127.0.0.1 >nul\r\nexit /b 0\r\n").unwrap();
         let (proto_tx, _proto_rx) = wire_channel();
         let (diag_tx, _diag_rx) = mpsc::sync_channel::<Wire>(DIAG_WIRE_CAPACITY);
@@ -6357,6 +6384,7 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
             cwd: work,
             epoch: 1,
             session_confirmed: false,
+            pending_input: None,
             program: script.to_string_lossy().to_string(),
             profile: "headless".into(),
             permission_mode: "workspace-write".into(),
@@ -6379,11 +6407,15 @@ print(json.dumps({'id':r['id'],'result':{'thread':{'id':'fixture-native-thread'}
         let mut diag = DiagEmitter::new();
         handle_command(&mut live, Command::Prompt {
             attempt_id: "attempt-stall".into(),
-            text: "x".repeat(1024 * 1024),
+            text: "x".repeat(64 * 1024),
             model: String::new(),
             effort: String::new(),
             expected_mode: String::new(),
         }, &event_tx, &mut diag);
+        let Live::Dsh(turn) = &mut live else { unreachable!() };
+        assert!(turn.pending_input.is_some(), "the cold write has not completed; the actor is available for Stop");
+        turn.poll_input(&event_tx, Duration::ZERO);
+        turn.poll_input(&event_tx, Duration::ZERO);
         drop(event_tx);
         let events: Vec<_> = event_rx.try_iter().collect();
         assert!(events.iter().all(|event| !matches!(event, Event::TaskWritten { .. } | Event::TurnStarted { .. })),

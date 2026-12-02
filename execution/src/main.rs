@@ -368,9 +368,20 @@ fn chat_completion(session: Option<&fractal_execution::Session>, attempt_id: &st
     if matches!(outcome.state.as_str(), "failed" | "cancelled" | "interrupted" | "refused" | "max_tokens") {
         return ChatCompletion::Failed;
     }
+    // Headless dsh emits a final for its native session and exits, with no
+    // native turn ID. The host records that terminal on its addressed send.
+    let turn_confirmed = match outcome.native_turn_id.as_deref() {
+        Some(id) => !id.trim().is_empty(),
+        None if session.provider == "dsh" => session.last_sent.as_ref().is_some_and(|sent| {
+            sent.attempt_id == attempt_id && sent.stage == "terminal" && sent.native_turn_id.is_empty()
+                && Some(sent.native_thread_id.as_str()) == outcome.native_session_id.as_deref()
+                && outcome.connection_epoch.is_some_and(|epoch| sent.connection_id == format!("{}/{epoch}", session.id))
+        }),
+        None => false,
+    };
     let identity_confirmed = outcome.native_session_id.as_deref().is_some_and(|id|
         !id.trim().is_empty() && session.native_session_id.as_deref() == Some(id))
-        && outcome.native_turn_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        && turn_confirmed
         && outcome.connection_epoch.is_some_and(|epoch| epoch > 0);
     if outcome.state == "completed" && outcome.source == OutcomeSource::NativeTerminal && identity_confirmed {
         ChatCompletion::Completed
@@ -440,8 +451,11 @@ fn command_chat(args: &[String]) -> Result<(), CliError> {
     let target=json!({"session_id":session.id});
     let mut view:fractal_execution::presentation::SessionView=serde_json::from_value(request(&client,OP_SESSION_INSPECT,target.clone(),json!({}),None,Duration::from_secs(10))?.receipt.result)
         .map_err(|e|CliError::new(format!("session inspect: {e}")))?;
-    if value(args,"--model").is_some() || value(args,"--effort").is_some() {
+    let choose_model = value(args,"--model").is_some() || value(args,"--effort").is_some();
+    if choose_model || session.provider == "dsh" {
         request(&client,OP_SESSION_PREPARE,target.clone(),json!({"prewarm_others":false}),None,Duration::from_secs(10))?;
+    }
+    if choose_model {
         let ready_by=Instant::now()+Duration::from_secs(20);
         while view.config.models.is_empty() && Instant::now()<ready_by {
             std::thread::sleep(Duration::from_millis(50));
@@ -887,6 +901,31 @@ mod chat_completion_tests {
         let mut session = fractal_execution::Session::new("codex", "fixture");
         session.native_session_id = Some("fixture-native".into());
         session
+    }
+
+    #[test]
+    fn headless_dsh_requires_its_matching_terminal_send_instead_of_a_native_turn_id() {
+        let mut session = fractal_execution::Session::new("dsh", "fixture");
+        session.native_session_id = Some("fixture-native".into());
+        let mut completed = outcome("issued", "completed", OutcomeSource::NativeTerminal);
+        completed.native_turn_id = None;
+        session.last_outcome = Some(completed);
+        let sent = fractal_execution::model::SentTurn {
+            attempt_id: "issued".into(), stage: "terminal".into(), native_thread_id: "fixture-native".into(),
+            connection_id: format!("{}/1", session.id), ..Default::default()
+        };
+        assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Unconfirmed);
+        session.last_sent = Some(sent.clone());
+        assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Completed);
+        for changed in [
+            fractal_execution::model::SentTurn { stage: "written".into(), ..sent.clone() },
+            fractal_execution::model::SentTurn { native_thread_id: "another".into(), ..sent.clone() },
+            fractal_execution::model::SentTurn { attempt_id: "another".into(), ..sent.clone() },
+            fractal_execution::model::SentTurn { connection_id: format!("{}/2", session.id), ..sent },
+        ] {
+            session.last_sent = Some(changed);
+            assert_eq!(chat_completion(Some(&session), "issued"), ChatCompletion::Unconfirmed);
+        }
     }
 
     #[test]

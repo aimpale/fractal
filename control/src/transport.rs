@@ -161,6 +161,27 @@ struct WriteJob {
     bytes: Vec<u8>,
     ack: mpsc::SyncSender<Result<(), FaultKind>>,
 }
+/// A submitted frame has one writer and one completion. Polling observes the
+/// original write; it never enqueues the bytes again.
+pub struct WriteReceipt {
+    ack: mpsc::Receiver<Result<(), FaultKind>>,
+    fault: FaultLatch,
+    bytes: usize,
+    submitted: std::time::Instant,
+}
+impl WriteReceipt {
+    pub fn poll(&self, timeout: Duration) -> Option<Result<(), TransportFault>> {
+        match self.ack.try_recv() {
+            Ok(Ok(())) => Some(Ok(())),
+            Ok(Err(kind)) => Some(Err(self.fault.fail(kind, self.bytes))),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(self.fault.fail(FaultKind::WriterClosed, self.bytes))),
+            Err(mpsc::TryRecvError::Empty) if self.submitted.elapsed() >= timeout =>
+                Some(Err(self.fault.fail(FaultKind::WriteTimedOut, self.bytes))),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+}
+
 pub struct BoundedWriter {
     tx: Option<mpsc::SyncSender<WriteJob>>,
     pub fault: FaultLatch,
@@ -190,7 +211,7 @@ impl BoundedWriter {
         });
         Self { tx: Some(tx), fault, max_write_bytes }
     }
-    pub fn write(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), TransportFault> {
+    pub fn begin_write(&self, bytes: Vec<u8>) -> Result<WriteReceipt, TransportFault> {
         if let Some(error) = self.fault.get() { return Err(error); }
         let count = bytes.len();
         if count > self.max_write_bytes { return Err(self.fault.fail(FaultKind::WriteTooLarge, count)); }
@@ -201,7 +222,12 @@ impl BoundedWriter {
             Err(mpsc::TrySendError::Full(_)) => return Err(self.fault.fail(FaultKind::WriteQueueFull, count)),
             Err(mpsc::TrySendError::Disconnected(_)) => return Err(self.fault.fail(FaultKind::WriterClosed, count)),
         }
-        match ack_rx.recv_timeout(timeout) {
+        Ok(WriteReceipt { ack: ack_rx, fault: self.fault.clone(), bytes: count, submitted: std::time::Instant::now() })
+    }
+    pub fn write(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), TransportFault> {
+        let receipt = self.begin_write(bytes)?;
+        let count = receipt.bytes;
+        match receipt.ack.recv_timeout(timeout) {
             Ok(Ok(())) => self.fault.get().map_or(Ok(()), Err),
             Ok(Err(kind)) => Err(self.fault.fail(kind, count)),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(self.fault.fail(FaultKind::WriteTimedOut, count)),

@@ -534,6 +534,7 @@ pub fn project(ui: &AppWindow) {
         let label_of = |list: &[ChoiceEntry], id: &str, state: SharedString, empty: &str| -> SharedString {
             if let Some(e) = list.iter().find(|e| e.id.as_str() == id) { return if e.title.is_empty() { e.id.clone() } else { e.title.clone() }; }
             if !id.is_empty() { return ss(id); }
+            if provider == "dsh" && list.is_empty() { return ss(&format!("{empty} · из профиля dsh")); }
             if state.as_str() == "ready" { ss(empty) } else { ss(&format!("{empty} · каталог не получен")) }
         };
         cs.set_model_label(label_of(&models, &model_id, ui.get_model_choice_state(), "модель"));
@@ -576,14 +577,19 @@ pub fn project(ui: &AppWindow) {
         let attached = if terminal { if attached.is_empty() { plabel.to_string() } else { attached } } else { String::new() };
         cs.set_terminal_provider(ss(&attached));
         let status_attached = if attached.is_empty() { plabel.to_string() } else { attached.clone() };
-        cs.set_status_live(ss(&match mode {
+        let mut live_status = match mode {
             "terminal" if st.external_terminal.is_some() => st.external_terminal.unwrap_or_default().into(),
             "terminal" if st.returning => "возвращаю управление…".into(),
             "terminal" => format!("родной TUI {status_attached} работает в этой вкладке. Команды, клавиши и диалоги {status_attached} доступны в этой вкладке. «Вернуть управление» возвращает ввод в чат."),
             _ if !status.is_empty() => memory_notice(status.as_str()),
             "idle" => if project.is_empty() { "готов · проект не выбран".into() } else { "готов к следующей задаче".into() },
             _ => "идёт ход".into(),
-        }));
+        };
+        let preset = ui.get_selected_mode();
+        if provider == "dsh" && !terminal && !preset.is_empty() {
+            live_status.push_str(&format!(" · Права запуска dsh: {preset}/never"));
+        }
+        cs.set_status_live(ss(&live_status));
         let (context_known, context_percent) = context_projection(ui.get_context_known(), ui.get_context());
         cs.set_context_known(context_known);
         cs.set_context(context_percent);

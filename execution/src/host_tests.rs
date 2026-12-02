@@ -4367,6 +4367,19 @@ fn direct_prepare_and_send_refuse_unconnected_providers_before_a_process() {
 }
 
 #[test]
+fn direct_dsh_uses_read_only_for_new_and_legacy_ordinary_tabs() {
+    let mut f = Fixture::new();
+    let create = f.command("new-dsh", OP_SESSION_CREATE, serde_json::Value::Null,
+        serde_json::json!({"provider":"dsh","project_id":null}));
+    let receipt = f.host.handle_command(create).receipt;
+    let id = receipt.result["session_id"].as_str().unwrap();
+    assert_eq!(f.host.state.session(id).unwrap().dsh_permission.as_deref(), Some("read-only"));
+    f.host.state.session_mut(id).unwrap().dsh_permission = None;
+    assert_eq!(f.host.config_view(id).requested_mode.as_deref(), Some("read-only"));
+    assert!(f.host.config_view(id).effective_mode.is_none());
+}
+
+#[test]
 fn switch_provider_codex_to_dsh_prepares_without_native_id_and_keeps_old_binding_on_failure() {
     let _dsh_cmd = DSH_CMD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut f = Fixture::new();
@@ -4440,6 +4453,15 @@ fn switch_provider_codex_to_dsh_prepares_without_native_id_and_keeps_old_binding
     assert_eq!(switched.config_revision, before.config_revision + 1);
     assert!(f.host.live.get(&session).unwrap().backend.is_some(), "the exact old Codex binding stays usable until dsh confirms");
     assert!(f.spawned.lock().unwrap().is_empty(), "preparation spawns nothing");
+
+    assert!(!f.host.snapshot(None).catalogs.contains_key(&session));
+    let config = f.host.config_view(&session);
+    assert!(config.models.is_empty());
+    assert!(config.effective_model.is_none());
+    assert_eq!(config.requested_mode.as_deref(), Some("read-only"));
+    let old_model = f.command("config-old-provider", OP_CHAT_CONFIG, serde_json::json!({"session_id": session}),
+        serde_json::json!({"model":"fixture-model","expected_config_revision":before.config_revision+1}));
+    assert_eq!(f.host.handle_command(old_model).receipt.code, "unsupported");
 
     let mut event_sender = None;
     // The finished Codex turn keeps real ownership (baseline 7, active 8).

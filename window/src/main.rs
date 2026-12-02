@@ -3271,6 +3271,7 @@ impl Ui {
                             let mut item = fractal_execution::Session::new(&view.summary.provider, &view.summary.title);
                             item.id = session.to_string(); item.provider = view.summary.provider;
                             item.title = view.summary.title; item.updated_at = view.summary.updated_at;
+                            if item.provider == "dsh" { item.dsh_permission = view.config.requested_mode.clone(); }
                             item.model = view.config.requested_model; item.effort = view.config.requested_effort;
                             item.mode = view.summary.mode; item.draft = view.draft; item.draft_revision = view.draft_revision;
                             item.config_revision = view.config.revision;
@@ -7172,7 +7173,9 @@ impl Ui {
         ui.set_available_modes(ui_choices(ui.get_available_modes(),mode_face.map(|face|face.modes.iter().filter(|mode|mode.supported).map(|mode|ChoiceEntry {
             id:mode.id.clone().into(),title:mode.label.clone().into(),detail:format!("{} · {}",mode.enforcement,mode.reason).into()
         }).collect()).unwrap_or_default()));
-        ui.set_selected_mode(mode_face.map(|face|if face.requested_mode.is_empty(){face.effective_mode.as_str()}else{face.requested_mode.as_str()}).unwrap_or("").into());
+        let requested_mode = mode_face.map(|face| if face.requested_mode.is_empty() { face.effective_mode.as_str() } else { face.requested_mode.as_str() });
+        let dsh_mode = self.active().and_then(|session| session.dsh_launch_permission());
+        ui.set_selected_mode(dsh_mode.or(requested_mode).unwrap_or("").into());
         ui.set_config_request_pending(mode_face.is_some_and(|face|face.request_inflight
             || (face.pending && face.requested_mode!=face.effective_mode)));
         let projects = if self.desk.project_catalogue_loaded() {

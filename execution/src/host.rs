@@ -1049,6 +1049,7 @@ impl Host {
         let catalogs = self
             .live
             .iter()
+            .filter(|(id, _)| self.selected_live(id).is_some())
             .map(|(id, live)| {
                 (
                     id.clone(),
@@ -1064,6 +1065,7 @@ impl Host {
             .collect::<BTreeMap<_, _>>();
         let mut permissions = Vec::new();
         for (session_id, live) in &self.live {
+            if self.selected_live(session_id).is_none() { continue; }
             for request in &live.permissions {
                 permissions.push(PermissionView {
                     session_id: session_id.clone(),
@@ -2088,7 +2090,7 @@ impl Host {
         if session.config_revision != expected {
             return self.reject(command, "stale_revision", "config revision changed before this request");
         }
-        let catalog = self.live.get(&id).map(|l| l.catalog.clone()).unwrap_or_default();
+        let catalog = self.selected_live(&id).map(|l| l.catalog.clone()).unwrap_or_default();
         let mut model = session.model.clone();
         let mut effort = session.effort.clone();
         let mut mode = session.requested_mode.clone();
@@ -2138,7 +2140,8 @@ impl Host {
             }
             return self.reject(command,"storage_failed",e);
         }
-        if let Some(live) = self.live.get_mut(&id).filter(|_| request.model.is_some() || request.effort.is_some() || request.mode.is_some()) {
+        if let Some(live) = self.live.get_mut(&id).filter(|live| (live.binding_provider.is_empty() || live.binding_provider == session.provider)
+            && (request.model.is_some() || request.effort.is_some() || request.mode.is_some())) {
             live.config_pending = true;
             if !mode.is_empty()&&mode==live.effective_mode {live.binding_policy=mode.clone();}
             if let Some(backend)=&live.backend {
@@ -2498,7 +2501,7 @@ impl Host {
         let Some(permission_id)=command.payload.get("permission_id").and_then(|v|v.as_str()) else {return self.reject(command,"invalid_argument","permission_id missing");};
         let Some(option)=command.payload.get("option_id").or_else(||command.payload.get("option")).and_then(|v|v.as_str()) else {return self.reject(command,"invalid_argument","exact option is required");};
         if !self.current_client_valid_for(&id) {return self.reject(command,"stale_client","approval belongs to another confirmed GUI client");}
-        let Some(live)=self.live.get(&id) else {return self.reject(command,"not_found","live session not found");};
+        let Some(live)=self.selected_live(&id) else {return self.reject(command,"not_found","no live binding for the selected provider");};
         if live.input_lease != "gui" {return self.reject(command,"lease_held","native TUI owns approval and Stop");}
         if command.payload.get("connection_epoch").and_then(|v|v.as_u64())!=Some(live.connection_epoch) {return self.reject(command,"stale_connection","permission belongs to another native epoch");}
         let Some(request)=live.permissions.iter().find(|p|p.id==permission_id).cloned() else {return self.reject(command,"not_found","permission is not current");};
@@ -2652,7 +2655,7 @@ impl Host {
             (w.backend,w.events)
         } else {
             let (tx,rx)=crate::backend::event_channel();let backend=(self.backend_factory)(self.home.clone(),tx);
-            if !backend.send(NativeCommand::Connect{provider:session.provider.clone(),cwd:normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),model:session.model.clone(),effort:session.effort.clone(),resume:resume.clone(),permission:session.dsh_permission.clone()}) {
+            if !backend.send(NativeCommand::Connect{provider:session.provider.clone(),cwd:normalize_windows_path(Path::new(&cwd)).to_string_lossy().into_owned(),model:session.model.clone(),effort:session.effort.clone(),resume:resume.clone(),permission:session.dsh_launch_permission().map(str::to_owned)}) {
                 backend.shutdown();
                 if let Err(why) = self.rollback_prepared_switch(session_id) {
                     return Err(format!("native connect refused; rollback: {why}"));
@@ -2889,7 +2892,7 @@ impl Host {
             (idle && !pinned).then(|| id.clone())
         }).collect::<Vec<_>>();
         for id in expired {
-            let cache = self.live.get(&id).map(|live| (
+            let cache = self.selected_live(&id).map(|live| (
                 live.catalog.clone(),
                 live.effective_model.clone(),
                 live.effective_effort.clone(),
@@ -2971,7 +2974,7 @@ impl Host {
     fn mode_request_supported(&self, session_id: &str, provider: &str, mode: &str) -> bool {
         if mode.is_empty() { return true; }
         if provider == "codex" && mode == "workspace-write" { return true; }
-        self.live.get(session_id).is_some_and(|live| live.modes.iter().any(|item| item.id == mode && item.supported))
+        self.selected_live(session_id).is_some_and(|live| live.modes.iter().any(|item| item.id == mode && item.supported))
     }
 
     fn admit_ordinary(&self, session_id: &str) -> Result<(), String> {
@@ -3088,11 +3091,16 @@ impl Host {
         Ok(blocks.join("\n\n"))
     }
 
+    fn selected_live(&self, session_id: &str) -> Option<&LiveSession> {
+        let provider = &self.state.session(session_id)?.provider;
+        self.live.get(session_id).filter(|live| live.binding_provider.is_empty() || &live.binding_provider == provider)
+    }
+
     fn config_view(&self, session_id: &str) -> ConfigView {
         let session = self.state.session(session_id);
-        let live = self.live.get(session_id);
+        let live = self.selected_live(session_id);
         let provider = session.map(|s| s.provider.as_str()).unwrap_or("");
-        let requested_mode = session.map(|s| s.requested_mode.clone()).unwrap_or_default();
+        let requested_mode = session.map(|s| s.dsh_launch_permission().unwrap_or(&s.requested_mode).to_string()).unwrap_or_default();
         let modes = if let Some(live) = live {
             if !live.modes.is_empty() {
                 live.modes.clone()
@@ -3207,7 +3215,7 @@ impl Host {
         };
         let Some(summary) = self.session_summary(id) else { return self.reject(command, "not_found", "session not found"); };
         let Some(session) = self.state.session(id).cloned() else { return self.reject(command, "not_found", "session not found"); };
-        let live = self.live.get(id);
+        let live = self.selected_live(id);
         let permissions: Vec<PermissionView> = live.map(|l| l.permissions.iter().map(|request| PermissionView {
             session_id: id.into(), connection_epoch: l.connection_epoch, request: request.clone(),
         }).collect()).unwrap_or_default();
