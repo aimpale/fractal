@@ -754,6 +754,10 @@ impl ViewerFixture {
         Self { ui, server:FixtureServer(Some(server)), home:home.clone(), commands:Default::default(), _cleanup:FixtureHome(home) }
     }
     fn record_commands(&mut self) -> CommandRecorder {
+        self.record_commands_with_snapshot(None)
+    }
+
+    fn record_commands_with_snapshot(&mut self, snapshot: Option<Snapshot>) -> CommandRecorder {
         let server = self.server.take().unwrap();
         let commands = self.commands.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -768,7 +772,8 @@ impl ViewerFixture {
                         );
                         let _ = reply.send(fractal_execution::protocol::WireReply {
                             protocol: PROTOCOL, kind: "reply".into(), receipt,
-                            snapshot_seq: 1, snapshot: None,
+                            snapshot_seq: 1,
+                            snapshot: snapshot.as_ref().filter(|_| command.op == fractal_execution::protocol::OP_SNAPSHOT).cloned(),
                         });
                         commands.lock().unwrap().push(command);
                     }
@@ -2984,5 +2989,115 @@ fn emergency_requires_an_addressed_grant_before_opening_a_console() {
     tui_route(&mut fixture, &lease.request_id, OP_TERMINAL_LEASE, &source, "rejected", Value::Null);
     assert!(fixture.ui.emergency.is_none(), "a refused external lease cannot start a child");
     assert_eq!(fixture.commands.lock().unwrap().iter().filter(|c| c.op == OP_TERMINAL_LEASE).count(), 1);
+    drop(recorder);
+}
+
+#[test]
+#[ignore = "owned IPC listener"]
+fn directory_observation_opens_real_files_work_and_only_its_addressed_conversation() {
+    Headless::install();
+    let adapter = SOFTWARE_WINDOW.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    adapter.set_size(slint::PhysicalSize::new(1360, 900));
+    let ui = AppWindow::new().unwrap();
+    ui.show().unwrap();
+    let render = |name: &str| {
+        ui.window().request_redraw();
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 1360 * 900];
+        adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels, 1360); });
+        assert!(pixels.iter().any(|p| *p != pixels[0]));
+        if let Some(output) = std::env::var_os("FRACTAL_QA_DIRECTORY_VIEWS") {
+            use std::io::Write;
+            let mut file = std::fs::File::create(PathBuf::from(output).join(format!("{name}.ppm"))).unwrap();
+            writeln!(file, "P6\n1360 900\n255").unwrap();
+            let rgb = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>();
+            file.write_all(&rgb).unwrap();
+        }
+    };
+    let mut fixture = ViewerFixture::new();
+    let recorder = fixture.record_commands_with_snapshot(Some(fixture.ui.snapshot.clone()));
+    let ordinary = fixture.home.join("ordinary");
+    let empty = fixture.home.join("empty");
+    std::fs::create_dir(&ordinary).unwrap();
+    let git = |args: &[&str]| {
+        let reply = std::process::Command::new("git").current_dir(&ordinary)
+            .args(["-c", "user.name=Directory test", "-c", "user.email=directory@example.invalid",
+                "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args).output().unwrap();
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        String::from_utf8(reply.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "project-observation"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "Initial directory proof"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    git(&["pack-refs", "--all"]);
+    std::fs::write(ordinary.join("fractal.md"), "A real passport from this directory.").unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    let project = fixture.ui.state.ensure_project(&ordinary);
+    let primary = fixture.ui.state.new_session("codex").unwrap();
+    fixture.ui.state.works.push(WorkRecord { work_id: "work-A".into(), project_id: project, session_id: primary.clone(),
+        goal: "Compare two CSVs".into(), criteria: "Both totals agree".into(), result_text: "Both totals are 12.".into(),
+        stage_label: "Проверено".into(), ..Default::default() });
+    let _ = fixture.ui.state.ensure_project(&empty);
+    let foreign = fixture.ui.state.new_unbound_session("grok");
+    fixture.ui.state.works.push(WorkRecord { work_id: "foreign".into(), project_id: "unrelated".into(),
+        session_id: foreign.clone(), goal: "Another directory".into(), ..Default::default() });
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&ui, state.clone());
+    r4::bind(&ui);
+    state.borrow_mut().sync(&ui);
+    let shell = ui.global::<Shell>();
+    let path = ordinary.to_string_lossy().to_string();
+    assert!(shell.get_nav().iter().any(|r| r.kind == "directory" && r.id.as_str() == path));
+    shell.invoke_folder_info(path.clone().into());
+    assert_eq!(shell.get_overlay().as_str(), "directory");
+    let await_disk = || {
+        let until = Instant::now() + Duration::from_secs(3);
+        while ui.get_directory_passport() == "Чтение…" {
+            assert!(Instant::now() < until);
+            state.borrow_mut().sync(&ui);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    await_disk();
+    assert_eq!(ui.get_directory_git().as_str(), format!("Ветка project-observation · {head}"));
+    assert_eq!(ui.get_directory_passport().as_str(), "A real passport from this directory.");
+    assert_eq!(ui.get_directory_path().as_str(), path);
+    let works: Vec<_> = ui.get_directory_works().iter().collect();
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].id.as_str(), "work-A");
+    assert_eq!(works[0].criteria.as_str(), "Both totals agree");
+    assert_eq!(works[0].result.as_str(), "Both totals are 12.");
+    assert_eq!(works[0].session_id.as_str(), primary);
+    render("directory-with-work");
+    assert!(ui.get_directory_sessions().iter().all(|s| s.id.as_str() != foreign));
+    let selected_before = fixture.commands.lock().unwrap().iter().filter(|c| c.op == OP_SESSION_SELECT).count();
+    ui.invoke_directory_session_picked(foreign.clone().into());
+    assert_eq!(shell.get_overlay().as_str(), "directory");
+    ui.invoke_directory_session_picked(works[0].session_id.clone());
+    assert_eq!(state.borrow().state.active_session.as_deref(), Some(primary.as_str()));
+    assert_eq!(shell.get_overlay().as_str(), "");
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let commands = fixture.commands.lock().unwrap();
+        let selects = commands.iter().filter(|c| c.op == OP_SESSION_SELECT).skip(selected_before).collect::<Vec<_>>();
+        assert!(!commands.iter().any(|c| c.op == OP_CHAT_SEND || c.op == OP_WORK_START));
+        if !selects.is_empty() {
+            assert_eq!(selects.len(), 1);
+            assert_eq!(selects[0].target["session_id"], primary);
+            break;
+        }
+        drop(commands);
+        assert!(Instant::now() < until, "the addressed session.select did not reach IPC");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shell.invoke_folder_info(empty.to_string_lossy().as_ref().into());
+    await_disk();
+    assert_eq!(ui.get_directory_sessions().row_count(), 0);
+    assert_eq!(ui.get_directory_works().row_count(), 0);
+    assert!(ui.get_directory_git().contains("нет .git"));
+    assert!(ui.get_directory_passport().contains("нет fractal.md"));
+    render("directory-empty");
+    shell.invoke_folder_info(ordinary.join(".git").to_string_lossy().as_ref().into());
+    assert_eq!(ui.get_directory_path().as_str(), empty.to_string_lossy().as_ref());
     drop(recorder);
 }

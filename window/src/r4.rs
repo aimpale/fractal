@@ -472,7 +472,11 @@ pub fn project(ui: &AppWindow) {
             if e.kind.as_str() == "project" {
                 group = if e.id.is_empty() { "без проекта".into() } else { e.title.to_string() };
                 let head = NavItem { id: ss(""), title: ss(&group.to_uppercase()), detail: ss(""), kind: ss("group"), active: false, state: ss("") };
-                nav.push(head.clone()); journal.push(head);
+                if e.id.is_empty() { nav.push(head.clone()); }
+                else { nav.push(NavItem { id: e.id.clone(), title: e.title.clone(), detail: ss(""),
+                    kind: ss("directory"), active: false, state: ss(if sh.get_overlay().as_str() == "directory"
+                        && ui.get_directory_path() == e.id { "info" } else { "" }) }); }
+                journal.push(head);
                 continue;
             }
             if e.kind.as_str() != "session" { continue; }
@@ -786,16 +790,27 @@ pub fn bind(ui: &AppWindow) {
     } }); }
     { let w = ui.as_weak(); sh.on_tab_select(move |i| { if let Some(ui) = w.upgrade() {
         let id = ST.with(|s| s.borrow().tab_ids.get(i as usize).cloned());
-        if let Some(id) = id { ui.invoke_session_picked(ss(&id)); }
+        if let Some(id) = id {
+            if ui.global::<Shell>().get_overlay().as_str() == "directory" { ui.global::<Shell>().set_overlay(ss("")); }
+            ui.invoke_session_picked(ss(&id));
+        }
     } }); }
     { let w = ui.as_weak(); sh.on_tab_close(move |i| { if let Some(ui) = w.upgrade() {
         let id = ST.with(|s| s.borrow().tab_ids.get(i as usize).cloned());
         if let Some(id) = id { ui.invoke_session_close(ss(&id)); }
     } }); }
     { let w = ui.as_weak(); sh.on_new_tab(move |kind| { if let Some(ui) = w.upgrade() {
-        if kind.as_str() == "chat" { ui.invoke_new_session(); } else { toast(&ui, "Вкладки браузера и медиа не подключены к backend в этой сдаче"); }
+        if kind.as_str() == "chat" {
+            if ui.global::<Shell>().get_overlay().as_str() == "directory" { ui.global::<Shell>().set_overlay(ss("")); }
+            ui.invoke_new_session();
+        } else { toast(&ui, "Вкладки браузера и медиа не подключены к backend в этой сдаче"); }
     } }); }
-    { let w = ui.as_weak(); sh.on_nav_open(move |id| { if let Some(ui) = w.upgrade() { if !id.is_empty() { ui.invoke_navigation_picked(ss("session"), id); } } }); }
+    { let w = ui.as_weak(); sh.on_nav_open(move |id| { if let Some(ui) = w.upgrade() { if !id.is_empty() {
+        if ui.global::<Shell>().get_overlay().as_str() == "directory" { ui.global::<Shell>().set_overlay(ss("")); }
+        ui.invoke_navigation_picked(ss("session"), id);
+    } } }); }
+    { let w = ui.as_weak(); sh.on_folder_info(move |path| { if let Some(ui) = w.upgrade() { ui.invoke_directory_open(path); } }); }
+    { let w = ui.as_weak(); sh.on_folder_toggle(move |path| { if let Some(ui) = w.upgrade() { ui.invoke_navigation_toggled(path); } }); }
     { let w = ui.as_weak(); sh.on_journal_refresh(move || { if let Some(ui) = w.upgrade() { ui.invoke_journal_refresh(); } }); }
     { let w = ui.as_weak(); sh.on_decision_action(move |session, request, operation| { if let Some(ui) = w.upgrade() {
         let sh = ui.global::<Shell>();

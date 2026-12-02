@@ -1,0 +1,66 @@
+import { Palette, Copy, Caption, Label, Mono, Hair } from "theme.slint";
+import { Btn } from "widgets.slint";
+
+export struct DirectorySession { id: string, title: string, provider: string }
+export struct DirectoryWork { id: string, session-id: string, goal: string, criteria: string, stage: string, next-step: string, result: string }
+
+// The same rounded paper surface as the independent directory observation.
+component Plate inherits Rectangle {
+    background: Palette.surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Palette.line.mix(Palette.edge, 1 - Palette.phase);
+}
+
+export component DirectoryPage inherits Rectangle {
+    in property <string> title;
+    in property <string> path;
+    in property <string> git;
+    in property <string> passport;
+    in property <[DirectoryWork]> works;
+    in property <[DirectorySession]> sessions;
+    callback refresh();
+    callback close();
+    callback open-session(string);
+
+    VerticalLayout {
+        padding-left: 20px; padding-right: 20px; padding-top: 16px; padding-bottom: 12px; spacing: 10px;
+        HorizontalLayout { spacing: 8px;
+            Copy { text: root.title; font-size: 19px; font-weight: 640; horizontal-stretch: 1; }
+            Btn { label: "Обновить"; activated => { root.refresh(); } }
+            Btn { label: "Закрыть"; activated => { root.close(); } }
+        }
+        Mono { text: root.path; color: Palette.secondary; wrap: word-wrap; }
+        Hair { height: 1px; }
+        Flickable {
+            vertical-stretch: 1; content-width: self.width; content-height: body.preferred-height;
+            body := VerticalLayout { width: parent.width; spacing: 12px; alignment: start;
+                Label { text: "ПОРУЧЕНИЯ"; }
+                if root.works.length == 0: Caption { text: "В окне нет записанных поручений этой папки."; wrap: word-wrap; }
+                for work in root.works: Plate {
+                    height: content.preferred-height;
+                    content := VerticalLayout { padding: 12px; spacing: 5px;
+                        Copy { text: work.goal; font-weight: 600; wrap: word-wrap; }
+                        if work.stage != "": Caption { text: work.stage; wrap: word-wrap; }
+                        Caption { text: "Критерий · " + work.criteria; wrap: word-wrap; }
+                        Caption { text: "Следующий шаг · " + work.next-step; wrap: word-wrap; }
+                        if work.result != "": Copy { text: work.result; wrap: word-wrap; }
+                        if work.session-id != "": HorizontalLayout { alignment: start;
+                            Btn { label: "Открыть беседу поручения"; activated => { root.open-session(work.session-id); } }
+                        }
+                    }
+                }
+                Label { text: "БЕСЕДЫ"; }
+                if root.sessions.length == 0: Caption { text: "У этой папки нет известных окну бесед."; wrap: word-wrap; }
+                for row in root.sessions: HorizontalLayout { spacing: 8px;
+                    Btn { label: row.title; start: true; horizontal-stretch: 1; activated => { root.open-session(row.id); } }
+                    Caption { text: row.provider; }
+                }
+                Label { text: "GIT"; }
+                Mono { text: root.git; wrap: word-wrap; }
+                Label { text: "fractal.md"; }
+                Copy { text: root.passport; wrap: word-wrap; }
+            }
+        }
+    }
+}

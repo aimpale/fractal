@@ -5,6 +5,8 @@ import { Btn, IconBtn, Picker, Menu, WinBtn, Choice, Switch } from "widgets.slin
 import { Feed, FeedItem, DiffRow } from "feed.slint";
 import { ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, DecisionItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan } from "state.slint";
 import { LeftRail, RightRail, SidePanel } from "rails.slint";
+import { DirectoryPage, DirectorySession, DirectoryWork } from "directory.slint";
+export { DirectorySession, DirectoryWork }
 import { JournalPage, SettingsPage, DiffPage, WebPage } from "pages.slint";
 import { MascotFrames } from "mascot-frames.slint";
 import { Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample } from "facade.slint";
@@ -422,7 +424,7 @@ export component AppWindow inherits Window {
     in property <image> grain-tile1: @image-url("../assets/grain1.png");
     in property <image> grain-tile2: @image-url("../assets/grain2.png");
     in property <image> grain-tile3: @image-url("../assets/grain3.png");
-    public function focus-composer() { if Shell.active-kind == "chat" || WebState.split { chat.focus-editor(); } }
+    public function focus-composer() { if Shell.overlay == "" && (Shell.active-kind == "chat" || WebState.split) { chat.focus-editor(); } }
     public function set-draft(t: string) { chat.set-draft(t); }
     public function feed-bottom() { chat.to-bottom(); }
 
@@ -437,6 +439,14 @@ export component AppWindow inherits Window {
     in-out property <string> effort-choice-state: "loading";
     in-out property <string> effort-choice-reason: "Каталог усилий ещё не получен";
     in-out property <[NavigationEntry]> navigation-entries;
+    in-out property <string> directory-title;
+    in-out property <string> directory-path;
+    in-out property <string> directory-git;
+    in-out property <string> directory-passport;
+    in-out property <[DirectoryWork]> directory-works;
+    in-out property <[DirectorySession]> directory-sessions;
+    callback directory-open(string);
+    callback directory-session-picked(string);
     in-out property <string> search-query: "";
     in-out property <int> event-page: 1;
     in-out property <bool> dark: true;
@@ -621,7 +631,10 @@ export component AppWindow inherits Window {
             if e.modifiers.control && (e.text == "m" || e.text == "M" || e.text == "ь" || e.text == "Ь") { Shell.motion = !Shell.motion; Shell.persist(); return accept; }
             if e.modifiers.control && (e.text == "l" || e.text == "L" || e.text == "д" || e.text == "Д") { root.focus-composer(); return accept; }
             if e.modifiers.control && (e.text == "t" || e.text == "T" || e.text == "е" || e.text == "Е") { Shell.new-tab("chat"); return accept; }
-            if e.modifiers.control && (e.text == "w" || e.text == "W" || e.text == "ц" || e.text == "Ц") { Shell.tab-close(Shell.active); return accept; }
+            if e.modifiers.control && (e.text == "w" || e.text == "W" || e.text == "ц" || e.text == "Ц") {
+                if Shell.overlay == "directory" { Shell.overlay = ""; } else { Shell.tab-close(Shell.active); }
+                return accept;
+            }
             if e.modifiers.control && e.text == Key.Tab { Shell.tab-select(Math.mod(Shell.active + (e.modifiers.shift ? Shell.tabs.length - 1 : 1), Shell.tabs.length)); return accept; }
             if e.modifiers.control && (e.text == "b" || e.text == "B" || e.text == "и" || e.text == "И") {
                 if e.modifiers.shift { Shell.right-mode = Shell.right-mode == "hidden" ? "expanded" : "hidden"; } else { Shell.left-mode = Shell.left-mode == "hidden" ? "expanded" : "hidden"; }
@@ -750,6 +763,14 @@ export component AppWindow inherits Window {
                     moved => { if self.pressed {
                         WebState.ratio = max(mid.min-web / mid.width, min((mid.width - mid.min-chat) / mid.width, (self.x + self.mouse-x) / mid.width)); } }
                     pointer-event(e) => { if e.kind == PointerEventKind.up { WebState.ratio-done(WebState.ratio); } }
+                }
+                if Shell.overlay == "directory": DirectoryPage {
+                    width: parent.width; height: parent.height;
+                    title: root.directory-title; path: root.directory-path; git: root.directory-git; passport: root.directory-passport;
+                    works: root.directory-works; sessions: root.directory-sessions;
+                    refresh => { root.directory-open(root.directory-path); }
+                    close => { Shell.overlay = ""; }
+                    open-session(id) => { root.directory-session-picked(id); }
                 }
                 if Shell.overlay == "journal": JournalPage { width: parent.width; height: parent.height; }
                 if Shell.overlay == "settings": SettingsPage { width: parent.width; height: parent.height; }

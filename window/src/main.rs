@@ -46,6 +46,7 @@ mod r4;
 // root; the window only consumes the two typed calls below.
 mod file_picker;
 mod emergency;
+mod directory;
 use emergency::EmergencyTerminal;
 #[cfg(test)]
 use emergency::EmergencyPhase;
@@ -1214,6 +1215,7 @@ struct Ui {
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
     pending_emergency: Option<(String, Instant)>,
     emergency: Option<EmergencyTerminal>,
+    directory: Option<directory::Observation>,
     suggested_page: Option<i32>,
     force_help: bool,
     force_scroll: bool,
@@ -2601,6 +2603,7 @@ impl Ui {
     stop_notice: None,
     pending_emergency: None,
     emergency: None,
+    directory: None,
             suggested_page: None,
             force_help: false,
             force_scroll: false,
@@ -6997,6 +7000,7 @@ impl Ui {
     fn sync(&mut self, ui: &AppWindow) {
         self.poll_terminal(ui);
         self.poll_emergency();
+        self.sync_directory(ui);
         r4::set_external_terminal(self.emergency_status());
         self.sync_bridge(ui);
         let owned = self.terminal_owned_by_active();
@@ -7635,6 +7639,18 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
                 if id.is_empty() { ui.invoke_no_project(); }
                 else { ui.invoke_project_open(id); }
             }
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_directory_open(move |path| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_directory(&ui, path.as_str());
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_directory_session_picked(move |id| { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().open_directory_session(&ui, id.as_str());
         }});
     }
     {

@@ -180,6 +180,8 @@ export global Shell {
     callback tab-close(int);
     callback new-tab(string);
     callback nav-open(string);
+    callback folder-info(string);
+    callback folder-toggle(string);
     callback journal-action(string, string);
     callback journal-refresh();
     callback decision-action(string, string, string); // session, request, kind:operation | open

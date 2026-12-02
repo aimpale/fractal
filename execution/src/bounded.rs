@@ -45,6 +45,11 @@ fn reserved_name(name: &str) -> bool {
             && matches!(stem.as_bytes()[3],b'1'..=b'9'))
 }
 
+/// Inspect an existing local directory through the same ancestry checks as a bounded read.
+pub fn existing_directory(path: &Path) -> std::io::Result<PathBuf> {
+    crate::owned_io::directory(path, false)
+}
+
 /// The byte cap and opened identity are checked by the same handle reader.
 pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, ReadFault> {
     match crate::owned_io::read(path, limit) {
