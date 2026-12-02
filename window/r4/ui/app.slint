@@ -489,7 +489,13 @@ export component AppWindow inherits Window {
     in-out property <string> bootstrap-note: "";
     in-out property <string> activity-note: "";
     in-out property <string> side-title: "";
+    in-out property <string> side-meta: "";
+    in-out property <string> side-mode: "";
     in-out property <string> side-body: "";
+    in-out property <bool> side-open: false;
+    in-out property <bool> side-input-enabled: false;
+    in-out property <string> side-input-reason: "";
+    in-out property <bool> activity-can-more: false;
     in-out property <string> modes-line: "";
     in-out property <string> capability-line: "";
     in-out property <string> runtime-line: "";
@@ -548,6 +554,8 @@ export component AppWindow inherits Window {
     callback native-insert(string);
     callback continue-session();
     callback activity-picked(string);
+    callback activity-close();
+    callback activity-more();
     callback permission-option(string);
     callback refresh-catalogue();
     callback catalogue-more();

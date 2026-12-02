@@ -3096,14 +3096,7 @@ impl Host {
             }
             OP_SESSION_LIST => self.session_list(command),
             OP_SESSION_INSPECT => self.session_inspect(command),
-            OP_ACTIVITY_PAGE => {
-                let mut items = self.activity_items();
-                let filter=if let Some(id)=command.payload.get("session_id").and_then(|v|v.as_str()) {
-                    if self.state.session(id).is_none(){return self.reject(command,"not_found","activity session is unknown");}
-                    items.retain(|row|row.session_id.as_deref()==Some(id));format!("activity:{id}")
-                } else {"activity:all".into()};
-                self.page_receipt(command, &items, &filter)
-            }
+            OP_ACTIVITY_PAGE => self.activity_page(command),
             _ => self.reject(command, "unsupported_operation", "unknown query"),
         }
     }
@@ -3244,35 +3237,110 @@ impl Host {
         receipt
     }
 
-    fn activity_items(&self) -> Vec<presentation::ActivityView> {
-        let mut items = Vec::new();
-        for (id, live) in &self.live {
-            let session = self.state.session(id);
-            let wait = if !live.permissions.is_empty() { Some("permission".into()) }
-                else if live.queued.is_some() && !live.connected { Some("handshake".into()) }
-                else { None };
-            items.push(presentation::ActivityView {
-                id: format!("actor-{id}"), parent_id: None, session_id: Some(id.clone()),
-                work_id: session.and_then(|s| s.work_id.clone()),
-                attempt_id: live.turn.attempt_id.clone().or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone())),
-                actor_id: session.and_then(|s| s.native_session_id.clone()),
-                provider: session.map(|s| s.provider.clone()),
-                phase: live.phase.clone(), wait_reason: wait, outcome: None, observed_at: now_ms(),
-                source: "host_observed".into(), details_available: false,
-            });
+    /// Session filter and cursor choose the slice. Only that slice builds row strings.
+    /// Live work comes first, then newer history, then actor and warm snapshots.
+    fn activity_page(&self, command: &CommandEnvelope) -> CommandReceipt {
+        let session_filter = command.payload.get("session_id").and_then(|v| v.as_str());
+        if let Some(id) = session_filter {
+            if self.state.session(id).is_none() {
+                return self.reject(command, "not_found", "activity session is unknown");
+            }
         }
-        for (provider,warm) in &self.warm {
-            items.push(presentation::ActivityView{id:format!("prepared:{provider}"),parent_id:None,session_id:None,work_id:None,attempt_id:None,actor_id:None,provider:Some(provider.clone()),phase:warm.phase.clone(),wait_reason:Some("prepare_only; auth/session readiness unconfirmed".into()),outcome:None,observed_at:now_ms(),source:"native_prepare_observed".into(),details_available:false});
+        let filter = match session_filter {
+            Some(id) => format!("activity:{id}"),
+            None => "activity:all".into(),
+        };
+        let slots = self.activity_slots(session_filter);
+        let cursor = command.payload.get("cursor").and_then(|v| v.as_str());
+        match presentation::page_selected(
+            self.state.index_revision,
+            &format!("{filter}@{}", self.epoch),
+            cursor,
+            slots.len(),
+            |index| self.activity_slot_view(&slots[index]),
+        ) {
+            Ok(page) => {
+                let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq, "read-only page");
+                receipt.result = serde_json::to_value(page).unwrap_or(serde_json::Value::Null);
+                receipt
+            }
+            Err(code) => self.reject(command, code, "page cursor or size was refused; no state was changed"),
         }
-        if let Some(work) = self.state.live_work() {
-            items.push(presentation::ActivityView {
-                id: format!("work-{}", work.work_id), parent_id: None, session_id: Some(work.session_id.clone()),
-                work_id: Some(work.work_id.clone()), attempt_id: Some(work.attempt_id.clone()), actor_id: None,
-                provider: Some("codex+dsh".into()), phase: work.stage.clone(), wait_reason: None,
-                outcome: None, observed_at: now_ms(), source: "host_observed".into(), details_available: true,
-            });
+    }
+
+    fn activity_slots(&self, session: Option<&str>) -> Vec<ActivitySlot> {
+        let mut work_indexes: Vec<usize> = self.state.works.iter().enumerate().filter_map(|(index, work)| {
+            if session.is_some_and(|id| work.session_id != id) { None } else { Some(index) }
+        }).collect();
+        work_indexes.sort_by(|&left, &right| {
+            let left_work = &self.state.works[left];
+            let right_work = &self.state.works[right];
+            let live = |work: &WorkRecord| work.terminal_at_ms.is_none() && work.revoke_adopted_at_ms.is_none();
+            live(right_work).cmp(&live(left_work))
+                .then(right_work.updated_at_ms.cmp(&left_work.updated_at_ms))
+                .then(right_work.created_at_ms.cmp(&left_work.created_at_ms))
+                .then(left_work.work_id.cmp(&right_work.work_id))
+        });
+        let mut slots: Vec<ActivitySlot> = work_indexes.into_iter().map(ActivitySlot::Work).collect();
+        let mut actors: Vec<String> = self.live.keys().filter(|id| session.is_none_or(|wanted| *id == wanted)).cloned().collect();
+        actors.sort();
+        slots.extend(actors.into_iter().map(ActivitySlot::Actor));
+        if session.is_none() {
+            let mut warm: Vec<String> = self.warm.keys().cloned().collect();
+            warm.sort();
+            slots.extend(warm.into_iter().map(ActivitySlot::Warm));
         }
-        items
+        slots
+    }
+
+    fn activity_slot_view(&self, slot: &ActivitySlot) -> presentation::ActivityView {
+        match slot {
+            ActivitySlot::Work(index) => presentation::work_activity_view(&self.state.works[*index]),
+            ActivitySlot::Actor(id) => {
+                let live = self.live.get(id);
+                let session = self.state.session(id);
+                let wait = live.and_then(|live| {
+                    if !live.permissions.is_empty() { Some("permission".into()) }
+                    else if live.queued.is_some() && !live.connected { Some("handshake".into()) }
+                    else { None }
+                });
+                presentation::ActivityView {
+                    id: format!("actor-{id}"),
+                    event_id: None,
+                    parent_id: None,
+                    session_id: Some(id.clone()),
+                    work_id: session.and_then(|s| s.work_id.clone()),
+                    attempt_id: live.and_then(|live| live.turn.attempt_id.clone().or_else(|| live.queued.as_ref().map(|q| q.attempt_id.clone()))),
+                    actor_id: session.and_then(|s| s.native_session_id.clone()),
+                    provider: session.map(|s| s.provider.clone()),
+                    phase: live.map(|live| live.phase.clone()).unwrap_or_else(|| "unknown".into()),
+                    wait_reason: wait,
+                    outcome: None,
+                    observed_at: now_ms(),
+                    source: "host_observed".into(),
+                    details_available: false,
+                }
+            }
+            ActivitySlot::Warm(provider) => {
+                let phase = self.warm.get(provider).map(|warm| warm.phase.clone()).unwrap_or_else(|| "unknown".into());
+                presentation::ActivityView {
+                    id: format!("prepared:{provider}"),
+                    event_id: None,
+                    parent_id: None,
+                    session_id: None,
+                    work_id: None,
+                    attempt_id: None,
+                    actor_id: None,
+                    provider: Some(provider.clone()),
+                    phase,
+                    wait_reason: Some("prepare_only; auth/session readiness unconfirmed".into()),
+                    outcome: None,
+                    observed_at: now_ms(),
+                    source: "native_prepare_observed".into(),
+                    details_available: false,
+                }
+            }
+        }
     }
 
     fn e1_owner_id(&self) -> String {
@@ -9632,19 +9700,11 @@ impl Host {
             || matches!(attempt.map(|a| a.state.as_str()), Some("unknown_after_crash" | "unknown" | "timed_out" | "interrupted"))
             || matches!(result.map(|r| r.status.as_str()), Some("partial" | "failed" | "stale_revoked" | "stale_revision"))
             || matches!(delivery, "blocked" | "failed");
-        let result_text = result.map(|r| r.text.clone()).unwrap_or_default();
         let newer_than = view.work.created_at_ms as u64;
         let Some(record) = self.state.work_mut(work_id) else {
             return false;
         };
-        let before = (
-            record.stage.clone(),
-            record.result_id.clone(),
-            record.notification_id.clone(),
-            record.continuation_id.clone(),
-            record.terminal_status.clone(),
-        );
-        record.updated_at_ms = now_ms();
+        let before = activity_book(record);
         let stage = if record.terminal_at_ms.is_some() && !terminal { record.stage.clone() }
             else if record.direct_outcome && record.terminal_at_ms.is_some() { "direct_outcome".into() }
             else if !terminal && record.revoke_requested_at_ms.is_some() { "revoke_requested".into() }
@@ -9661,8 +9721,13 @@ impl Host {
             record.revoke_requested_at_ms = record.revoke_adopted_at_ms;
         }
         record.result_status = result.map(|r| r.status.clone()).unwrap_or_default();
-        record.result_text = short_chars(&result_text, 20 * 1024);
-        record.result_sha256 = result.map(|r| r.sha256.clone()).unwrap_or_default();
+        let next_sha = result.map(|r| r.sha256.clone()).unwrap_or_default();
+        // Same artifact: keep the bounded copy. Do not clone the body on every poll.
+        let result_text_changed = record.result_sha256 != next_sha;
+        if result_text_changed {
+            record.result_text = result.map(|r| short_chars(&r.text, 20 * 1024)).unwrap_or_default();
+        }
+        record.result_sha256 = next_sha;
         if let Some(found) = binding {
             record.binding_id = found.id.clone();
             if !found.thread_id.is_empty() {
@@ -9696,9 +9761,16 @@ impl Host {
             .or_else(|| notification.and_then(|n| n.last_error.clone()))
             .map(|e| short_chars(&e, 400))
             .unwrap_or_default();
+        let facts_changed = record.facts != facts;
         record.facts = facts;
+        record.activity = recorded_activity(view.latest_event.as_ref());
         if terminal && record.terminal_at_ms.is_none() && self.work_session.as_deref() != Some(record.session_id.as_str()) {
-            record.terminal_at_ms = Some(now_ms());
+            // The public event clock stays on activity.at_ms. A later unrelated
+            // event does not become the terminal time. Use the matching
+            // terminal stamp, or this host's one-time observation.
+            record.terminal_at_ms = Some(matching_terminal_ms(
+                revoked, continuation_ended, continuation, delivery, notification, &view.work,
+            ).unwrap_or_else(now_ms));
             record.terminal_status = if revoked {
                 "revoked".into()
             } else if terminal_continuation {
@@ -9715,19 +9787,131 @@ impl Host {
         if revision.is_some() && record.goal_sha256.is_empty() {
             record.goal_sha256 = sha256(&record.goal);
         }
-        let after = (
-            record.stage.clone(),
-            record.result_id.clone(),
-            record.notification_id.clone(),
-            record.continuation_id.clone(),
-            record.terminal_status.clone(),
-        );
-        if before != after {
-            self.dirty = true;
-            return true;
+        let changed = result_text_changed || facts_changed || activity_book(record) != before;
+        if !changed {
+            return false;
         }
-        // Facts/time can change even when the tuple does not.
+        // Bookkeeping of a real mutation. The public event time stays on activity.at_ms.
+        record.updated_at_ms = now_ms();
+        self.dirty = true;
         true
+    }
+}
+
+enum ActivitySlot {
+    Work(usize),
+    Actor(String),
+    Warm(String),
+}
+
+fn positive_ms(value: Option<i64>) -> Option<u64> {
+    value.and_then(|stamp| u64::try_from(stamp).ok()).filter(|stamp| *stamp > 0)
+}
+
+/// Time of the fact that made the row terminal. A newest nonterminal event is not a candidate.
+fn matching_terminal_ms(
+    revoked: bool,
+    continuation_ended: bool,
+    continuation: Option<&fractal_control::model::Continuation>,
+    delivery: &str,
+    notification: Option<&fractal_control::model::Notification>,
+    work: &fractal_control::model::Work,
+) -> Option<u64> {
+    if revoked {
+        return positive_ms(work.revoked_at_ms);
+    }
+    if continuation_ended {
+        return continuation.and_then(|item| positive_ms(item.completed_at_ms));
+    }
+    if matches!(delivery, "blocked" | "failed" | "superseded" | "unknown") {
+        let note = notification?;
+        return positive_ms(note.observed_at_ms)
+            .or_else(|| positive_ms(note.accepted_at_ms))
+            .or_else(|| positive_ms(note.sending_at_ms))
+            .or_else(|| positive_ms(Some(note.created_at_ms)));
+    }
+    None
+}
+
+fn recorded_activity(event: Option<&fractal_control::store::RecordedEvent>) -> crate::model::WorkActivityFact {
+    let Some(event) = event else { return crate::model::WorkActivityFact::default(); };
+    crate::model::WorkActivityFact {
+        event_id: event.id.clone(),
+        kind: event.kind.clone(),
+        source: event.producer.clone(),
+        attempt_id: event.attempt_id.clone(),
+        at_ms: u64::try_from(event.created_at_ms).unwrap_or(0),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ActivityBook {
+    stage: String,
+    stage_label: String,
+    needs_human: bool,
+    can_inspect: bool,
+    can_revoke: bool,
+    can_stop: bool,
+    revoke_adopted_at_ms: Option<u64>,
+    revoke_requested_at_ms: Option<u64>,
+    result_status: String,
+    result_sha256: String,
+    binding_id: String,
+    native_thread_id: String,
+    native_connection_id: String,
+    primary_model_reported: String,
+    primary_effort_reported: String,
+    assignment_id: String,
+    attempt_id: String,
+    result_id: String,
+    notification_id: String,
+    continuation_id: String,
+    delivery_state: String,
+    continuation_state: String,
+    accepted_at_ms: Option<u64>,
+    observed_at_ms: Option<u64>,
+    continued_at_ms: Option<u64>,
+    last_error: String,
+    activity: crate::model::WorkActivityFact,
+    terminal_at_ms: Option<u64>,
+    terminal_status: String,
+    created_at_ms: u64,
+    goal_sha256: String,
+}
+
+fn activity_book(record: &crate::model::WorkRecord) -> ActivityBook {
+    ActivityBook {
+        stage: record.stage.clone(),
+        stage_label: record.stage_label.clone(),
+        needs_human: record.needs_human,
+        can_inspect: record.can_inspect,
+        can_revoke: record.can_revoke,
+        can_stop: record.can_stop,
+        revoke_adopted_at_ms: record.revoke_adopted_at_ms,
+        revoke_requested_at_ms: record.revoke_requested_at_ms,
+        result_status: record.result_status.clone(),
+        result_sha256: record.result_sha256.clone(),
+        binding_id: record.binding_id.clone(),
+        native_thread_id: record.native_thread_id.clone(),
+        native_connection_id: record.native_connection_id.clone(),
+        primary_model_reported: record.primary_model_reported.clone(),
+        primary_effort_reported: record.primary_effort_reported.clone(),
+        assignment_id: record.assignment_id.clone(),
+        attempt_id: record.attempt_id.clone(),
+        result_id: record.result_id.clone(),
+        notification_id: record.notification_id.clone(),
+        continuation_id: record.continuation_id.clone(),
+        delivery_state: record.delivery_state.clone(),
+        continuation_state: record.continuation_state.clone(),
+        accepted_at_ms: record.accepted_at_ms,
+        observed_at_ms: record.observed_at_ms,
+        continued_at_ms: record.continued_at_ms,
+        last_error: record.last_error.clone(),
+        activity: record.activity.clone(),
+        terminal_at_ms: record.terminal_at_ms,
+        terminal_status: record.terminal_status.clone(),
+        created_at_ms: record.created_at_ms,
+        goal_sha256: record.goal_sha256.clone(),
     }
 }
 

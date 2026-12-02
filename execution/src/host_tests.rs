@@ -6648,7 +6648,7 @@ fn p3_rework_control_projection_reports_the_admitted_addressed_or_legacy_mode() 
             else {f.two_works();"work-b".to_string()};
         let view=fractal_control::store::InspectView {
             work:fractal_control::model::Work {id:work_id.clone(),project:"owned fixture".into(),scope:"bounded".into(),created_at_ms:1,revoked_at_ms:None,revoke_reason:None},
-            revisions:vec![],grants:vec![],bindings:vec![],assignments:vec![],attempts:vec![],results:vec![],notifications:vec![],continuations:vec![],events:vec![],addressed_deliveries:vec![],
+            revisions:vec![],grants:vec![],bindings:vec![],assignments:vec![],attempts:vec![],results:vec![],notifications:vec![],continuations:vec![],events:vec![],addressed_deliveries:vec![],latest_event:None,
         };
         assert!(f.host.apply_control_view(&work_id,&view));
         let fact=f.host.state.work(&work_id).unwrap().facts.iter().find(|fact|fact.label=="Режим").unwrap();

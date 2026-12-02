@@ -3076,18 +3076,27 @@ impl Ui {
 
     fn refresh_catalogue(&mut self) {
         self.catalogue_pinned = false;
+        self.desk.release_activity_hold();
         self.last_activity_at = Instant::now();
         self.ask_page("sessions", self.desk.list_sessions_intent(None, None), false);
         self.ask_page("projects", self.desk.list_projects_intent(None), false);
-        self.ask_page("activity", desk::Desk::activity_intent(None), false);
+        self.ask_page("activity", self.desk.activity_query(None), false);
     }
 
     fn ask_page(&mut self, kind: &str, intent: desk::Intent, append: bool) {
+        self.ask_page_mode(kind, intent, append, false);
+    }
+
+    fn ask_page_mode(&mut self, kind: &str, intent: desk::Intent, append: bool, retain: bool) {
+        if kind == "activity" {
+            let session = intent.payload.get("session_id").and_then(Value::as_str).filter(|session| !session.is_empty()).map(str::to_string);
+            self.desk.note_activity_filter(session);
+        }
         let generation = self.desk.begin_page(kind);
         match desk::admit(&intent, PROTOCOL) {
             Ok(intent) => match self.command(&intent.op, intent.target.clone(), intent.payload.clone()) {
                 Ok(request_id) => {
-                    self.desk.note_page(request_id, kind, generation, append);
+                    self.desk.note_page_mode(request_id, kind, generation, append, retain);
                     if kind == "activity" { self.activity_inflight = true; }
                 }
                 Err(error) => self.status = error,
@@ -3434,7 +3443,7 @@ impl Ui {
     }
 
     fn take_list(&mut self, kind: &str, request_id: &str, host: &desk::HostReply) {
-        let Some(append) = self.desk.take_page(request_id, kind) else { return; };
+        let Some((append, retain)) = self.desk.take_page(request_id, kind) else { return; };
         if host.outcome != "accepted" {
             match kind {
                 "sessions" => self.desk.fail_session_page(&host.code, &host.message),
@@ -3446,6 +3455,7 @@ impl Ui {
         let result = match kind {
             "sessions" => self.desk.accept_session_page(&host.result, append),
             "projects" => self.desk.accept_project_page(&host.result, append),
+            _ if retain && !append => self.desk.accept_activity_retained(&host.result),
             _ => self.desk.accept_activity_page(&host.result, append),
         };
         if let Err(error) = result { self.status = error; }
@@ -3485,7 +3495,8 @@ impl Ui {
         }
         if !self.catalogue_pinned && !self.activity_inflight && self.last_activity_at.elapsed() >= Duration::from_secs(2) {
             self.last_activity_at = Instant::now();
-            self.ask_page("activity", desk::Desk::activity_intent(None), false);
+            let retain = self.desk.activity_holds();
+            self.ask_page_mode("activity", self.desk.activity_query(None), false, retain);
         }
     }
 
@@ -6160,28 +6171,47 @@ impl Ui {
         }
     }
 
+    fn activity_row(&self, row_id: &str) -> Option<desk::ActivityRow> {
+        if let Some(row) = self.desk.activity.iter().find(|row| row.id == row_id).cloned() {
+            return Some(row);
+        }
+        if self.desk.activity_was_loaded() {
+            return None;
+        }
+        self.state.works.iter().find_map(|work| {
+            let mut row = desk::ActivityRow::from_activity(&fractal_execution::presentation::work_activity_view(work));
+            row.id = desk::activity_public_id(&row);
+            (row.id == row_id).then_some(row)
+        })
+    }
+
     fn open_activity(&mut self, row_id: String) {
         let primary = self.active_id();
-        if let Some(intent) = self.desk.open_activity_row(&row_id) {
-            let session = self.desk.side_session.clone().unwrap_or_default();
-            match self.dispatch_intent(intent) {
-                Ok(request_id) => {
-                    self.desk.note_inspect(request_id.clone(), &session, true);
-                    self.inspect_inflight.insert(session, request_id);
-                }
-                Err(error) => self.desk.side_reason = error,
-            }
-        } else if self.desk.activity.iter().any(|row| row.id == row_id) || self.desk.side_body.is_empty() {
-            if self.desk.side_reason.is_empty() {
-                self.desk.open_side(&row_id);
-                self.desk.side_reason = "У этой записи нет отдельного session id. Основная вкладка не меняется.".into();
-            }
+        if let Some(row) = self.activity_row(&row_id) {
+            self.desk.present_activity(&row);
+            self.status = format!(
+                "Фон справа. Основная вкладка {} не сменена, черновик сохранён, новых прав нет. {}",
+                primary.unwrap_or_else(|| "—".into()),
+                self.desk.side_reason
+            );
+        } else {
+            self.status = "Запись не найдена в снимке и на загруженных страницах activity.".into();
         }
-        self.status = format!(
-            "Фон справа. Основная вкладка {} не сменена и новых прав нет. {}",
-            primary.unwrap_or_else(|| "—".into()),
-            self.desk.side_reason
-        );
+    }
+
+    fn close_activity_view(&mut self) {
+        self.desk.close_activity_detail();
+        self.status = "Панель работы закрыта. Основная беседа и черновик на месте.".into();
+    }
+
+    fn continue_activity_page(&mut self) {
+        match self.desk.continue_activity() {
+            Ok(intent) => {
+                self.ask_page("activity", intent, true);
+                self.status = "Запрошено продолжение списка работ.".into();
+            }
+            Err(error) => self.status = error,
+        }
     }
 
     /// A fresh E1 home opens on an ordinary composer without asking the user
@@ -7413,8 +7443,7 @@ impl Ui {
         let (activity_rows, activity_note) = self.activity_rows();
         ui.set_activity(ui_choices(ui.get_activity(), activity_rows));
         ui.set_activity_note(activity_note.into());
-        ui.set_side_title(self.desk.side_session.as_deref().unwrap_or("").into());
-        ui.set_side_body(self.desk.side_body.clone().into());
+        self.paint_side(ui);
         ui.set_catalogue_note(self.catalogue_note().into());
         ui.set_catalogue_can_more(self.desk.sessions_can_continue() || self.desk.projects_can_continue() || self.desk.activity_can_continue());
         ui.set_history_note("".into());
@@ -7532,12 +7561,24 @@ impl Ui {
         let (activity_rows, activity_note) = self.activity_rows();
         ui.set_activity(ui_choices(ui.get_activity(), activity_rows));
         ui.set_activity_note(activity_note.into());
-        if let Some(side) = &self.desk.side_session {
-            ui.set_side_title(format!("Просмотр {side}. Основная вкладка не меняется, новых прав нет.").into());
-        } else {
-            ui.set_side_title("".into());
-        }
+        self.paint_side(ui);
+    }
+
+    fn paint_side(&self, ui: &AppWindow) {
+        ui.set_side_open(self.desk.side_open);
+        ui.set_side_title(self.desk.side_title.clone().into());
+        ui.set_side_meta(self.desk.side_meta.clone().into());
+        ui.set_side_mode(self.desk.side_mode.clone().into());
         ui.set_side_body(self.desk.side_body.clone().into());
+        ui.set_side_input_enabled(self.desk.side_input_enabled);
+        ui.set_side_input_reason(if self.desk.side_open { self.desk.side_reason.clone() } else { String::new() }.into());
+        ui.set_activity_can_more(self.desk.activity_can_continue());
+    }
+
+    fn activity_choice(row: &desk::ActivityRow) -> ChoiceEntry {
+        let facts = desk::activity_facts(row);
+        let detail = facts.packed();
+        ChoiceEntry { id: facts.id.into(), title: facts.title.into(), detail: detail.into() }
     }
 
     fn activity_rows(&self) -> (Vec<ChoiceEntry>, String) {
@@ -7549,24 +7590,13 @@ impl Ui {
             } else {
                 format!("Показано {} записей activity.page, список неполон.", self.desk.activity.len())
             };
-            let rows = self.desk.activity.iter().map(|row| ChoiceEntry {
-                id: row.id.clone().into(),
-                title: format!("{} · attempt {}", empty_dash(&row.phase), empty_dash(&row.attempt_id)).into(),
-                detail: format!(
-                    "id {} · session {} · work {} · actor {} · parent {} · source {} · outcome {} · observed {}",
-                    row.id, empty_dash(&row.session_id), empty_dash(&row.work_id), empty_dash(&row.actor_id),
-                    empty_dash(&row.parent_id), empty_dash(&row.source), empty_dash(&row.outcome), row.observed_at
-                ).into(),
-            }).collect();
+            let rows = self.desk.activity.iter().map(Self::activity_choice).collect();
             return (rows, note);
         }
-        let rows = self.state.works.iter().map(|work| ChoiceEntry {
-            id: work.work_id.clone().into(),
-            title: format!("{} · attempt {}", Self::display_stage(&work.stage), short_chars(&work.attempt_id, 18)).into(),
-            detail: format!(
-                "work {} · session {} · stage {} · result {} · delivery {}",
-                work.work_id, work.session_id, work.stage, empty_dash(&work.result_status), empty_dash(&work.delivery_state)
-            ).into(),
+        let rows = self.state.works.iter().map(|work| {
+            let mut row = desk::ActivityRow::from_activity(&fractal_execution::presentation::work_activity_view(work));
+            row.id = desk::activity_public_id(&row);
+            Self::activity_choice(&row)
         }).collect::<Vec<_>>();
         let note = format!("В снимке {} work. Это не полный activity.page и не общий счётчик.", rows.len());
         (rows, note)
@@ -7954,6 +7984,18 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
         let weak = ui.as_weak(); let state = state.clone();
         ui.on_activity_picked(move |id| { if let Some(ui) = weak.upgrade() {
             state.borrow_mut().open_activity(id.to_string()); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_activity_close(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().close_activity_view(); state.borrow_mut().sync(&ui);
+        }});
+    }
+    {
+        let weak = ui.as_weak(); let state = state.clone();
+        ui.on_activity_more(move || { if let Some(ui) = weak.upgrade() {
+            state.borrow_mut().continue_activity_page(); state.borrow_mut().sync(&ui);
         }});
     }
     {

@@ -3580,6 +3580,11 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// Newest stored event for this work. Not the oldest `events_for_work` page.
+    pub fn latest_event_for_work(&self, work_id: &str) -> Result<Option<RecordedEvent>> {
+        latest_event(&self.conn, work_id)
+    }
+
     pub fn list_works(&self, limit: usize) -> Result<Vec<Work>> {
         let mut stmt = self.conn.prepare(
             "SELECT id,project,scope,created_at_ms,revoked_at_ms,revoke_reason FROM work \
@@ -3656,6 +3661,7 @@ impl Store {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         let events = self.events_for_work(work_id, 500)?;
+        let latest_event = self.latest_event_for_work(work_id)?;
         Ok(InspectView {
             work,
             revisions,
@@ -3668,6 +3674,7 @@ impl Store {
             addressed_deliveries,
             continuations,
             events,
+            latest_event,
         })
     }
 }
@@ -4085,6 +4092,42 @@ pub struct InspectView {
     pub addressed_deliveries: Vec<AddressedDelivery>,
     pub continuations: Vec<Continuation>,
     pub events: Vec<Event>,
+    /// Newest stored event. Independent of the oldest-first `events` page.
+    pub latest_event: Option<RecordedEvent>,
+}
+
+/// One already-recorded event. Payload and raw refs are not copied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RecordedEvent {
+    pub id: String,
+    pub kind: String,
+    pub producer: String,
+    pub created_at_ms: i64,
+    pub attempt_id: String,
+}
+
+fn attempt_from_refs(refs_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(refs_json)
+        .ok()
+        .and_then(|refs| refs.get("attempt_id").and_then(|value| value.as_str()).map(str::trim).filter(|id| !id.is_empty()).map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn latest_event(conn: &Connection, work_id: &str) -> Result<Option<RecordedEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,kind,producer,created_at_ms,refs_json FROM event WHERE work_id=?1 \
+         ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![work_id])?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    let refs_json: String = row.get(4)?;
+    Ok(Some(RecordedEvent {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        producer: row.get(2)?,
+        created_at_ms: row.get(3)?,
+        attempt_id: attempt_from_refs(&refs_json),
+    }))
 }
 
 fn policy_for(req: &StartRequest) -> Result<ExecutionPolicy> {
@@ -4201,6 +4244,44 @@ mod schema_tests {
                 .unwrap();
             assert_eq!(addressed, 1);
         }
+    }
+
+    #[test]
+    fn latest_event_is_the_newest_row_not_the_oldest_page() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        {
+            let insert = |id: &str, at: i64, kind: &str, refs: &str, payload: &str| {
+                conn.execute(
+                    "INSERT INTO event(id,work_id,kind,producer,adapter_version,epistemic,observed,refs_json,payload_json,created_at_ms) \
+                     VALUES(?1,'work-many',?2,'control/owner','test','host_observed',1,?3,?4,?5)",
+                    params![id, kind, refs, payload, at],
+                ).unwrap();
+            };
+            for n in 1..=500 {
+                insert(&format!("evt-{n:04}"), n, "attempt.started", r#"{"attempt_id":"att-old"}"#, "SECRET-OLD");
+            }
+            insert("evt-tie-old", 9000, "attempt.started", r#"{"attempt_id":"att-a","native_turn":"parent-SECRET"}"#, "SECRET-A");
+            insert("evt-tie-new", 9000, "attempt.presend", r#"{"native_turn":"parent-SECRET","assignment_id":"asg-b"}"#, "SECRET-B");
+        }
+        let oldest: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM event WHERE work_id=?1 ORDER BY created_at_ms,rowid LIMIT 500",
+            ).unwrap();
+            let rows = stmt.query_map(params!["work-many"], |row| row.get(0)).unwrap();
+            rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(oldest.len(), 500);
+        assert_eq!(oldest[0], "evt-0001");
+        assert!(!oldest.iter().any(|id| id == "evt-tie-new"));
+        let latest = latest_event(&conn, "work-many").unwrap().unwrap();
+        assert_eq!(latest.id, "evt-tie-new");
+        assert_eq!(latest.kind, "attempt.presend");
+        assert_eq!(latest.producer, "control/owner");
+        assert_eq!(latest.created_at_ms, 9000);
+        assert!(latest.attempt_id.is_empty());
+        assert!(!format!("{latest:?}").contains("SECRET"));
+        assert!(!format!("{latest:?}").contains("parent-SECRET"));
     }
 
     #[test]

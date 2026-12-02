@@ -77,9 +77,19 @@ if ($ExpectedSource) {
 }
 
 Write-Output ("==> verify {0}" -f $manifestPath)
-$verifyText = (& $verifier verify --manifest $manifestPath --json 2>&1 | Out-String)
-if ($LASTEXITCODE -ne 0) {
-    throw "release verification failed (exit $LASTEXITCODE): $verifyText"
+$savedPreference = $ErrorActionPreference
+$verifyText = ''
+$verifyExit = 1
+try {
+    $ErrorActionPreference = 'Continue'
+    $verifyText = ((& $verifier verify --manifest $manifestPath --json 2>&1) | ForEach-Object { "$_" }) -join "`n"
+    $verifyExit = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $savedPreference
+}
+if ($verifyExit -ne 0) {
+    throw "release verification failed (exit $verifyExit): $verifyText"
 }
 $report = $verifyText | ConvertFrom-Json
 if (-not $report.ok) {

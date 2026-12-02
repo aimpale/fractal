@@ -1929,6 +1929,143 @@ fn r4_projection_and_callbacks_keep_offered_ids_and_navigation() {
 }
 
 #[test]
+fn appwindow_work_panel_reads_public_facts_without_parent_inspect() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let recorder = fixture.record_commands();
+    let commands = fixture.commands.clone();
+    let fixture = Rc::new(RefCell::new(fixture));
+    let ui = AppWindow::new().unwrap();
+    r4::bind(&ui);
+    let session = fixture.borrow().ui.active_id().unwrap();
+    {
+        let mut fx = fixture.borrow_mut();
+        fx.ui.initial_focus_pending = false;
+        fx.ui.desk.set_composer(&session, "черновик-основной-не-трогать".to_string());
+        let row = fx.ui.state.session_mut(&session).unwrap();
+        row.draft = "черновик-основной-не-трогать".into();
+        row.messages.push(fractal_execution::model::ChatMessage {
+            id: "parent-secret".into(), role: "assistant".into(), author: "parent".into(),
+            body: "СЕКРЕТ-РОДИТЕЛЯ".into(), status: "complete".into(), meta: String::new(),
+            updated_at: 1, display_mode: String::new(), display_raw: None, origin_id: String::new(),
+        });
+        let mut work = fractal_execution::model::WorkRecord::default();
+        work.work_id = "w-addr".into();
+        work.session_id = session.clone();
+        work.stage = "assignment_accepted".into();
+        work.result_text = "СЕКРЕТ-РЕЗУЛЬТАТ".into();
+        work.primary_final_text = "СЕКРЕТ-ЧАТ".into();
+        fx.ui.state.works.push(work);
+        fx.ui.sync(&ui);
+    }
+    let fx_open = fixture.clone();
+    let weak = ui.as_weak();
+    ui.on_activity_picked(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut fx = fx_open.borrow_mut();
+        fx.ui.open_activity(id.to_string());
+        fx.ui.sync(&ui);
+    });
+    let fx_close = fixture.clone();
+    let weak = ui.as_weak();
+    ui.on_activity_close(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut fx = fx_close.borrow_mut();
+        fx.ui.close_activity_view();
+        fx.ui.sync(&ui);
+    });
+    let fx_more = fixture.clone();
+    let weak = ui.as_weak();
+    ui.on_activity_more(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut fx = fx_more.borrow_mut();
+        fx.ui.continue_activity_page();
+        fx.ui.sync(&ui);
+    });
+
+    let side = ui.global::<SideState>();
+    let listed = side.get_works().iter().find(|row| row.id.as_str() == "work-w-addr").expect("snapshot work id");
+    assert_eq!(listed.state.as_str(), "неизвестно");
+    assert_eq!(listed.mode.as_str(), "неизвестно");
+    assert!(!listed.provider.is_empty());
+    side.invoke_open_work(listed.id);
+    assert!(side.get_open());
+    assert!(!side.get_input_enabled());
+    let snapshot_text = side_text(&side);
+    assert!(snapshot_text.contains("фаза поручение принято"));
+    assert!(snapshot_text.contains("событие неизвестно"));
+    assert!(snapshot_text.contains("время неизвестно"));
+    assert!(snapshot_text.contains("исход неизвестно"));
+    assert!(!snapshot_text.contains("СЕКРЕТ"));
+    assert_eq!(ui.get_draft().as_str(), "черновик-основной-не-трогать");
+    assert!(!fixture.borrow().ui.initial_focus_pending);
+
+    let page = |kind: &str, at: u64, outcome: &str, complete: bool| serde_json::json!({
+        "revision": 5, "complete": complete, "next": if complete { serde_json::Value::Null } else { serde_json::json!("cursor-2") },
+        "items": [
+            {"id": "actor-parent", "session_id": session, "work_id": "w-addr", "phase": "streaming", "source": "host_observed", "observed_at": 0, "details_available": false},
+            {"id": "evt-a", "session_id": session, "work_id": "w-addr", "phase": "assignment_accepted", "source": "control/owner",
+             "observed_at": at, "attempt_id": "att-1", "details_available": true, "wait_reason": kind, "outcome": outcome}
+        ]
+    });
+    fixture.borrow_mut().ui.desk.accept_activity_page(&page("attempt.presend", 1_700_000_000_000, "", false), false).unwrap();
+    fixture.borrow_mut().ui.sync(&ui);
+    assert!(side.get_has_more());
+    let after_page = side_text(&side);
+    assert!(after_page.contains("событие attempt.presend"));
+    assert!(after_page.contains("источник control/owner"));
+    assert!(after_page.contains("2023-11-14"));
+    assert!(after_page.contains("исход неизвестно"));
+    assert!(after_page.contains("работа w-addr"));
+    assert!(!after_page.contains("СЕКРЕТ"));
+    assert!(side.get_works().iter().any(|row| row.id.as_str() == "actor-parent"));
+    assert!(side.get_works().iter().any(|row| row.id.as_str() == "work-w-addr"));
+    side.invoke_open_work("actor-parent".into());
+    assert!(side.get_title().starts_with("снимок"));
+    assert!(!side_text(&side).contains("СЕКРЕТ"));
+    side.invoke_open_work("work-w-addr".into());
+    let clock = side.get_meta().to_string();
+    side.invoke_more();
+    wait_for_command_count(&commands, 1);
+
+    fixture.borrow_mut().ui.desk.accept_activity_page(&page("attempt.started", 1_700_000_005_000, "", true), false).unwrap();
+    fixture.borrow_mut().ui.sync(&ui);
+    let started = side_text(&side);
+    assert!(started.contains("событие attempt.started"));
+    assert!(started.contains("исход неизвестно"));
+    let started_clock = side.get_meta().to_string();
+    assert_ne!(started_clock, clock);
+    fixture.borrow_mut().ui.desk.accept_activity_page(&page("attempt.started", 1_700_000_005_000, "stopped_before_return", true), false).unwrap();
+    fixture.borrow_mut().ui.sync(&ui);
+    let finished = side_text(&side);
+    assert!(finished.contains("исход stopped_before_return"));
+    assert!(!finished.contains("исход неизвестно"));
+    assert_eq!(side.get_meta().as_str(), started_clock.as_str(), "a repeated poll must not advance the recorded time");
+    assert_eq!(side.get_works().iter().filter(|row| row.id.as_str() == "work-w-addr").count(), 1);
+    assert!(!fixture.borrow().ui.initial_focus_pending);
+
+    side.invoke_close();
+    assert!(!side.get_open());
+    assert_eq!(ui.get_draft().as_str(), "черновик-основной-не-трогать");
+    assert_eq!(fixture.borrow().ui.desk.composer(&session), Some("черновик-основной-не-трогать"));
+    assert_eq!(fixture.borrow().ui.active_id().as_deref(), Some(session.as_str()));
+    side.invoke_open_work("work-w-addr".into());
+    assert!(side_text(&side).contains("исход stopped_before_return"));
+    assert!(!side.get_input_enabled());
+
+    let sent = commands.lock().unwrap().clone();
+    assert!(sent.iter().all(|command| command.op != "session.inspect"), "parent inspect was sent: {sent:?}");
+    assert!(sent.iter().all(|command| command.op != OP_CHAT_SEND));
+    assert!(sent.iter().any(|command| command.op == "activity.page" && command.payload.get("cursor").and_then(|value| value.as_str()) == Some("cursor-2")));
+    drop(fixture);
+    drop(recorder);
+}
+
+fn side_text(side: &SideState) -> String {
+    side.get_msgs().iter().map(|msg| msg.body.to_string()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
 fn independent_r4_rails_hide_and_restore_with_public_keyboard_input() {
     use slint::platform::{Key, WindowEvent};
     Headless::install();

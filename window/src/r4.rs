@@ -3,7 +3,7 @@
 //! `AppWindow`; this module projects the facade into the r4 globals and turns
 //! r4 callbacks back into facade callbacks. No host logic lives here.
 use crate::terminal::{PtyCell, PtyColor, RemoteSnapshot};
-use crate::{AppWindow, ChatState, Choice, ChoiceEntry, DiffRow, EventExample, FeedItem, NavItem, Palette, ProviderRow, SettingRow, Shell, SideState, TabInfo, TermSpan, WorkItem};
+use crate::{AppWindow, ChatState, Choice, ChoiceEntry, DiffRow, EventExample, FeedItem, NavItem, Palette, ProviderRow, SettingRow, Shell, SideMsg, SideState, TabInfo, TermSpan, WorkItem};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -25,6 +25,7 @@ struct R4 {
     returning: bool,
     statics_done: bool,
     choices: String,
+    side_sig: String,
     /// Raw owner-scoped snapshot handed over by the bridge for projection.
     terminal_projection: Option<RemoteSnapshot>,
     /// Snapshot currently shown in the terminal grid (dedupes model rebuilds).
@@ -67,6 +68,18 @@ fn memory_notice(text: &str) -> String {
         .collect::<Vec<_>>().join(" · ")
 }
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> { ModelRc::from(Rc::new(VecModel::from(v))) }
+
+fn activity_work(entry: &ChoiceEntry) -> WorkItem {
+    let mut parts = entry.detail.split('\u{1f}');
+    let provider = parts.next().unwrap_or("");
+    let state = parts.next().unwrap_or("");
+    let mode = parts.next().unwrap_or("");
+    if entry.detail.contains('\u{1f}') {
+        WorkItem { id: entry.id.clone(), title: entry.title.clone(), provider: ss(provider), state: ss(state), mode: ss(mode) }
+    } else {
+        WorkItem { id: entry.id.clone(), title: entry.title.clone(), provider: entry.detail.clone(), state: ss(""), mode: ss("") }
+    }
+}
 fn rows<T: Clone + 'static>(m: ModelRc<T>) -> Vec<T> { m.iter().collect() }
 
 pub fn provider_label(p: &str) -> &'static str {
@@ -610,7 +623,31 @@ pub fn project(ui: &AppWindow) {
 
         // ---- right rail: assistant + background work ----
         sh.set_assistant_label(ss(""));
-        sd.set_works(model(ui.get_activity().iter().map(|a| WorkItem { id: a.id.clone(), title: a.title.clone(), provider: a.detail.clone(), state: ss(""), mode: ss("") }).collect()));
+        sd.set_works(model(ui.get_activity().iter().map(|entry| activity_work(&entry)).collect()));
+        sd.set_has_more(ui.get_activity_can_more());
+        let side_sig = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            ui.get_side_open(), ui.get_side_title(), ui.get_side_meta(), ui.get_side_mode(),
+            ui.get_side_body(), ui.get_side_input_enabled(), ui.get_side_input_reason()
+        );
+        if side_sig != st.side_sig {
+            st.side_sig = side_sig;
+            // Property updates only. A passive refresh must not move composer focus.
+            sd.set_open(ui.get_side_open());
+            sd.set_title(ui.get_side_title());
+            sd.set_meta(ui.get_side_meta());
+            sd.set_mode_label(ui.get_side_mode());
+            sd.set_input_enabled(ui.get_side_input_enabled());
+            sd.set_input_reason(ui.get_side_input_reason());
+            let msgs = if ui.get_side_open() {
+                ui.get_side_body().lines().filter(|line| !line.trim().is_empty()).map(|line| SideMsg {
+                    author: ss("факт"), body: ss(line), mine: false,
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            sd.set_msgs(model(msgs));
+        }
         sh.set_memory_detail(ss(&[ui.get_effective_line().to_string(), ui.get_instruction_line().to_string()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n")));
 
         // ---- settings (static honest rows) ----
@@ -934,6 +971,8 @@ pub fn bind(ui: &AppWindow) {
 
     // ---- right rail ----
     { let w = ui.as_weak(); sd.on_open_work(move |id| { if let Some(ui) = w.upgrade() { ui.invoke_activity_picked(id); } }); }
+    { let w = ui.as_weak(); sd.on_close(move || { if let Some(ui) = w.upgrade() { ui.invoke_activity_close(); } }); }
+    { let w = ui.as_weak(); sd.on_more(move || { if let Some(ui) = w.upgrade() { ui.invoke_activity_more(); } }); }
     { let w = ui.as_weak(); sd.on_assistant_send(move |_| { if let Some(ui) = w.upgrade() { toast(&ui, "Ассистент не подключён к backend"); } }); }
 }
 

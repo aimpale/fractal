@@ -158,6 +158,8 @@ struct PageTicket {
     kind: String,
     generation: u64,
     append: bool,
+    /// A poll may refresh the head page without dropping a later page already held.
+    retain: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -320,6 +322,153 @@ pub struct ActivityRow {
     pub details_available: bool,
 }
 
+impl ActivityRow {
+    pub fn from_activity(view: &fractal_execution::presentation::ActivityView) -> Self {
+        Self {
+            id: view.id.clone(),
+            parent_id: view.parent_id.clone().unwrap_or_default(),
+            session_id: view.session_id.clone().unwrap_or_default(),
+            work_id: view.work_id.clone().unwrap_or_default(),
+            attempt_id: view.attempt_id.clone().unwrap_or_default(),
+            actor_id: view.actor_id.clone().unwrap_or_default(),
+            provider: view.provider.clone().unwrap_or_default(),
+            phase: view.phase.clone(),
+            wait_reason: view.wait_reason.clone().unwrap_or_default(),
+            outcome: view.outcome.clone().unwrap_or_default(),
+            source: view.source.clone(),
+            observed_at: view.observed_at,
+            details_available: view.details_available,
+        }
+    }
+}
+
+fn activity_phase_label(phase: &str) -> &str {
+    match phase {
+        "assignment_accepted" => "поручение принято",
+        "worker_running" => "процесс запущен",
+        "native_accepted" => "квитанция доставки",
+        "output_observed" => "вывод замечен",
+        "result_ready" => "результат записан",
+        "continuation_terminal" => "продолжение завершено",
+        "direct_outcome" => "прямой ответ",
+        "issued" => "выдано",
+        "failed" => "ошибка",
+        "stopped" => "остановлено",
+        "stop-requested" => "остановка запрошена",
+        "unknown" | "" => "неизвестно",
+        "return_sending" => "доставка не подтверждена",
+        "return_deferred" => "ожидает возврата",
+        other => other,
+    }
+}
+
+/// Live actor and warm-prepare rows are host observations. They are not worker sessions.
+fn activity_is_snapshot(row: &ActivityRow) -> bool {
+    row.id.starts_with("actor-") || row.id.starts_with("prepared:")
+        || row.source == "host_observed" || row.source == "native_prepare_observed"
+        || row.source.contains("snapshot")
+}
+
+fn activity_known(value: &str) -> String {
+    if value.is_empty() || value == "unknown" { "неизвестно".into() } else { value.to_string() }
+}
+
+/// Civil UTC clock for a unix millisecond stamp. The label is a pure function of
+/// `at`: a later poll must not move it. Values that are not unix milliseconds
+/// stay the original number; zero stays unknown.
+fn activity_observed(at: u64) -> String {
+    if at == 0 { return "неизвестно".into(); }
+    if at < 1_000_000_000_000 { return at.to_string(); }
+    let secs = (at / 1000) as i64;
+    let millis = (at % 1000) as u32;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_unix_days(days);
+    let hour = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let second = tod % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03} UTC")
+}
+
+fn civil_from_unix_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month as u32, day)
+}
+
+/// One id for the same work in the snapshot and on every activity page.
+pub fn activity_public_id(row: &ActivityRow) -> String {
+    if activity_is_snapshot(row) {
+        return row.id.clone();
+    }
+    if !row.work_id.is_empty() {
+        return format!("work-{}", row.work_id);
+    }
+    row.id.clone()
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityFacts {
+    pub id: String,
+    pub title: String,
+    pub provider: String,
+    pub state: String,
+    pub mode: String,
+    pub body: String,
+}
+
+impl ActivityFacts {
+    pub fn packed(&self) -> String {
+        format!("{}\u{1f}{}\u{1f}{}", self.provider, self.state, self.mode)
+    }
+}
+
+/// Public facts only: phase, event, producer/time, terminal outcome.
+/// Result text, permission prompts and session bodies are not fields of this row.
+pub fn activity_facts(row: &ActivityRow) -> ActivityFacts {
+    let id = activity_public_id(row);
+    let phase = activity_phase_label(&row.phase).to_string();
+    let event = activity_known(&row.wait_reason);
+    let source = activity_known(&row.source);
+    let when = activity_observed(row.observed_at);
+    let outcome = activity_known(&row.outcome);
+    let attempt = activity_known(&row.attempt_id);
+    let work = activity_known(&row.work_id);
+    let title = if activity_is_snapshot(row) {
+        format!("снимок · {phase}")
+    } else {
+        phase.clone()
+    };
+    let mut body = format!(
+        "фаза {phase}\nсобытие {event}\nисточник {source}\nвремя {when}\nисход {outcome}\nпопытка {attempt}\nработа {work}"
+    );
+    if !row.session_id.is_empty() {
+        body.push_str(&format!("\nадрес сессии {}", row.session_id));
+    }
+    ActivityFacts {
+        id,
+        title,
+        provider: format!("{source} · {when}"),
+        state: outcome,
+        mode: event,
+        body,
+    }
+}
+
+/// Title is the host phase. Body is the public fact list, not a second stage.
+pub fn activity_caption(row: &ActivityRow) -> (String, String) {
+    let facts = activity_facts(row);
+    (facts.title, facts.body)
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecoveryFace {
     state: String,
@@ -387,6 +536,14 @@ pub struct Desk {
     side_summary: String,
     pub side_reason: String,
     side_generation: u64,
+    pub side_open: bool,
+    pub side_work: Option<String>,
+    pub side_title: String,
+    pub side_meta: String,
+    pub side_mode: String,
+    pub side_input_enabled: bool,
+    activity_filter: Option<String>,
+    activity_hold: bool,
     pub open_tabs: Vec<String>,
     view_ready: bool,
     view_dirty: bool,
@@ -457,6 +614,14 @@ impl Desk {
             side_summary: String::new(),
             side_reason: String::new(),
             side_generation: 0,
+            side_open: false,
+            side_work: None,
+            side_title: String::new(),
+            side_meta: String::new(),
+            side_mode: String::new(),
+            side_input_enabled: false,
+            activity_filter: None,
+            activity_hold: false,
             open_tabs: Vec::new(),
             view_ready: false,
             view_dirty: false,
@@ -1517,6 +1682,15 @@ impl Desk {
     }
 
     pub fn accept_activity_page(&mut self, result: &Value, append: bool) -> Result<(), String> {
+        self.ingest_activity(result, append, false)
+    }
+
+    /// Refresh the head page while a later page, or the open work, stays put.
+    pub fn accept_activity_retained(&mut self, result: &Value) -> Result<(), String> {
+        self.ingest_activity(result, false, true)
+    }
+
+    fn ingest_activity(&mut self, result: &Value, append: bool, retain: bool) -> Result<(), String> {
         let items = result.get("items").and_then(Value::as_array).ok_or("activity.page: нет items")?;
         let complete = result.get("complete").and_then(Value::as_bool).ok_or("activity.page: нет complete")?;
         let revision = result.get("revision").and_then(Value::as_u64).unwrap_or(0);
@@ -1528,13 +1702,10 @@ impl Desk {
             self.activity_error = "activity.page: устаревшая revision, список не заменён".into();
             return Err(self.activity_error.clone());
         }
-        if !append { self.activity.clear(); }
+        let mut parsed: Vec<ActivityRow> = Vec::new();
         for item in items {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            if id.is_empty() { return Err("activity.page: пустой id".into()); }
-            if self.activity.iter().any(|row| row.id == id) { continue; }
-            self.activity.push(ActivityRow {
-                id,
+            let mut row = ActivityRow {
+                id: item.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
                 parent_id: item.get("parent_id").and_then(Value::as_str).unwrap_or("").to_string(),
                 session_id: item.get("session_id").and_then(Value::as_str).unwrap_or("").to_string(),
                 work_id: item.get("work_id").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -1547,18 +1718,69 @@ impl Desk {
                 source: item.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
                 observed_at: item.get("observed_at").and_then(Value::as_u64).unwrap_or(0),
                 details_available: item.get("details_available").and_then(Value::as_bool).unwrap_or(false),
-            });
+            };
+            if row.id.is_empty() && row.work_id.is_empty() {
+                return Err("activity.page: пустой id".into());
+            }
+            row.id = activity_public_id(&row);
+            if row.id.is_empty() { return Err("activity.page: пустой id".into()); }
+            if let Some(existing) = parsed.iter_mut().find(|kept| kept.id == row.id) {
+                *existing = row;
+            } else {
+                parsed.push(row);
+            }
         }
-        self.activity_complete = complete;
-        self.activity_revision = revision;
-        self.activity_loaded = true;
-        self.activity_error.clear();
-        self.activity_next = if complete {
+        let next = if complete {
             None
         } else {
             result.get("next").and_then(Value::as_str).filter(|cursor| !cursor.is_empty()).map(str::to_string)
         };
+        let merge = retain && self.activity_hold && self.activity_loaded;
+        if append {
+            let had = !self.activity.is_empty();
+            for row in parsed { self.upsert_activity(row); }
+            self.activity_complete = complete;
+            self.activity_revision = revision;
+            self.activity_next = next;
+            if had { self.activity_hold = true; }
+        } else if merge && complete {
+            self.activity = parsed;
+            self.activity_complete = true;
+            self.activity_revision = revision;
+            self.activity_next = None;
+            self.activity_hold = false;
+        } else if merge && revision == self.activity_revision {
+            for row in parsed { self.upsert_activity(row); }
+        } else if merge {
+            for row in parsed { self.upsert_activity(row); }
+            self.activity_revision = revision;
+            self.activity_next = next;
+            self.activity_complete = false;
+        } else {
+            self.activity = parsed;
+            self.activity_complete = complete;
+            self.activity_revision = revision;
+            self.activity_next = next;
+            self.activity_hold = false;
+        }
+        self.activity_loaded = true;
+        self.activity_error.clear();
+        self.refresh_open_activity();
         Ok(())
+    }
+
+    fn upsert_activity(&mut self, row: ActivityRow) {
+        if let Some(slot) = self.activity.iter_mut().find(|existing| existing.id == row.id) {
+            *slot = row;
+        } else {
+            self.activity.push(row);
+        }
+    }
+
+    fn refresh_open_activity(&mut self) {
+        let Some(id) = self.side_work.clone() else { return; };
+        let Some(row) = self.activity.iter().find(|row| row.id == id).cloned() else { return; };
+        self.present_activity(&row);
     }
 
     pub fn fail_activity(&mut self, code: &str, message: &str) {
@@ -1807,7 +2029,7 @@ impl Desk {
             self.permissions.insert(session.to_string(), rows.iter().filter_map(permission_face).collect());
         }
         self.restore_attachment_refs(session, reply.result.get("attachment_refs"));
-        if self.side_session.as_deref()==Some(session) {
+        if self.side_work.is_none() && self.side_session.as_deref()==Some(session) {
             self.side_body=format!("{}\n\n{}",self.side_summary,self.side_detail_from_session(session));
             self.side_reason.clear();
         }
@@ -1927,7 +2149,7 @@ impl Desk {
 
     pub fn continue_activity(&self) -> Result<Intent, String> {
         let cursor = self.activity_next.clone().ok_or("Следующей страницы фона нет")?;
-        Ok(Intent::new(OP_ACTIVITY_PAGE, json!({}), json!({"cursor": cursor}), 2))
+        Ok(self.activity_query(Some(&cursor)))
     }
 
     pub fn sessions_can_continue(&self) -> bool { self.session_next.is_some() }
@@ -1944,10 +2166,14 @@ impl Desk {
     }
 
     pub fn note_page(&mut self, request_id: String, kind: &str, generation: u64, append: bool) {
-        self.page_tickets.insert(request_id, PageTicket { kind: kind.into(), generation, append });
+        self.note_page_mode(request_id, kind, generation, append, false);
     }
 
-    pub fn take_page(&mut self, request_id: &str, kind: &str) -> Option<bool> {
+    pub fn note_page_mode(&mut self, request_id: String, kind: &str, generation: u64, append: bool, retain: bool) {
+        self.page_tickets.insert(request_id, PageTicket { kind: kind.into(), generation, append, retain });
+    }
+
+    pub fn take_page(&mut self, request_id: &str, kind: &str) -> Option<(bool, bool)> {
         let ticket = self.page_tickets.remove(request_id)?;
         if ticket.kind != kind { return None; }
         let current = match kind {
@@ -1956,7 +2182,15 @@ impl Desk {
             _ => self.activity_generation,
         };
         if ticket.generation != current { return None; }
-        Some(ticket.append)
+        Some((ticket.append, ticket.retain))
+    }
+
+    pub fn activity_holds(&self) -> bool { self.activity_hold }
+
+    pub fn release_activity_hold(&mut self) { self.activity_hold = false; }
+
+    pub fn note_activity_filter(&mut self, session: Option<String>) {
+        self.activity_filter = session.filter(|session| !session.is_empty());
     }
 
     pub fn inspect_intent(&mut self, session: &str) -> Intent {
@@ -1988,32 +2222,56 @@ impl Desk {
         Intent::new(OP_ACTIVITY_PAGE, json!({}), payload, 2)
     }
 
-    /// Side detail does not move the primary tab, focus, or grants.
-    pub fn open_activity_row(&mut self, row_id: &str) -> Option<Intent> {
-        let row = self.activity.iter().find(|row| row.id == row_id)?.clone();
-        let primary = self.selected.clone();
+    /// Same filter the held pages were requested with. A poll must not drop it.
+    pub fn activity_query(&self, cursor: Option<&str>) -> Intent {
+        let mut payload = json!({});
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            payload["cursor"] = json!(cursor);
+        }
+        if let Some(session) = &self.activity_filter {
+            payload["session_id"] = json!(session);
+        }
+        Intent::new(OP_ACTIVITY_PAGE, json!({}), payload, 2)
+    }
+
+    /// Read-only public facts. Does not address the parent session or move focus.
+    pub fn present_activity(&mut self, row: &ActivityRow) {
+        let facts = activity_facts(row);
+        let snapshot = activity_is_snapshot(row);
         self.side_generation = self.side_generation.saturating_add(1);
-        self.side_session = if row.session_id.is_empty() { None } else { Some(row.session_id.clone()) };
-        self.side_body = format!(
-            "id {}\nphase {} · wait {} · outcome {}\nsource {} · provider {}\nwork {} · attempt {} · actor {}\nparent {} · observed {}\nprimary {}",
-            row.id,
-            empty_cell(&row.phase), empty_cell(&row.wait_reason), empty_cell(&row.outcome),
-            empty_cell(&row.source), empty_cell(&row.provider),
-            empty_cell(&row.work_id), empty_cell(&row.attempt_id), empty_cell(&row.actor_id),
-            empty_cell(&row.parent_id), row.observed_at,
-            primary.unwrap_or_else(|| "—".into()),
-        );
-        self.side_summary=self.side_body.clone();
-        if row.session_id.is_empty() {
-            self.side_reason = "У записи нет session id. Дополнительный текст не выдуман, основная вкладка не меняется.".into();
-            return None;
-        }
-        if !row.details_available {
-            self.side_reason = "details_available=false. Показаны только поля страницы activity.".into();
-            return None;
-        }
-        self.side_reason = "Запрошен session.inspect этой записи. Ответ другого поколения не попадёт сюда.".into();
-        Some(Intent::new(OP_SESSION_INSPECT, json!({"session_id": row.session_id}), json!({}), 2))
+        self.side_work = Some(facts.id);
+        self.side_open = true;
+        self.side_session = None;
+        self.side_input_enabled = false;
+        self.side_title = facts.title;
+        self.side_meta = facts.provider;
+        self.side_mode = if snapshot { "снимок host".into() } else { "только чтение".into() };
+        self.side_body = facts.body;
+        self.side_summary = self.side_body.clone();
+        self.side_reason = if snapshot {
+            "Снимок живого actor или подготовки. Это не фоновое поручение. session.inspect не вызывается, основная вкладка не меняется.".into()
+        } else {
+            "Публичные факты этой работы. Результат, права и чат родителя не читаются. Основная вкладка и черновик не меняются.".into()
+        };
+    }
+
+    pub fn close_activity_detail(&mut self) {
+        self.side_open = false;
+        self.side_work = None;
+        self.side_title.clear();
+        self.side_meta.clear();
+        self.side_mode.clear();
+        self.side_body.clear();
+        self.side_summary.clear();
+        self.side_reason.clear();
+        self.side_input_enabled = false;
+    }
+
+    /// Presents one loaded activity row. No session.inspect is returned.
+    pub fn open_activity_row(&mut self, row_id: &str) -> bool {
+        let Some(row) = self.activity.iter().find(|row| row.id == row_id).cloned() else { return false; };
+        self.present_activity(&row);
+        true
     }
 
     pub fn note_stop(&mut self, request_id: String, session: &str, attempt: &str) {
@@ -2957,35 +3215,40 @@ mod tests {
     fn late_side_reply_does_not_replace_the_primary_or_the_newer_row() {
         let mut desk = Desk::new();
         desk.select_local("primary");
+        desk.set_composer("primary", "черновик".to_string());
         desk.accept_activity_page(&json!({
             "items": [
                 {"id": "a", "session_id": "side-a", "phase": "running", "source": "host", "attempt_id": "t-a", "actor_id": "actor-a", "work_id": "w-a", "details_available": true, "observed_at": 1},
-                {"id": "b", "session_id": "side-b", "phase": "wait", "wait_reason": "permission", "source": "host", "attempt_id": "t-b", "outcome": "unknown", "details_available": true, "observed_at": 2}
+                {"id": "b", "session_id": "side-b", "phase": "wait", "wait_reason": "permission", "source": "host", "attempt_id": "t-b", "outcome": "unknown", "work_id": "w-b", "details_available": true, "observed_at": 2}
             ],
             "next": null, "complete": true, "revision": 2
         }), false).unwrap();
-        let first = desk.open_activity_row("a").unwrap();
+        assert!(desk.open_activity_row("work-w-a"));
         desk.note_inspect("side-1".into(), "side-a", true);
-        let second = desk.open_activity_row("b").unwrap();
-        assert_eq!(second.op, OP_SESSION_INSPECT);
+        assert!(desk.open_activity_row("work-w-b"));
+        assert!(desk.side_session.is_none());
+        assert!(!desk.side_input_enabled);
         assert_eq!(desk.selected.as_deref(), Some("primary"));
         desk.note_inspect("side-2".into(), "side-b", true);
         desk.observe_inspect("side-a", &reply("side-1", OP_SESSION_INSPECT, "accepted", "ok", json!({
             "summary": {"id": "side-a"},
+            "draft": "чужой черновик",
             "runtime": {"phase": "running", "busy": true, "ready": true, "attempt_id": "t-a", "cause": {"code": "old", "message": "старое"}}
         }))).unwrap();
         assert!(!desk.side_body.contains("старое"));
-        assert!(desk.side_body.contains("side-b") || desk.side_body.contains("t-b"));
+        assert!(!desk.side_body.contains("чужой черновик"));
+        assert!(desk.side_body.contains("t-b"));
         desk.observe_inspect("side-b", &reply("side-2", OP_SESSION_INSPECT, "accepted", "ok", json!({
             "summary": {"id": "side-b"},
             "runtime": {"phase": "wait", "busy": false, "ready": true, "attempt_id": "t-b", "cause": {"code": "perm", "message": "ждёт разрешение", "next_action": "ответить"}},
             "permissions": [{"session_id": "side-b", "connection_epoch": 9, "request": {"id": "perm-1", "title": "tool", "options": [{"id": "opt-9", "kind": "allow_once", "label": "once"}]}}]
         }))).unwrap();
-        assert!(desk.side_body.contains("ждёт разрешение"));
+        assert!(!desk.side_body.contains("ждёт разрешение"));
+        assert!(!desk.side_body.contains("perm-1"));
+        assert_eq!(desk.composer("primary"), Some("черновик"));
         assert_eq!(desk.selected.as_deref(), Some("primary"));
         assert_eq!(desk.permissions["side-b"][0].connection_epoch, 9);
         assert_eq!(desk.permissions["side-b"][0].options[0].0, "opt-9");
-        assert!(first.op == OP_SESSION_INSPECT);
         assert!(desk.sends.is_empty());
     }
 
@@ -3038,5 +3301,123 @@ mod tests {
         assert_eq!(desk.known_config_revision("solo"), Some(8));
         assert_eq!(desk.config["solo"].modes[0].enforcement, "cooperative");
         assert_eq!(desk.recovery_offer("solo",None, false), RecoveryOffer::Continue);
+    }
+
+    #[test]
+    fn activity_rows_keep_host_state_apart_from_the_last_event() {
+        let mut desk = Desk::new();
+        desk.accept_activity_page(&json!({
+            "revision": 4,
+            "complete": true,
+            "items": [
+                {"id": "actor-s1", "session_id": "s1", "work_id": "w-stop", "attempt_id": "parent-turn", "phase": "streaming", "source": "host_observed", "observed_at": 0, "details_available": false, "provider": "codex"},
+                {"id": "prepared:codex", "provider": "codex", "phase": "warm", "source": "native_prepare_observed", "observed_at": 0, "details_available": false},
+                {"id": "evt-b", "session_id": "s1", "work_id": "w-b", "phase": "assignment_accepted", "source": "control/owner", "observed_at": 2000, "attempt_id": "att-b", "details_available": true, "wait_reason": "attempt.presend", "provider": "codex+dsh"},
+                {"id": "evt-run", "session_id": "s1", "work_id": "w-stop", "phase": "stopped", "outcome": "stopped_before_return", "source": "control/owner", "observed_at": 3000, "attempt_id": "att-run", "details_available": true, "wait_reason": "attempt.started"},
+                {"id": "evt-term", "session_id": "s1", "work_id": "w-term", "phase": "continuation_terminal", "outcome": "continuation_terminal", "source": "control/owner", "observed_at": 6000, "attempt_id": "att-child", "details_available": true, "wait_reason": "continuation.terminal"}
+            ]
+        }), false).unwrap();
+        let actor = desk.activity.iter().find(|row| row.id == "actor-s1").unwrap();
+        let (actor_title, actor_detail) = activity_caption(actor);
+        assert!(actor_title.starts_with("снимок"));
+        assert!(!actor_title.contains("поручение"));
+        assert!(actor_detail.contains("адрес сессии s1"));
+        assert!(actor_detail.contains("работа w-stop"));
+        assert!(desk.open_activity_row("actor-s1"));
+        assert!(desk.side_session.is_none());
+        assert!(desk.side_reason.contains("Снимок"));
+        assert!(desk.open_activity_row("prepared:codex"));
+        assert!(desk.side_title.starts_with("снимок"));
+        assert!(desk.side_session.is_none());
+        let work = desk.activity.iter().find(|row| row.id == "work-w-b").unwrap();
+        let (title, detail) = activity_caption(work);
+        assert_eq!(title, "поручение принято");
+        assert!(detail.contains("исход неизвестно"));
+        assert!(detail.contains("событие attempt.presend"));
+        assert!(detail.contains("время 2000"));
+        assert!(detail.contains("попытка att-b"));
+        assert!(detail.contains("адрес сессии s1"));
+        assert!(detail.contains("работа w-b"));
+        assert!(desk.open_activity_row("work-w-b"));
+        assert!(desk.side_session.is_none());
+        assert!(!desk.side_input_enabled);
+        assert!(!desk.side_body.contains("session.inspect"));
+        let stopped = desk.activity.iter().find(|row| row.id == "work-w-stop").unwrap();
+        let (stop_title, stop_detail) = activity_caption(stopped);
+        assert!(stop_title.contains("остановлено"));
+        assert!(stop_detail.contains("исход stopped_before_return"));
+        assert!(!stop_title.contains("процесс запущен"));
+        assert!(stop_detail.contains("событие attempt.started"));
+        assert!(stop_detail.contains("время 3000"));
+        assert!(stop_detail.contains("работа w-stop"));
+        let terminal = desk.activity.iter().find(|row| row.id == "work-w-term").unwrap();
+        let (term_title, term_detail) = activity_caption(terminal);
+        assert!(term_title.contains("продолжение завершено"));
+        assert!(term_detail.contains("событие continuation.terminal"));
+        assert!(term_detail.contains("время 6000"));
+        assert!(term_detail.contains("адрес сессии s1"));
+        assert!(term_detail.contains("работа w-term"));
+        desk.accept_activity_page(&json!({
+            "revision": 4, "complete": true,
+            "items": [{"id": "evt-run", "session_id": "s1", "work_id": "w-stop", "phase": "stopped", "outcome": "stopped_before_return", "source": "control/owner", "observed_at": 3000, "attempt_id": "att-run", "details_available": true, "wait_reason": "attempt.started"}]
+        }), false).unwrap();
+        assert_eq!(desk.activity.iter().find(|row| row.id == "work-w-stop").unwrap().observed_at, 3000);
+    }
+
+    #[test]
+    fn activity_next_page_keeps_the_held_tail_and_the_recorded_time() {
+        let mut desk = Desk::new();
+        desk.note_activity_filter(Some("parent".into()));
+        let views: Vec<fractal_execution::presentation::ActivityView> = (0..129).map(|index| {
+            fractal_execution::presentation::ActivityView {
+                id: format!("event-{index}"),
+                event_id: Some(format!("event-{index}")),
+                parent_id: None,
+                session_id: Some("parent".into()),
+                work_id: Some(format!("w{index}")),
+                attempt_id: Some("att".into()),
+                actor_id: None,
+                provider: Some("codex+dsh".into()),
+                phase: "issued".into(),
+                wait_reason: Some("attempt.presend".into()),
+                outcome: None,
+                observed_at: 1_700_000_000_000,
+                source: "control/owner".into(),
+                details_available: true,
+            }
+        }).collect();
+        let filter = "activity:parent@1";
+        let page = fractal_execution::presentation::page_items(&views, 7, filter, None).unwrap();
+        assert!(!page.complete, "129 works do not fit one activity page");
+        desk.accept_activity_page(&serde_json::to_value(&page).unwrap(), false).unwrap();
+        assert_eq!(desk.activity.len(), 128);
+        assert!(desk.activity.iter().all(|row| row.id.starts_with("work-")));
+        let head = desk.activity_query(None);
+        assert_eq!(head.payload["session_id"], json!("parent"));
+        assert!(head.payload.get("cursor").is_none());
+        let more = desk.continue_activity().unwrap();
+        assert_eq!(more.op, OP_ACTIVITY_PAGE);
+        assert_eq!(more.payload["session_id"], json!("parent"));
+        let cursor = more.payload["cursor"].as_str().unwrap();
+        let tail = fractal_execution::presentation::page_items(&views, 7, filter, Some(cursor)).unwrap();
+        assert!(tail.complete);
+        desk.accept_activity_page(&serde_json::to_value(&tail).unwrap(), true).unwrap();
+        assert_eq!(desk.activity.len(), 129);
+        assert!(desk.activity_holds());
+        let mut refresh = page.clone();
+        refresh.items[0].observed_at = 1_700_000_000_000;
+        refresh.items[0].wait_reason = Some("attempt.started".into());
+        desk.accept_activity_retained(&serde_json::to_value(&refresh).unwrap()).unwrap();
+        assert_eq!(desk.activity.len(), 129, "a head refresh must not drop the later page");
+        let first = desk.activity.iter().find(|row| row.id == "work-w0").unwrap();
+        assert_eq!(first.observed_at, 1_700_000_000_000);
+        assert_eq!(first.wait_reason, "attempt.started");
+        let last = desk.activity.iter().find(|row| row.id == "work-w128").unwrap();
+        assert_eq!(last.observed_at, 1_700_000_000_000);
+        assert!(desk.activity_query(None).payload.get("session_id").is_some());
+        let shown = super::activity_observed(1_700_000_000_000);
+        assert!(shown.contains("2023-11-14"));
+        assert!(shown.contains("UTC"));
+        assert_eq!(shown, super::activity_observed(1_700_000_000_000));
     }
 }

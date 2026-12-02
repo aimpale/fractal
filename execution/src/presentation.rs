@@ -303,7 +303,11 @@ pub struct SessionView {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivityView {
+    /// Stable row id. A work row is always `work-` plus `work_id`.
     pub id: String,
+    /// Recorded Control event, when one exists. This is not the row id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
     pub parent_id: Option<String>,
     pub session_id: Option<String>,
     pub work_id: Option<String>,
@@ -316,6 +320,46 @@ pub struct ActivityView {
     pub observed_at: u64,
     pub source: String,
     pub details_available: bool,
+}
+
+fn none_if_empty(value: &str) -> Option<String> {
+    if value.is_empty() { None } else { Some(value.to_string()) }
+}
+
+/// Known primary/worker pair. Empty legacy fields stay unknown rather than a
+/// fixed `codex+dsh` label.
+fn work_providers(work: &crate::model::WorkRecord) -> Option<String> {
+    let primary = work.primary_provider.trim();
+    let worker = work.worker_provider.trim();
+    match (primary.is_empty(), worker.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(primary.to_string()),
+        (true, false) => Some(worker.to_string()),
+        (false, false) => Some(format!("{primary}+{worker}")),
+    }
+}
+
+/// Host stage and terminal outcome stay on this row. A recorded Control event
+/// contributes only its own kind, producer, id, time and attempt.
+pub fn work_activity_view(work: &crate::model::WorkRecord) -> ActivityView {
+    let stage = if work.stage.is_empty() { "unknown".to_string() } else { work.stage.clone() };
+    let recorded = !work.activity.kind.is_empty();
+    ActivityView {
+        id: format!("work-{}", work.work_id),
+        event_id: if recorded { none_if_empty(&work.activity.event_id) } else { None },
+        parent_id: None,
+        session_id: none_if_empty(&work.session_id),
+        work_id: none_if_empty(&work.work_id),
+        attempt_id: if recorded { none_if_empty(&work.activity.attempt_id) } else { None },
+        actor_id: None,
+        provider: work_providers(work),
+        phase: stage,
+        wait_reason: if recorded { none_if_empty(&work.activity.kind) } else { None },
+        outcome: none_if_empty(&work.terminal_status),
+        observed_at: if recorded { work.activity.at_ms } else { 0 },
+        source: if recorded && !work.activity.source.is_empty() { work.activity.source.clone() } else { "host".into() },
+        details_available: true,
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -390,18 +434,30 @@ pub fn page_items<T: Serialize + Clone>(
     filter: &str,
     cursor: Option<&str>,
 ) -> Result<Page<T>, &'static str> {
+    page_selected(revision, filter, cursor, items.len(), |index| items[index].clone())
+}
+
+/// Page by index. Rows before the cursor are not materialized.
+/// The cursor still binds the true host revision, filter and offset.
+pub fn page_selected<T: Serialize>(
+    revision: u64,
+    filter: &str,
+    cursor: Option<&str>,
+    len: usize,
+    mut materialize: impl FnMut(usize) -> T,
+) -> Result<Page<T>, &'static str> {
     let mut offset = 0usize;
     if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
         let parsed = decode_cursor(cursor).ok_or("invalid_cursor")?;
         if parsed.revision != revision || parsed.filter != filter { return Err("stale_cursor"); }
         offset = parsed.offset;
     }
-    if offset > items.len() { return Err("stale_cursor"); }
+    if offset > len { return Err("stale_cursor"); }
     let mut page = Page { items: Vec::new(), next: None, complete: false, revision };
     let mut used = 256usize;
-    while offset < items.len() && page.items.len() < PAGE_HEADER_LIMIT {
-        let item = &items[offset];
-        let size = match encoded_len(item, PAGE_BYTES) {
+    while offset < len && page.items.len() < PAGE_HEADER_LIMIT {
+        let item = materialize(offset);
+        let size = match encoded_len(&item, PAGE_BYTES) {
             Ok(size) => size,
             Err(_) if page.items.is_empty() => return Err("too_large"),
             Err(_) => break,
@@ -411,10 +467,10 @@ pub fn page_items<T: Serialize + Clone>(
             break;
         }
         used += size + 2;
-        page.items.push(item.clone());
+        page.items.push(item);
         offset += 1;
     }
-    page.complete = offset == items.len();
+    page.complete = offset == len;
     if !page.complete {
         page.next = Some(encode_cursor(&OpaqueCursor { revision, filter: filter.into(), offset }));
     }
@@ -479,6 +535,27 @@ mod tests {
         assert_eq!(second.items[1].id, "s129");
         assert_eq!(page_items(&items, 4, "all", first.next.as_deref()).unwrap_err(), "stale_cursor");
         assert_eq!(page_items(&items, 3, "project:p", first.next.as_deref()).unwrap_err(), "stale_cursor");
+    }
+
+    #[test]
+    fn selected_page_materializes_only_the_requested_offset() {
+        let mut built = Vec::new();
+        let first = page_selected(7, "activity:s@1", None, 131, |index| {
+            built.push(index);
+            index
+        }).unwrap();
+        assert_eq!(first.revision, 7);
+        assert_eq!(first.items.len(), 128);
+        assert_eq!(built, (0..128).collect::<Vec<_>>());
+        built.clear();
+        let second = page_selected(7, "activity:s@1", first.next.as_deref(), 131, |index| {
+            built.push(index);
+            index
+        }).unwrap();
+        assert!(second.complete);
+        assert_eq!(second.revision, 7);
+        assert_eq!(built, vec![128, 129, 130]);
+        assert_eq!(page_selected(8, "activity:s@1", first.next.as_deref(), 131, |_| 0).unwrap_err(), "stale_cursor");
     }
 
     #[test]

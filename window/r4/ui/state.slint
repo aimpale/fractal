@@ -243,8 +243,10 @@ export global SideState {
     in-out property <[WorkItem]> works;
     in-out property <[Material]> materials;
     in-out property <string> assistant-context;
+    in-out property <bool> has-more: false;
     callback send(string);
     callback close();
+    callback more();
     callback assistant-send(string);
     callback open-work(string);
     callback material-act(string, string);

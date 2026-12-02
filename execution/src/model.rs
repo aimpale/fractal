@@ -599,6 +599,18 @@ pub struct WorkFactRecord {
 /// Canonical, bounded work projection owned by the host. Display text and
 /// capability flags are derived from observed authority/store facts; IDs are
 /// opaque to the renderer and never grant authority.
+/// Last recorded Control event. Empty `kind` means there is no event.
+/// `at_ms == 0` and an empty attempt mean unknown. This is not the host stage.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkActivityFact {
+    pub event_id: String,
+    pub kind: String,
+    pub source: String,
+    pub attempt_id: String,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkRecord {
@@ -683,6 +695,8 @@ pub struct WorkRecord {
     pub prior_result_read_provider: String,
     pub prior_result_read_grant: String,
     pub prior_result_read_revision: u64,
+    /// Latest public work fact copied from one Control or host event.
+    pub activity: WorkActivityFact,
 }
 
 impl WorkRecord {
