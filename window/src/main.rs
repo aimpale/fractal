@@ -3614,12 +3614,8 @@ impl Ui {
             // reply; `/correct` remains compatible below.
             self.correction_mode = None;
         }
-        // A bare slash is the standard entry to the native TUI. The typed
-        // slash is held by the terminal open state and sent once, only after
-        // accepted terminal.lease and the confirmed SessionView. `/fractal`
-        // commands keep their existing adapter path below.
         if text == "/" {
-            self.open_terminal_with_input(Some("/".into()));
+            self.status = "Выберите команду или явно откройте штатный TUI из меню.".into();
             return;
         }
         // Ordinary correction text continues through the normal draft capture,
@@ -7637,8 +7633,10 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
     {
         // grokbot: standard E1 path (Sol 18.11): existing ConPTY + real Codex TUI in the tab.
         let weak = ui.as_weak(); let state = state.clone();
-        ui.on_terminal_open_native(move || { if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().open_terminal(); state.borrow_mut().sync(&ui);
+        ui.on_terminal_open_native(move |command_menu| { if let Some(ui) = weak.upgrade() {
+            let initial_input = command_menu.then(|| "/".to_owned());
+            state.borrow_mut().open_terminal_with_input(initial_input);
+            state.borrow_mut().sync(&ui);
         }});
     }
     {

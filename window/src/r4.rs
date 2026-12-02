@@ -879,7 +879,10 @@ pub fn bind(ui: &AppWindow) {
             let native: Vec<Choice> = ui.get_native_commands().iter().filter(|c| c.id.as_str().trim_start_matches('/').starts_with(q)).map(|c| choice(&c)).collect();
             items.extend(native);
             let open = !items.is_empty();
-            cs.set_slash_items(model(items)); cs.set_slash_cursor(0); cs.set_slash_open(open);
+            let initial_cursor = if items.first().is_some_and(|item| item.id == "fractal:tui") && q != "tui" { -1 } else { 0 };
+            cs.set_slash_items(model(items));
+            cs.set_slash_cursor(initial_cursor);
+            cs.set_slash_open(open);
         } else if cs.get_slash_open() { cs.set_slash_open(false); }
     } }); }
     { let w = ui.as_weak(); cs.on_slash_pick(move |id| { if let Some(ui) = w.upgrade() {
@@ -888,7 +891,7 @@ pub fn bind(ui: &AppWindow) {
             ST.with(|s| s.borrow_mut().pushed_draft = Some(String::new()));
             ui.invoke_draft_changed(ss("")); ui.set_draft(ss(""));
             ui.invoke_set_draft(ss(""));
-            if !ui.get_terminal_open() { ui.invoke_submit(ss("/")); }
+            if !ui.get_terminal_open() { ui.invoke_terminal_open_native(true); }
             return;
         }
         ui.invoke_native_insert(id); ui.invoke_focus_composer();
@@ -916,7 +919,7 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); cs.on_session_action(move |id| { if let Some(ui) = w.upgrade() {
         match id.as_str() {
             "terminal" => ui.invoke_terminal_emergency(),
-            "tui" => ui.invoke_terminal_open_native(),
+            "tui" => ui.invoke_terminal_open_native(false),
             "reclaim" => {
                 if ui.get_terminal_open() { ST.with(|s| s.borrow_mut().returning = true); project(&ui); }
                 ui.invoke_terminal_reclaim();

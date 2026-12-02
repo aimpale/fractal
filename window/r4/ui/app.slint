@@ -101,7 +101,12 @@ component Composer inherits Rectangle {
                             if ChatState.slash-open {
                                 if e.text == Key.DownArrow { ChatState.slash-cursor = Math.min(ChatState.slash-items.length - 1, ChatState.slash-cursor + 1); return accept; }
                                 if e.text == Key.UpArrow { ChatState.slash-cursor = Math.max(0, ChatState.slash-cursor - 1); return accept; }
-                                if (e.text == Key.Tab || e.text == Key.Return) && ChatState.slash-items.length > 0 { ChatState.slash-pick(ChatState.slash-items[ChatState.slash-cursor].id); return accept; }
+                                if (e.text == Key.Tab || e.text == Key.Return) && ChatState.slash-items.length > 0 {
+                                    if ChatState.slash-cursor >= 0 {
+                                        ChatState.slash-pick(ChatState.slash-items[ChatState.slash-cursor].id);
+                                    }
+                                    return accept;
+                                }
                                 if e.text == Key.Escape { ChatState.slash-open = false; return accept; }
                             }
                             if e.text == Key.Return && !e.modifiers.shift {
@@ -579,7 +584,7 @@ export component AppWindow inherits Window {
     callback journal-terminal(string, string);
     callback journal-refresh();
     callback decision-action(string, string, string); // session, request, kind:operation | open
-    callback terminal-open-native(); // standard E1: ConPTY + Codex TUI inside the tab (Sol 18.11)
+    callback terminal-open-native(bool); // true requests the native command menu after the explicit TUI action
     callback terminal-emergency();   // r4 session menu "Открыть в терминале (аварийно)"
     callback terminal-reclaim();     // r4 "Вернуть управление"
     public function scroll-bottom() { chat.to-bottom(); }

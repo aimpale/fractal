@@ -599,6 +599,10 @@ fn r4_bare_slash_edit_keeps_the_composer_until_an_explicit_tui_pick() {
     assert_eq!(state.borrow().desk.composer(&session_id), Some("/"));
     assert!(cs.get_slash_open());
     assert_eq!(cs.get_slash_items().row_count(), 2);
+    assert_eq!(cs.get_slash_cursor(), -1, "typing / must not preselect a switch of input owner");
+    cs.invoke_submit("/".into());
+    assert_eq!(state.borrow().desk.composer(&session_id), Some("/"));
+    assert!(state.borrow().pending_terminal_open.is_none(), "bare submit cannot transfer input");
     assert!(state.borrow().pending_terminal_open.is_none());
     assert!(!ui.get_terminal_open());
     assert!(state.borrow().terminal().is_none());
