@@ -766,6 +766,7 @@ pub fn bind(ui: &AppWindow) {
     let sd = ui.global::<SideState>();
     ui.global::<Palette>().set_phase(1.0);
     sh.set_dark(true);
+    let recovery_target = Rc::new(RefCell::new(None::<(SharedString, SharedString)>));
 
     { let w = ui.as_weak(); sh.on_window_action(move |a| { if let Some(ui) = w.upgrade() {
         ui.invoke_window_action(match a.as_str() { "min" => 0, "max" => 1, _ => 2 });
@@ -852,8 +853,13 @@ pub fn bind(ui: &AppWindow) {
         }
     } }); }
     { let w = ui.as_weak(); sh.on_settings_nav(move |sec| { if let Some(ui) = w.upgrade() { let sh = ui.global::<Shell>(); sh.set_settings_section(sec); sh.set_settings_sub(ss("")); } }); }
-    { let w = ui.as_weak(); sh.on_confirm_result(move |ok| { if let Some(ui) = w.upgrade() {
+    { let w = ui.as_weak(); let target = recovery_target.clone();
+      sh.on_confirm_result(move |ok| { if let Some(ui) = w.upgrade() {
         let sh = ui.global::<Shell>(); let kind = sh.get_confirm_kind(); sh.set_confirm_kind(ss(""));
+        let recovery = target.borrow_mut().take();
+        if ok && kind.as_str() == "recover-native" {
+            if let Some((session, thread)) = recovery { ui.invoke_restart_native(session, thread); }
+        }
         if ok && kind.as_str() == "clear" { ui.invoke_native_insert(ss("clear")); }
     } }); }
     sh.on_toast_act(|| {});
@@ -918,6 +924,19 @@ pub fn bind(ui: &AppWindow) {
     } }); }
     { let w = ui.as_weak(); cs.on_session_action(move |id| { if let Some(ui) = w.upgrade() {
         match id.as_str() {
+            "recheck-native" => ui.invoke_recheck_native(),
+            "recover-native" => {
+                let cs = ui.global::<ChatState>();
+                let session = cs.get_missing_native_session();
+                let thread = cs.get_missing_native_thread();
+                if session.is_empty() || thread.is_empty() { return; }
+                recovery_target.replace(Some((session, thread)));
+                let sh = ui.global::<Shell>();
+                sh.set_confirm_title(ss("Начать новое продолжение Codex?"));
+                sh.set_confirm_body(ss("Codex не нашёл прежнюю нативную беседу. История и черновик Fractal останутся в этой вкладке. Для следующего сообщения будет создана новая нативная беседа. Ранее отправленный текст автоматически не повторяется."));
+                sh.set_confirm_ok(ss("Начать продолжение"));
+                sh.set_confirm_kind(ss("recover-native"));
+            }
             "terminal" => ui.invoke_terminal_emergency(),
             "tui" => ui.invoke_terminal_open_native(false),
             "reclaim" => {

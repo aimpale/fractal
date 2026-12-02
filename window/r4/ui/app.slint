@@ -55,6 +55,16 @@ component StatusLine inherits HorizontalLayout {
     }
     sl := Copy { text: ChatState.status-label; font-size: 12px; font-weight: 600; color: ChatState.mode == "terminal" ? Palette.warn : Palette.fg; horizontal-stretch: 0; min-width: self.preferred-width; overflow: clip; }
     Caption { text: ChatState.status-live; font-size: 12px; color: root.busy ? Palette.secondary : Palette.tertiary; horizontal-stretch: 1; min-width: 40px; horizontal-alignment: left; }
+    if ChatState.missing-native-thread != "": Btn {
+        label: "Проверить привязку"; kind: "soft"; height: 24px; min-width: self.preferred-width;
+        hint: "Проверить прежнюю нативную беседу по её адресу без отправки сообщения";
+        activated => { ChatState.session-action("recheck-native"); }
+    }
+    if ChatState.missing-native-thread != "": Btn {
+        label: "Продолжить в этой вкладке"; kind: "soft"; height: 24px; min-width: self.preferred-width;
+        hint: "Codex не нашёл прежнюю нативную беседу. Показать условия нового продолжения.";
+        activated => { ChatState.session-action("recover-native"); }
+    }
     if ChatState.mode == "terminal": HorizontalLayout { alignment: center; horizontal-stretch: 0; spacing: 6px;
         Btn { label: "Вернуть управление"; height: 24px; min-width: self.preferred-width; kind: "soft"; hint: ChatState.term-inline ? "Закрыть родной TUI во вкладке и вернуть ввод композеру" : "Аварийный CLI не закрывается принудительно: выйдите из него в его окне (/exit или Ctrl+C), ввод вернётся сам"; activated => { ChatState.session-action("reclaim"); } }
         if ChatState.term-inline: Btn { label: "Оставить в фоне"; height: 24px; min-width: self.preferred-width; kind: "soft"; hint: "Сохранить этот терминал в фоне; журнал вернёт в тот же PTY или завершит его"; activated => { ChatState.terminal-background(); } }
@@ -584,6 +594,8 @@ export component AppWindow inherits Window {
     callback journal-terminal(string, string);
     callback journal-refresh();
     callback decision-action(string, string, string); // session, request, kind:operation | open
+    callback recheck-native();
+    callback restart-native(string, string);
     callback terminal-open-native(bool); // true requests the native command menu after the explicit TUI action
     callback terminal-emergency();   // r4 session menu "Открыть в терминале (аварийно)"
     callback terminal-reclaim();     // r4 "Вернуть управление"

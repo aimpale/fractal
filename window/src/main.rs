@@ -2628,6 +2628,40 @@ impl Ui {
         if self.desk.view_is_ready() { self.desk.selected.clone() } else { self.state.active_session.clone() }
     }
 
+    fn missing_native_binding(&self) -> Option<(String, String)> {
+        let id = self.active_id()?;
+        let session = self.state.session(&id)?;
+        if session.provider != "codex" || session.context_lost_reason != "codex_rollout_missing" {
+            return None;
+        }
+        let thread = session.native_session_id.as_ref().filter(|value| !value.is_empty())?;
+        Some((id, thread.clone()))
+    }
+
+    fn recheck_native(&mut self) {
+        let Some((id, thread)) = self.missing_native_binding() else { return; };
+        let request = self.command(desk::OP_SESSION_PREPARE, serde_json::json!({"session_id": id}),
+            serde_json::json!({"recheck_native_id": thread}));
+        self.status = match request {
+            Ok(_) => "Запрошена проверка прежнего адреса Codex.".into(),
+            Err(reason) => format!("Не удалось запросить проверку: {reason}"),
+        };
+    }
+
+    fn restart_native(&mut self, session: String, thread: String) {
+        if !self.missing_native_binding().is_some_and(|(active, expected)| active == session && expected == thread) {
+            self.status = "Вкладка или привязка изменились. Откройте подтверждение в нужной беседе.".into();
+            return;
+        }
+        let command = self.command(fractal_execution::protocol::OP_SESSION_RESTART_NATIVE,
+            serde_json::json!({"session_id": session}),
+            serde_json::json!({"expected_native_id": thread, "confirm_new_context": true}));
+        self.status = match command {
+            Ok(_) => "Запрошено новое продолжение в этой вкладке.".into(),
+            Err(reason) => format!("Не удалось запросить продолжение: {reason}"),
+        };
+    }
+
     fn selected_project_id(&self) -> Option<String> {
         let Some(id) = self.active_id() else { return self.desk.selected_project.clone(); };
         self.session_projects.get(&id).cloned().unwrap_or_else(|| {
@@ -7168,6 +7202,10 @@ impl Ui {
         ui.set_reader_can_previous_message(self.body_reader.can_previous_message());
         ui.set_reader_can_next_message(self.body_reader.can_next_message());
         let selected = self.active_id();
+        let (missing_session, missing_thread) = self.missing_native_binding().unwrap_or_default();
+        let chat = ui.global::<ChatState>();
+        chat.set_missing_native_session(missing_session.into());
+        chat.set_missing_native_thread(missing_thread.into());
         self.busy = selected.as_deref().is_some_and(|id| self.session_is_busy(id));
         self.stopping = selected.as_deref().is_some_and(|id| self.desk.stop_pending(id));
         self.connected = selected.as_ref().is_some_and(|id| self.snapshot.connected_sessions.contains(id));
@@ -7630,6 +7668,28 @@ fn parse_arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_recheck_native(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.recheck_native();
+                state.sync(&ui);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_restart_native(move |session, thread| {
+            if let Some(ui) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.restart_native(session.to_string(), thread.to_string());
+                state.sync(&ui);
+            }
+        });
+    }
     {
         // grokbot: standard E1 path (Sol 18.11): existing ConPTY + real Codex TUI in the tab.
         let weak = ui.as_weak(); let state = state.clone();

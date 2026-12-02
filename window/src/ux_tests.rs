@@ -634,6 +634,47 @@ fn r4_bare_slash_edit_keeps_the_composer_until_an_explicit_tui_pick() {
     assert!(ui.get_draft().is_empty());
 }
 
+#[test]
+fn r4_native_recovery_requires_confirmation_of_the_displayed_binding() {
+    Headless::install();
+    let ui = AppWindow::new().unwrap();
+    r4::bind(&ui);
+    let chat = ui.global::<ChatState>();
+    let shell = ui.global::<Shell>();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let recorded = requests.clone();
+    ui.on_restart_native(move |session, thread| recorded.borrow_mut().push((session.to_string(), thread.to_string())));
+    chat.invoke_session_action("recover-native".into());
+    assert!(shell.get_confirm_kind().is_empty());
+
+    chat.set_missing_native_session("tab-a".into());
+    chat.set_missing_native_thread("old-a".into());
+    chat.invoke_session_action("recover-native".into());
+    assert_eq!(shell.get_confirm_kind(), "recover-native");
+    shell.invoke_confirm_result(false);
+    assert!(requests.borrow().is_empty());
+
+    chat.invoke_session_action("recover-native".into());
+    chat.set_missing_native_session("tab-b".into());
+    chat.set_missing_native_thread("old-b".into());
+    shell.invoke_confirm_result(true);
+    assert_eq!(requests.borrow().as_slice(), &[("tab-a".to_owned(), "old-a".to_owned())]);
+}
+
+#[test]
+fn recovery_confirmation_cannot_rebind_another_thread_after_focus_changes() {
+    Headless::install();
+    let mut f = ViewerFixture::new();
+    let id = f.ui.active_id().unwrap();
+    let session = f.ui.state.session_mut(&id).unwrap();
+    session.native_session_id = Some("old-b".into());
+    session.context_lost_reason = "codex_rollout_missing".into();
+    assert_eq!(f.ui.missing_native_binding(), Some((id.clone(), "old-b".into())));
+    f.ui.restart_native(id, "old-a".into());
+    assert!(f.ui.status.contains("изменились"));
+    assert!(f.commands.lock().unwrap().is_empty());
+}
+
 struct ViewerFixture { server: FixtureServer, ui: Ui, home: PathBuf, commands:std::sync::Arc<std::sync::Mutex<Vec<CommandEnvelope>>>, _cleanup: FixtureHome }
 struct CommandRecorder {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
