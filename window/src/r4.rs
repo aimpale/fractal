@@ -887,7 +887,7 @@ pub fn bind(ui: &AppWindow) {
         }
         if ok && kind.as_str() == "archive-address" {
             let address = ui.get_archive_address_to_copy();
-            if !address.is_empty() { crate::clipboard::write_text(address.as_str()); }
+            if !address.is_empty() { ui.invoke_copy_native_address(address); }
         }
         ui.set_archive_address_to_copy(ss(""));
         if ok && kind.as_str() == "clear" { ui.invoke_native_insert(ss("clear")); }

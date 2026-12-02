@@ -1,5 +1,4 @@
-#[path = "../src/source_impact.rs"]
-mod source_impact;
+use fractal_execution::source_impact;
 
 use source_impact::{fragment_from_value, relate, relate_cli_stdout, relate_envelope, BasisLink, FragmentInput, FRAGMENT_SCHEMA};
 

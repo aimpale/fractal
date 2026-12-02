@@ -7684,6 +7684,9 @@ fn parse_arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
+    ui.on_copy_native_address(|address| {
+        clipboard::write_text(address.as_str());
+    });
     {
         let weak = ui.as_weak();
         let state = state.clone();

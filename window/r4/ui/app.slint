@@ -612,6 +612,7 @@ export component AppWindow inherits Window {
     callback recheck-native();
     callback inspect-native-archive();
     in-out property <string> archive-address-to-copy;
+    callback copy-native-address(string);
     callback restart-native(string, string);
     callback decide-proposal(string, string);
     callback terminal-open-native(bool); // true requests the native command menu after the explicit TUI action
