@@ -635,6 +635,20 @@ fn r4_bare_slash_edit_keeps_the_composer_until_an_explicit_tui_pick() {
 }
 
 #[test]
+fn local_fractal_help_opens_the_visible_r4_page_without_a_model() {
+    Headless::install();
+    let fixture = ViewerFixture::new();
+    let window = AppWindow::new().unwrap();
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&window, state.clone());
+    r4::bind(&window);
+    state.borrow_mut().sync(&window);
+    window.invoke_submit("/fractal help".into());
+    assert_eq!(window.global::<Shell>().get_overlay(), "help");
+    assert!(fixture.commands.lock().unwrap().iter().all(|c| c.op != OP_CHAT_SEND));
+}
+
+#[test]
 fn r4_native_recovery_requires_confirmation_of_the_displayed_binding() {
     Headless::install();
     let ui = AppWindow::new().unwrap();
