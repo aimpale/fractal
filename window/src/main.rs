@@ -1154,6 +1154,8 @@ struct Ui {
     prepared_contexts: HashMap<String, (String, u64)>,
     body_reader: reader::BodyReader,
     native_completions: HashMap<String, (String, String)>,
+    archive_report: Option<(String, String, String, String)>,
+    archive_dialog_target: Option<(String, String)>,
     queued_config_changes: HashMap<String, (String, String)>,
     submit_config_basis: HashMap<String, (String, String, bool)>,
     /// Exact (model, effort) basis captured before a chat.send, keyed by request
@@ -2558,6 +2560,8 @@ impl Ui {
             prepared_contexts: HashMap::new(),
             body_reader: reader::BodyReader::default(),
             native_completions: HashMap::new(),
+            archive_report: None,
+            archive_dialog_target: None,
             queued_config_changes: HashMap::new(),
             submit_config_basis: HashMap::new(),
             send_receipts: HashMap::new(),
@@ -3248,6 +3252,22 @@ impl Ui {
                     .map(|row| row.native_session_id.is_some()) {
                     self.observe_switch_binding(session, "dsh", has_native);
                 }
+            }
+            fractal_execution::protocol::OP_SESSION_ARCHIVE_INSPECT => {
+                let Some((selected, current)) = self.missing_native_binding() else { return };
+                if session != selected || command.request_id != host.request_id || host.op != command.op
+                    || command.expected_epoch != Some(self.client.host_epoch)
+                    || command.payload["expected_native_id"].as_str() != Some(&current) { return; }
+                let result = &host.result;
+                let verified = result["previous_native_id"].as_str().filter(|old|
+                    self.state.session(&selected).is_some_and(|s| s.native_thread_history.iter().any(|id| id == old)));
+                let (body, copy) = match (host.outcome.as_str(), result["status"].as_str(), verified) {
+                    ("accepted", Some("found"), Some(old)) if result["session_id"] == selected && result["expected_native_id"] == current =>
+                        (format!("В архиве профиля Codex найден предыдущий адрес этой вкладки.\n\n{old}\n\nЭто более ранний контекст. В архиве Codex беседу можно найти по этому адресу."), old.to_string()),
+                    ("accepted", Some("not_found"), _) => ("В каталоге архива этого профиля нет файла с предыдущим адресом выбранной вкладки.".into(), String::new()),
+                    _ => ("Не удалось проверить каталог архива профиля Codex. Наличие прежней беседы неизвестно.".into(), String::new()),
+                };
+                self.archive_report = Some((selected, current, body, copy));
             }
             desk::OP_SESSION_LIST => self.take_list("sessions", &command.request_id, &host),
             desk::OP_PROJECT_LIST => self.take_list("projects", &command.request_id, &host),
@@ -7176,6 +7196,26 @@ impl Ui {
         let selected = self.active_id();
         let (missing_session, missing_thread) = self.missing_native_binding().unwrap_or_default();
         let chat = ui.global::<ChatState>();
+        chat.set_has_native_history(self.state.session(&missing_session).is_some_and(|session| !session.native_thread_history.is_empty()));
+        if self.archive_dialog_target.as_ref().is_some_and(|(source, current)| source != &missing_session || current != &missing_thread) {
+            let shell = ui.global::<Shell>();
+            if shell.get_confirm_kind() == "archive-address" {
+                shell.set_confirm_kind("".into());
+                ui.set_archive_address_to_copy("".into());
+            }
+            self.archive_dialog_target = None;
+        }
+        if let Some((source, current, body, copy)) = self.archive_report.take() {
+            if source == missing_session && current == missing_thread {
+                let shell = ui.global::<Shell>();
+                self.archive_dialog_target = Some((source, current));
+                shell.set_confirm_title("Архив этой вкладки".into());
+                shell.set_confirm_body(body.into());
+                shell.set_confirm_ok(if copy.is_empty() { "Закрыть" } else { "Скопировать адрес" }.into());
+                ui.set_archive_address_to_copy(copy.into());
+                shell.set_confirm_kind("archive-address".into());
+            }
+        }
         chat.set_missing_native_session(missing_session.into());
         chat.set_missing_native_thread(missing_thread.into());
         let offer = self.current_offer(selected.as_deref());
@@ -7658,6 +7698,16 @@ fn bind_callbacks(ui: &AppWindow, state: Rc<RefCell<Ui>>) {
     {
         let weak = ui.as_weak();
         let state = state.clone();
+        ui.on_inspect_native_archive({
+            let state = state.clone();
+            move || {
+                let mut state = state.borrow_mut();
+                let Some((session, current)) = state.missing_native_binding() else { return; };
+                let result = state.command(fractal_execution::protocol::OP_SESSION_ARCHIVE_INSPECT,
+                    serde_json::json!({"session_id":session}), serde_json::json!({"expected_native_id":current}));
+                if let Err(error) = result { state.status = error; }
+            }
+        });
         ui.on_recheck_native(move || {
             if let Some(ui) = weak.upgrade() {
                 let mut state = state.borrow_mut();

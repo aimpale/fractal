@@ -3416,6 +3416,7 @@ fn is_auth_error(err: &Value, code: Option<i32>) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum CodexResumeFailure {
     RolloutMissing,
+    Archived,
     ProviderUnavailable,
     Unconfirmed,
 }
@@ -3429,6 +3430,11 @@ impl CodexResumeFailure {
         {
             return Self::RolloutMissing;
         }
+        if uuid::Uuid::parse_str(native_id).is_ok()
+            && message == format!("session {native_id} is archived. Run `codex unarchive {native_id}` to unarchive it first.")
+        {
+            return Self::Archived;
+        }
         let provider = message.strip_prefix("This chat uses model provider “")
             .and_then(|rest| rest.strip_suffix("”, which is no longer configured. Restore this provider’s configuration to continue."));
         if provider.is_some_and(|name| !name.is_empty() && name.len() <= 128
@@ -3441,6 +3447,7 @@ impl CodexResumeFailure {
     pub(crate) fn detail(self) -> &'static str {
         match self {
             Self::RolloutMissing => "В профиле Codex отсутствует файл этой беседы. Восстановите файл в исходном профиле или выберите новый контекст в этой вкладке.",
+            Self::Archived => "Эта беседа находится в архиве Codex. Верните её из архива Codex, если хотите продолжить по тому же адресу.",
             Self::ProviderUnavailable => "Провайдер этой беседы отсутствует в конфигурации Codex. Восстановите его в исходном профиле и повторите подключение.",
             Self::Unconfirmed => "codex_resume_unconfirmed: Codex не подтвердил подключение. Проверьте исходный профиль и повторите подключение. Привязка сохранена.",
         }

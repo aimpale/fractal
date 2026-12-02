@@ -885,6 +885,11 @@ pub fn bind(ui: &AppWindow) {
         if ok && kind.as_str() == "recover-native" {
             if let Some((session, thread)) = recovery { ui.invoke_restart_native(session, thread); }
         }
+        if ok && kind.as_str() == "archive-address" {
+            let address = ui.get_archive_address_to_copy();
+            if !address.is_empty() { crate::clipboard::write_text(address.as_str()); }
+        }
+        ui.set_archive_address_to_copy(ss(""));
         if ok && kind.as_str() == "clear" { ui.invoke_native_insert(ss("clear")); }
     } }); }
     sh.on_toast_act(|| {});
@@ -950,6 +955,7 @@ pub fn bind(ui: &AppWindow) {
     { let w = ui.as_weak(); cs.on_session_action(move |id| { if let Some(ui) = w.upgrade() {
         match id.as_str() {
             "recheck-native" => ui.invoke_recheck_native(),
+            "inspect-native-archive" => ui.invoke_inspect_native_archive(),
             "recover-native" => {
                 let cs = ui.global::<ChatState>();
                 let session = cs.get_missing_native_session();

@@ -62,6 +62,11 @@ component StatusLine inherits HorizontalLayout {
         hint: "Проверить прежнюю нативную беседу по её адресу без отправки сообщения";
         activated => { ChatState.session-action("recheck-native"); }
     }
+    if ChatState.missing-native-thread != "" && ChatState.has-native-history: Btn {
+        label: "Архив"; kind: "soft"; height: 24px; min-width: self.preferred-width;
+        hint: "Проверить предыдущие адреса этой вкладки в архиве её профиля Codex";
+        activated => { ChatState.session-action("inspect-native-archive"); }
+    }
     if ChatState.missing-native-thread != "": Btn {
         label: "Продолжить в этой вкладке"; kind: "soft"; height: 24px; min-width: self.preferred-width;
         hint: "Codex не нашёл прежнюю нативную беседу. Показать условия нового продолжения.";
@@ -605,6 +610,8 @@ export component AppWindow inherits Window {
     callback journal-refresh();
     callback decision-action(string, string, string); // session, request, kind:operation | open
     callback recheck-native();
+    callback inspect-native-archive();
+    in-out property <string> archive-address-to-copy;
     callback restart-native(string, string);
     callback decide-proposal(string, string);
     callback terminal-open-native(bool); // true requests the native command menu after the explicit TUI action

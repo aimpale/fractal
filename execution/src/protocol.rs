@@ -32,6 +32,7 @@ pub const OP_PROJECT_LIST: &str = "project.list";
 pub const OP_PROJECT_CREATE: &str = "project.create";
 pub const OP_SESSION_LIST: &str = "session.list";
 pub const OP_SESSION_INSPECT: &str = "session.inspect";
+pub const OP_SESSION_ARCHIVE_INSPECT: &str = "session.archive.inspect";
 pub const OP_ACTIVITY_PAGE: &str = "activity.page";
 pub const OP_DRAFT_SET: &str = "draft.set";
 pub const OP_CHAT_SEND: &str = "chat.send";

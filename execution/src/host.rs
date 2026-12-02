@@ -8,6 +8,8 @@
 
 #[path = "host_proposals.rs"]
 mod proposals;
+#[path = "host_archive.rs"]
+mod archive;
 
 use crate::admission::{self, ScopeKind, WriteScope};
 use crate::backend::{Backend, Command as NativeCommand, Event as NativeEvent, InputIdentity, PermissionRequest, TurnComponents};
@@ -1525,7 +1527,7 @@ impl Host {
             let receipt = crate::history::handle(&self.state, &command, self.seq);
             return self.reply(receipt, None);
         }
-        if matches!(command.op.as_str(), OP_PROJECT_LIST | OP_SESSION_LIST | OP_SESSION_INSPECT | OP_ACTIVITY_PAGE) {
+        if matches!(command.op.as_str(), OP_PROJECT_LIST | OP_SESSION_LIST | OP_SESSION_INSPECT | crate::protocol::OP_SESSION_ARCHIVE_INSPECT | OP_ACTIVITY_PAGE) {
             let receipt = self.query(&command);
             return self.reply(receipt, None);
         }
@@ -3196,6 +3198,7 @@ impl Host {
             }
             OP_SESSION_LIST => self.session_list(command),
             OP_SESSION_INSPECT => self.session_inspect(command),
+            crate::protocol::OP_SESSION_ARCHIVE_INSPECT => self.inspect_native_archive(command),
             OP_ACTIVITY_PAGE => self.activity_page(command),
             _ => self.reject(command, "unsupported_operation", "unknown query"),
         }

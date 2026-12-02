@@ -79,6 +79,7 @@ pub fn protocol_admits(op: &str, protocol: u32) -> bool {
                 | OP_PROJECT_CREATE
                 | OP_SESSION_LIST
                 | OP_SESSION_INSPECT
+                | fractal_execution::protocol::OP_SESSION_ARCHIVE_INSPECT
                 | OP_ACTIVITY_PAGE
                 | OP_VIEWER_SAVE
                 | OP_SESSION_PREPARE

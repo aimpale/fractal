@@ -662,6 +662,34 @@ fn r4_native_recovery_requires_confirmation_of_the_displayed_binding() {
 }
 
 #[test]
+fn native_archive_readout_is_scoped_to_the_current_tab_and_its_verified_predecessor() {
+    Headless::install();
+    let mut f = ViewerFixture::new();
+    let ui = AppWindow::new().unwrap();
+    let id = f.ui.active_id().unwrap();
+    let session = f.ui.state.session_mut(&id).unwrap();
+    session.native_session_id = Some("missing".into());
+    session.native_thread_history = vec!["known-prior".into()];
+    session.context_lost_reason = "codex_rollout_missing".into();
+    let (mut command, mut reply) = inspect_wire(&id, "archive-query", serde_json::json!({}));
+    command.expected_epoch = Some(f.ui.client.host_epoch);
+    command.op = fractal_execution::protocol::OP_SESSION_ARCHIVE_INSPECT.into();
+    command.payload = serde_json::json!({"expected_native_id":"missing"});
+    reply.receipt.op = command.op.clone();
+    reply.receipt.result = serde_json::json!({"session_id":id,"expected_native_id":"missing","previous_native_id":"known-prior","status":"found"});
+    f.ui.route_contract(&command, &reply);
+    f.ui.sync(&ui);
+    assert_eq!(ui.global::<Shell>().get_confirm_kind(), "archive-address");
+    assert_eq!(ui.get_archive_address_to_copy(), "known-prior");
+    f.ui.state.session_mut(&id).unwrap().native_session_id = Some("replacement".into());
+    f.ui.sync(&ui);
+    assert!(ui.global::<Shell>().get_confirm_kind().is_empty());
+    assert!(ui.get_archive_address_to_copy().is_empty());
+    f.ui.route_contract(&command, &reply);
+    assert!(f.ui.archive_report.is_none());
+}
+
+#[test]
 fn recovery_confirmation_cannot_rebind_another_thread_after_focus_changes() {
     Headless::install();
     let mut f = ViewerFixture::new();
