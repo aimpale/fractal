@@ -5,6 +5,8 @@ use crate::queue::Sender;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+pub(super) const MODE: &str = "ask";
+
 pub(super) fn executable() -> String {
     if let Some(path) = std::env::var_os("FRACTAL_MLAI_CLI").filter(|p| !p.is_empty()) {
         return PathBuf::from(path).to_string_lossy().into_owned();
@@ -39,7 +41,7 @@ pub(super) fn command(entry: &str, resume: Option<&str>, text: &str) -> Result<P
         if !native_id(id) { return Err("Сохранённый ID ML.AI не является полным UUID; новая сессия не открыта".into()); }
         cmd.arg("--resume").arg(id);
     }
-    cmd.args(["--mode", "ask", "--no-agent-teams", "--no-tui", "--output-format", "stream-json", "--print"]);
+    cmd.args(["--mode", MODE, "--no-agent-teams", "--no-tui", "--output-format", "stream-json", "--print"]);
     if let Some(home) = std::env::var_os("FRACTAL_MLAI_HOME").filter(|p| !p.is_empty()) { cmd.env("MLAI_HOME", home); }
     Ok(cmd)
 }

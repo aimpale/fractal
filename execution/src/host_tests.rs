@@ -3762,6 +3762,50 @@ fn final_receipt_replay_does_not_reapply_after_newer_draft_or_cache_loss() {
 }
 
 #[test]
+fn private_worker_respects_the_selected_project_native_ceiling() {
+    for provider in ["codex", "dsh", "mlai", "grok"] {
+        let mut f = Fixture::new();
+        let id = f.session();
+        let project = f.host.state.active_project.clone().unwrap();
+        let session = f.host.state.session_mut(&id).unwrap();
+        session.provider = provider.into();
+        session.requested_mode = "workspace-write".into(); // a label is not an applied right
+        if provider == "codex" {
+            let live = f.host.live.get_mut(&id).unwrap();
+            live.scope_confirmed = true;
+            live.scope_kind = ScopeKind::ReadOnly { root: PathBuf::from(&f.host.state.active_project().unwrap().path) };
+        }
+        for (request, source) in [("private-omitted", false), ("private-null", true)] {
+            let mut payload = serde_json::json!({"project_id":project,"goal":"fixture", "authorize":true, "executor":"dsh"});
+            if source { payload["from_session"] = serde_json::Value::Null; }
+            let receipt = f.host.handle_command(f.command(request, OP_WORK_START, serde_json::Value::Null, payload)).receipt;
+            assert_eq!(receipt.code, "access_denied", "{provider}: {receipt:?}");
+            assert!(f.host.state.works.is_empty());
+            assert!(f.bridge_commands.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn restricted_view_in_another_project_preserves_an_independent_private_grant() {
+    let mut f = Fixture::new();
+    let target = f.host.state.active_project.clone().unwrap();
+    let path = f._dir.path().join("independent");
+    std::fs::create_dir(&path).unwrap();
+    let project = f.host.state.ensure_project(&std::fs::canonicalize(path).unwrap());
+    f.host.state.active_project = Some(project);
+    f.host.state.new_session("mlai").unwrap();
+    f._bridge_events.send(BridgeEvent::Issued {request_id:"independent-private".into(),work_id:"separate".into(),
+        revision:1,grant_id:"selected-fixture-grant".into()}).unwrap();
+    let payload = serde_json::json!({"project_id":target,"goal":"independent project","authorize":true,"executor":"dsh"});
+    let receipt = f.host.handle_command(f.command("independent-private",OP_WORK_START,serde_json::Value::Null,payload)).receipt;
+    assert_eq!(receipt.outcome,"accepted","{receipt:?}");
+    assert_eq!(f.host.state.work("separate").unwrap().project_id,target);
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Issue(_)));
+    assert!(matches!(f.bridge_commands.try_recv().unwrap(), BridgeCommand::Run{..}));
+}
+
+#[test]
 fn work_start_source_session_from_another_exact_project_never_issues() {
     let mut f = Fixture::new();
     let source = f.session();

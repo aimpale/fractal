@@ -2058,6 +2058,14 @@ pub(crate) fn check_grok_binding(executable: &str, native_id: Option<&str>) -> R
 
 /// Executable path and profile selector for this host lifetime. The profile
 /// value is the selector string, never profile or auth contents.
+pub(crate) fn fixed_chat_mode(provider: &str) -> Option<&'static str> {
+    match provider {
+        "grok" => Some(grok_native::MODE),
+        "mlai" => Some(mlai::MODE),
+        _ => None,
+    }
+}
+
 pub fn provider_identity(provider: &str) -> (String, String) {
     provider_identity_with_args(provider, &std::env::args().collect::<Vec<_>>())
 }

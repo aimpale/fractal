@@ -3129,10 +3129,8 @@ impl Host {
         let session = self.state.session(session_id);
         let live = self.selected_live(session_id);
         let provider = session.map(|s| s.provider.as_str()).unwrap_or("");
-        let requested_mode = session.map(|s| match s.provider.as_str() {
-            "mlai" => "ask", "grok" => crate::backend::grok_native::MODE,
-            _ => s.dsh_launch_permission().unwrap_or(&s.requested_mode),
-        }).unwrap_or_default().to_string();
+        let requested_mode = session.map(|s| crate::backend::fixed_chat_mode(&s.provider)
+            .or_else(|| s.dsh_launch_permission()).unwrap_or(&s.requested_mode)).unwrap_or_default().to_string();
         let modes = if provider == "grok" {
             vec![presentation::CapabilityView {
                 id: crate::backend::grok_native::MODE.into(),
@@ -5659,6 +5657,16 @@ fn safe_cause(live: &LiveSession) -> Option<SafeCause> {
 }
 
 impl Host {
+    /// The private worker receives project-wide writes. Use the actual launch
+    /// ceiling or an observed scope of this binding, never a UI mode label.
+    fn private_worker_exceeds_ceiling(&self, source_id: &str) -> bool {
+        let Some(source) = self.state.session(source_id) else { return true };
+        matches!(crate::backend::fixed_chat_mode(&source.provider), Some("ask" | "plan"))
+            || (source.provider == "dsh" && source.dsh_launch_permission() != Some("workspace-write"))
+            || self.selected_live(source_id).is_some_and(|live| live.scope_confirmed
+                && matches!(live.scope_kind, ScopeKind::ReadOnly { .. }))
+    }
+
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         // Presence is meaningful at this effect boundary. A malformed source,
         // mode or executor must never turn into the legacy/default route.
@@ -5738,6 +5746,11 @@ impl Host {
         }
         if let fractal_control::route::RouteKind::Addressed(route) = decision {
             return self.start_addressed(command, &project, &goal, &zones, authorize, session_trust, route);
+        }
+        let private_source = self.state.active_session.as_ref().filter(|id| project.sessions.iter()
+            .any(|s| s.id == **id && s.mode == crate::model::MODE_CHAT)).cloned();
+        if private_source.as_deref().is_some_and(|id| self.private_worker_exceeds_ceiling(id)) {
+            return self.reject(command, "access_denied", "selected project session does not allow a private worker with project-wide writes");
         }
         let coordinated = admission::Claim {
             scope: admission::scope_limited("work", vec![PathBuf::from(&project.path)]),
@@ -5840,6 +5853,15 @@ impl Host {
         };
         if let Err(reason) = self.recheck_issued_basis(&work_id, &project_root, checked_basis.as_ref()) {
             return self.reject(command, "basis_stale", reason);
+        }
+        // await_control_issue can process other commands. A focus change alone
+        // does not change the originating ceiling; recheck that same session.
+        if private_source.as_deref().is_some_and(|id| self.private_worker_exceeds_ceiling(id)) {
+            let reason = "private worker exceeds source session rights at dispatch";
+            if self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.clone(), reason: reason.into() }).is_err() {
+                return self.reject(command, "control_unavailable", format!("worker not started; could not revoke {work_id}"));
+            }
+            return self.reject(command, "access_denied", reason);
         }
         self.persist_basis(&work_id, &basis, impact.as_ref());
         let title = format!("Работа · {} · {MODE_CODEX_DSH_PRIVATE_V1}", short_chars(&goal, 56));
