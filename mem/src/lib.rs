@@ -13,7 +13,7 @@ pub mod snapshot;
 pub(crate) mod e1;
 
 pub use error::{MemError, Result};
-pub use experience::{HotHint, NextAction, HOT_SCHEMA};
+pub use experience::{hot_cause_from_output, HotHint, NextAction, HOT_SCHEMA};
 pub use host::HostSession;
 pub use legacy::inspect_legacy;
 pub use model::*;

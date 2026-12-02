@@ -14,6 +14,7 @@ pub mod journal;
 pub mod viewer;
 pub mod client;
 pub mod codebox_bridge;
+pub mod codex_tool_hint;
 pub mod delegation;
 pub mod diagnostics;
 pub mod dsh_native;

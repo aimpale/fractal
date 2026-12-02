@@ -135,6 +135,8 @@ pub enum Event {
     SessionReady {
         native_id: String,
     },
+    CodexHookFailure(crate::codex_tool_hint::CompletedFailure),
+    CodexHookRun { thread: String, turn: String, run: String, started: bool },
     CodexResumeFailed { native_id: String, reason: CodexResumeFailure },
     DelegationProposed { rpc_id: Option<Value>, call: crate::proposal::ProposalCall },
     AssistantStart {
@@ -4168,6 +4170,11 @@ fn handle_codex_notification(
                 _ => {}
             }
         }
+        "hook/started" | "hook/completed" => {
+            if let Some((thread, turn, run)) = crate::codex_tool_hint::hook_run(&p) {
+                let _ = tx.send(Event::CodexHookRun { thread, turn, run, started: method == "hook/started" });
+            }
+        }
         "item/completed" => {
             let item = p.get("item").cloned().unwrap_or(Value::Null);
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -4177,6 +4184,10 @@ fn handle_codex_notification(
                     p["turnId"].as_str().unwrap_or(""), id, &item["arguments"]) {
                     let _ = tx.send(Event::DelegationProposed { rpc_id:None, call });
                 }
+            }
+            if let Some(fact) = crate::codex_tool_hint::native_failure(&p, &item,
+                c.thread_id.as_deref().unwrap_or(""), c.turn_id.as_deref().unwrap_or(""), c.current_attempt.as_deref().unwrap_or("")) {
+                let _ = tx.send(Event::CodexHookFailure(fact));
             }
             if typ == "contextCompaction" {
                 let thread_id = p.get("threadId").and_then(Value::as_str).unwrap_or("");

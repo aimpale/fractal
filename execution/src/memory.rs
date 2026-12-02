@@ -57,16 +57,16 @@ impl AutomaticMemory {
         self.assistant_delivery = enabled;
     }
 
-    /// Supported read before the next command. `None` leaves that command running.
-    /// This is not called from inside a model tool loop; the host seam that can
-    /// call it today is `before_send` for the next turn. A native/Codebox caller
-    /// invokes this with the concrete command and cause before dispatch.
+    /// Supported read for an actual command and observed cause. `None` leaves the tool result unchanged.
+    /// The reviewed Codex PostToolUse receiver requests it before the next model
+    /// action; ordinary before_send remains independent.
     pub fn hot_hint_before_action(
         &mut self,
         ctx: &TurnContext,
         command: &str,
         cause: &str,
     ) -> Option<HotHint> {
+        if !self.assistant_delivery { return None; }
         if self.host.is_none() {
             if !self.db.exists() {
                 return None;
@@ -85,6 +85,11 @@ impl AutomaticMemory {
             cause: cause.to_string(),
         };
         host.memory().hot_hint_before_action(&project, &action).ok().flatten()
+    }
+
+    pub(crate) fn hint_for_current_tool(&mut self, ctx: &TurnContext, command: &str, cause: &str) -> Option<HotHint> {
+        if self.host.is_none() || self.attempt.as_deref() != Some(&ctx.attempt_id) { return None; }
+        self.hot_hint_before_action(ctx, command, cause)
     }
 
     fn hot_section(&self, ctx: &TurnContext) -> Option<String> {

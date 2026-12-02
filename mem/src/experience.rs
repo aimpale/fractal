@@ -8,8 +8,8 @@
 //! `fractal_execution::memory::AutomaticMemory::hot_hint_before_action`, which
 //! must run before the next matching command. `before_send` uses the same
 //! selection only when the next user text already contains the exact command
-//! line and the exact cause line. Neither path is a hook inside a model tool
-//! loop; that call is still an integration request.
+//! line and the exact cause line. The scoped Codex PostToolUse consumer reads
+//! the active basis again inside the current native turn.
 
 use crate::{ObservedTerminal, ToolObservation, observed_terminal};
 use serde::{Deserialize, Serialize};
@@ -147,7 +147,12 @@ pub(crate) fn distinct_cause(tool: &ToolObservation) -> Option<String> {
             return Some(signature);
         }
     }
-    tool.output.lines().map(str::trim).find_map(|line| {
+    hot_cause_from_output(&tool.output)
+}
+
+/// The same distinctive terminal error used when storing a technical case.
+pub fn hot_cause_from_output(output: &str) -> Option<String> {
+    output.lines().map(str::trim).find_map(|line| {
         let line = one_line(line)?;
         let lower = line.to_lowercase();
         if is_distinct(&line) && (lower.contains("error:") || lower.contains("exception:")) {

@@ -30,6 +30,11 @@ fn main() -> ExitCode {
             );
             Ok(())
         }
+        "codex-post-tool" => {
+            let reply = codex_post_tool(&args[1..]).unwrap_or_else(|| json!({}));
+            println!("{reply}");
+            Ok(())
+        }
         "host" => command_host(&args[1..]),
         "proposal-mcp" => fractal_execution::proposal::serve_mcp().map_err(|e|CliError::new(e.to_string())),
         "status" => command_status(&args[1..]),
@@ -76,6 +81,7 @@ fn usage() {
          \n\
          Commands:\n\
            host     --home DIR [--cwd DIR]            internal demand host (foreground)\n\
+           codex-post-tool --home DIR --project DIR    trusted read-only Codex PostToolUse hook (stdin JSON)\n\\
            status   --home DIR [--json]               live host or offline read-only state inspection\n\
            chat send --home DIR --text TEXT|--text-file FILE [--session ID|--provider codex|grok|dsh|mlai]\n\
                      [--project DIR] [--model ID] [--effort ID] [--request-id ID] [--wait-secs N]\n\
@@ -126,6 +132,24 @@ fn read_bounded(path: &str, limit: usize, label: &str) -> Result<String, CliErro
     let named=Path::new(path);
     let path=if named.is_absolute(){named.to_path_buf()}else{std::env::current_dir().map_err(|e|CliError::new(e.to_string()))?.join(named)};
     fractal_execution::bounded::read_utf8_limited(&path,limit).map_err(|e|CliError::new(format!("{label}: {}",e.message())))
+}
+
+/// Read-only receiver for an explicitly trusted project-specific Codex Bash hook.
+fn codex_post_tool(args: &[String]) -> Option<Value> {
+    use std::io::Read;
+    let home = PathBuf::from(value(args, "--home")?);
+    let project = value(args, "--project")?;
+    if !home.is_absolute() { return None; }
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().take(32769).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 32768 { return None; }
+    let fields = serde_json::from_slice(&bytes).ok()?;
+    let address = fractal_execution::codex_tool_hint::hook_address(&fields, &project)?;
+    // A native notification is useful only to an already-running Fractal turn.
+    let client = Client::attach(&home, "codex-post-tool").ok()?;
+    let reply = request(&client, fractal_execution::protocol::OP_CODEX_TOOL_HINT, Value::Null,
+        serde_json::to_value(address).ok()?, None, Duration::from_secs(2)).ok()?;
+    Some(reply.receipt.result)
 }
 
 fn home_arg(args: &[String]) -> Result<PathBuf, CliError> {

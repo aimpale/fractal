@@ -96,3 +96,25 @@ recall/capture ещё не подключены; наличие безопасн
 Исходный host можно собрать отдельно через `execution/Cargo.toml`. Для полной сборки из корня `dev/code` используйте `./build.ps1 -TargetDir <внешний каталог>`. Проверки одного target запускаются последовательно. Штатная авторизация и профиль остаются у нативного CLI. [Договор стыка окна и host](../window/README.md#стык-дизайна-и-host) содержит адреса кода и выборочные проверки.
 
 Договор от 13 ноября и результаты прежних поставок сохранились в истории dev. Принятые требования и факты main2 доступны через [бумагу проекта](../../../main2/repo/paper/ENTRY.md).
+
+### Read a previous tool failure inside an ordinary Codex turn
+
+The installed Fractal CLI can serve a synchronous Codex Bash `PostToolUse` hook for one registered project and one running Workbench. Use absolute paths in the reviewed hook definition. For example, a Windows entry in the chosen Codex profile's `hooks.json` is
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "command": "C:/Fractal/bin/fractal.exe codex-post-tool --home C:/Workbench --project C:/Projects/Example",
+        "statusMessage": "Fractal project memory",
+        "timeout": 5
+      }]
+    }]
+  }
+}
+```
+
+Use Codex `/hooks` to review and trust this exact command after choosing the paths. The status message identifies the live hook to Fractal. Disable it in Codex to stop delivery. The receiver uses the current native session, turn, call, directory and tool output digest. It consults existing project memory only for a confirmed nonzero command exit. A missing or withdrawn basis returns an empty object. A matching case adds historical evidence before the next model request. Command execution and permission decisions stay with the native provider.

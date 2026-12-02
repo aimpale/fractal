@@ -151,6 +151,7 @@ pub(crate) trait E1CandidateHooks {
 }
 
 struct TurnState {
+    codex_hook_failures: Vec<crate::codex_tool_hint::CompletedFailure>,
     attempt_id: Option<String>,
     pending_attempt: Option<String>,
     ctx: Option<TurnContext>,
@@ -171,6 +172,7 @@ struct TurnState {
 impl Default for TurnState {
     fn default() -> Self {
         Self {
+            codex_hook_failures: Vec::new(),
             attempt_id: None,
             pending_attempt: None,
             ctx: None,
@@ -1518,6 +1520,11 @@ impl Host {
             let receipt = CommandReceipt::accepted(&request_id, &op, self.seq, "snapshot");
             let snapshot = self.snapshot(Some(self.seq));
             return self.reply(receipt, Some(snapshot));
+        }
+        if command.op == crate::protocol::OP_CODEX_TOOL_HINT {
+            let mut receipt = CommandReceipt::accepted(&request_id, &op, self.seq, "scoped memory lookup");
+            receipt.result = self.codex_tool_hint(&command.payload).unwrap_or_else(|| serde_json::json!({}));
+            return self.reply(receipt, None);
         }
         if command.op == OP_TERMINAL_SNAPSHOT {
             let receipt = self.command_terminal_snapshot(&command);
@@ -3184,6 +3191,34 @@ impl Host {
             terminal_alive: session.terminal_alive,
             terminal_background: session.terminal_background,
         })
+    }
+
+    fn codex_tool_hint(&mut self, payload: &serde_json::Value) -> Option<serde_json::Value> {
+        use crate::codex_tool_hint::{Address, advisory, same_directory};
+        let address: Address = serde_json::from_value(payload.clone()).ok()?;
+        let mut candidates = self.live.iter().filter_map(|(id, live)| {
+            let session = self.state.session(id)?;
+            let ctx = live.turn.ctx.as_ref()?;
+            let sent = session.last_sent.as_ref()?;
+            if ctx.provider != "codex" || session.provider != "codex" || live.binding_provider != "codex"
+                || !live.turn.confirmed || ctx.native_session_id.as_deref() != Some(&address.thread)
+                || session.native_session_id.as_deref() != Some(&address.thread)
+                || session.in_flight.as_deref() != Some(&ctx.attempt_id) || sent.attempt_id != ctx.attempt_id
+                || sent.native_turn_id != address.turn || sent.native_thread_id != address.thread { return None; }
+            let project = self.state.project_of_session(id)?;
+            if project.id != ctx.project_id || !same_directory(&ctx.project_path, &project.path) { return None; }
+            let fact = live.turn.codex_hook_failures.iter().find(|f| f.attempt == ctx.attempt_id && f.active_hook.is_some() && !f.delivered
+                && f.address.call == address.call && f.address.thread == address.thread && f.address.turn == address.turn
+                && f.address.output_sha256 == address.output_sha256 && same_directory(&f.address.cwd, &address.cwd)
+                && same_directory(&address.cwd, &project.path))?;
+            Some((id.clone(), ctx.clone(), fact.clone()))
+        });
+        let (id, ctx, fact) = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        let live = self.live.get_mut(&id)?;
+        let hint = live.memory.hint_for_current_tool(&ctx, &fact.command, &fact.cause)?;
+        live.turn.codex_hook_failures.iter_mut().find(|f| f.address == fact.address)?.delivered = true;
+        Some(advisory(&hint))
     }
 
     fn query(&mut self, command: &CommandEnvelope) -> CommandReceipt {
@@ -4890,6 +4925,7 @@ impl Host {
         live.turn.writer_thread = None;
         live.turn.writer_components = None;
         live.turn.assistant.clear();
+        live.turn.codex_hook_failures.clear();
         live.turn.tools.clear();
         live.turn.started_at = Some(Instant::now());
         live.turn.native_command=native_command;
@@ -7228,6 +7264,7 @@ impl Host {
         live.turn.writer_thread = None;
         live.turn.writer_components = None;
         live.turn.assistant.clear();
+        live.turn.codex_hook_failures.clear();
         live.turn.tools.clear();
         live.turn.started_at = Some(Instant::now());
         live.turn.native_command = false;
@@ -8185,6 +8222,33 @@ impl Host {
                 if let Err(reason) = result { self.status_line = reason; }
                 true
             }
+            NativeEvent::CodexHookRun { thread, turn, run, started } => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if let Some(fact) = live.turn.codex_hook_failures.iter_mut().find(|f| f.address.thread == thread
+                        && f.address.turn == turn && run.ends_with(&format!(":{}", f.address.call))) {
+                        if started { fact.active_hook = Some(run); }
+                        else if fact.active_hook.as_deref() == Some(&run) { fact.active_hook = None; }
+                    }
+                }
+                false
+            }
+            NativeEvent::CodexHookFailure(fact) => {
+                if let Some(live) = self.live.get_mut(session_id) {
+                    if live.turn.attempt_id.as_deref() == Some(&fact.attempt) {
+                        let facts = &mut live.turn.codex_hook_failures;
+                        facts.retain(|f| f.attempt == fact.attempt);
+                        if let Some(old) = facts.iter_mut().find(|f| f.address.call == fact.address.call) {
+                            if old.address != fact.address || old.command != fact.command || old.cause != fact.cause {
+                                old.delivered = true; // conflicting native facts cannot authorize an advisory
+                            }
+                        } else {
+                            if facts.len() == 16 { facts.remove(0); }
+                            facts.push(fact);
+                        }
+                    }
+                }
+                false
+            }
             NativeEvent::CodexResumeFailed { native_id, reason } => {
                 let Some(session) = self.state.session_mut(session_id) else { return false };
                 if session.provider != "codex" || session.native_session_id.as_deref() != Some(&native_id) { return false; }
@@ -8715,6 +8779,7 @@ impl Host {
             live.turn.attempt_id = None;
             live.turn.confirmed = false;
             live.turn.assistant.clear();
+            live.turn.codex_hook_failures.clear();
             live.turn.tools.clear();
             live.turn.started_at = None;
             live.queued = None;

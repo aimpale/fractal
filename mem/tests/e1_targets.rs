@@ -426,3 +426,32 @@ fn ambiguous_foreign_origin_and_stale_expected_revision_do_not_select_another_ru
     assert_eq!(memory.e1_revision(&tail.memory_id, 1).unwrap().status, "active");
     assert_eq!(memory.e1_revision(&tail.memory_id, 1).unwrap().condition, "письмо клиенту");
 }
+
+#[test]
+fn old_written_fact_does_not_suppress_the_next_ordinary_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(dir.path().join("store.db")).unwrap();
+    let source = context(dir.path(), "session-a", "rule", "native-a");
+    let revision = confirm(&mut memory, &source, "Сначала укажите итог.", "В отчёте.");
+    let old = context(dir.path(), "session-a", "old-write", "native-a");
+    deliver(&mut memory, &old, "old-native-turn");
+    let next = context(dir.path(), "session-a", "new-turn", "native-a");
+    let packet = memory.e1_prepare(&next).unwrap().unwrap();
+    assert!(packet.revisions.contains(&revision));
+    assert!(packet.text.contains("Сначала укажите итог."));
+    memory.e1_admit(&next, &packet).unwrap();
+    assert_eq!(memory.connection().query_row("SELECT COUNT(*) FROM e1_native_deliveries", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
+fn late_ack_without_a_note_does_not_establish_presence_in_the_recipient() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut memory = Memory::open(dir.path().join("store.db")).unwrap();
+    let source = context(dir.path(), "session-a", "rule", "native-a");
+    let revision = confirm(&mut memory, &source, "Сначала укажите итог.", "В отчёте.");
+    let ack = memory.e1_late_ack("rule/confirm").unwrap();
+    assert_eq!(ack.ack_state, "historical-received");
+    let recipient = context(dir.path(), "session-b", "next", "native-b");
+    assert!(memory.e1_prepare(&recipient).unwrap().unwrap().revisions.contains(&revision));
+    assert_eq!(memory.connection().query_row("SELECT COUNT(*) FROM e1_native_deliveries", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}

@@ -42,6 +42,7 @@ pub const OP_CHAT_NATIVE: &str = "chat.native_command";
 pub const OP_MEMORY_RULE: &str = "memory.rule";
 /// Read-only current-rule address for a tab that received the rule from
 /// another logical history. Never commits or withdraws.
+pub const OP_CODEX_TOOL_HINT: &str = "memory.codexToolHint";
 pub const OP_MEMORY_STATE: &str = "memory.state";
 /// Explicit input-lease transfer between the ordinary GUI and the native TUI.
 pub const OP_TERMINAL_LEASE: &str = "terminal.lease";
