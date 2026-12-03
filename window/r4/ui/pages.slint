@@ -135,6 +135,7 @@ export component HelpPage inherits Rectangle {
         Copy { wrap: word-wrap; text: "Основной исполнитель отвечает в выбранной вкладке. Одиночный / показывает команды; родной TUI открывается по явному выбору."; }
         Copy { wrap: word-wrap; text: "Значок i у папки открывает сведения проекта. Условия поручения появляются в исходной беседе, а за работой в фоне можно следить справа."; }
         Copy { wrap: word-wrap; text: "Если Codex не нашёл прежнюю беседу, проверьте привязку. Продолжение с новым нативным адресом требует подтверждения; черновик остаётся во вкладке."; }
+        Copy { wrap: word-wrap; text: "/fractal status показывает запрошенные и подтверждённые параметры CLI текущей беседы."; }
         HorizontalLayout { alignment: start; spacing: 8px;
             Btn { label: "Диагностика"; kind: "soft"; activated => { Shell.settings-sub = ""; Shell.settings-section = "diag"; Shell.overlay = "settings"; } }
             Btn { label: "Вернуться"; kind: "soft"; activated => { Shell.overlay = ""; } }
@@ -143,6 +144,8 @@ export component HelpPage inherits Rectangle {
 }
 
 export component SettingsPage inherits Rectangle {
+    in property <string> session-provider;
+    in property <string> session-config;
     // r4: top-level page enters with a short fade (Fluent 2 "top level" transition).
     opacity: 0; init => { self.opacity = 1; } animate opacity { duration: Motion.base; easing: ease-out; }
     property <length> colw: min(root.width - 56px, 900px);
@@ -271,6 +274,10 @@ export component SettingsPage inherits Rectangle {
                         if Shell.sub-rows.length == 0: HorizontalLayout { padding-left: 12px; padding-top: 6px; Caption { text: "Ничего не найдено."; } }
                         HorizontalLayout { padding-left: 12px; padding-top: 10px;
                             Caption { text: Shell.sub-state == "ok" ? "Включённые модели появляются в выборе модели композера." : "Модели станут доступны композеру после «Добавить». Демо: ничего не подключается."; wrap: word-wrap; overflow: clip; font-size: 11.5px; } }
+                    }
+                    if Shell.settings-section == "diag" && root.session-provider != "": VerticalLayout {
+                        GroupCap { text: "ТЕКУЩАЯ БЕСЕДА"; }
+                        Copy { text: root.session-provider + " · " + root.session-config; wrap: word-wrap; }
                     }
                     if Shell.settings-section == "diag" && Shell.release-diagnostics.length > 0: VerticalLayout {
                         GroupCap { text: "РАБОТАЮЩИЙ КОМПЛЕКТ"; }

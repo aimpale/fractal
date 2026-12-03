@@ -650,6 +650,37 @@ fn local_fractal_help_opens_the_visible_r4_page_without_a_model() {
 }
 
 #[test]
+fn local_fractal_status_opens_current_session_diagnostics_without_native_input() {
+    Headless::install();
+    let mut fixture = ViewerFixture::new();
+    let _recorder = fixture.record_commands();
+    let selected = fixture.ui.active_id().unwrap();
+    let window = AppWindow::new().unwrap();
+    let state = Rc::new(RefCell::new(fixture.ui));
+    bind_callbacks(&window, state.clone());
+    r4::bind(&window);
+    state.borrow_mut().sync(&window);
+    {
+        let mut st = state.borrow_mut();
+        let face = st.desk.config.entry(selected.clone()).or_default();
+        face.known = true;
+        face.requested_model = "requested-next".into();
+        face.effective_model = "observed-now".into();
+        face.effective_effort.clear();
+    }
+    window.invoke_submit("/fractal status".into());
+    let shell = window.global::<Shell>();
+    assert_eq!(shell.get_overlay(), "settings");
+    assert_eq!(shell.get_settings_section(), "diag");
+    assert_eq!(state.borrow().active_id().as_deref(), Some(selected.as_str()));
+    let detail = window.get_effective_line();
+    assert!(detail.contains("запрошено requested-next / —") && detail.contains("действует observed-now / —"), "{detail}");
+    assert!(state.borrow().native_completions.is_empty());
+    assert!(fixture.commands.lock().unwrap().iter().all(|c| !matches!(c.op.as_str(),
+        OP_CHAT_SEND | desk::OP_NATIVE_COMMAND | OP_WORK_START)));
+}
+
+#[test]
 fn r4_native_recovery_requires_confirmation_of_the_displayed_binding() {
     Headless::install();
     let ui = AppWindow::new().unwrap();

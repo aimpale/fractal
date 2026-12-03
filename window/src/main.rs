@@ -1108,6 +1108,8 @@ impl ProviderSwitch {
     }
 }
 
+enum LocalPage { Help, Status }
+
 struct Ui {
     home: PathBuf,
     client: Viewer,
@@ -1221,7 +1223,7 @@ struct Ui {
     emergency: Option<EmergencyTerminal>,
     directory: Option<directory::Observation>,
     suggested_page: Option<i32>,
-    force_help: bool,
+    requested_local_page: Option<LocalPage>,
     force_scroll: bool,
     read_history: bool,
     catalogue_asked: bool,
@@ -2611,7 +2613,7 @@ impl Ui {
     emergency: None,
     directory: None,
             suggested_page: None,
-            force_help: false,
+            requested_local_page: None,
             force_scroll: false,
             read_history: false,
             catalogue_asked: false,
@@ -3923,7 +3925,15 @@ impl Ui {
         let command = parts.next().unwrap_or("").to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim().to_string();
         match command.as_str() {
-            "/help" | "/?" => { self.force_help = true; self.clear_local_draft(); self.status = "Справка открыта".into(); }
+            "/help" | "/?" => {
+                self.requested_local_page = Some(LocalPage::Help);
+                self.clear_local_draft();
+                self.status = "Справка открыта".into();
+            }
+            "/status" if rest.is_empty() => {
+                self.requested_local_page = Some(LocalPage::Status);
+                self.clear_local_draft();
+            }
             "/new" => self.new_session(),
             "/project" => {
                 if rest.is_empty() {
@@ -7079,6 +7089,17 @@ impl Ui {
         self.sync_directory(ui);
         r4::set_external_terminal(self.emergency_status());
         self.sync_bridge(ui);
+        if let Some(page) = self.requested_local_page.take() {
+            let shell = ui.global::<Shell>();
+            match page {
+                LocalPage::Help => shell.set_overlay("help".into()),
+                LocalPage::Status => {
+                    shell.set_settings_section("diag".into());
+                    shell.set_settings_sub("".into());
+                    shell.set_overlay("settings".into());
+                }
+            }
+        }
         let owned = self.terminal_owned_by_active();
         ui.set_terminal_status(if owned { self.terminal_status.clone() } else { String::new() }.into());
         let projection = self.terminal()
@@ -7397,10 +7418,6 @@ impl Ui {
         ui.set_models_text(format!("модель · {}", if session.model.is_empty() { "—".to_string() } else { short_chars(&session.model, 18) }).into());
         ui.set_efforts_text(format!("усилие · {}", if session.effort.is_empty() { "—".to_string() } else { short_chars(&session.effort, 26) }).into());
         if let Some(page) = self.suggested_page.take() { ui.set_event_page(page); }
-        if self.force_help {
-            ui.global::<Shell>().set_overlay("help".into());
-            self.force_help = false;
-        }
         ui.set_event_demo(true);
         ui.set_live(true);
         if self.initial_focus_pending {

@@ -784,7 +784,11 @@ export component AppWindow inherits Window {
                 }
                 if Shell.overlay == "journal": JournalPage { width: parent.width; height: parent.height; }
                 if Shell.overlay == "help": HelpPage { width: parent.width; height: parent.height; }
-                if Shell.overlay == "settings": SettingsPage { width: parent.width; height: parent.height; }
+                if Shell.overlay == "settings": SettingsPage {
+                    width: parent.width; height: parent.height;
+                    session-provider: root.has-session ? root.provider : "";
+                    session-config: root.effective-line;
+                }
                 if Shell.overlay == "diff": DiffPage { width: parent.width; height: parent.height; }
             }
 
