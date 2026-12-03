@@ -129,6 +129,7 @@ struct Composer {
     dirty: bool,
     saving: Option<String>,
     uncertain: bool,
+    background_input_notice: Option<(u64, String)>,
 }
 
 fn json_edit_id(value: &Value) -> Option<String> {
@@ -836,6 +837,17 @@ impl Desk {
             row.dirty = true;
         }
         true
+    }
+
+    pub fn defer_input_notice(&mut self, session: &str, epoch: u64, message: String) {
+        if let Some(editor) = self.composers.get_mut(session) {
+            editor.background_input_notice = Some((epoch, message));
+        }
+    }
+
+    pub fn take_input_notice(&mut self, session: &str, epoch: u64) -> Option<String> {
+        let (source_epoch, message) = self.composers.get_mut(session)?.background_input_notice.take()?;
+        (source_epoch == epoch).then_some(message)
     }
 
     pub fn select_local(&mut self, session: &str) {

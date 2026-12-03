@@ -650,6 +650,40 @@ fn local_fractal_help_opens_the_visible_r4_page_without_a_model() {
 }
 
 #[test]
+fn late_input_refusal_is_reported_in_the_source_tab() {
+    Headless::install();
+    let mut f = ViewerFixture::new();
+    let source = f.ui.active_id().unwrap();
+    let request = f.ui.command(OP_CHAT_CONFIG, serde_json::json!({"session_id": source}), Value::Null).unwrap();
+    let other = f.ui.state.new_session("grok").unwrap();
+    f.ui.select_session(&other);
+    f.ui.status = "Другой исполнитель готов".into();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while f.ui.pending.contains_key(&request) {
+        assert!(Instant::now() < deadline, "the viewer never consumed its tagged refusal");
+        if let Ok(fractal_execution::ipc::ServerIncoming::Command { command, reply, .. }) =
+            f.server.incoming.recv_timeout(Duration::from_millis(10))
+        {
+            let receipt = if command.request_id == request {
+                fractal_execution::CommandReceipt::rejected(&request, &command.op, 2,
+                    "model_unavailable", "requested model unavailable")
+            } else {
+                fractal_execution::CommandReceipt::accepted(&command.request_id, &command.op, 2, "recorded")
+            };
+            let _ = reply.send(fractal_execution::protocol::WireReply {
+                protocol: PROTOCOL, kind: "reply".into(), snapshot_seq: 2, receipt, snapshot: None,
+            });
+        }
+        f.ui.poll_host();
+    }
+    assert_eq!(f.ui.active_id().as_deref(), Some(other.as_str()));
+    assert_eq!(f.ui.status, "Другой исполнитель готов");
+    f.ui.select_session(&source);
+    assert!(f.ui.status.contains("model_unavailable"), "{}", f.ui.status);
+}
+
+#[test]
 fn local_fractal_status_opens_current_session_diagnostics_without_native_input() {
     Headless::install();
     let mut fixture = ViewerFixture::new();

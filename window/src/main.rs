@@ -2945,6 +2945,16 @@ impl Ui {
     fn poll_host(&mut self) -> bool {
         let mut changed = false;
         for event in self.client.replies() {
+            // The input can finish after the user has switched tabs. Its receipt
+            // still updates the original draft/config, but its label belongs to that tab.
+            let background_input = match event.command.op.as_str() {
+                OP_CHAT_SEND | OP_CHAT_CONFIG | OP_CHAT_PERMISSION | desk::OP_NATIVE_COMMAND | desk::OP_ATTACHMENT_REMOVE =>
+                    event.command.target.get("session_id").or_else(|| event.command.payload.get("session_id"))
+                        .and_then(Value::as_str).filter(|id| Some(*id) != self.active_id().as_deref())
+                        .map(|session| (session.to_owned(), self.status.clone())),
+                _ => None,
+            };
+            let refused = event.result.as_ref().map_or(true, |r| r.receipt.outcome != "accepted");
             let provider_receipt = event.command.op == OP_SESSION_SWITCH_PROVIDER;
             let optional_memory = self.optional_memory_requests.contains(&event.command.request_id);
             let inactive_attachment = event.command.op == desk::OP_ATTACHMENT_PREPARE
@@ -3015,6 +3025,15 @@ impl Ui {
                         continue;
                     }
                     self.status = format!("IPC исход неизвестен; автоматического повтора эффекта нет: {}", short_chars(&error, 260));
+                }
+            }
+            if let Some((origin, previous_status)) = background_input {
+                if Some(origin.as_str()) != self.active_id().as_deref() {
+                    let notice = std::mem::replace(&mut self.status, previous_status);
+                    self.desk.last_notice.clear();
+                    if refused && event.command.expected_epoch == Some(self.client.host_epoch) {
+                        self.desk.defer_input_notice(&origin, self.client.host_epoch, notice);
+                    }
                 }
             }
             if self.startup_session_request.as_deref() == Some(event.command.request_id.as_str()) {
@@ -6309,7 +6328,8 @@ impl Ui {
         self.inspect_inflight.remove(id);
         self.desk.runtime_lines.remove(id);
         match self.command(OP_SESSION_SELECT, serde_json::json!({"session_id": id}), Value::Null) {
-            Ok(_) => self.status = "Разговор открыт".into(),
+            Ok(_) => self.status = self.desk.take_input_notice(id, self.client.host_epoch)
+                .unwrap_or_else(|| "Разговор открыт".into()),
             Err(e) => { eprintln!("fractal-window select session: {e}"); self.status = short_chars(&e, 300); }
         }
         self.save_view();
