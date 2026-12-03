@@ -8362,7 +8362,7 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(ui) = weak_mascot.upgrade() {
             let now = fractal_execution::model::now_ms();
             if now.saturating_sub(mascot_clock) > 0 { mascot_clock = now; }
-            let frame = ((now / 62) % ui.get_mascot_light_frames().row_count().max(1) as u64) as i32;
+            let frame = ((now / 62) % ui.get_mascot_frame_count().max(1) as u64) as i32;
             if ui.get_mascot_frame() != frame { ui.set_mascot_frame(frame); }
         }
     });

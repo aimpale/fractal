@@ -1,7 +1,7 @@
 import { Palette, Copy, Caption, Mono, Glyph, Label, Icon, Hair, Grain } from "theme.slint";
 import { Btn, IconBtn, Choice, Menu } from "widgets.slint";
 import { Shell, ChatState, MediaState, SideState, NavItem, Track, SideMsg, WorkItem, Material } from "state.slint";
-import { MascotFrames } from "mascot-frames.slint";
+import { MascotFrames } from "@mascot-frames";
 
 component NavRow inherits Rectangle {
     in property <NavItem> item;
@@ -151,7 +151,7 @@ export component RightRail inherits Rectangle {
         // Mascot keeps its approved character; transparent frames sit directly on the page grain (no own grain square).
         HorizontalLayout { alignment: center; height: root.mascot-size;
             Rectangle { width: root.mascot-size; height: root.mascot-size;
-                Image { width: parent.width; height: parent.height; source: MascotFrames.light[root.mascot-frame]; image-fit: contain; opacity: 1 - Palette.phase; }
+                if MascotFrames.light.length > 0 && Palette.phase < 1: Image { width: parent.width; height: parent.height; source: MascotFrames.light[root.mascot-frame]; image-fit: contain; opacity: 1 - Palette.phase; }
                 Image { width: parent.width; height: parent.height; source: MascotFrames.dark[root.mascot-frame]; image-fit: contain; opacity: Palette.phase; }
             }
         }

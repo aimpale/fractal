@@ -8,7 +8,7 @@ import { LeftRail, RightRail, SidePanel } from "rails.slint";
 import { DirectoryPage, DirectorySession, DirectoryWork } from "directory.slint";
 export { DirectorySession, DirectoryWork }
 import { JournalPage, SettingsPage, DiffPage, WebPage, HelpPage } from "pages.slint";
-import { MascotFrames } from "mascot-frames.slint";
+import { MascotFrames } from "@mascot-frames";
 import { Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample } from "facade.slint";
 
 export { Palette, Motion, Ambient, ChatState, Shell, MediaState, WebState, SideState, TabInfo, NavItem, DecisionItem, Track, Material, WorkItem, SideMsg, SettingRow, ProviderRow, TermSpan, Choice, FeedItem, DiffRow, MascotFrames, Message, ChoiceEntry, NavigationEntry, DiffLine, PlanItem, ToolExample, WorkFact, WorkExample, EventExample }
@@ -465,7 +465,7 @@ export component AppWindow inherits Window {
     in-out property <string> terminal-provider: "";
     in-out property <[DecisionItem]> waiting-decisions;
     in-out property <string> permission-id: "";
-    in-out property <[image]> mascot-light-frames: MascotFrames.dark;
+    out property <int> mascot-frame-count: MascotFrames.dark.length;
     in-out property <int> active-tab: 0;
     in-out property <string> draft;
     in-out property <string> note: "";
