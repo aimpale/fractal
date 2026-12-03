@@ -109,6 +109,11 @@ fn same_size_substitution_is_reported_for_the_exact_file_and_keeps_the_passport_
         assert_eq!(rows["sha256"], kit.digest);
         fs::write(path, original).unwrap();
     }
+    // A failed declaration for the window cannot establish a host path match.
+    fs::write(&kit.window, "ONE").unwrap();
+    let wrong_role = kit.rows(&ui, Some(&kit.window));
+    assert!(wrong_role["host"].contains("Путь не указан"));
+    assert!(wrong_role["window"].contains("байты отличаются"));
 }
 
 #[test]
