@@ -1862,6 +1862,102 @@ fn provisional_thread_is_not_resumed_blindly() {
 }
 
 #[test]
+fn first_codex_dispatch_pins_the_ready_address_before_writer_ack() {
+    let mut f = Fixture::new();
+    let id = f.session();
+    f.ready_codex(&id);
+    f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "first-ready".into() });
+    assert!(f.host.state.session(&id).unwrap().native_binding_provisional);
+    let send = f.command("first-dispatch", OP_CHAT_SEND, serde_json::json!({"session_id":id}), send_payload("one turn"));
+    assert_eq!(f.host.handle_command(send).receipt.outcome, "accepted");
+    assert!(f.next_prompt().ends_with("one turn"));
+    let bytes = std::fs::read(store::state_path(&f.host.home)).unwrap();
+    let disk: AppState = serde_json::from_slice(&bytes).unwrap();
+    let session = disk.session(&id).unwrap();
+    assert!(session.in_flight.is_some());
+    assert_eq!(session.native_session_id.as_deref(), Some("first-ready"));
+    assert!(!session.native_binding_provisional, "a crash after dispatch must resume this exact address");
+}
+
+#[test]
+fn first_codex_dispatch_waits_for_durable_binding_before_native_input() {
+    let mut f = Fixture::new();
+    let id = f.session();
+    f.host.live.get_mut(&id).unwrap().connected = false;
+    let send = f.command("pending-first-bind", OP_CHAT_SEND, serde_json::json!({"session_id":id}), send_payload("never sent"));
+    assert_eq!(f.host.handle_command(send).receipt.outcome, "accepted");
+    f.no_effect();
+    f.ready_codex(&id);
+    f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "held-first-ready".into() });
+    let path = store::state_path(&f.host.home);
+    let backup = path.with_extension("before-send");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let error = f.host.try_send_queued(&id).unwrap_err();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, &path).unwrap();
+    assert!(error.contains("сохранить адрес"), "{error}");
+    let session = f.host.state.session(&id).unwrap();
+    assert!(session.native_binding_provisional);
+    assert!(session.in_flight.is_none());
+    f.no_effect();
+}
+
+#[test]
+fn recovered_cold_codex_intent_without_input_history_rejects_late_ready_and_fresh_prepare() {
+    let mut f = Fixture::new();
+    let id = f.session();
+    f.host.live.get_mut(&id).unwrap().connected = false;
+    let send = f.command("cold-before-ready", OP_CHAT_SEND, serde_json::json!({"session_id":id}), send_payload("one turn"));
+    assert_eq!(f.host.handle_command(send).receipt.outcome, "accepted");
+    f.no_effect();
+    let bytes = std::fs::read(store::state_path(&f.host.home)).unwrap();
+    let mut recovered: AppState = serde_json::from_slice(&bytes).unwrap();
+    recovered.session_mut(&id).unwrap().messages.clear();
+    assert_eq!(store::recover_interrupted(&mut recovered), 1);
+    recovered.session_mut(&id).unwrap().draft = "only a local edit".into();
+    f.host.state = recovered;
+    f.host.live.remove(&id);
+    f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "late-metadata".into() });
+    let session = f.host.state.session(&id).unwrap();
+    assert_eq!(session.last_outcome.as_ref().unwrap().state, "unknown");
+    assert!(session.native_session_id.is_none(), "late metadata claimed the interrupted input");
+    let result = b03_prepare(&mut f, "passive-prepare", &id);
+    assert_eq!(result.outcome, "rejected");
+    assert!(result.message.contains("отдельную вкладку"), "{result:?}");
+    assert!(f.spawned.lock().unwrap().is_empty(), "recovery implicitly opened a new native context");
+    let new_tab = f.command("choose-new-chat", OP_SESSION_CREATE, serde_json::Value::Null,
+        serde_json::json!({"provider":"codex","project_id":null}));
+    let created = f.host.handle_command(new_tab).receipt;
+    assert_eq!(created.outcome,"accepted");
+    let new_id = created.result["session_id"].as_str().unwrap();
+    assert_ne!(new_id, id);
+    assert_eq!(b03_prepare(&mut f, "prepare-new-tab", new_id).outcome, "accepted");
+    let receiver = f.spawned.lock().unwrap().pop().unwrap();
+    assert!(matches!(receiver.try_recv(), Ok(NativeCommand::Connect { resume: None, .. })));
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(f.host.state.session(&id).unwrap().draft, "only a local edit");
+}
+
+#[test]
+fn recovered_provisional_codex_address_from_older_state_is_resumed_exactly() {
+    let mut f = Fixture::new();
+    let id = f.session();
+    let session = f.host.state.session_mut(&id).unwrap();
+    session.native_session_id = Some("pre-upgrade".into());
+    session.native_binding_provisional = true;
+    session.in_flight = Some("unacknowledged-send".into());
+    assert_eq!(store::recover_interrupted(&mut f.host.state), 1);
+    f.host.live.remove(&id);
+    let result = b03_prepare(&mut f, "resume-pre-upgrade", &id);
+    assert_eq!(result.outcome, "accepted");
+    let receiver = f.spawned.lock().unwrap().pop().unwrap();
+    assert!(matches!(receiver.try_recv(), Ok(NativeCommand::Connect { resume: Some(addr), .. }) if addr == "pre-upgrade"));
+    f.host.apply_native(&id, NativeEvent::SessionReady { native_id: "other-context".into() });
+    assert_eq!(f.host.state.session(&id).unwrap().native_session_id.as_deref(), Some("pre-upgrade"));
+}
+
+#[test]
 fn idle_actor_release_keeps_the_selected_catalog() {
     let mut f = Fixture::new();
     let session = f.attached_primary();
@@ -7542,6 +7638,8 @@ fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
     let mut f = Fixture::new();
     let id = f.attached_primary();
     f.host.drop_backend(&id);
+    f.host.state.session_mut(&id).unwrap().in_flight = Some("uncertain-old-turn".into());
+    assert_eq!(store::recover_interrupted(&mut f.host.state), 1);
     let s = f.host.state.session_mut(&id).unwrap();
     s.context_lost_reason = "codex_rollout_missing".into();
     s.draft = "keep this edit".into();
@@ -7575,6 +7673,10 @@ fn explicit_restart_prepares_new_thread_only_after_exact_missing_binding() {
     assert_eq!(s.native_session_id.as_deref(),Some("new-native"));
     assert!(s.native_thread_history.iter().any(|id|id=="thread-a"));
     assert!(s.native_binding_provisional && s.context_lost_reason.is_empty());
+    let old_outcome = s.last_outcome.as_ref().unwrap();
+    assert_eq!(old_outcome.state, "unknown");
+    assert_eq!(old_outcome.native_session_id.as_deref(), Some("thread-a"));
+    assert_eq!(s.native_resume_id(), Ok(None), "previous uncertainty must not consume the explicitly new binding");
     assert_eq!(s.draft,"keep this edit");
     assert!(s.in_flight.is_none());
     f.host.save_state().expect("completed return still has the old native address");

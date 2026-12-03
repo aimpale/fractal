@@ -2601,6 +2601,7 @@ impl Host {
         if session.is_work() {
             return Ok(());
         }
+        let resume = if restart_missing { None } else { session.native_resume_id()?.map(str::to_owned) };
         let (executable, profile) = crate::backend::provider_identity(&session.provider);
         if session.provider == "grok" {
             crate::backend::check_grok_binding(&executable, session.native_session_id.as_deref())?;
@@ -2664,14 +2665,6 @@ impl Host {
                 None => return Err("actor budget is full and every actor is pinned".into()),
             }
         }
-        // A provisional empty thread has no rollout to resume. Start a fresh
-        // provisional thread lazily on the first ordinary Send instead of
-        // turning `no rollout found` into codex_resume_unconfirmed.
-        let resume = if restart_missing || (session.native_binding_provisional && session.provider != "grok") {
-            None
-        } else {
-            session.native_session_id.clone()
-        };
         let warm=self.warm.remove(&session.provider).filter(|w|w.cwd==cwd&&w.executable==executable&&w.profile==profile);
         let mut warmed=None;
         let (backend,rx)=if let Some(w)=warm {
@@ -3924,10 +3917,8 @@ impl Host {
         if program.is_empty() || !Path::new(&program).is_file() {
             return Err("selected native executable is not available".into());
         }
-        let materialized = !session.native_binding_provisional
-            && session.native_session_id.as_deref().is_some_and(|thread| !thread.is_empty());
-        let args = if materialized {
-            vec!["resume".into(), "--remote".into(), endpoint, session.native_session_id.clone().unwrap_or_default()]
+        let args = if let Some(thread) = session.native_resume_id()? {
+            vec!["resume".into(), "--remote".into(), endpoint, thread.into()]
         } else {
             vec!["--remote".into(), endpoint]
         };
@@ -5157,7 +5148,7 @@ impl Host {
         let mut e1_admission: Option<E1Admission> = None;
         let mut admitted_delivery: Option<E1Delivery> = None;
         let mut mark_pending: Option<E1Mark> = None;
-        let mut frame_error: Option<String> = None;
+        let mut dispatch_error: Option<String> = None;
         let mut ctx = queued.ctx.clone();
         let (sent_text, notices, send_ok) = {
             let Some(live) = self.live.get_mut(session_id) else {
@@ -5307,7 +5298,6 @@ impl Host {
                 Some(admission) => format!("{}\n\n{}", admission.text, sent_text),
                 None => sent_text.clone(),
             };
-            live.turn.ctx = Some(ctx.clone());
             live.status = "Отправка…".into();
             let expected_thread_id = if !live.binding_native.is_empty() {
                 live.binding_native.clone()
@@ -5339,10 +5329,28 @@ impl Host {
                     input_text: &input_text,
                 };
                 if let Err(error) = crate::backend::admit_codex_input(&frame, !live.socket_endpoint.is_empty()) {
-                    frame_error = Some(format!("native_frame_too_large: {error}; draft preserved"));
+                    dispatch_error = Some(format!("native_frame_too_large: {error}; draft preserved"));
                 }
             }
-            let send_ok = frame_error.is_none() && live.backend.as_ref().map(|backend| {
+            // Pin the first potentially effective Codex send before the actor
+            // can see it. Writer acknowledgements can be lost at shutdown.
+            if dispatch_error.is_none() && provider == "codex"
+                && self.state.session(session_id).is_some_and(|s| s.native_binding_provisional) {
+                if input.thread_id.is_empty() || self.state.session(session_id)
+                    .and_then(|s| s.native_session_id.as_deref()) != Some(input.thread_id.as_str()) {
+                    dispatch_error = Some("Codex не подтвердил адрес подготовленной беседы.".into());
+                } else {
+                    self.state.session_mut(session_id).expect("queued session").native_binding_provisional = false;
+                    if let Err(error) = store::save(&self.home, &self.state) {
+                        self.state.session_mut(session_id).expect("queued session").native_binding_provisional = true;
+                        dispatch_error = Some(format!("Не удалось сохранить адрес беседы до отправки: {error}"));
+                    } else {
+                        ctx.native_session_id = Some(input.thread_id.clone());
+                    }
+                }
+            }
+            live.turn.ctx = Some(ctx.clone());
+            let send_ok = dispatch_error.is_none() && live.backend.as_ref().map(|backend| {
                 if queued.native_command {
                     backend.send(NativeCommand::SlashPrompt{attempt_id:queued.attempt_id.clone(),text:queued.original.clone(),reference,model:model.clone(),effort:effort.clone(),expected_mode:queued.requested_mode.clone()})
                 } else {
@@ -5405,7 +5413,7 @@ impl Host {
             self.notice(format!("Память: памятка не подана, обычная отправка продолжена: {error}"));
         }
         if !send_ok {
-            if let Some(error) = frame_error {
+            if let Some(error) = dispatch_error {
                 self.fail_queued_before_send(session_id, &queued, "failed", &error);
                 return Err(error);
             }
@@ -8010,6 +8018,18 @@ impl Host {
                 true
             }
             NativeEvent::SessionReady { native_id } => {
+                if provider == "codex" {
+                    let Some(live) = self.live.get(session_id).filter(|live| live.backend.is_some()) else {
+                        return false;
+                    };
+                    if !live.connected && !live.native_restart_pending {
+                        match session.native_resume_id() {
+                            Ok(None) => {}
+                            Ok(Some(expected)) if expected == native_id => {}
+                            _ => return false,
+                        }
+                    }
+                }
                 if let Some(live) = self.live.get_mut(session_id) {
                     if live.native_restart_pending && self.state.session(session_id)
                         .is_some_and(|s| s.native_session_id.as_deref() == Some(&native_id)) {

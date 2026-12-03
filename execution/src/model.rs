@@ -551,6 +551,22 @@ impl Session {
         copy
     }
 
+    /// Metadata-only bindings may be recreated. An interrupted Codex input may
+    /// already have crossed the writer boundary, even in an older Workbench
+    /// with a provisional flag and no remaining transcript.
+    pub(crate) fn native_resume_id(&self) -> Result<Option<&str>, &'static str> {
+        let id = self.native_session_id.as_deref().filter(|id| !id.is_empty());
+        let uncertain = self.provider == "codex" && self.recovery_state == "unknown"
+            && self.last_outcome.as_ref().is_none_or(|outcome| {
+                outcome.state == "unknown"
+                    && (id.is_none() || outcome.native_session_id.as_deref() == id)
+            });
+        if uncertain {
+            return id.map(Some).ok_or("Адрес предыдущего хода Codex неизвестен. Для нового разговора откройте отдельную вкладку.");
+        }
+        Ok(if self.native_binding_provisional && self.provider != "grok" { None } else { id })
+    }
+
     pub fn observed_recovery(&self, live_busy: bool) -> &str {
         if live_busy || self.in_flight.is_some() { return "running"; }
         match self.recovery_state.as_str() {
