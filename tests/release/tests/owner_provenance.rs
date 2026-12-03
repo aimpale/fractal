@@ -544,50 +544,21 @@ fn release_host_exe() -> PathBuf {
 
 #[test]
 fn fresh_source_host_init_backup_is_confirmed_and_restore_preserves_uuid_and_rules() {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = tempdir().unwrap();
     let home = dir.path().join("fresh-source");
-    fs::create_dir_all(&home).unwrap();
-    let exe = release_host_exe();
-    assert!(
-        exe.is_file(),
-        "release host not built at {}; build target/post-audit/release/fractal.exe first",
-        exe.display()
-    );
-    let mut child = Command::new(&exe)
-        .arg("host")
-        .arg("--home")
-        .arg(&home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the release host must spawn on a fresh synthetic home");
+    let cold = fractal_release::cold::run_cold_start(
+        &release_host_exe(),
+        &home,
+        Duration::from_secs(45),
+        &dir.path().join("logs"),
+    )
+    .unwrap();
+    assert!(cold.ok, "temporary host did not finish a clean cold start: {cold:?}");
+    assert!(home.join("control.db").is_file(), "host did not create its control database");
 
-    let owner_path = home.join("owner.json");
-    let state_path = home.join("state").join("state.json");
-    let control_path = home.join("control.db");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !(owner_path.is_file() && state_path.is_file() && control_path.is_file()) {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "fresh host did not create owner.json + state/control within 30s (owner={} state={} control={})",
-                owner_path.is_file(),
-                state_path.is_file(),
-                control_path.is_file()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // The sandbox denies the shutdown pipe (os error 5), so stop our own child.
-    let _ = child.kill();
-    let _ = child.wait();
-
-    let owner = fs::read(&owner_path).unwrap();
+    let owner = read_owner(&home);
     let value: Value = serde_json::from_slice(&owner).unwrap();
     assert_eq!(value["schema"], OWNER_SCHEMA);
     assert_eq!(value["origin"]["kind"], "new");
