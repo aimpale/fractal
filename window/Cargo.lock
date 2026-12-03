@@ -1362,6 +1362,7 @@ dependencies = [
  "fractal-execution",
  "fractal-release",
  "i-slint-common",
+ "image",
  "serde",
  "serde_json",
  "slint",
