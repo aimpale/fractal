@@ -47,6 +47,17 @@ pub struct VerifiedArtifact {
     pub sha256: String,
 }
 
+pub fn artifact_role(path: &Path) -> &'static str {
+    let name = path.file_name().unwrap_or_default();
+    if name.eq_ignore_ascii_case("fractal.exe") {
+        "host_cli"
+    } else if name.eq_ignore_ascii_case("fractal-window.exe") {
+        "window_client"
+    } else {
+        "other"
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileCheck {
     pub path: String,
@@ -232,11 +243,7 @@ fn verify_contents(
     let mut first_error = None;
     for artifact in &manifest.artifacts {
         let result = verify_declared(parent, artifact, "artifact", &mut seen).map(|(path, bytes, sha256)| {
-            let name = path.file_name().unwrap_or_default();
-            let role = if name.eq_ignore_ascii_case("fractal.exe") { "host_cli" }
-                else if name.eq_ignore_ascii_case("fractal-window.exe") { "window_client" }
-                else { "other" };
-            VerifiedArtifact { role: role.into(), path: path.display().to_string(), bytes, sha256 }
+            VerifiedArtifact { role: artifact_role(&path).into(), path: path.display().to_string(), bytes, sha256 }
         });
         if let Some(checks) = &mut inspection {
             checks.push((parent.join(&artifact.path), result.clone()));

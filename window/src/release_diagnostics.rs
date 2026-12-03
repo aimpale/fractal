@@ -1,5 +1,5 @@
 use crate::{AppWindow, ChoiceEntry, Shell, r4};
-use fractal_release::{ReleaseError, manifest::{ManifestInspection, inspect_manifest}};
+use fractal_release::{ReleaseError, manifest::{ManifestInspection, artifact_role, inspect_manifest}};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,6 +30,9 @@ fn membership(observed: Option<&Path>, role: &str, inspection: &ManifestInspecti
     };
     if inspection.artifacts.is_empty() && inspection.verification.is_err() {
         return Membership::Unchecked;
+    }
+    if artifact_role(&path) != role {
+        return Membership::OtherPath;
     }
     for (declared, result) in &inspection.artifacts {
         match result {
