@@ -157,6 +157,19 @@ pub struct SwitchOrigin {
     pub continuation: String,
 }
 
+/// Address of the release passport an ordinary card decision authorizes.
+///
+/// The decision is the independent issuance: the window verified exactly this
+/// object at this bytes digest. A caller that presents a passport only presents
+/// that address; it never chooses the object from its own request.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PassportAddress {
+    pub path: String,
+    pub sha256: String,
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationProposal {
     pub id: String,
@@ -174,6 +187,9 @@ pub struct DelegationProposal {
     pub prior_grant: Option<(String, u64, String)>,
     pub work_id: Option<String>,
     pub grant_id: Option<String>,
+    /// Address issued with this decision; absent for ordinary cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport: Option<PassportAddress>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -695,6 +711,10 @@ pub struct WorkRecord {
     pub native_connection_id: String,
     pub assignment_id: String,
     pub attempt_id: String,
+    /// Address issued with the ordinary card decision; empty on legacy rows.
+    pub passport_path: String,
+    pub passport_sha256: String,
+    pub passport_source: String,
     pub result_id: String,
     pub notification_id: String,
     pub continuation_id: String,

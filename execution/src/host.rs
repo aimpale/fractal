@@ -711,6 +711,9 @@ pub struct Host {
     bridge: Bridge,
     observer: work::Observer,
     pending_inspect: Option<String>,
+    /// Address carried into the internal start by a confirmed card decision.
+    /// Never populated from a client payload.
+    pending_passport: Option<crate::model::PassportAddress>,
     admitting_project: Option<String>,
     server: ServerHandle,
     notices: VecDeque<String>,
@@ -812,6 +815,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         bridge,
         observer,
         pending_inspect: None,
+        pending_passport: None,
         admitting_project: None,
         server,
         notices: VecDeque::new(),
@@ -5675,7 +5679,88 @@ impl Host {
                 && matches!(live.scope_kind, ScopeKind::ReadOnly { .. }))
     }
 
+    /// Read-only choice of the exact project for a work.start. A registered
+    /// project is returned as-is; a canonical path this host has not registered
+    /// yields an unregistered candidate. Nothing is written here, so every
+    /// refusal that follows leaves the host without a new project.
+    fn select_work_project(&self, command: &CommandEnvelope) -> Result<(crate::model::Project, PathBuf), CommandReceipt> {
+        let named = match command.payload.get("project_id").and_then(|v| v.as_str()) {
+            Some(project_id) => match self.state.projects.iter().find(|p| p.id == project_id).cloned() {
+                Some(project) => Some(project),
+                None => return Err(self.reject(command, "no_project", "exact work project not found")),
+            },
+            None => match command.payload.get("project_path").and_then(|v| v.as_str()) {
+                Some(_) => None,
+                None => return Err(self.reject(command, "invalid_argument",
+                    "work names neither an exact project_id nor a canonical project_path; the viewer selection is not a route")),
+            },
+        };
+        let root = match named.as_ref().map(|project| project.path.clone()) {
+            Some(path) => std::fs::canonicalize(&path),
+            None => {
+                let Some(raw) = command.payload.get("project_path").and_then(|v| v.as_str()) else {
+                    return Err(self.reject(command, "invalid_argument", "work project_path missing"));
+                };
+                std::fs::canonicalize(raw)
+            }
+        };
+        let project_root = match root {
+            Ok(path) if path.is_dir() => normalize_windows_path(&path),
+            _ => return Err(self.reject(command, "invalid_argument", "project root unavailable; no writable admission")),
+        };
+        if let Err(e) = fractal_control::scope::separate_home(&self.home, &project_root) {
+            return Err(self.reject(
+                command,
+                "scope_rejected",
+                format!("authority home and writable project must be non-overlapping siblings: {e}"),
+            ));
+        }
+        let text = project_root.to_string_lossy().to_string();
+        let project = match named {
+            Some(project) if crate::passport::same_address(&project.path, &text) => project,
+            _ => match self.state.projects.iter()
+                .find(|p| crate::passport::same_address(&p.path, &text)).cloned()
+            {
+                Some(project) => project,
+                None => crate::model::Project::new(&project_root),
+            },
+        };
+        Ok((project, project_root))
+    }
+
+    /// The single write that registers a project for an ordinary work.start.
+    /// It runs after the mode, request/route and basis refusals, so a refused
+    /// start never leaves a project behind. A project that is already
+    /// registered, or whose canonical path is, is returned unchanged.
+    fn admit_work_project(&mut self, candidate: crate::model::Project, root: &Path) -> Result<(crate::model::Project, bool), String> {
+        let text = root.to_string_lossy().to_string();
+        if let Some(existing) = self.state.projects.iter()
+            .find(|p| p.id == candidate.id || crate::passport::same_address(&p.path, &text)).cloned()
+        {
+            self.state.active_project = Some(existing.id.clone());
+            return Ok((existing, false));
+        }
+        let previous_active = self.state.active_project.clone();
+        let previous_session = self.state.active_session.clone();
+        let id = self.state.ensure_project(root);
+        let Some(project) = self.state.projects.iter().find(|p| p.id == id).cloned() else {
+            return Err("project registration produced no project".into());
+        };
+        if let Err(error) = self.save_state() {
+            self.state.projects.retain(|p| p.id != id);
+            self.state.active_project = previous_active;
+            self.state.active_session = previous_session;
+            return Err(error);
+        }
+        Ok((project, true))
+    }
+
     fn command_work_start(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        // A presented permission is checked against the address this host
+        // already issued, before any project, worker or new work exists.
+        if command.payload.get("work_id").is_some() || command.payload.get("passport").is_some() {
+            return self.present_issued_passport(command);
+        }
         // Presence is meaningful at this effect boundary. A malformed source,
         // mode or executor must never turn into the legacy/default route.
         if let Err((code, message)) = validate_work_start_fields(&command.payload) {
@@ -5683,6 +5768,10 @@ impl Host {
         }
         if self.admitting_project.is_some() { return self.reject(command, "busy", "another work admission is in progress"); }
         if self.work_session.is_some() { return self.reject(command, "busy", "the previous coordinator has not finished its owned cleanup/adoption"); }
+        if command.payload.get("passport").is_some() {
+            return self.reject(command, "access_denied",
+                "a passport address is issued only by a confirmed card decision; the caller cannot choose the object from its own request");
+        }
         if command.payload.get("mode").and_then(|v| v.as_str()).is_some_and(|mode| mode != MODE_CODEX_DSH_PRIVATE_V1 && mode != MODE_ADDRESSED_RETURN_V1) {
             return self.reject(command, "unsupported_mode", "unknown work mode; no primary switch or policy downgrade");
         }
@@ -5699,11 +5788,12 @@ impl Host {
         if goal.len() > GOAL_LIMIT_BYTES {
             return self.reject(command, "too_large", "coordinated goal exceeds 16 KiB");
         }
-        let Some(project_id) = command.payload.get("project_id").and_then(|v| v.as_str()) else {
-            return self.reject(command, "invalid_argument", "work project_id missing; current viewer selection is not a route");
-        };
-        let Some(project) = self.state.projects.iter().find(|p| p.id == project_id).cloned() else {
-            return self.reject(command, "no_project", "exact work project not found");
+        // Choosing the exact project is read-only: a canonical path that this
+        // host has not registered yet becomes a candidate, and the single write
+        // that registers it happens only after every refusal below.
+        let (project, project_root) = match self.select_work_project(command) {
+            Ok(selected) => selected,
+            Err(receipt) => return receipt,
         };
         let from_session = command.payload.get("from_session").and_then(|v| v.as_str()).map(str::to_string);
         if let Some(from) = &from_session {
@@ -5791,17 +5881,9 @@ impl Host {
                 format!("coordinated work {} is still active; one work per home", work.work_id),
             );
         }
-        let project_root = match std::fs::canonicalize(&project.path) {
-            Ok(path) if path.is_dir() => normalize_windows_path(&path),
-            _ => return self.reject(command, "invalid_argument", "project root unavailable; no writable admission"),
-        };
-        if let Err(e) = fractal_control::scope::separate_home(&self.home, &project_root) {
-            return self.reject(
-                command,
-                "scope_rejected",
-                format!("authority home and writable project must be non-overlapping siblings: {e}"),
-            );
-        }
+        // `project_root` came from `select_work_project`: it is the canonical,
+        // scope-checked directory named by this command, not the viewer's
+        // current selection.
         let criteria = command
             .payload
             .get("criteria")
@@ -5871,11 +5953,19 @@ impl Host {
             }
             return self.reject(command, "access_denied", reason);
         }
-        self.persist_basis(&work_id, &basis, impact.as_ref());
-        let title = format!("Работа · {} · {MODE_CODEX_DSH_PRIVATE_V1}", short_chars(&goal, 56));
         let previous_project = self.state.active_project.clone();
         let previous_session = self.state.active_session.clone();
+        let (project, project_was_new) = match self.admit_work_project(project, &project_root) {
+            Ok(admitted) => admitted,
+            Err(error) => return self.reject(
+                command,
+                "storage_failed",
+                format!("work project was not registered; no project, session or work was created: {error}"),
+            ),
+        };
         let previous_project_session = self.state.projects.iter().find(|p| p.id == project.id).and_then(|p| p.active_session.clone());
+        self.persist_basis(&work_id, &basis, impact.as_ref());
+        let title = format!("Работа · {} · {MODE_CODEX_DSH_PRIVATE_V1}", short_chars(&goal, 56));
         let mut session = Session::new("codex", &title);
         session.mode = MODE_CODEX_DSH_PRIVATE_V1.into();
         session.work_id = Some(work_id.clone());
@@ -5974,6 +6064,7 @@ impl Host {
                 p.sessions.retain(|s| s.id != session_id);
                 if p.id == project.id { p.active_session = previous_project_session.clone(); }
             }
+            if project_was_new { self.state.projects.retain(|p| p.id != project.id); }
             self.state.active_project = previous_project;
             self.state.active_session = previous_session;
             self.work_stop = None;
@@ -6057,6 +6148,104 @@ impl Host {
         }
     }
 
+    /// A caller presents an already issued address; it never names the object.
+    /// The presentation is compared with the address this host issued, and the
+    /// trusted bytes are re-read and re-digested, before any project or work
+    /// exists. No new work is created here.
+    fn present_issued_passport(&mut self, command: &CommandEnvelope) -> CommandReceipt {
+        let Some(work_id) = command.payload.get("work_id").and_then(|v| v.as_str()).map(str::to_string) else {
+            return self.reject(command, "invalid_argument", "a presentation names the work that issued the address");
+        };
+        let presented = match command.payload.get("passport").map(|value| serde_json::from_value::<crate::model::PassportAddress>(value.clone())) {
+            Some(Ok(address)) => address,
+            _ => return self.reject(command, "invalid_argument", "a presentation carries the issued path, sha256 and source"),
+        };
+        let Some(work) = self.state.works.iter().find(|work| work.work_id == work_id).cloned() else {
+            return self.reject(command, "not_found", format!("work {work_id} has no issued address at this host; the request cannot choose one"));
+        };
+        if work.passport_sha256.is_empty() {
+            return self.reject(command, "passport_not_issued", "this work carries no issued address; a request cannot introduce one");
+        }
+        // The declared canonical address is compared with the issued address
+        // before any byte of the presented object is read. Matching digests of
+        // different paths do not substitute the address.
+        let declared = match crate::passport::canonical_address(&presented.path) {
+            Ok(path) => path,
+            Err(reason) => return self.reject(command, "passport_unavailable", reason),
+        };
+        if !crate::passport::same_address(&declared, &work.passport_path) {
+            return self.reject(command, "passport_mismatch",
+                format!("presented address {} is not the issued address {}; no bytes at the presented path were read", declared, work.passport_path));
+        }
+        if work.revoke_adopted_at_ms.is_some() || work.revoke_requested_at_ms.is_some() {
+            return self.reject(command, "passport_revoked", "the issued address belongs to a revoked work; no presentation is accepted");
+        }
+        if work.terminal_at_ms.is_some() {
+            return self.reject(command, "passport_stale", "the issued address belongs to a finished work; no presentation is accepted");
+        }
+        let observed = match crate::passport::read_observed(std::path::Path::new(&presented.path)) {
+            Ok(observed) => observed,
+            Err(reason) => return self.reject(command, "passport_unavailable", reason),
+        };
+        if !crate::passport::is_sha256_hex(&presented.sha256)
+            || crate::passport::normalize_sha256(&observed.sha256) != crate::passport::normalize_sha256(&presented.sha256)
+        {
+            return self.reject(command, "passport_bytes_mismatch",
+                format!("presented sha256 is not the digest of the bytes at {}; observed {}", presented.path, observed.sha256));
+        }
+        if !crate::passport::same_address(&observed.path, &work.passport_path)
+            || crate::passport::normalize_sha256(&observed.sha256) != crate::passport::normalize_sha256(&work.passport_sha256)
+            || observed.source != work.passport_source
+        {
+            return self.reject(command, "passport_mismatch",
+                format!("presented address {} (sha256 {}) is not the issued address {} (sha256 {})",
+                    observed.path, observed.sha256, work.passport_path, work.passport_sha256));
+        }
+        // The presented bytes are exactly the issued address; now the declared
+        // bundle behind them is verified by the typed validator, and the
+        // outcome is recorded in the same work.
+        let bundle = match crate::passport::check_issued_bundle(&crate::model::PassportAddress {
+            path: observed.path.clone(), sha256: observed.sha256.clone(), source: observed.source.clone(),
+        }) {
+            Ok(reobserved) => reobserved,
+            Err(reason) => {
+                let (code, detail) = split_bundle_reason(&reason);
+                self.note_passport_outcome(&work.work_id, "refused", &code, &detail);
+                return self.reject(command, &code, format!("{detail}; no worker was started"));
+            }
+        };
+        self.note_passport_outcome(&work.work_id, "verified", &bundle.sha256, &bundle.source);
+        let mut receipt = CommandReceipt::accepted(&command.request_id, &command.op, self.seq.saturating_add(1),
+            "выданное разрешение предъявлено, сверено по адресу и проверено типизированной проверкой комплекта");
+        receipt.result = serde_json::json!({
+            "work_id": work.work_id, "grant_id": work.grant_id, "new_work": false,
+            "revision": work.revision, "stage": work.stage,
+            "passport": {"path": bundle.path, "sha256": bundle.sha256, "source": bundle.source},
+        });
+        receipt
+    }
+
+    fn note_passport_outcome(&mut self, work_id: &str, status: &str, sha256: &str, source: &str) {
+        let Some(work) = self.state.works.iter_mut().find(|work| work.work_id == work_id) else {
+            return;
+        };
+        work.facts.push(fact(
+            "Комплект",
+            &format!("{status} · sha256 {sha256} · source {source}"),
+            if status == "verified" { "known" } else { "refused" },
+            "typed release bundle verification",
+            &format!("{work_id}/passport"),
+            "host_observed",
+        ));
+        if status != "verified" {
+            work.last_error = format!("passport presentation refused: {status} · {sha256}");
+        }
+        self.dirty = true;
+        if let Err(error) = self.save_state() {
+            eprintln!("passport outcome was not saved: {error}");
+        }
+    }
+
     fn start_addressed(
         &mut self,
         command: &CommandEnvelope,
@@ -6091,6 +6280,20 @@ impl Host {
         if let Some(work) = self.state.live_work() {
             return self.reject(command, "busy", format!("coordinated work {} is still active; one work per home", work.work_id));
         }
+        // The issued address is compared with its bounded bytes before the
+        // worker appears. Only a confirmed card decision populated it.
+        let issued_passport = match self.pending_passport.take() {
+            None => None,
+            Some(address) => match crate::passport::check_issued(&address) {
+                Ok(observed) => Some(crate::model::PassportAddress {
+                    path: observed.path, sha256: observed.sha256, source: observed.source,
+                }),
+                Err(reason) => {
+                    return self.reject(command, "passport_mismatch",
+                        format!("{reason}; the issued address changed and no worker was started"))
+                },
+            },
+        };
         let project_root = match std::fs::canonicalize(&project.path) {
             Ok(path) if path.is_dir() => normalize_windows_path(&path),
             _ => return self.reject(command, "invalid_argument", "project root unavailable; no writable admission"),
@@ -6175,6 +6378,16 @@ impl Host {
             let _ = self.bridge.tx.send(BridgeCommand::Revoke { work_id: work_id.clone(), reason: "addressed admission facts changed before dispatch; no worker started".into() });
             return self.reject(command, "stale_admission", "primary, config, trust or writable-scope facts changed during admission; no worker was dispatched");
         }
+        // The project is registered only now: every refusal above left the
+        // host without a new project.
+        let project = match self.admit_work_project(project.clone(), &project_root) {
+            Ok((admitted, _)) => admitted,
+            Err(error) => return self.reject(
+                command,
+                "storage_failed",
+                format!("work project was not registered; no project, session or work was created: {error}"),
+            ),
+        };
         let previous_session = self.state.session(&session_id).cloned();
         let mut notice = ChatMessage::new(
             "notice",
@@ -6215,6 +6428,9 @@ impl Host {
             native_thread_id: route.native_thread_id.clone(),
             native_connection_id: format!("logical:{session_id}"),
             grant_id: grant_id.clone(),
+            passport_path: issued_passport.as_ref().map(|a| a.path.clone()).unwrap_or_default(),
+            passport_sha256: issued_passport.as_ref().map(|a| a.sha256.clone()).unwrap_or_default(),
+            passport_source: issued_passport.as_ref().map(|a| a.source.clone()).unwrap_or_default(),
             ..Default::default()
         };
         record.facts.push(fact(
@@ -6576,7 +6792,9 @@ impl Host {
             return self.reject(command, "stale_target", "Stop coordinator/session binding is not current");
         }
         if command.payload.get("revision").and_then(|v| v.as_u64()).is_some_and(|v| v != current.revision)
-            || command.payload.get("attempt_id").and_then(|v| v.as_str()).is_some_and(|id| id != current.attempt_id) {
+            || command.payload.get("attempt_id").and_then(|v| v.as_str()).filter(|id| !id.is_empty())
+                .is_some_and(|id| id != current.attempt_id)
+        {
             return self.reject(command, "stale_target", "Stop revision/attempt is not current");
         }
         if self.work_stop.is_none() && current.mode == MODE_ADDRESSED_RETURN_V1 {
@@ -6675,14 +6893,30 @@ fn fact(label: &str, value: &str, status: &str, source: &str, event_ref: &str, e
 /// A finite public work request shape. Optional means absent, except for the
 /// explicitly nullable from_session used by the normal legacy CLI. No type
 /// conversion or failed as_str/as_bool can erase a supplied constraint.
+/// The bundle validator speaks in codes; keep the same shape as its callers.
+fn split_bundle_reason(reason: &str) -> (String, String) {
+    let Some((code, detail)) = reason.split_once(": ") else {
+        return ("passport_bundle_rejected".into(), reason.to_string());
+    };
+    // `check_issued_bundle` wraps the validator's own code
+    // (`passport_bundle_rejected: <code>: <detail>`); the work records and the
+    // receipt carry the validator's code, the same one `fractal-release
+    // verify` reports.
+    if code == "passport_bundle_rejected" {
+        if let Some((inner, tail)) = detail.split_once(": ") {
+            return (inner.to_string(), tail.to_string());
+        }
+    }
+    (code.to_string(), detail.to_string())
+}
+
 fn validate_work_start_fields(payload: &serde_json::Value) -> Result<(), (&'static str, String)> {
-    let fields = payload.as_object().ok_or_else(|| ("invalid_argument", "work.start payload must be an object".to_string()))?;
-    if fields.keys().any(|key| matches!(key.as_str(), "user_authority" | "authority" | "grant_id" | "trust")) {
+    let fields = payload.as_object().ok_or_else(|| ("invalid_argument", "work.start payload must be an object".to_string()))?;    if fields.keys().any(|key| matches!(key.as_str(), "user_authority" | "authority" | "grant_id" | "trust")) {
         return Err(("fake_authority", "payload authority, grant id, or trust does not mint a grant".into()));
     }
     for (key, value) in fields {
         let valid = match key.as_str() {
-            "project_id" | "goal" | "criteria" | "model" | "effort" | "mode" |
+            "project_id" | "project_path" | "goal" | "criteria" | "model" | "effort" | "mode" |
             "source_session_id" | "source_draft" | "executor" => value.is_string(),
             "from_session" => value.is_null() || value.is_string(),
             "authorize" => value.is_boolean(),

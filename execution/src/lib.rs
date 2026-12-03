@@ -36,7 +36,9 @@ pub mod native_bridge;
 pub mod native_display;
 #[cfg(windows)]
 pub mod native_socket;
+pub mod passport;
 pub mod presentation;
+pub mod release_bundle;
 pub mod protocol;
 pub mod proposal;
 pub mod source_impact;

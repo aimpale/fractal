@@ -360,6 +360,7 @@ impl Fixture {
                 bridge: Bridge { tx: bridge_tx, rx: bridge_rx },
                 observer,
                 pending_inspect: None,
+                pending_passport: None,
                 admitting_project: None,
                 server,
                 notices: VecDeque::new(),
@@ -3858,6 +3859,52 @@ fn final_receipt_replay_does_not_reapply_after_newer_draft_or_cache_loss() {
 }
 
 #[test]
+fn refused_work_start_registers_no_project_even_for_a_repeated_request() {
+    let mut f = Fixture::new();
+    let before_projects = f.host.state.projects.len();
+    let before_sessions: usize = f.host.state.projects.iter().map(|p| p.sessions.len()).sum();
+    let foreign = tempfile::TempDir::new().unwrap();
+    let first = foreign.path().join("first");
+    let second = foreign.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    // A second live client shares the same home and the same journal.
+    let owner = ClientContext { client_id: "first-client".into(), generation: 11, owner_client_id: None, owner_generation: None };
+    let other = ClientContext { client_id: "second-client".into(), generation: 12, owner_client_id: None, owner_generation: None };
+
+    let refused = f.command("refused-work", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_path":first,"goal":"fixture goal","mode":"bogus-mode","authorize":true}));
+    let reply = f.host.handle_command_with_client(refused, Some(owner.clone()));
+    assert_eq!(reply.receipt.outcome, "rejected");
+    assert_eq!(reply.receipt.code, "unsupported_mode", "{}", reply.receipt.message);
+    assert_eq!(f.host.state.projects.len(), before_projects, "a refused mode registered a project");
+    assert!(f.host.state.works.is_empty());
+
+    // The same request_id with another cwd from another client is a conflict,
+    // not a fresh admission: no second project may appear.
+    let repeated = f.command("refused-work", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_path":second,"goal":"fixture goal","mode":MODE_CODEX_DSH_PRIVATE_V1,"authorize":true}));
+    let reply = f.host.handle_command_with_client(repeated, Some(other.clone()));
+    assert_eq!(reply.receipt.outcome, "rejected");
+    assert_eq!(reply.receipt.code, "request_id_conflict", "{}", reply.receipt.message);
+    assert_eq!(f.host.state.projects.len(), before_projects, "a repeated refused request registered a project");
+    assert_eq!(f.host.state.projects.iter().map(|p| p.sessions.len()).sum::<usize>(), before_sessions);
+    assert!(f.host.state.works.is_empty());
+    f.no_effect();
+
+    // The supported route still registers exactly one project, once the start
+    // is actually admissible.
+    f._bridge_events.send(BridgeEvent::Issued { request_id:"admitted-work".into(), work_id:"admitted".into(),
+        revision:1, grant_id:"admitted-grant".into() }).unwrap();
+    let admitted = f.command("admitted-work", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"project_path":first,"goal":"fixture goal","mode":MODE_CODEX_DSH_PRIVATE_V1,"authorize":true,"executor":"dsh"}));
+    let reply = f.host.handle_command_with_client(admitted, Some(owner));
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    assert_eq!(f.host.state.projects.len(), before_projects + 1, "the admitted start must register its project exactly once");
+    assert!(f.host.state.projects.iter().any(|p| crate::passport::same_address(&p.path, &std::fs::canonicalize(&first).unwrap().to_string_lossy())));
+}
+
+#[test]
 fn private_worker_respects_the_selected_project_native_ceiling() {
     for provider in ["codex", "dsh", "mlai", "grok"] {
         let mut f = Fixture::new();
@@ -4023,6 +4070,136 @@ fn current_exact_work_stop_is_accepted_without_revoking_the_grant() {
     assert!(current.terminal_at_ms.is_none());
     assert!(current.facts.iter().any(|fact| fact.label == "Stop"));
     assert_eq!(f.host.work_session.as_deref(), Some(current_session.as_str()));
+    f.no_effect();
+}
+
+#[test]
+fn caller_cannot_choose_the_passport_and_presentation_must_match_the_issued_address() {
+    let mut f = Fixture::new();
+    let before = f.host.state.works.len();
+    let forged = f.command(
+        "forged-passport", OP_WORK_START,
+        serde_json::json!({"project_id":"forged"}),
+        serde_json::json!({"project_root":"C:/elsewhere","goal":"forged work",
+            "passport":{"path":"C:/elsewhere/release.json","sha256":"00","source":"01"}}),
+    );
+    let reply = f.host.handle_command(forged);
+    assert_eq!(reply.receipt.outcome, "rejected");
+    assert_eq!(reply.receipt.code, "invalid_argument", "{}", reply.receipt.message);
+    assert!(reply.receipt.message.contains("names the work"), "{}", reply.receipt.message);
+    assert_eq!(f.host.state.works.len(), before, "a request-selected address created work");
+    f.no_effect();
+
+    // A real bundle in a fresh temporary directory: one `fractal.exe` artifact
+    // and one runtime resource, byte-checked exactly as `fractal-release` does.
+    let exe_bytes: &[u8] = b"host-cli-bytes-v1";
+    let resource_bytes: &[u8] = br#"{"tools":["read"]}"#;
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe_path = dir.path().join("fractal.exe");
+    std::fs::write(&exe_path, exe_bytes).unwrap();
+    let resource_path = dir.path().join("resources").join("common-tools").join("fractal-codebox.json");
+    std::fs::create_dir_all(resource_path.parent().unwrap()).unwrap();
+    std::fs::write(&resource_path, resource_bytes).unwrap();
+    let issued_path = dir.path().join("release.json");
+    let source = "0123456789abcdef0123456789abcdef01234567";
+    let manifest = serde_json::json!({
+        "source": source,
+        "artifacts": [{"path":"fractal.exe","sha256":crate::release_bundle::sha256_bytes(exe_bytes),"bytes":exe_bytes.len()}],
+        "runtime_resources": [{"path":"resources/common-tools/fractal-codebox.json",
+            "sha256":crate::release_bundle::sha256_bytes(resource_bytes),"bytes":resource_bytes.len()}],
+    });
+    std::fs::write(&issued_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let issued = crate::passport::read_observed(&issued_path).unwrap();
+    let other_path = dir.path().join("other.json");
+    std::fs::write(&other_path, r#"{"source":"89abcdef0123456789abcdef0123456789abcdef","artifacts":[]}"#).unwrap();
+    let other = crate::passport::read_observed(&other_path).unwrap();
+    // An exact copy of X in another directory has the same digest but is not
+    // the issued address: the address is compared before any bytes of it are
+    // read, so equal hashes of different targets never substitute it.
+    let copy_dir = tempfile::TempDir::new().unwrap();
+    let copy_path = copy_dir.path().join("release.json");
+    std::fs::copy(&issued_path, &copy_path).unwrap();
+    let copy = crate::passport::read_observed(&copy_path).unwrap();
+    assert_eq!(copy.sha256, issued.sha256, "the fixture copy must be byte-identical");
+
+    f.host.state.works.push(WorkRecord {
+        work_id: "work-passport".into(), stage: "worker_running".into(), attempt_id: "attempt-p".into(),
+        passport_path: issued.path.clone(), passport_sha256: issued.sha256.clone(), passport_source: issued.source.clone(),
+        ..Default::default()
+    });
+    let before = f.host.state.works.len();
+
+    let substitute = f.command(
+        "present-substitute", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"work_id":"work-passport",
+            "passport":{"path":other.path,"sha256":other.sha256,"source":other.source}}),
+    );
+    let reply = f.host.handle_command(substitute);
+    assert_eq!(reply.receipt.outcome, "rejected");
+    assert_eq!(reply.receipt.code, "passport_mismatch", "{}", reply.receipt.message);
+    assert_eq!(f.host.state.works.len(), before, "a substitute address created work");
+    f.no_effect();
+
+    let copied = f.command(
+        "present-copy-elsewhere", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"work_id":"work-passport",
+            "passport":{"path":copy.path,"sha256":copy.sha256,"source":copy.source}}),
+    );
+    let reply = f.host.handle_command(copied);
+    assert_eq!(reply.receipt.outcome, "rejected");
+    assert_eq!(reply.receipt.code, "passport_mismatch", "{}", reply.receipt.message);
+    assert!(reply.receipt.message.contains("no bytes at the presented path were read"), "{}", reply.receipt.message);
+    assert!(f.host.state.work("work-passport").unwrap().facts.is_empty(), "a copy at another address reached inspection");
+    f.no_effect();
+
+    let false_claim = f.command(
+        "present-false-digest", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"work_id":"work-passport",
+            "passport":{"path":issued.path,"sha256":"0".repeat(64),"source":issued.source}}),
+    );
+    let reply = f.host.handle_command(false_claim);
+    assert_eq!(reply.receipt.outcome, "rejected");
+    assert_eq!(reply.receipt.code, "passport_bytes_mismatch", "{}", reply.receipt.message);
+    f.no_effect();
+
+    // One corrupted byte of a runtime resource: the typed bundle check that
+    // `fractal-release verify` re-uses must refuse, and the same work records
+    // that refusal rather than accepting the passport.
+    let mut corrupted = resource_bytes.to_vec();
+    corrupted[0] ^= 0x01;
+    std::fs::write(&resource_path, &corrupted).unwrap();
+    let present = f.command(
+        "present-corrupt-resource", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"work_id":"work-passport",
+            "passport":{"path":issued.path,"sha256":issued.sha256,"source":issued.source}}),
+    );
+    let reply = f.host.handle_command(present);
+    assert_eq!(reply.receipt.outcome, "rejected", "{}", reply.receipt.message);
+    assert_eq!(reply.receipt.code, "resource_hash_mismatch", "{}", reply.receipt.message);
+    assert!(reply.receipt.message.contains("fractal-codebox.json"), "{}", reply.receipt.message);
+    let packager = crate::release_bundle::verify_manifest(&issued_path).unwrap_err();
+    assert_eq!(packager.code, reply.receipt.code, "the host and the packager must refuse with the same code");
+    let work = f.host.state.work("work-passport").unwrap();
+    let recorded = work.facts.last().expect("the refusal must be recorded in the same work");
+    assert_eq!(recorded.label, "Комплект");
+    assert!(recorded.value.contains("refused"), "{}", recorded.value);
+    assert!(recorded.value.contains("resource_hash_mismatch"), "{}", recorded.value);
+    assert_eq!(work.stage, "worker_running", "a refused bundle must not advance the work");
+    f.no_effect();
+
+    std::fs::write(&resource_path, resource_bytes).unwrap();
+    let present = f.command(
+        "present-issued", OP_WORK_START, serde_json::Value::Null,
+        serde_json::json!({"work_id":"work-passport",
+            "passport":{"path":issued.path,"sha256":issued.sha256,"source":issued.source}}),
+    );
+    let reply = f.host.handle_command(present);
+    assert_eq!(reply.receipt.outcome, "accepted", "{}", reply.receipt.message);
+    assert_eq!(reply.receipt.result["new_work"], false);
+    assert_eq!(reply.receipt.result["work_id"], "work-passport");
+    assert_eq!(f.host.state.works.len(), before, "presentation created work");
+    let work = f.host.state.work("work-passport").unwrap();
+    assert!(work.facts.iter().any(|fact| fact.label == "Комплект" && fact.value.contains("verified")));
     f.no_effect();
 }
 

@@ -56,4 +56,10 @@ impl From<fractal_mem::error::MemError> for ReleaseError {
     }
 }
 
+impl From<fractal_execution::release_bundle::BundleError> for ReleaseError {
+    fn from(error: fractal_execution::release_bundle::BundleError) -> Self {
+        Self::new(error.code, error.detail)
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ReleaseError>;

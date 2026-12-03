@@ -1216,6 +1216,10 @@ struct Ui {
     terminal_input_queue: HashMap<String, DeferredTerminalInput>,
     /// Admitted writes by request id, with the exact identity frozen at receipt.
     terminal_write_targets: HashMap<String, TerminalInputTarget>,
+    /// The address the window itself verified in the diagnostics screen. Only a
+    /// confirmed pair populates it; the card decision carries this value.
+    release_passport: Option<fractal_execution::model::PassportAddress>,
+    release_diagnostics_ready: bool,
     pending_stop_requests: HashMap<String, StopNotice>,
     stop_notice: Option<StopNotice>,
     // grokbot: emergency standalone CLI in an external console (r4 "аварийно").
@@ -2608,6 +2612,8 @@ impl Ui {
     terminal_input_queue: HashMap::new(),
     terminal_write_targets: HashMap::new(),
     pending_stop_requests: HashMap::new(),
+    release_passport: None,
+    release_diagnostics_ready: false,
     stop_notice: None,
     pending_emergency: None,
     emergency: None,
@@ -2723,10 +2729,25 @@ impl Ui {
             self.status = "Условия поручения изменились. Проверьте предложение в исходной беседе.".into();
             return;
         }
-        if let Err(reason) = self.command(fractal_execution::protocol::OP_WORK_PROPOSAL_DECIDE, serde_json::json!({"session_id": session}),
-            serde_json::json!({"proposal_id": proposal_id, "decision": decision})) {
+        let mut payload = serde_json::json!({"proposal_id": proposal_id, "decision": decision});
+        if let Some(passport) = self.issued_passport() {
+            payload["passport"] = passport;
+        }
+        if let Err(reason) = self.command(fractal_execution::protocol::OP_WORK_PROPOSAL_DECIDE, serde_json::json!({"session_id": session}), payload) {
             self.status = reason;
         }
+    }
+
+    /// The address the window itself verified in the settings screen. It is part
+    /// of the decision, not of any caller's request: a card issued without a
+    /// verified passport simply carries no address.
+    fn issued_passport(&self) -> Option<serde_json::Value> {
+        let address = self.release_passport.as_ref()?;
+        Some(serde_json::json!({
+            "path": address.path,
+            "sha256": address.sha256,
+            "source": address.source,
+        }))
     }
 
     fn selected_project_id(&self) -> Option<String> {
@@ -6643,9 +6664,17 @@ impl Ui {
             return;
         }
         if session.is_work() {
-            match self.command(OP_CHAT_STOP, serde_json::json!({"session_id": session.id}), Value::Null) {
+            // The window stops the attempt it observed. If the host has already
+            // moved to a newer attempt generation, the stale Stop is refused
+            // instead of stopping the new worker.
+            let attempt = session.in_flight.clone().or_else(|| {
+                self.desk.runtime_face(&session.id, self.client.host_epoch)
+                    .filter(|runtime| runtime.busy).and_then(|runtime| runtime.attempt_id.clone())
+            });
+            let payload = attempt.as_ref().map(|id| serde_json::json!({"attempt_id": id})).unwrap_or_else(|| serde_json::json!({}));
+            match self.command(OP_CHAT_STOP, serde_json::json!({"session_id": session.id}), payload) {
                 Ok(request_id) => {
-                    self.desk.note_stop(request_id, &session.id, "");
+                    self.desk.note_stop(request_id, &session.id, attempt.as_deref().unwrap_or(""));
                     self.status = "Stop coordinated native attempt запрошен; revoke отдельно".into();
                 }
                 Err(e) => self.status = short_chars(&e, 300),
@@ -8413,6 +8442,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let had = st.poll_host();
             if had { st.sync(&ui); }
             diagnostics_view.update(&ui, st.client.host_executable.as_deref(), !st.client.is_closed());
+            st.release_passport = diagnostics_view.issued().cloned();
+            st.release_diagnostics_ready = diagnostics_view.ready();
             st.smoke_tick(&ui);
             if had { st.sync(&ui); }
             st.finish_close(&ui);

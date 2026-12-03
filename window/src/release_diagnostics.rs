@@ -71,6 +71,9 @@ struct Diagnostics {
     host_check: Membership,
     verdict: String,
     connected: bool,
+    /// Address of the passport this screen verified, including its source
+    /// revision. `None` whenever the pair is not confirmed by this passport.
+    issued: Option<fractal_execution::model::PassportAddress>,
 }
 
 impl Diagnostics {
@@ -80,6 +83,7 @@ impl Diagnostics {
             window, host, digest: None, connected: true,
             window_check: Membership::Unchecked, host_check: Membership::Unchecked,
             verdict: "Идёт проверка файлов…".into(),
+            issued: None,
         }
     }
 
@@ -97,7 +101,18 @@ impl Diagnostics {
         };
         self.window_check = membership(self.window.as_deref(), "window_client", &inspection);
         self.host_check = membership(self.host.as_deref(), "host_cli", &inspection);
-        self.digest = Some(inspection.sha256);
+        self.digest = Some(inspection.sha256.clone());
+        let source = inspection.verification.as_ref().ok().map(|report| report.source.clone());
+        self.issued = match (&source, self.window_check, self.host_check) {
+            (Some(source), Membership::Verified, Membership::Verified) if !inspection.sha256.is_empty() => {
+                Some(fractal_execution::model::PassportAddress {
+                    path: path.display().to_string(),
+                    sha256: inspection.sha256.clone(),
+                    source: source.clone(),
+                })
+            }
+            _ => None,
+        };
         self.verdict = match inspection.verification {
             Err(error) => verification_error(&error),
             Ok(report) if self.window_check == Membership::OtherPath => {
@@ -157,6 +172,28 @@ pub(crate) struct Inspector {
     generation: u64,
     pending: Option<Diagnostics>,
     running: Option<(u64, std::sync::mpsc::Receiver<Diagnostics>)>,
+    /// The last published address. Only a confirmed pair sets it; the card
+    /// decision carries exactly this value and never a caller-named object.
+    issued: Option<fractal_execution::model::PassportAddress>,
+    /// One-shot background issuance, independent of the diagnostics panel:
+    /// opening the panel must not be a prerequisite for the ordinary card.
+    issuance: Option<std::sync::mpsc::Receiver<Diagnostics>>,
+    /// Host path and liveness the one-shot was started for; it never restarts
+    /// for the same pair, so a failed check is not retried behind the user's
+    /// back.
+    issuance_key: Option<(PathBuf, bool)>,
+}
+
+impl Inspector {
+    pub(crate) fn issued(&self) -> Option<&fractal_execution::model::PassportAddress> {
+        self.issued.as_ref()
+    }
+
+    /// Mirrors the published readiness flag so the card decision can refuse an
+    /// unverified passport instead of inventing an address.
+    pub(crate) fn ready(&self) -> bool {
+        self.issued.is_some()
+    }
 }
 
 impl Inspector {
@@ -166,6 +203,8 @@ impl Inspector {
 
     pub(crate) fn update(&mut self, ui: &AppWindow, host: Option<&Path>, connected: bool) {
         use std::sync::mpsc::{self, TryRecvError};
+        self.ensure_issuance(host, connected);
+        self.poll_issuance();
         let shell = ui.global::<Shell>();
         let visible = shell.get_overlay() == "settings" && shell.get_settings_section() == "diag";
         let refresh = visible && (!self.visible || self.connected != connected);
@@ -190,11 +229,18 @@ impl Inspector {
         if let Some((generation, worker)) = &self.running {
             match worker.try_recv() {
                 Ok(result) if *generation == self.generation => {
+                    // A panel run confirms or refines the published address but
+                    // never erases an issuance that another pass already
+                    // confirmed.
+                    if result.issued.is_some() || self.issued.is_none() {
+                        self.issued = result.issued.clone();
+                    }
                     result.publish(ui);
                 }
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) if *generation == self.generation => {
+                    self.issued = None;
                     self.show_worker_failure(ui, host);
                 }
                 Err(TryRecvError::Disconnected) => {}
@@ -211,6 +257,48 @@ impl Inspector {
                 self.running = Some((self.generation, rx));
             } else {
                 self.show_worker_failure(ui, host);
+            }
+        }
+    }
+
+    /// Starts the one-shot background issuance for a live host pair and polls
+    /// its worker. It publishes nothing to the UI: the panel keeps its own
+    /// behaviour, and the ordinary card decision reads only `issued`.
+    fn ensure_issuance(&mut self, host: Option<&Path>, connected: bool) {
+        if self.issued.is_some() {
+            return;
+        }
+        let Some(host) = host.filter(|_| connected) else { return; };
+        let key = (host.to_path_buf(), connected);
+        if self.issuance_key.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(window) = self.window.clone() else { return; };
+        let mut state = Diagnostics::pending(Some(window), Some(host.to_path_buf()));
+        state.connected = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().name("release-issuance".into()).spawn(move || {
+            state.verify();
+            let _ = tx.send(state);
+        });
+        if worker.is_ok() {
+            self.issuance = Some(rx);
+            self.issuance_key = Some(key);
+        }
+    }
+
+    fn poll_issuance(&mut self) {
+        let Some(worker) = &self.issuance else { return; };
+        match worker.try_recv() {
+            Ok(result) => {
+                if self.issued.is_none() {
+                    self.issued = result.issued.clone();
+                }
+                self.issuance = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.issuance = None;
             }
         }
     }

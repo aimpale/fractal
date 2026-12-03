@@ -89,9 +89,10 @@ fn usage() {
            work start --home DIR --project DIR (--goal TEXT|--goal-file FILE)\n\
                      [--criteria TEXT] [--model ID] [--effort ID] [--from-session ID]\n\
                      [--request-id ID] [--json] [--wait-secs N]\n\
+           work start --home DIR --work ID --passport PATH   present an issued passport to its work\n\
            work status|inspect --home DIR [--work ID] [--json]\n\
            work revoke --home DIR --work ID [--reason TEXT]\n\
-           work stop   --home DIR [--work ID]\n\
+           work stop   --home DIR [--work ID] [--attempt ID]\n\
            work wait   --home DIR --work ID [--wait-secs N]\n\
            command  --home DIR --op OP [--target-file FILE|--target-json JSON]\n\
                     [--payload-file FILE|--payload-json JSON] [--request-id ID]\n\
@@ -603,6 +604,10 @@ fn command_work(args: &[String]) -> Result<(), CliError> {
 
 fn work_start(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
+    if value(args, "--work").is_some() {
+        let work_id = required(args, "--work")?;
+        return present_issued_passport(&home, &work_id, args);
+    }
     let project = required(args, "--project")?;
     let goal = if let Some(path) = value(args, "--goal-file") {
         read_bounded(&path, 16 * 1024, "work goal")?
@@ -615,20 +620,30 @@ fn work_start(args: &[String]) -> Result<(), CliError> {
     if goal.len() > 16 * 1024 {
         return Err(CliError::new("work goal exceeds 16 KiB"));
     }
+    // A repeat of the same request with another cwd is refused by the host
+    // journal before any effect; the read-only look here only reports it.
+    if let Some(request_id) = value(args, "--request-id") {
+        if let Ok(state) = store::inspect_read_only(&home) {
+            let requested = std::fs::canonicalize(&project).unwrap_or_else(|_| PathBuf::from(&project));
+            let same_request = state.get("works").and_then(Value::as_array).into_iter().flatten()
+                .find(|work| work.get("request_id").and_then(Value::as_str) == Some(request_id.as_str()));
+            if let Some(work) = same_request {
+                let existing = work.get("project_root").and_then(Value::as_str).unwrap_or("");
+                if !existing.is_empty() && Path::new(existing) != requested.as_path() {
+                    return Err(CliError::code(format!(
+                        "request {request_id} belongs to {existing}; cwd {} conflicts and the host refused it before any effect",
+                        requested.display()), 3));
+                }
+            }
+        }
+    }
     let client = attach(&home, "cli-work")?;
-    let opened = request(
-        &client,
-        OP_PROJECT_ENSURE,
-        Value::Null,
-        json!({"path": project}),
-        Some(new_id("req")),
-        Duration::from_secs(20),
-    )?;
-    let project_id = opened.receipt.result.get("project_id").and_then(Value::as_str)
-        .ok_or_else(|| CliError::new("project.ensure returned no exact project_id; work refused"))?;
+    // No project.ensure here: the host itself registers the exact project only
+    // after every refusal of this command (mode, route conflict, admission), so
+    // a refused start never leaves a project behind.
     let from_session = value(args, "--from-session");
     let mut payload = json!({
-        "project_id": project_id,
+        "project_path": project,
         "goal": goal,
         "criteria": value(args, "--criteria").unwrap_or_default(),
         "model": value(args, "--model").unwrap_or_default(),
@@ -673,6 +688,65 @@ fn choose_work_id(args: &[String], snapshot: &Snapshot) -> Option<String> {
     value(args, "--work").or_else(|| snapshot.state.live_work().map(|w| w.work_id.clone()))
 }
 
+/// The CLI presents a permission the host already issued with a confirmed card
+/// decision. It never names an object as its own right: the expected address is
+/// read from the host's own record, the named file is compared locally with its
+/// bounded bytes, and the host re-verifies the same address before anything is
+/// inspected deeply or any project work appears.
+fn present_issued_passport(home: &Path, work_id: &str, args: &[String]) -> Result<(), CliError> {
+    let path = required(args, "--passport")?;
+    let json_out = has(args, "--json");
+    let client = attach(home, "cli-work-present")?;
+    let view = request(&client, OP_WORK_STATUS, json!({"work_id": work_id}), json!({"work_id": work_id}),
+        Some(new_id("req")), Duration::from_secs(20))?;
+    let issued_sha = view.receipt.result.get("passport_sha256").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let issued_source = view.receipt.result.get("passport_source").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let issued_path = view.receipt.result.get("passport_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if issued_sha.is_empty() || issued_source.is_empty() {
+        return Err(CliError::code(
+            format!("work {work_id} carries no issued passport address; a request cannot introduce one"), 3));
+    }
+    let issued = json!({"path": issued_path, "sha256": issued_sha, "source": issued_source});
+    // The declared canonical address is compared with the issued address
+    // before any byte of the presented object is read. A matching digest of a
+    // different path never substitutes the address.
+    if !fractal_execution::passport::same_address(&path, &issued_path) {
+        return Err(CliError::code(format!(
+            "presented address {path} is not the issued address {issued_path}; no bytes at the presented path were read"), 3));
+    }
+    let observed = fractal_execution::passport::read_observed(Path::new(&path))
+        .map_err(|reason| CliError::code(format!("presented passport rejected: {reason}"), 3))?;
+    if fractal_execution::passport::normalize_sha256(&observed.sha256) != fractal_execution::passport::normalize_sha256(&issued_sha) {
+        return Err(CliError::code(format!(
+            "presented {} is not the issued address: observed sha256 {} vs issued {} ({}); no project work started",
+            observed.path, observed.sha256, issued_sha, issued_path), 3));
+    }
+    if observed.source != issued_source {
+        return Err(CliError::code(format!(
+            "presented {} declares source {} but the issued address has {}; no project work started",
+            observed.path, observed.source, issued_source), 3));
+    }
+    let presented = json!({"path": observed.path, "sha256": observed.sha256, "source": observed.source});
+    let reply = request(
+        &client,
+        OP_WORK_START,
+        json!({"work_id": work_id}),
+        json!({"work_id": work_id, "passport": presented}),
+        Some(new_id("req")),
+        Duration::from_secs(20),
+    )?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&reply.receipt).unwrap_or_default());
+    } else {
+        println!("WORK {}", work_id);
+        println!("{OUTCOME}", OUTCOME = reply.receipt.outcome);
+        println!("PASSPORT {} sha256 {}", observed.path, observed.sha256);
+        println!("SOURCE {}", observed.source);
+        println!("NEW WORK false");
+    }
+    Ok(())
+}
+
 fn work_view(args: &[String], inspect: bool) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let json_out = has(args, "--json");
@@ -712,6 +786,21 @@ fn work_view(args: &[String], inspect: bool) -> Result<(), CliError> {
     let state = store::inspect_read_only(&home).map_err(|e| {
         CliError::code(format!("offline work inspection failed: {e}"), 3)
     })?;
+    // An addressed offline read shows only that work. A missing address is a
+    // refusal, never a reason to print somebody else's state.
+    if let Some(work_id) = value(args, "--work") {
+        let works = state.get("works").and_then(Value::as_array).cloned().unwrap_or_default();
+        let Some(work) = works.into_iter().find(|work| work.get("work_id").and_then(Value::as_str) == Some(work_id.as_str())) else {
+            return Err(CliError::code(
+                format!("work {work_id} not found in the read-only state at {}; addressed offline view printed no other state", home.display()), 3));
+        };
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&work).unwrap_or_default());
+        } else if let Ok(work) = serde_json::from_value::<WorkRecord>(work) {
+            print_work(&work);
+        }
+        return Ok(());
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&state).unwrap_or_default());
     } else {
@@ -748,12 +837,14 @@ fn work_revoke(args: &[String]) -> Result<(), CliError> {
 fn work_stop(args: &[String]) -> Result<(), CliError> {
     let home = home_arg(args)?;
     let work_id = required(args, "--work")?;
+    let attempt = value(args, "--attempt").unwrap_or_default();
     let client = attach(&home, "cli-work-stop")?;
+    let payload = if attempt.is_empty() { json!({}) } else { json!({"attempt_id": attempt}) };
     let reply = request(
         &client,
         OP_WORK_STOP,
         json!({"work_id": work_id}),
-        Value::Null,
+        payload,
         value(args, "--request-id"),
         Duration::from_secs(20),
     )?;

@@ -1,6 +1,16 @@
 use super::*;
-use crate::model::DelegationProposal;
+use crate::model::{DelegationProposal, PassportAddress};
 use crate::proposal::ProposalCall;
+
+/// Whether the record still carries the address this decision issued.
+fn same_issued_address(issued: Option<&PassportAddress>, work: &crate::model::WorkRecord) -> bool {
+    match issued {
+        None => true,
+        Some(address) => work.passport_path == address.path
+            && work.passport_sha256 == address.sha256
+            && work.passport_source == address.source,
+    }
+}
 
 impl Host {
     fn proposal_grant(&self, session_id: &str) -> Option<(String, u64, String)> {
@@ -74,17 +84,28 @@ impl Host {
             prior_grant,
             work_id: None,
             grant_id: None,
+            passport: None,
         };
         self.save_proposal(session_id, proposal)
     }
 
     pub(super) fn decide_proposal(&mut self, command: &CommandEnvelope) -> CommandReceipt {
         let valid_payload = command.payload.as_object().is_some_and(|fields| {
-            fields.len() == 2 && fields.contains_key("proposal_id") && fields.contains_key("decision")
+            let base = fields.contains_key("proposal_id") && fields.contains_key("decision");
+            let extra = fields.len() == 3 && fields.contains_key("passport");
+            base && (fields.len() == 2 || extra)
         });
         if !valid_payload {
-            return self.reject(command, "invalid_argument", "a proposal decision contains only proposal_id and decision");
+            return self.reject(command, "invalid_argument", "a proposal decision contains proposal_id, decision and at most the issued passport address");
         }
+        let passport = match command.payload.get("passport") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match serde_json::from_value::<crate::model::PassportAddress>(value.clone()) {
+                Ok(address) if crate::passport::is_sha256_hex(&address.sha256)
+                    && crate::passport::is_source_hex(&address.source) && !address.path.trim().is_empty() => Some(address),
+                _ => return self.reject(command, "invalid_argument", "the issued passport address needs a path, a sha256 and a source revision"),
+            },
+        };
         let Some(id) = session_id_from(command) else {
             return self.reject(command, "invalid_argument", "session_id missing");
         };
@@ -107,6 +128,21 @@ impl Host {
         {
             return self.reject(command, "lease_held", "input ownership changed");
         }
+        // The trusted address is compared with bounded bytes here, before any
+        // content inspection and before a work appears. A caller cannot name an
+        // object: only this confirmed decision issues the address.
+        let issued_passport = match passport.as_ref() {
+            None => None,
+            Some(address) => match crate::passport::check_issued(address) {
+                Ok(observed) => Some(crate::model::PassportAddress {
+                    path: observed.path, sha256: observed.sha256, source: observed.source,
+                }),
+                Err(reason) => {
+                    return self.reject(command, "passport_mismatch",
+                        format!("{reason}; the decision address was not issued and no work was started"))
+                },
+            },
+        };
 
         // If the host stopped after Control wrote its grant, recover the original
         // work ID from its request. A second command ID cannot create a new worker.
@@ -117,6 +153,7 @@ impl Host {
                     || work.native_thread_id != proposal.native_thread_id || work.project_id != proposal.project_id
                     || proposal.work_id.as_ref().is_some_and(|old| old != &work.work_id)
                     || proposal.grant_id.as_ref().is_some_and(|old| old != &work.grant_id)
+                    || !same_issued_address(issued_passport.as_ref(), work)
                 {
                     return self.reject(command, "stale_grant", "полномочие исходного поручения изменилось");
                 }
@@ -169,17 +206,21 @@ impl Host {
         }
 
         proposal.status = "issuing".into();
+        proposal.passport = issued_passport.clone();
         if let Err(error) = self.save_proposal(&id, proposal.clone()) {
             return self.reject(command, "storage_failed", error);
         }
         let mut start = command.clone();
         start.op = OP_WORK_START.into();
         start.request_id = request_id;
-        start.payload = serde_json::json!({
+        let mut start_payload = serde_json::json!({
             "from_session": id, "project_id": proposal.project_id, "mode": MODE_ADDRESSED_RETURN_V1,
             "executor": "dsh", "goal": proposal.goal, "criteria": proposal.criteria, "authorize": !session.session_trust
         });
+        start.payload = start_payload;
+        self.pending_passport = issued_passport.clone();
         let mut receipt = self.command_work_start(&start);
+        self.pending_passport = None;
         if receipt.outcome == "accepted" {
             proposal.status = "issued".into();
             proposal.work_id = receipt.result["work_id"].as_str().map(str::to_owned);
