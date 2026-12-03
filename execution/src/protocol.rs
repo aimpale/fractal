@@ -111,6 +111,9 @@ pub struct ServerHello {
     pub kind: String,
     pub home: String,
     pub host_epoch: u64,
+    /// Observed by the serving process. Older hosts omit this diagnostic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_executable: Option<std::path::PathBuf>,
     #[serde(default)]
     pub client_id: String,
     #[serde(default)]

@@ -8,10 +8,11 @@
 //! byte-checked, but only `artifacts[]` can fill the host and window roles.
 
 use crate::error::{ReleaseError, Result};
-use crate::hash::{is_commit_hex, is_sha256_hex, sha256_file};
+use crate::hash::{is_commit_hex, is_sha256_hex, sha256_bytes, sha256_file};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,18 +69,31 @@ pub struct VerifyReport {
     pub verified_at_ms: u64,
 }
 
-pub fn load_manifest(path: &Path) -> Result<ReleaseManifest> {
-    let metadata = fs::metadata(path)
-        .map_err(|e| ReleaseError::new("manifest_missing", format!("{}: {e}", path.display())))?;
-    if metadata.len() > MAX_MANIFEST_BYTES {
+fn manifest_io_error(path: &Path, error: std::io::Error) -> ReleaseError {
+    let code = if error.kind() == std::io::ErrorKind::NotFound { "manifest_missing" } else { "manifest_io" };
+    ReleaseError::new(code, format!("{}: {error}", path.display()))
+}
+
+fn read_manifest(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path).map_err(|e| manifest_io_error(path, e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes).map_err(|e| manifest_io_error(path, e))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(ReleaseError::new(
             "manifest_too_large",
-            format!("{}: {} bytes", path.display(), metadata.len()),
+            format!("{}: exceeds {} bytes", path.display(), MAX_MANIFEST_BYTES),
         ));
     }
-    let bytes = fs::read(path)?;
-    serde_json::from_slice(&bytes)
+    Ok(bytes)
+}
+
+fn parse_manifest(path: &Path, bytes: &[u8]) -> Result<ReleaseManifest> {
+    serde_json::from_slice(bytes)
         .map_err(|e| ReleaseError::new("manifest_json", format!("{}: {e}", path.display())))
+}
+
+pub fn load_manifest(path: &Path) -> Result<ReleaseManifest> {
+    parse_manifest(path, &read_manifest(path)?)
 }
 
 /// Byte-check one declared file and reserve its canonical path.
@@ -156,10 +170,39 @@ fn verify_declared(
     Ok((canonical, metadata.len(), actual_sha))
 }
 
+/// The digest remains available even when decoding or verification fails.
+/// Each declared executable has its own outcome, independent of its neighbours.
+pub struct ManifestInspection {
+    pub sha256: String,
+    pub artifacts: Vec<(PathBuf, Result<VerifiedArtifact>)>,
+    pub verification: Result<VerifyReport>,
+}
+
+pub fn inspect_manifest(path: &Path) -> Result<ManifestInspection> {
+    inspect(path, true)
+}
+
 pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
-    let manifest_path = fs::canonicalize(path)
-        .map_err(|e| ReleaseError::new("manifest_missing", format!("{}: {e}", path.display())))?;
-    let manifest = load_manifest(&manifest_path)?;
+    inspect(path, false)?.verification
+}
+
+fn inspect(path: &Path, collect_artifacts: bool) -> Result<ManifestInspection> {
+    let manifest_path = fs::canonicalize(path).map_err(|e| manifest_io_error(path, e))?;
+    let bytes = read_manifest(&manifest_path)?;
+    let sha256 = sha256_bytes(&bytes);
+    let mut artifacts = Vec::new();
+    let verification = parse_manifest(&manifest_path, &bytes).and_then(|manifest| {
+        verify_contents(&manifest_path, manifest, &sha256, collect_artifacts.then_some(&mut artifacts))
+    });
+    Ok(ManifestInspection { sha256, artifacts, verification })
+}
+
+fn verify_contents(
+    manifest_path: &Path,
+    manifest: ReleaseManifest,
+    manifest_sha256: &str,
+    mut inspection: Option<&mut Vec<(PathBuf, Result<VerifiedArtifact>)>>,
+) -> Result<VerifyReport> {
     let parent = manifest_path
         .parent()
         .ok_or_else(|| ReleaseError::new("manifest_path", "manifest has no parent"))?;
@@ -185,31 +228,27 @@ pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
     let mut artifacts = Vec::with_capacity(manifest.artifacts.len());
     let mut runtime_resources = Vec::with_capacity(manifest.runtime_resources.len());
     let mut seen = HashSet::new();
-    let mut host_binary: Option<PathBuf> = None;
     let mut warnings = Vec::new();
+    let mut first_error = None;
     for artifact in &manifest.artifacts {
-        let (canonical, bytes, actual_sha) =
-            verify_declared(parent, artifact, "artifact", &mut seen)?;
-        let name = canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let role = if name == "fractal.exe" {
-            if host_binary.is_none() {
-                host_binary = Some(canonical.clone());
-            }
-            "host_cli"
-        } else if name == "fractal-window.exe" {
-            "window_client"
-        } else {
-            "other"
-        };
-        artifacts.push(VerifiedArtifact {
-            role: role.into(),
-            path: canonical.display().to_string(),
-            bytes,
-            sha256: actual_sha,
+        let result = verify_declared(parent, artifact, "artifact", &mut seen).map(|(path, bytes, sha256)| {
+            let name = path.file_name().unwrap_or_default();
+            let role = if name.eq_ignore_ascii_case("fractal.exe") { "host_cli" }
+                else if name.eq_ignore_ascii_case("fractal-window.exe") { "window_client" }
+                else { "other" };
+            VerifiedArtifact { role: role.into(), path: path.display().to_string(), bytes, sha256 }
         });
+        if let Some(checks) = &mut inspection {
+            checks.push((parent.join(&artifact.path), result.clone()));
+        }
+        match result {
+            Ok(verified) => artifacts.push(verified),
+            Err(error) if inspection.is_none() => return Err(error),
+            Err(error) => { first_error.get_or_insert(error); }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
 
     // Resources use the same byte pass but never enter the artifact roles
@@ -225,7 +264,7 @@ pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
         });
     }
 
-    let host_binary = host_binary.ok_or_else(|| {
+    let host_binary = artifacts.iter().find(|a| a.role == "host_cli").map(|a| a.path.clone()).ok_or_else(|| {
         ReleaseError::new("host_binary_missing", "artifacts[] has no fractal.exe")
     })?;
 
@@ -268,11 +307,11 @@ pub fn verify_manifest(path: &Path) -> Result<VerifyReport> {
     Ok(VerifyReport {
         ok: true,
         manifest_path: manifest_path.display().to_string(),
-        manifest_sha256: sha256_file(&manifest_path)?,
+        manifest_sha256: manifest_sha256.into(),
         source: manifest.source,
         runtime_source: manifest.runtime_source,
         profile,
-        host_binary: host_binary.display().to_string(),
+        host_binary,
         artifacts,
         runtime_resources,
         warnings,

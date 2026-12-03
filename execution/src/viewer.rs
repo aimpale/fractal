@@ -80,6 +80,7 @@ pub struct Viewer {
     latest: Arc<Mutex<Option<Snapshot>>>,
     stop: Arc<AtomicBool>,
     pub host_epoch: u64,
+    pub host_executable: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]
@@ -497,6 +498,7 @@ impl Drop for Viewer {
 impl Viewer {
     pub fn start(client: Client) -> Result<Self, String> {
         let host_epoch = client.host_epoch;
+        let host_executable = client.host_executable.clone();
         let owner_capability = client.owner_capability.clone();
         let control = Client::attach_control(&client.home, "viewer-control", &owner_capability)
             .map_err(|error| format!("control lane attach failed: {}", io_cause(&error)))?;
@@ -558,6 +560,7 @@ impl Viewer {
             latest,
             stop,
             host_epoch,
+            host_executable,
         })
     }
 
@@ -625,6 +628,7 @@ impl Viewer {
             latest,
             stop,
             host_epoch,
+            host_executable: None,
         })
     }
 

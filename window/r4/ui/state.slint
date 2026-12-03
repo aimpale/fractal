@@ -1,4 +1,5 @@
 import { Choice } from "widgets.slint";
+import { ChoiceEntry } from "facade.slint";
 import { FeedItem, DelegationOffer } from "feed.slint";
 
 export struct TabInfo { id: int, kind: string, provider: string, title: string, note: string }
@@ -153,6 +154,7 @@ export global Shell {
     // no right/request currently needs this user's answer.
     in-out property <[DecisionItem]> decisions;
     in-out property <[SettingRow]> settings;
+    in-out property <[ChoiceEntry]> release-diagnostics;
     // Settings v2: sections on the left, one section on the right; providers instead of a model dump.
     in-out property <string> settings-section: "providers";   // view | providers | assistant | memory | diag
     in-out property <string> settings-sub: "";                // "" | native:<id> | agg:<id> | agg-new

@@ -444,6 +444,8 @@ export component AppWindow inherits Window {
     in-out property <string> effort-choice-state: "loading";
     in-out property <string> effort-choice-reason: "Каталог усилий ещё не получен";
     in-out property <[NavigationEntry]> navigation-entries;
+    in-out property <[ChoiceEntry]> release-diagnostics;
+    in-out property <bool> release-diagnostics-ready;
     in-out property <string> directory-title;
     in-out property <string> directory-path;
     in-out property <string> directory-git;

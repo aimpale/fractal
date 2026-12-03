@@ -7,6 +7,7 @@
 
 use super::*;
 mod provider_switch;
+mod release_diagnostics;
 
 #[test]
 fn optional_memory_error_keeps_completed_status_but_explicit_read_reports_error() {
@@ -806,6 +807,10 @@ impl std::ops::Deref for FixtureServer {
 impl ViewerFixture {
     fn new() -> Self {
         let home = std::env::temp_dir().join(new_id("fractal-viewer-regression"));
+        Self::at(home)
+    }
+
+    fn at(home: PathBuf) -> Self {
         std::fs::create_dir(&home).unwrap();
         let server = fractal_execution::ipc::start_server(&home, 1).unwrap();
         // Listener publication is asynchronous; a missing endpoint now fails

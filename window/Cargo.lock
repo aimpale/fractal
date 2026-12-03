@@ -1343,10 +1343,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fractal-release"
+version = "0.1.0"
+dependencies = [
+ "fractal-control",
+ "fractal-execution",
+ "fractal-mem",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "fractal-window"
 version = "0.1.0"
 dependencies = [
  "fractal-execution",
+ "fractal-release",
  "i-slint-common",
  "serde",
  "serde_json",

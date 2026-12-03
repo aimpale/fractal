@@ -272,6 +272,20 @@ export component SettingsPage inherits Rectangle {
                         HorizontalLayout { padding-left: 12px; padding-top: 10px;
                             Caption { text: Shell.sub-state == "ok" ? "Включённые модели появляются в выборе модели композера." : "Модели станут доступны композеру после «Добавить». Демо: ничего не подключается."; wrap: word-wrap; overflow: clip; font-size: 11.5px; } }
                     }
+                    if Shell.settings-section == "diag" && Shell.release-diagnostics.length > 0: VerticalLayout {
+                        GroupCap { text: "РАБОТАЮЩИЙ КОМПЛЕКТ"; }
+                        Card { height: facts.preferred-height;
+                            facts := VerticalLayout { spacing: 0px;
+                                for fact[i] in Shell.release-diagnostics: VerticalLayout {
+                                    if i > 0: Sep { }
+                                    VerticalLayout { padding: 10px; spacing: 3px;
+                                        Caption { text: fact.title; }
+                                        Copy { text: fact.detail; min-width: 0px; wrap: word-wrap; overflow: clip; }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // ---- Other sections: grouped rows as before ----
                     for s[i] in Shell.settings: VerticalLayout {
                         if s.section == Shell.settings-section && (i == 0 || Shell.settings[i - 1].group != s.group): GroupCap { text: s.group; }

@@ -4,6 +4,7 @@
 mod session_tabs;
 mod desk;
 mod reader;
+mod release_diagnostics;
 #[cfg(test)]
 mod ux_tests;
 
@@ -450,6 +451,7 @@ fn ui_choices(current: ModelRc<ChoiceEntry>, entries: Vec<ChoiceEntry>) -> Model
 }
 
 struct Smoke {
+    diagnostics: bool,
     stage: u8,
     deadline: Instant,
 }
@@ -7663,6 +7665,31 @@ impl Ui {
             let _ = slint::quit_event_loop();
             return;
         }
+        if smoke.diagnostics {
+            let shell = ui.global::<Shell>();
+            if smoke.stage == 0 {
+                shell.set_overlay("settings".into());
+                shell.invoke_settings_nav("diag".into());
+                smoke.stage = 1;
+            } else if smoke.stage == 1
+                && shell.get_overlay() == "settings"
+                && shell.get_settings_section() == "diag"
+                && ui.get_release_diagnostics_ready()
+            {
+                let rows = shell.get_release_diagnostics().iter().map(|row| {
+                    (row.id.to_string(), serde_json::Value::String(row.detail.to_string()))
+                }).collect::<serde_json::Map<_, _>>();
+                shell.set_overlay("".into());
+                let result = serde_json::json!({
+                    "rows": rows,
+                    "returned_to_chat": shell.get_overlay().is_empty(),
+                    "draft_chars": ui.get_draft().chars().count(),
+                });
+                println!("UI_DIAGNOSTICS {result}");
+                let _ = slint::quit_event_loop();
+            }
+            return;
+        }
         if smoke.stage == 0 && self.connected && !self.models.is_empty() {
             smoke.stage = 1;
             println!(
@@ -8269,13 +8296,16 @@ fn main() -> Result<(), slint::PlatformError> {
             .unwrap_or_else(|| PathBuf::from("state"))
     });
     let cwd = parse_arg(&args, "--cwd");
-    let smoke_requested = args.iter().any(|a| a == "--ui-self-test");
+    let diagnostics = args.iter().any(|a| a == "--ui-self-test-diagnostics");
+    let smoke_requested = diagnostics || args.iter().any(|a| a == "--ui-self-test");
     let smoke = smoke_requested.then(|| Smoke {
+        diagnostics,
         stage: 0,
         deadline: Instant::now() + Duration::from_secs(30),
     });
     let boot = Ui::attach(home.clone(), cwd, smoke);
     let ui = AppWindow::new()?;
+    let mut diagnostics_view = release_diagnostics::Inspector::new(std::env::current_exe().ok());
     let mut bridge = match boot {
         Ok(mut ready) => { ready.read_history = true; ready.ensure_clean_tab(); ready }
         Err(error) => {
@@ -8299,6 +8329,13 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             r4::bind(&ui);
             r4::project(&ui);
+            let timer = slint::Timer::default();
+            let weak = ui.as_weak();
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+                if let Some(ui) = weak.upgrade() {
+                    diagnostics_view.update(&ui, None, false);
+                }
+            });
             ui.run()?;
             std::process::exit(EXIT_CODE.load(Ordering::SeqCst));
         }
@@ -8338,6 +8375,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state_events.borrow_mut();
             let had = st.poll_host();
             if had { st.sync(&ui); }
+            diagnostics_view.update(&ui, st.client.host_executable.as_deref(), !st.client.is_closed());
             st.smoke_tick(&ui);
             if had { st.sync(&ui); }
             st.finish_close(&ui);

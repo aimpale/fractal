@@ -665,6 +665,7 @@ pub fn project(ui: &AppWindow) {
         sh.set_memory_detail(ss(&[ui.get_effective_line().to_string(), ui.get_instruction_line().to_string()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n")));
 
         // ---- settings (static honest rows) ----
+        sh.set_release_diagnostics(ui.get_release_diagnostics());
         if !st.statics_done {
             st.statics_done = true;
             sh.set_delete_available(false);

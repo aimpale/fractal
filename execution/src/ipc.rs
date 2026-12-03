@@ -51,7 +51,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -578,6 +578,7 @@ fn write_hello(
             kind: "hello".into(),
             home: home.display().to_string(),
             host_epoch: epoch,
+            host_executable: None,
             client_id: String::new(),
             owner_capability: String::new(),
             client_generation,
@@ -607,6 +608,7 @@ fn write_hello_owner(
             kind: "hello".into(),
             home: home.display().to_string(),
             host_epoch: epoch,
+            host_executable: std::env::current_exe().ok().filter(|p| p.to_str().is_some()),
             client_id: client_id.into(),
             owner_capability: owner_capability.into(),
             client_generation,
@@ -875,6 +877,7 @@ pub struct Client {
     io: Mutex<(Pipe, FrameReader)>,
     pub home: PathBuf,
     pub host_epoch: u64,
+    pub host_executable: Option<PathBuf>,
     pub initial_seq: u64,
     pub server_client_id: String,
     pub owner_capability: String,
@@ -936,6 +939,11 @@ impl Client {
             io: Mutex::new((pipe, frames)),
             home,
             host_epoch: server.host_epoch,
+            // Older hosts omit their image path. In that case the window can
+            // still observe the process serving this same connected pipe.
+            host_executable: server.host_executable.filter(|p| p.is_absolute()).or_else(|| {
+                if role == "window" { process_image_path(server_pid) } else { None }
+            }),
             initial_seq: server.seq,
             server_client_id: server.client_id,
             owner_capability: server.owner_capability,
@@ -1133,6 +1141,23 @@ fn own_logon() -> std::io::Result<(u32, i32)> {
     let result = token_logon(token);
     unsafe { CloseHandle(token) };
     result
+}
+
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let read = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
+    unsafe { CloseHandle(process); }
+    if read == 0 {
+        return None;
+    }
+    Some(std::ffi::OsString::from_wide(&buffer[..length as usize]).into())
 }
 
 fn process_is_current_user(pid: u32) -> bool {
