@@ -1,17 +1,85 @@
 # Fractal
 
-Рабочий исходник системы. [Дизайн окна и его предпросмотр](window/README.md#предпросмотр-текущего-дизайна) используют один вход `window/r4/ui/app.slint`. [Стык окна и host](window/README.md#стык-дизайна-и-host) описывает изменения с обеих сторон IPC. Полная offline-сборка выполняется через `build.ps1`, который принимает `-TargetDir` для внешнего каталога сборки. Версию сборки сверяют с Git-редакцией и паспортом.
+**One window for a human and several AI executors — with the *work*, not the chat, as the thing that survives.**
 
-[Разработка Fractal](../../main2/repo/paper/ENTRY.md) · [Использование конкретной версии](../../main2/repo/paper/06-operational/README.md)
+Fractal is a Windows desktop workspace written in Rust and Slint. You talk to one primary AI session, and when a piece of the work should run elsewhere you hand it to a background executor. The executors are interchangeable: Codex, Grok, dsh (DeepSeek) and ML.AI all sit behind the same composer, and each keeps its own native conversation.
 
-## Исходники по компонентам
+The app is the product of a system, not a chat wrapper: every delegation is a proposal with an author, a goal, an expected result, a criterion and an executor; every assignment has rights, an edition and a result; memory carries its grounds and can be revoked; and the project describes itself through a small passport file.
 
-- [`window`](window/README.md) содержит интерфейс Slint, проекцию состояния и отправку команд.
-- [`execution`](execution/README.md) содержит host, IPC, логические сессии, журнал и нативные подключения. [`control`](control/README.md) ведёт поручения и адресованные результаты. [`mem`](mem/README.md) хранит память и её основания.
-- [`graph`](graph/README.md) содержит самостоятельный CLI графа. [`codebox`](codebox/Cargo.toml) содержит библиотеку выполнения общей операции. [`packaging`](packaging/README.md) содержит проверку артефактов, резервное копирование и восстановление.
+## The problem
 
-## Основной логотип
+Agent work fragments. The conversation lives in one tool, the plan in another, the shell and the index in a third, and a delegation disappears into a fourth window. A new session starts cold, re-decides what was already decided, and the human becomes the only shared memory between the tools.
 
-Редактируемый оригинал знака — [SVG](window/r4/assets/brand/fractal-mark-ds.svg). Для окна и ярлыка из него подготовлены [12 размеров PNG от 16 до 1024 пикселей](window/r4/assets/brand/png) и [ICO для Windows](window/assets/icon.ico). Выбор владельца закреплён в [каноне продукта](../../main2/repo/paper/03-canons/PRODUCT.md#основной-логотип).
+Fractal's answer is to make the *logical work* the unit: one window, one primary session, explicit delegation, an explicit return that changes what the primary session does next, and a record of what was accepted and on what ground.
 
-Windows-сборка связывает готовый ресурс `window/assets/app.res`. При замене ICO обновите `assets/icon.ico` в `window` и `window/r4`, затем из каждого каталога выполните `rc /nologo /fo assets/app.res assets/app.rc` из Windows SDK.
+## What it does
+
+- **One surface, several sessions.** A window with logical tabs: the primary session, delegated background sessions, and their events. The host owns input, admission and state; the window renders a projection of it.
+- **Any of four executors behind one composer.** Codex (app-server), Grok (Plan mode, may edit the plan file), dsh/DeepSeek (headless, read-only cap, policy `never`), ML.AI (Ask mode). Each continues its own conversation by the full native UUID; switching executors keeps the permitted context and reconciles the rights of the previous binding.
+- **Delegation as a proposal, not a side effect.** The main agent composes the assignment in the origin chat — author, goal, expected result, criterion, proposed executor. The user can amend the proposal and choose the recipient. Explaining the goal is not permission to start.
+- **A control journal.** Assignments, their rights and their editions live in SQLite. A returned result is admitted only after checking the recipient, the rights and the state (`route::admit_return`, `scheduler::decide`). Delivery of changed conditions to dependent participants is a separate, explicit boundary.
+- **Memory with grounds.** Knowledge is stored with its scope, its source and a revocation condition, in its own SQLite base. On a direct turn `AutomaticMemory` selects admissible memory before the send and processes the outcome afterwards.
+- **A project passport.** `fractal.md` in a project root is read by the host and injected into the native input together with the common instruction on every ordinary send. A delivery receipt records the bytes actually handed over.
+- **Activity you can audit.** The window projects the latest substantive Control event for a running work, with its source and time kept separate from the host's current stage; an unknown value is shown as unknown, not guessed.
+- **A source index.** `fgraph` is a standalone CLI that indexes sources; the host validates the `basis` and `impact` fragment it is given before acting and returns `basis_stale` when the ground is out of date.
+- **A composed operation inside the caller's rights.** `codebox` exposes one `fractal.codebox/1` interface to the dsh and Grok profiles, so a whole multi-step operation runs under the caller's permissions instead of widening them.
+- **Packaging with provenance.** A release carries a passport: artifact list, SHA-256 per artifact, runtime resources and their Git paths, plus backup and restore checks.
+
+## Architecture
+
+| Layer | Crate | Owns |
+|---|---|---|
+| View | `window/r4/ui`, `window/r4/assets` | Layout, styling, accessibility (Slint) |
+| Window client | `window/src` | Tab choice, draft, rendering; typed host commands and the projection of host state |
+| Host | `execution` | Logical session, native binding, input ownership, admission and events; IPC; `state/state.json` |
+| Control | `control` | Assignment, its rights, edition and result; SQLite journal; return admission and scheduling |
+| Memory | `mem` | Knowledge, grounds, scope and revocation; its own SQLite schema |
+| Graph and codebox | `graph`, `codebox` | Source projection and one composed operation within the caller's rights |
+| Delivery | `packaging`, `main` | Release passport, artifact provenance and rollback |
+
+The window and the host exchange typed commands and events over a **Windows named pipe**. The host is the single writer of session state; the window never mutates it directly.
+
+## Executors
+
+| Executor | Native route | Note |
+|---|---|---|
+| Codex | app-server | The default composition for the first user release |
+| Grok | Plan mode | May edit the plan file; continues by native UUID |
+| dsh (DeepSeek) | headless | Read-only cap, policy `never`; native outcome classification |
+| ML.AI | Ask mode | Continues by native UUID |
+
+The role of a background executor is confirmed by the pair of the main and the child CLI **and** by the actual recipient of the result — not by the name of the model.
+
+## Build
+
+Requirements: Windows, Rust 1.95+, the Windows SDK (`rc.exe`, for the application icon resource), and the crate dependencies of the seven packages below.
+
+```powershell
+# one package
+cargo build --release --manifest-path window/Cargo.toml
+
+# every package, offline, with the build artefacts kept outside the checkout
+.\build.ps1 -TargetDir C:\build\fractal
+```
+
+`build.ps1` builds all ten manifests (`execution`, `window`, `control`, `mem`, `codebox`, `graph`, `packaging` and three test harnesses) with `--release --offline --locked`, continues after a failure and exits with the first failure code. Offline builds require the dependency cache to be populated beforehand.
+
+## Repository layout
+
+```
+window/       Slint UI, client, brand and mascot assets, design system
+execution/    host: sessions, native bindings, IPC, instructions, memory hooks
+control/      assignments, rights, editions, SQLite journal, scheduler
+mem/          memory with grounds, scope and revocation
+graph/        fgraph source index CLI
+codebox/      composed operation within the caller's rights
+packaging/    release passport, artifact verification, backup and restore
+qa/           independent QA harnesses
+tests/        release, codebox and after-working-window test harnesses
+```
+
+## Status
+
+The current build is **v1 — `workbench-6f93405`**, built from commit `6f93405` on 2026-12-03 and published as a GitHub Release in this repository. The source continues past that commit.
+
+Known boundaries, stated honestly: the MCP bus with a separate rights broker is a proposal, not a shipped feature; automatic index launching from the window is separate work; cross-executor context handover and compaction are still being verified. The internal development documentation (the "paper" that governs this product) is kept separately and is in Russian; this README is the English overview.
