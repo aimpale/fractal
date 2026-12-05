@@ -15,7 +15,7 @@ Fractal's answer is to make the *logical work* the unit: one window, one primary
 ## What it does
 
 - **One surface, several sessions.** A window with logical tabs: the primary session, delegated background sessions, and their events. The host owns input, admission and state; the window renders a projection of it.
-- **Any of four executors behind one composer.** Codex (app-server), Grok (Plan mode, may edit the plan file), dsh/DeepSeek (headless, read-only cap, policy `never`), ML.AI (Ask mode). Each continues its own conversation by the full native UUID; switching executors keeps the permitted context and reconciles the rights of the previous binding.
+- **Any of four executors behind one composer.** Codex, Grok, dsh/DeepSeek and ML.AI. Each continues its own conversation by the full native UUID; switching executors keeps the permitted context and reconciles the rights of the previous binding.
 - **Delegation as a proposal, not a side effect.** The main agent composes the assignment in the origin chat — author, goal, expected result, criterion, proposed executor. The user can amend the proposal and choose the recipient. Explaining the goal is not permission to start.
 - **A control journal.** Assignments, their rights and their editions live in SQLite. A returned result is admitted only after checking the recipient, the rights and the state (`route::admit_return`, `scheduler::decide`). Delivery of changed conditions to dependent participants is a separate, explicit boundary.
 - **Memory with grounds.** Knowledge is stored with its scope, its source and a revocation condition, in its own SQLite base. On a direct turn `AutomaticMemory` selects admissible memory before the send and processes the outcome afterwards.
@@ -44,9 +44,9 @@ The window and the host exchange typed commands and events over a **Windows name
 | Executor | Native route | Note |
 |---|---|---|
 | Codex | app-server | The default composition for the first user release |
-| Grok | Plan mode | May edit the plan file; continues by native UUID |
-| dsh (DeepSeek) | headless | Read-only cap, policy `never`; native outcome classification |
-| ML.AI | Ask mode | Continues by native UUID |
+| Grok | Grok Build CLI | Continues by native UUID |
+| dsh (DeepSeek) | headless | Read-only cap; native outcome classification |
+| ML.AI | ML.AI CLI | Continues by native UUID |
 
 The role of a background executor is confirmed by the pair of the main and the child CLI **and** by the actual recipient of the result — not by the name of the model.
 
