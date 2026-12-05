@@ -2,7 +2,7 @@
 
 **One window for a human and several AI executors — with the *work*, not the chat, as the thing that survives.**
 
-Fractal is a Windows desktop workspace written in Rust and Slint. You talk to one primary AI session, and when a piece of the work should run elsewhere you hand it to a background executor. The executors are interchangeable: Codex, Grok, dsh (DeepSeek) and ML.AI all sit behind the same composer, and each keeps its own native conversation.
+Fractal is a Windows desktop workspace for AI work, written in Rust and Slint. You keep your own sessions in tabs, the composer talks to Codex, Grok Build CLI, dsh (DeepSeek) and ML.AI, and when a piece of the work should run elsewhere you hand it to a background executor explicitly — with its rights, its edition and its result.
 
 The app is the product of a system, not a chat wrapper: every delegation is a proposal with an author, a goal, an expected result, a criterion and an executor; every assignment has rights, an edition and a result; memory carries its grounds and can be revoked; and the project describes itself through a small passport file.
 
@@ -14,7 +14,7 @@ Fractal's answer is to make the *logical work* the unit: one window, one primary
 
 ## What it does
 
-- **One surface, several sessions.** A window with logical tabs: the primary session, delegated background sessions, and their events. The host owns input, admission and state; the window renders a projection of it.
+- **One surface, several sessions.** A window with logical tabs: the primary session, other primary tabs, delegated background sessions and their events. The host owns input, admission and state; the window renders a projection of it.
 - **Any of four executors behind one composer.** Codex, Grok, dsh/DeepSeek and ML.AI. Each continues its own conversation by the full native UUID; switching executors keeps the permitted context and reconciles the rights of the previous binding.
 - **Delegation as a proposal, not a side effect.** The main agent composes the assignment in the origin chat — author, goal, expected result, criterion, proposed executor. The user can amend the proposal and choose the recipient. Explaining the goal is not permission to start.
 - **A control journal.** Assignments, their rights and their editions live in SQLite. A returned result is admitted only after checking the recipient, the rights and the state (`route::admit_return`, `scheduler::decide`). Delivery of changed conditions to dependent participants is a separate, explicit boundary.
