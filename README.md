@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/hero.png" alt="Fractal: a dark desktop workspace with tabs and a composer, a star and planets behind it" width="100%"></p>
+<p align="center"><img src="docs/hero.png" alt="Fractal: a dark desktop workspace in front of a star, planets and the glowing Fractal mascot" width="100%"></p>
 
 # Fractal
 
