@@ -1,5 +1,7 @@
 <p align="center"><img src="docs/hero.png" alt="Fractal: a dark desktop workspace in front of a star, planets and the glowing Fractal mascot" width="100%"></p>
 
+> **Status:** early preview, shared for evaluation. Not ready for use yet.
+
 # Fractal
 
 **One window for a human and several AI executors — with the *work*, not the chat, as the thing that survives.**
@@ -7,6 +9,40 @@
 Fractal is a Windows desktop workspace for AI work, written in Rust and Slint. You keep your own sessions in tabs, the composer talks to Grok Build CLI, Codex, dsh (DeepSeek) and ML.AI, and when a piece of the work should run elsewhere you hand it to a background executor explicitly — with its rights, its edition and its result.
 
 The app is the product of a system, not a chat wrapper: every delegation is a proposal with an author, a goal, an expected result, a criterion and an executor; every assignment has rights, an edition and a result; memory carries its grounds and can be revoked; and the project describes itself through a small passport file.
+
+## How it works
+
+The person works through one composer. A send goes to an executor. A delegation carries rights into the control journal. Memory keeps its grounds, and the project passport goes out with each ordinary send.
+
+```mermaid
+flowchart LR
+  Human --> Composer
+  Composer --> Codex
+  Composer --> GrokBuild["Grok Build CLI"]
+  Composer --> dsh
+  Composer --> Rights["Delegation rights"]
+  Rights --> Journal["Control journal"]
+  Memory["Memory with grounds"] --> Composer
+  Passport["Project passport"] --> Composer
+```
+
+### Repository layout
+
+| Path | Contains |
+|---|---|
+| `codebox/` | One composed operation, `fractal.codebox/1`, for the dsh and Grok profiles, inside the caller's rights |
+| `control/` | Assignments, their rights, editions and results, in a SQLite journal |
+| `docs/` | The README banner, `hero.png` |
+| `execution/` | The host: sessions, native bindings, IPC, and the only writer of session state |
+| `graph/` | `fgraph`, a read-only source index |
+| `mem/` | Memory with grounds, scope and revocation, in its own SQLite store |
+| `packaging/` | Release passport, artifact checks, backup and restore |
+| `qa/` | The after-working-window QA harness |
+| `tests/` | Test harnesses for the release utility, codebox, and the after-working-window checks |
+| `window/` | The Slint window and its client. It draws host state and does not write it |
+| `fractal.md` | The project passport, read into each ordinary send |
+| `AGENTS.md` | Notes for an agent working in this repository |
+| `build.ps1` | Offline build of all ten manifests |
 
 ## The problem
 
@@ -69,20 +105,6 @@ cargo build --release --manifest-path window/Cargo.toml
 ```
 
 `build.ps1` builds all ten manifests (`execution`, `window`, `control`, `mem`, `codebox`, `graph`, `packaging` and three test harnesses) with `--release --offline --locked`, continues after a failure and exits with the first failure code. Offline builds require the dependency cache to be populated beforehand.
-
-## Repository layout
-
-```
-window/       Slint UI, client, brand and mascot assets, design system
-execution/    host: sessions, native bindings, IPC, instructions, memory hooks
-control/      assignments, rights, editions, SQLite journal, scheduler
-mem/          memory with grounds, scope and revocation
-graph/        fgraph source index CLI
-codebox/      composed operation within the caller's rights
-packaging/    release passport, artifact verification, backup and restore
-qa/           independent QA harnesses
-tests/        release, codebox and after-working-window test harnesses
-```
 
 ## Status
 
